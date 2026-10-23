@@ -26,6 +26,7 @@
 //! (`docs/concepts/determinism.md`). The `online_oracle` integration test
 //! turns these reports into the seed-sweep ablation.
 
+use crate::synthetic::splitmix64;
 use atune_core::online::{Mabc, OnlineTuner, PbtLite};
 use atune_core::study::Direction;
 
@@ -231,14 +232,6 @@ fn unit_noise(seed: u64, round: u64) -> f64 {
     let hashed = splitmix64(seed ^ splitmix64(round.wrapping_add(0x9E37_79B9)));
     let unit = (hashed >> 11) as f64 / ((1_u64 << 53) as f64);
     2.0_f64.mul_add(unit, -1.0)
-}
-
-/// The `SplitMix64` finalizer — reproducible benchmark noise only.
-const fn splitmix64(x: u64) -> u64 {
-    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
 }
 
 #[cfg(test)]

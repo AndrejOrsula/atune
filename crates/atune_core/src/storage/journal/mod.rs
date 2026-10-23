@@ -101,10 +101,15 @@
 //! extent (ignored because no published head reaches it) and a reclaimable
 //! lease directory. A torn committed extent is corruption. The remaining workers keep
 //! going once the local observation grace and lock wait permit reclaim; a fresh
-//! worker resumes by replay. The only other operator action, if the study is
-//! otherwise idle, is to let one worker run
-//! [`fail_over_stale`](JournalStorage::fail_over_stale) so the dead node's
-//! in-flight trials are re-queued rather than left `Running` forever.
+//! worker resumes by replay. A worker killed while breaking a stale lease can
+//! leave an incomplete `<lock>.revoke-<nonce>-<epoch>` marker, which stops
+//! reclaim of that lease: a lock timeout reached after the lease went stale
+//! names the marker, and removing it once no worker is still breaking the lock
+//! lets reclaim resume.
+//! The only other operator action, if the study is otherwise idle, is to let
+//! one worker run [`fail_over_stale`](JournalStorage::fail_over_stale) so the
+//! dead node's in-flight trials are re-queued rather than left `Running`
+//! forever.
 //!
 //! ## The honest limits of the NFS story
 //!
@@ -248,6 +253,24 @@ struct Inner {
 /// torn tails beyond the published tip. Missing, short, or corrupt committed
 /// extents are hard errors.
 ///
+/// # Replay trusts committed records
+///
+/// Opening a journal, and catching up on records other handles appended, folds
+/// each committed record into the study state through the same step a live
+/// write takes once its own checks have passed, without running those checks
+/// again. Replay refuses what it cannot fold consistently, such as a gap or
+/// repeat in the record sequence, an extent whose checksum disagrees, an
+/// unknown study or trial, an identity that does not match the one replay
+/// derives, or a state transition from a state the trial is not in or that the
+/// state machine forbids. A well-formed record that a live write would have
+/// rejected is otherwise applied as written, so a hand-edited or corrupt
+/// journal can carry operations no handle accepts: a parameter recorded under a
+/// distribution incompatible with the one already recorded for it, or with a
+/// value outside its own distribution, and a parameter batch, report, error
+/// message or heartbeat recorded against a finished or lifecycle-managed trial.
+/// Nothing re-validates such records on open, because that would cost every
+/// open.
+///
 /// # Durability
 ///
 /// Both settings sync extent data and the staged head before publication. A
@@ -278,11 +301,11 @@ struct Inner {
 /// use atune_core::prelude::*;
 /// use atune_core::storage::JournalStorage;
 ///
-/// let dir = std::env::temp_dir().join("atune-journal-doc-basic");
+/// // One directory per process, so concurrent doctest runs never share it.
+/// let dir = std::env::temp_dir().join(format!("atune-journal-doc-basic-{}", std::process::id()));
+/// # let _ = std::fs::remove_dir_all(&dir);
 /// std::fs::create_dir_all(&dir).expect("create the study directory");
 /// let path = dir.join("study.jsonl");
-/// # let _ = std::fs::remove_file(&path);
-/// # let _ = std::fs::remove_file(dir.join("study.jsonl.snapshot"));
 ///
 /// let storage = JournalStorage::open(&path)?;
 /// let study = storage.create_study(StudyConfig::new("demo").with_seed(7))?;

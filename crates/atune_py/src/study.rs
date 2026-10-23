@@ -33,7 +33,13 @@
 //! The GIL is released around the whole core run (`py.detach`), and
 //! [`PyObjective::evaluate`] re-attaches for each objective call — so under
 //! `n_jobs > 1` core's worker threads get real parallel ask/tell bookkeeping
-//! while the Python objectives serialize on the GIL. A raised
+//! while the Python objectives serialize on the GIL. Outside a run, the
+//! user-attribute accessors and every read that syncs or snapshots the study
+//! release the GIL around their storage round trips (on the journal, each
+//! write includes an `fsync`) through [`Study::detached`], whose
+//! documentation carries the safety argument and says why `ask` and `tell`
+//! still hold it. History import (`add_trial`/`add_trials`) holds it too;
+//! [`Study::append_history`] says why. A raised
 //! `atune.Pruned`/`Paused` maps to
 //! the core prune/pause sentinel; any other exception is captured and re-raised
 //! verbatim after the run unwinds. Core's `run_trial` also consults
@@ -203,7 +209,7 @@ impl Study {
         // A recorded categorical wins before Python scalar classification. A
         // categorical integer is still ParamValue::Cat(index), not I64, and
         // both its stable label and exact payload must match.
-        if let Some(choices) = self.categorical_choices(name)? {
+        if let Some(choices) = self.categorical_choices(value.py(), name)? {
             let (label, payload) = categorical_choice(value)?;
             let index = choices.index_of_typed(&label, &payload).ok_or_else(|| {
                 AtuneError::new_err(format!(
@@ -255,7 +261,7 @@ impl Study {
     ///
     /// [`AtuneError`] naming the parameter when no choice set is known, or naming
     /// the choices when `label` is not one of them.
-    fn categorical_choices(&self, name: &str) -> PyResult<Option<CatChoices>> {
+    fn categorical_choices(&self, py: Python<'_>, name: &str) -> PyResult<Option<CatChoices>> {
         let declared = self
             .inner
             .config()
@@ -267,13 +273,15 @@ impl Study {
             Some(_) => Ok(None),
             None => {
                 // A define-by-run study keeps the choice set on earlier trials.
-                let view = self.inner.view().map_err(err_to_py)?;
-                Ok(view
-                    .all()
-                    .find_map(|trial| match trial.distributions.get(name) {
-                        Some(Distribution::Cat { choices }) => Some(choices.clone()),
-                        _ => None,
-                    }))
+                self.detached(py, |inner| {
+                    Ok(inner
+                        .view()?
+                        .all()
+                        .find_map(|trial| match trial.distributions.get(name) {
+                            Some(Distribution::Cat { choices }) => Some(choices.clone()),
+                            _ => None,
+                        }))
+                })
             }
         }
     }
@@ -286,24 +294,47 @@ impl Study {
     /// # Errors
     ///
     /// Whatever opening the study's canonical snapshot surfaces.
-    fn all_trials(&self) -> PyResult<Vec<FrozenTrial>> {
+    fn all_trials(&self, py: Python<'_>) -> PyResult<Vec<FrozenTrial>> {
         self.ensure_owner()?;
-        let snapshot = self.inner.snapshot().map_err(err_to_py)?;
-        let view = snapshot.view();
-        Ok(view.all().cloned().map(FrozenTrial::new).collect())
+        self.detached(py, |inner| {
+            let snapshot = inner.snapshot()?;
+            Ok(snapshot
+                .view()
+                .all()
+                .cloned()
+                .map(FrozenTrial::new)
+                .collect())
+        })
     }
 
     /// The count used by a built-in callback; same canonical records as reads.
-    pub(crate) fn callback_trial_count(&self, states: Option<&[TrialState]>) -> PyResult<usize> {
+    pub(crate) fn callback_trial_count(
+        &self,
+        py: Python<'_>,
+        states: Option<&[TrialState]>,
+    ) -> PyResult<usize> {
         self.ensure_owner()?;
-        let view = self.inner.view().map_err(err_to_py)?;
-        Ok(view
-            .all()
-            .filter(|trial| states.is_none_or(|states| states.contains(&trial.state)))
-            .count())
+        self.detached(py, |inner| {
+            Ok(inner
+                .view()?
+                .all()
+                .filter(|trial| states.is_none_or(|states| states.contains(&trial.state)))
+                .count())
+        })
     }
 
     /// Validates and appends one immutable source without driving ask/tell.
+    ///
+    /// Unlike the study's other storage-touching paths, this one keeps the
+    /// GIL for its whole length. It freezes the constraint-key schema through
+    /// [`constraints::remember_keys`](crate::constraints::remember_keys): a
+    /// read of the study's metadata, then a write only when the key is
+    /// absent. That pair is atomic only because every caller holds the GIL
+    /// (the other caller is a `Trial`'s constraint flush). The distribution
+    /// compatibility scan has the same shape: it reads a snapshot, then
+    /// appends. Releasing the GIL here would first need proof that neither
+    /// sequence can interleave with another Python thread's write, and
+    /// history import is not the per-trial path the release exists for.
     fn append_history(&self, trial: &FrozenTrial) -> PyResult<()> {
         let trial = &trial.inner;
         if !matches!(
@@ -367,6 +398,66 @@ impl Study {
         } else {
             Err(wrong_thread("Study"))
         }
+    }
+
+    /// Runs one core study operation with the GIL released.
+    ///
+    /// The storage round trips of the user-attribute accessors and the study
+    /// reads go through here, so other Python threads keep running while one
+    /// of them waits on disk, a database or the network. Releasing the GIL is
+    /// sound on these paths because nothing on them depends on it:
+    ///
+    /// - **What crosses.** `operation` and its result must be `Send`, which
+    ///   is what `PyO3`'s `Ungil` bound on `Python::detach` means without its
+    ///   `nightly` feature, so no `Python` token, `Bound`, `Borrowed` or
+    ///   `PyRef` can be captured or returned. The callers pass only the core
+    ///   study and Rust values; none of them passes a `Py` handle either.
+    ///   The caller's own borrow of this `Study` stays in its frame and is
+    ///   never dereferenced from another thread.
+    /// - **Mutual exclusion.** The wrapper's mutable state is behind its own
+    ///   mutexes, and live operations are bound to the creating thread by
+    ///   [`ensure_owner`](Self::ensure_owner) and by the parked owner's
+    ///   thread check, which compare thread identities rather than rely on
+    ///   the GIL. Another thread that reaches this study or its live `Trial`
+    ///   while the owner is detached is refused before it touches any state.
+    ///   The one exception is a `Trial` the interpreter releases there: its
+    ///   cleanup goes through the core's thread-safe owner-token path, as it
+    ///   already does whenever a `Trial` is released on another thread. Owner
+    ///   leases and fencing tokens are checked by the storage backend.
+    /// - **No lock is held across the release.** Callers drop their guards
+    ///   on the parked slot and the active-run slot before calling this, so a
+    ///   thread holding the GIL never waits on a lock that a detached thread
+    ///   holds while that thread waits for the GIL.
+    /// - **No Python runs inside.** The base core handle carries only the
+    ///   Rust sampler and scheduler the study was built with. The callback
+    ///   scheduler and the Python objective exist only on the handles that
+    ///   `optimize` and the final stages build, and they re-attach through
+    ///   `Python::attach`, which also works from a detached thread.
+    ///
+    /// `ask` and `tell` do not come through here, although each waits on
+    /// storage. `ask` recovers pending finalizations before it claims a
+    /// trial, and a terminal `tell` may recover them after its write, when
+    /// another handle held the study's finalization claim. Recovery takes
+    /// that study-wide claim with an exact observation, and a handle that
+    /// loses the race to another handle gets the core's retryable
+    /// `Error::LeaseLost`, which this binding raises as `AtuneError`.
+    /// Separate processes can already lose that race, and so can separate
+    /// handles on a free-threaded runtime. On a GIL-enabled runtime the GIL
+    /// is what keeps separate handles in one process from racing there, so
+    /// releasing it for `ask` and `tell` waits on a fix for the race.
+    /// `optimize` loads its run handle under the GIL for the same reason,
+    /// since loading recovers too.
+    ///
+    /// # Errors
+    ///
+    /// The core error `operation` returns, mapped by [`err_to_py`].
+    fn detached<'s, T, F>(&'s self, py: Python<'_>, operation: F) -> PyResult<T>
+    where
+        F: Send + FnOnce(&'s atune_facade::Study) -> atune_facade::Result<T>,
+        atune_facade::Result<T>: Send,
+    {
+        let inner: &'s atune_facade::Study = &self.inner;
+        py.detach(move || operation(inner)).map_err(err_to_py)
     }
 
     /// Refuses a new optimize/re-evaluation run while manual ask/tell owns a
@@ -599,7 +690,7 @@ impl Study {
         // `u64::MAX`, which no real clock reaches.
         let mut budget = atune_facade::Budget::unbounded().with_deadline_millis(deadline);
         if let Some(n_trials) = n_trials {
-            let base = me.inner.trial_count().map_err(err_to_py)?;
+            let base = me.detached(py, atune_facade::Study::trial_count)?;
             budget.max_trials =
                 Some(u64::try_from(base.saturating_add(n_trials)).unwrap_or(u64::MAX));
         }
@@ -611,7 +702,7 @@ impl Study {
             }
             // Per call, like `n_trials`: what this run may add on top of what
             // the fidelity budget has already charged.
-            let spent = me.inner.resource_ledger().map_err(err_to_py)?.total;
+            let spent = me.detached(py, atune_facade::Study::resource_ledger)?.total;
             budget.max_fidelity_units = Some(spent.saturating_add(max_resource));
         }
         // One slot for the whole run: an objective's exception and a callback's
@@ -630,7 +721,8 @@ impl Study {
         // Resume the same study with a bounded, parallel handle. `load` restores
         // the persisted sampler/scheduler state, so a stateful seam (DEHB/CMA-ES/
         // PBT) continues rather than restarts; the seams are the *same* `Arc`s
-        // `create_study` built.
+        // `create_study` built. The load keeps the GIL: it recovers pending
+        // finalizations, which `Study::detached` explains.
         let handle = me
             .settings
             .apply(atune_facade::Study::builder())
@@ -726,6 +818,7 @@ impl Study {
             // the next ask can recover finalization and continue.
             parked.take();
         }
+        // Recovery and the claim keep the GIL; `Study::detached` explains why.
         self.inner.recover_finalizations().map_err(err_to_py)?;
         let Some(ctx) = self.inner.ask().map_err(err_to_py)? else {
             return Err(AtuneError::new_err(
@@ -788,6 +881,7 @@ impl Study {
         }
         trial.borrow().flush_constraints()?;
         let trial_id = owner.with_ctx(|ctx| Ok(ctx.meta().id))?;
+        // The terminal write keeps the GIL; `Study::detached` explains why.
         let result: PyResult<()> = owner.with_ctx(|ctx| {
             let result = match action {
                 // A completion consults the context: a scheduler that pruned or
@@ -885,7 +979,7 @@ impl Study {
     #[getter]
     fn user_attrs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         self.ensure_owner()?;
-        let attrs = self.inner.user_attrs().map_err(err_to_py)?;
+        let attrs = self.detached(py, atune_facade::Study::user_attrs)?;
         crate::dto::user_attrs_dict(py, &attrs)
     }
 
@@ -897,10 +991,9 @@ impl Study {
             ));
         }
         self.ensure_owner()?;
+        let py = value.py();
         let value = crate::dto::json_from_py(value)?;
-        self.inner
-            .set_user_attr(key.to_owned(), value)
-            .map_err(err_to_py)
+        self.detached(py, move |inner| inner.set_user_attr(key, value))
     }
 
     /// The best trial so far, or `None` if the study has none.
@@ -908,12 +1001,10 @@ impl Study {
     /// `None` for a multi-objective study (there is no single best across a
     /// Pareto front — read [`best_trials`](Study::best_trials) instead).
     #[getter]
-    fn best_trial(&self) -> PyResult<Option<FrozenTrial>> {
+    fn best_trial(&self, py: Python<'_>) -> PyResult<Option<FrozenTrial>> {
         self.ensure_owner()?;
         Ok(self
-            .inner
-            .best_trial()
-            .map_err(err_to_py)?
+            .detached(py, atune_facade::Study::best_trial)?
             .map(FrozenTrial::new))
     }
 
@@ -932,7 +1023,7 @@ impl Study {
     /// `Model(**study.best_params)` is safe.
     #[getter]
     fn best_params<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
-        self.best_trial()?.map(|best| best.params(py)).transpose()
+        self.best_trial(py)?.map(|best| best.params(py)).transpose()
     }
 
     /// The best trial's single objective value, or `None` if the study has no
@@ -944,8 +1035,8 @@ impl Study {
     /// — and, as with [`best_params`](Study::best_params), a `None` rather than
     /// the `ValueError` Optuna raises.
     #[getter]
-    fn best_value(&self) -> PyResult<Option<f64>> {
-        Ok(self.best_trial()?.and_then(|best| best.value()))
+    fn best_value(&self, py: Python<'_>) -> PyResult<Option<f64>> {
+        Ok(self.best_trial(py)?.and_then(|best| best.value()))
     }
 
     /// The best trials as a `list[FrozenTrial]`.
@@ -954,8 +1045,8 @@ impl Study {
     /// single-objective study it is `[best_trial]`, or `[]` when the study has no
     /// trial with a value yet (mirroring Optuna's `best_trials`).
     #[getter]
-    fn best_trials(&self) -> PyResult<Vec<FrozenTrial>> {
-        self.front_or_best()
+    fn best_trials(&self, py: Python<'_>) -> PyResult<Vec<FrozenTrial>> {
+        self.front_or_best(py)
     }
 
     /// The Pareto front as a `list[FrozenTrial]`.
@@ -963,8 +1054,8 @@ impl Study {
     /// For a multi-objective study, the feasible non-dominated trials; for a
     /// single-objective study, `[best_trial]` (or `[]`), so the accessor reads
     /// the same whatever the objective count.
-    fn pareto_front(&self) -> PyResult<Vec<FrozenTrial>> {
-        self.front_or_best()
+    fn pareto_front(&self, py: Python<'_>) -> PyResult<Vec<FrozenTrial>> {
+        self.front_or_best(py)
     }
 
     /// Every trial the study knows about, ordered by number.
@@ -976,8 +1067,8 @@ impl Study {
     // expands to the same `__pymethod_get_trials__` symbol as the `get_trials`
     // method below; `#[getter(trials)]` keeps the Python name.
     #[getter(trials)]
-    fn trial_list(&self) -> PyResult<Vec<FrozenTrial>> {
-        self.all_trials()
+    fn trial_list(&self, py: Python<'_>) -> PyResult<Vec<FrozenTrial>> {
+        self.all_trials(py)
     }
 
     /// Every trial in one of `states`, ordered by number.
@@ -1004,9 +1095,13 @@ impl Study {
     /// Optuna's `get_trials` also takes `deepcopy=`, which has no meaning here:
     /// every trial this binding hands out is already an immutable snapshot.
     #[pyo3(signature = (states=None))]
-    fn get_trials(&self, states: Option<Vec<String>>) -> PyResult<Vec<FrozenTrial>> {
+    fn get_trials(
+        &self,
+        py: Python<'_>,
+        states: Option<Vec<String>>,
+    ) -> PyResult<Vec<FrozenTrial>> {
         let Some(states) = states else {
-            return self.all_trials();
+            return self.all_trials(py);
         };
         self.ensure_owner()?;
         // Parsed up front, so a bad label raises before any trial is read rather
@@ -1015,14 +1110,16 @@ impl Study {
             .iter()
             .map(|state| state_from_str(state))
             .collect::<PyResult<_>>()?;
-        let snapshot = self.inner.snapshot().map_err(err_to_py)?;
-        let view = snapshot.view();
-        Ok(view
-            .all()
-            .filter(|trial| wanted.contains(&trial.state))
-            .cloned()
-            .map(FrozenTrial::new)
-            .collect())
+        self.detached(py, |inner| {
+            let snapshot = inner.snapshot()?;
+            Ok(snapshot
+                .view()
+                .all()
+                .filter(|trial| wanted.contains(&trial.state))
+                .cloned()
+                .map(FrozenTrial::new)
+                .collect())
+        })
     }
 
     /// The study's name.
@@ -1126,16 +1223,17 @@ impl Study {
         conditional: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         self.ensure_owner()?;
-        let snapshot = self.inner.snapshot().map_err(err_to_py)?;
-        let raw = atune_facade::PedAnova::new()
-            .with_conditional(conditional)
-            .param_importances_snapshot(&snapshot, objective)
-            .map_err(err_to_py)?;
-        let importances = if normalize {
-            atune_facade::normalized(&raw)
-        } else {
-            raw
-        };
+        let importances = self.detached(py, |inner| {
+            let snapshot = inner.snapshot()?;
+            let raw = atune_facade::PedAnova::new()
+                .with_conditional(conditional)
+                .param_importances_snapshot(&snapshot, objective)?;
+            Ok(if normalize {
+                atune_facade::normalized(&raw)
+            } else {
+                raw
+            })
+        })?;
         // A Python dict preserves insertion order, so inserting in the returned
         // descending-importance order matches Optuna's most-important-first dict.
         let dict = PyDict::new(py);
@@ -1153,26 +1251,28 @@ impl Study {
     /// Reconstructed from parent links, recorded parameters and each child's
     /// lineage record, so a PBT study's population tree is fully recoverable
     /// from storage.
-    fn lineage(&self) -> PyResult<Vec<LineageNode>> {
+    fn lineage(&self, py: Python<'_>) -> PyResult<Vec<LineageNode>> {
         self.ensure_owner()?;
         // Reconstruct the lineage and resolve parent ids from one hydrated
         // presentation snapshot. The raw `StudyView` remains the sampler and
         // listing seam; reporting must not mix a later trial read with the
         // lineage it is explaining.
-        let snapshot = self.inner.snapshot().map_err(err_to_py)?;
-        let view = snapshot.view();
-        let entries = snapshot.lineage();
-        let all: Vec<atune_facade::trial::FrozenTrial> = view.all().cloned().collect();
-        Ok(entries
-            .iter()
-            .map(|entry| {
-                let parent_number = entry
-                    .parent
-                    .and_then(|id| all.iter().find(|trial| trial.id == id))
-                    .map(|trial| trial.number.get());
-                LineageNode::new(entry, parent_number)
-            })
-            .collect())
+        self.detached(py, |inner| {
+            let snapshot = inner.snapshot()?;
+            let view = snapshot.view();
+            let entries = snapshot.lineage();
+            let all: Vec<atune_facade::trial::FrozenTrial> = view.all().cloned().collect();
+            Ok(entries
+                .iter()
+                .map(|entry| {
+                    let parent_number = entry
+                        .parent
+                        .and_then(|id| all.iter().find(|trial| trial.id == id))
+                        .map(|trial| trial.number.get());
+                    LineageNode::new(entry, parent_number)
+                })
+                .collect())
+        })
     }
 
     /// The schedule that produced trial `trial_number`, as the parsed
@@ -1185,19 +1285,27 @@ impl Study {
     /// a lineage record or names a donor the study does not contain.
     fn recipe<'py>(&self, py: Python<'py>, trial_number: u64) -> PyResult<Bound<'py, PyAny>> {
         self.ensure_owner()?;
-        let snapshot = self.inner.snapshot().map_err(err_to_py)?;
-        let trial = snapshot
-            .view()
-            .all()
-            .find(|trial| trial.number.get() == trial_number)
-            .map(|trial| trial.id)
+        // The read reports a trial number the study does not contain as
+        // `None`, which is raised once the GIL is back.
+        let json = self
+            .detached(py, |inner| {
+                let snapshot = inner.snapshot()?;
+                let Some(trial) = snapshot
+                    .view()
+                    .all()
+                    .find(|trial| trial.number.get() == trial_number)
+                    .map(|trial| trial.id)
+                else {
+                    return Ok(None);
+                };
+                snapshot
+                    .recipe(trial)
+                    .and_then(|recipe| recipe.to_json())
+                    .map(Some)
+            })?
             .ok_or_else(|| {
                 AtuneError::new_err(format!("trial {trial_number} is not in the study"))
             })?;
-        let json = snapshot
-            .recipe(trial)
-            .and_then(|recipe| recipe.to_json())
-            .map_err(err_to_py)?;
         py.import("json")?.call_method1("loads", (json,))
     }
 
@@ -1277,7 +1385,7 @@ impl Study {
     /// what the fidelity budget has consumed — in the study's `unit`.
     fn resource_ledger(&self, py: Python<'_>) -> PyResult<ResourceLedger> {
         self.ensure_owner()?;
-        let ledger = self.inner.resource_ledger().map_err(err_to_py)?;
+        let ledger = self.detached(py, atune_facade::Study::resource_ledger)?;
         ResourceLedger::new(py, &ledger)
     }
 
@@ -1322,9 +1430,9 @@ impl Study {
                 "trials_dataframe() requires numpy; install it with `pip install 'atune[dataframe]'`",
             )
         })?;
-        let snapshot = self.inner.snapshot().map_err(err_to_py)?;
-        let view = snapshot.view();
-        let trials: Vec<atune_facade::trial::FrozenTrial> = view.all().cloned().collect();
+        let trials: Vec<atune_facade::trial::FrozenTrial> = self.detached(py, |inner| {
+            Ok(inner.snapshot()?.view().all().cloned().collect())
+        })?;
         let directions = self.inner.config().directions().len();
         let dict = PyDict::new(py);
 
@@ -1432,24 +1540,15 @@ impl Study {
         ReevalReport::new(py, &report)
     }
 
-    fn front_or_best(&self) -> PyResult<Vec<FrozenTrial>> {
+    fn front_or_best(&self, py: Python<'_>) -> PyResult<Vec<FrozenTrial>> {
         self.ensure_owner()?;
-        if self.inner.config().directions().len() > 1 {
-            Ok(self
-                .inner
-                .pareto_front()
-                .map_err(err_to_py)?
-                .into_iter()
-                .map(FrozenTrial::new)
-                .collect())
-        } else {
-            Ok(self
-                .inner
-                .best_trial()
-                .map_err(err_to_py)?
-                .into_iter()
-                .map(FrozenTrial::new)
-                .collect())
-        }
+        let trials = self.detached(py, |inner| {
+            if inner.config().directions().len() > 1 {
+                inner.pareto_front()
+            } else {
+                Ok(inner.best_trial()?.into_iter().collect())
+            }
+        })?;
+        Ok(trials.into_iter().map(FrozenTrial::new).collect())
     }
 }

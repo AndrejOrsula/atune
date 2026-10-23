@@ -680,6 +680,10 @@ impl SqliteStorage {
     /// operation at a time. `SqliteImportView` turns those calls into
     /// savepoints on this manually opened outer transaction, so every existing
     /// SQL helper remains reusable without ambient thread-local state.
+    ///
+    /// An error from the final `COMMIT` is [`Error::OutcomeUncertain`]: `SQLite`
+    /// may report one after the transaction became durable, so the batch may
+    /// have been published.
     fn import_batch_transaction(&self, batch: &ImportBatch) -> Result<ImportBatchResult> {
         if self.read_only {
             return Err(self.read_only_write_error());
@@ -691,23 +695,33 @@ impl SqliteStorage {
                 .execute_batch("BEGIN IMMEDIATE")
                 .map_err(|err| sql("starting an atomic import transaction", &err))?;
         }
+        let transaction = OpenImportTransaction {
+            storage: self,
+            open: true,
+        };
 
         let result = {
             let view = SqliteImportView { storage: self };
             apply_import_batch(&view, batch)
         };
+        #[cfg(test)]
+        assert!(
+            !tests::PANIC_INSIDE_IMPORT.with(|armed| armed.replace(false)),
+            "injected panic inside an atomic import"
+        );
         let guard = self.lock()?;
+        transaction.disarm();
         match result {
             Ok(value) => match guard.execute_batch("COMMIT") {
                 Ok(()) => Ok(value),
                 Err(err) => {
                     // A commit error may be reported after SQLite has made
                     // the transaction durable. Rollback is only cleanup for
-                    // the still-open case; the caller receives uncertainty,
-                    // never an invitation to blindly retry.
+                    // the still-open case; the caller receives the typed
+                    // uncertainty, never an invitation to blindly retry.
                     let _ = guard.execute_batch("ROLLBACK");
-                    Err(Error::Storage(format!(
-                        "sqlite: atomic import commit outcome is uncertain: {err}"
+                    Err(Error::OutcomeUncertain(format!(
+                        "sqlite: atomic import commit failed: {err}"
                     )))
                 }
             },
@@ -719,6 +733,38 @@ impl SqliteStorage {
                 }
                 Err(error)
             }
+        }
+    }
+}
+
+/// Rolls back an atomic import's outer transaction that a panic or an early
+/// return left open, so the database write lock is not held for the rest of
+/// the connection's life.
+///
+/// [`SqliteStorage::import_batch_transaction`] disarms it once it holds the
+/// connection lock to commit or roll back itself; an armed guard therefore
+/// never drops while that lock is held, and the connection mutex, which is
+/// not re-entrant, is free when it runs.
+struct OpenImportTransaction<'a> {
+    storage: &'a SqliteStorage,
+    open: bool,
+}
+
+impl OpenImportTransaction<'_> {
+    fn disarm(mut self) {
+        self.open = false;
+    }
+}
+
+impl Drop for OpenImportTransaction<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            let guard = self
+                .storage
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = guard.execute_batch("ROLLBACK");
         }
     }
 }

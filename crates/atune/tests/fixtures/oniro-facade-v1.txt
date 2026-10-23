@@ -280,3 +280,4 @@ pb2 type atune::pb2::Explore
 pb2 variant atune::pb2::Explore::Perturb
 pb2 variant atune::pb2::Explore::Pb2
 pb2 type atune::pb2::Exploit
+base variant atune::Error::OutcomeUncertain

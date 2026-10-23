@@ -31,7 +31,7 @@ def test_identity_accepts_exact_repository_and_pages_url() -> None:
     [
         ("config", "repo_url", "https://github.com/old/atune"),
         ("config", "repo_name", "old/atune"),
-        ("config", "site_url", "https://example.github.io/other-project/"),
+        ("config", "site_url", "https://example.github.io/atune-internal/"),
         ("config", "site_url", "http://example.github.io/atune/"),
         ("metadata", "build_type", "legacy"),
         ("metadata", "html_url", None),
@@ -206,7 +206,13 @@ def test_workflow_delivers_pages_with_scoped_permissions() -> None:
         "actions/deploy-pages"
     )
     names = [step.get("name", "") for step in steps]
-    assert names.index("verify Pages identity") < names.index("mike deploy")
+    # The identity check's token must not carry the deploy job's write scopes.
+    assert "verify Pages identity" not in names
+    identity = workflow["jobs"]["pages-identity"]
+    assert identity["permissions"] == {"contents": "read", "pages": "read"}
+    assert identity["if"] == deploy["if"]
+    assert "pages-identity" in deploy["needs"]
+    assert "verify Pages identity" in [step.get("name") for step in identity["steps"]]
     assert names.index("mike deploy") < names.index("export complete versioned site")
     assert "--alias-type redirect" in steps[names.index("mike deploy")]["run"]
     assert workflow.get("permissions", {}).get("pages") != "write"

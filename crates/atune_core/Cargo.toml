@@ -59,15 +59,20 @@ rustix = { workspace = true, optional = true, features = ["event", "std"] }
 # dependency graph.
 proptest.workspace = true
 
+# Tests only: `exec::spacedeck`'s run-envelope test pins spacedeck's own run-envelope
+# fixtures by SHA-256. The version is the one `atune_cli` already locks, so the
+# lockfile gains no package.
+sha2 = "0.11.1"
+
 # Tests only: `tests/exec_signals.rs` installs a `SIGUSR1` handler through the
 # safe `signal_hook::flag::register` (no `unsafe` in the test, which the
 # workspace forbids) and signals its own threads while a subprocess trial runs,
 # proving the executor's `poll`/`waitid` waits survive `EINTR`. The default
 # `SIGUSR1` action terminates the process, so a handler is required. Unix-only,
-# like the signals; the locked version is the one `crossterm` already pulls, and
-# the default `iterator`/`channel` features are not needed.
+# like the signals. Test-only 0.4, beside the 0.3 that `crossterm` pulls (a
+# features are not needed.
 [target.'cfg(unix)'.dev-dependencies]
-signal-hook = { version = "0.3.18", default-features = false }
+signal-hook = { version = "0.4.5", default-features = false }
 
 [lints]
 workspace = true

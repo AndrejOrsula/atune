@@ -158,7 +158,7 @@ mod result;
 mod spacedeck;
 mod template;
 
-pub use spacedeck::SpacedeckExecutor;
+pub use spacedeck::{SpacedeckExecutor, SpacedeckPick, SpacedeckPrefer};
 pub use template::CommandTemplate;
 
 use crate::error::{Error, Result};
@@ -1586,19 +1586,30 @@ mod tests {
             Some("1")
         );
         let dir = crate::test_support::TempDir::new("exec-stale-parent-group");
+        let started = dir.join("descendant-started");
         let marker = dir.join("descendant-survived");
         let mut command = Command::new("/bin/sh");
         command
             .args([
                 "-c",
-                r#"(sleep 1; : > "$1") & sleep 30"#,
+                r#"(: > "$1"; sleep 2; : > "$2") & sleep 30"#,
                 "atune-stale-parent-group",
             ])
+            .arg(&started)
             .arg(&marker);
 
-        let result = run_capped(command, Some(Duration::from_millis(100)), 16).unwrap();
+        // The descendant gets the whole timeout to start, and must have
+        // started: a cleanup that kills it before it ran proves nothing.
+        let result = run_capped(command, Some(Duration::from_secs(1)), 16).unwrap();
         assert!(matches!(result, super::CappedRun::TimedOut { .. }));
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        assert!(
+            started.exists(),
+            "the descendant never started, so its absence below would be vacuous"
+        );
+        // A surviving descendant writes its marker two seconds after it
+        // started, a second after the timeout, so cleanup at the timeout
+        // cannot race it; three seconds leave headroom for a loaded host.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while !marker.exists() && std::time::Instant::now() < deadline {
             sleep(Duration::from_millis(20));
         }
@@ -1698,7 +1709,11 @@ mod tests {
             "the nested descendant did not outlive its shell"
         );
         std::fs::write(dir.join("owner-ready"), b"").unwrap();
-        while !dir.join("owner-release").exists() {
+        // Bounded: a parent that failed before releasing this owner
+        // must not leave it waiting forever; the parent kills the group
+        // first in the normal case.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !dir.join("owner-release").exists() && std::time::Instant::now() < deadline {
             sleep(Duration::from_millis(20));
         }
     }

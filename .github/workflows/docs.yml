@@ -13,7 +13,9 @@ name: Documentation
 # both arms), 14 (the site builds with no warning, the Python reference
 # included), 15 (the `docs.rs` build is green), plus the offline link check over
 # the built site and `check-api-links` (every API link resolves to a page that
-# exists). Gate 9 is repeated here deliberately — see its step.
+# exists). Gate 9 is repeated here deliberately — see its step. The optional
+# `python-3-12` job reruns the installed-wheel regressions on a newer
+# interpreter and gates nothing.
 #
 # Pages must use workflow publishing. `mike` keeps the version history on
 # `gh-pages`; explicit Pages actions deliver the full immutable tree. A
@@ -58,11 +60,18 @@ permissions:
 
 env:
   MSRV: "1.92.0"
+  # The GUI line: `atune_gui` and `atune_showcase` declare
+  # `rust-version = 1.95`, so the wasm demo builds on this toolchain.
+  GUI_RUST: "1.95.0"
   RUST_NIGHTLY: "nightly-2026-07-26"
   CARGO_TERM_COLOR: always
   # 3.10 is the abi3 floor, so the wheel this job builds and installs is
-  # the oldest interpreter the project supports.
-  PYTHON_VERSION: "3.10.12"
+  # the oldest interpreter the project supports; 3.10.22 is its final
+  # release and CI's reference interpreter.
+  PYTHON_VERSION: "3.10.22"
+  # The optional `python-3-12` leg: the newest 3.12 release with a
+  # setup-python Linux asset.
+  OPTIONAL_PYTHON_VERSION: "3.12.15"
   UV_VERSION: "0.8.24"
 
 jobs:
@@ -86,13 +95,17 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      # Nightly first, MSRV second, so MSRV is the default toolchain and gate
-      # 15's exact nightly selector still resolves. Gate 15 needs nightly because
-      # docs.rs itself builds on nightly — the gate's toolchain risk is exactly the risk it is
-      # testing — and it must be a nightly at or above the workspace
-      # `rust-version`, or it fails before compiling anything with a message
-      # about MSRV rather than about documentation.
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+      # Nightly first, then the GUI line, MSRV last, so MSRV is the default
+      # toolchain and the exact nightly and `GUI_RUST` selectors still resolve.
+      # The wasm demo step selects `GUI_RUST`, which carries the wasm target,
+      # because the two GUI crates need Rust 1.95.
+      # Gate 15 needs nightly because docs.rs itself builds on nightly — the
+      # gate's toolchain risk is exactly the risk it is testing — and it must be
+      # a nightly at or above every documented crate's `rust-version` (1.95 for
+      # the GUI crates the published reference also covers), or it fails before
+      # compiling anything with a message about MSRV rather than about
+      # documentation.
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # upstream commit of 2026-08-05
         with:
           toolchain: ${{ env.RUST_NIGHTLY }}
 
@@ -100,10 +113,18 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # upstream commit of 2026-08-05
+        with:
+          toolchain: ${{ env.GUI_RUST }}
+          targets: wasm32-unknown-unknown
+
+      - name: bootstrap rustup PATH
+        shell: bash
+        run: bash .github/release/bootstrap_rustup_path.sh
+
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # upstream commit of 2026-08-05
         with:
           toolchain: ${{ env.MSRV }}
-          targets: wasm32-unknown-unknown
 
       # Not only for the wheel. `atune_py` builds `pyo3` with `extension-module`
       # OFF by default, so every workspace build — including `cargo dev`, which is
@@ -429,8 +450,11 @@ jobs:
       # runner's home, toolchain and checkout prefixes to neutral ones, and the
       # step fails if any of those prefixes survives in a published bundle.
       # `.cargo/config.toml` sets no rustflags, so this `RUSTFLAGS` is the only
-      # writer.
+      # writer. `RUSTUP_TOOLCHAIN` makes every `cargo` that trunk starts use the
+      # GUI line instead of the default MSRV toolchain.
       - name: the wasm demo
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.GUI_RUST }}
         run: |
           set -euxo pipefail
           cargo_home="${CARGO_HOME:-$HOME/.cargo}"
@@ -596,6 +620,101 @@ jobs:
           retention-days: 1
 
   # ---------------------------------------------------------------------------
+  # The optional newer-interpreter leg. The `build` job tests the wheel
+  # on the abi3 floor; this one installs the same abi3-py310 wheel into
+  # CPython 3.12 and reruns the installed-wheel regressions there. Gate 11 is
+  # not repeated: the CPU torch lock describes CPython 3.10 only.
+  #
+  # Job-level `continue-on-error` is what makes the leg optional: a failure
+  # leaves this job red in the run's job list and on the pull request, while
+  # the run itself concludes green and no job `needs` this one, so `deploy`
+  # never waits on it. `bench.yml` rejects job-level `continue-on-error` for
+  # its scheduled jobs because a scheduled run notifies only on its
+  # conclusion; this workflow runs on pushes and pull requests, where each
+  # job's own status is shown.
+  # ---------------------------------------------------------------------------
+  python-3-12:
+    name: optional CPython 3.12 installed-wheel regressions
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64]
+    continue-on-error: true
+    # A bound, because the default is GitHub's six hours: one release build of
+    # `atune_py` plus two pytest files, so this is a hang, not a slow runner.
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: bootstrap rustup PATH
+        shell: bash
+        run: bash .github/release/bootstrap_rustup_path.sh
+
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # upstream commit of 2026-08-05
+        with:
+          toolchain: ${{ env.MSRV }}
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ env.OPTIONAL_PYTHON_VERSION }}
+
+      # One owned venv on the leg's interpreter: the wheel is built, installed
+      # and tested there, and every output disappears with it.
+      - name: installed-wheel Python regressions on CPython 3.12
+        shell: bash
+        run: |
+          set -euxo pipefail
+          leg_dir="$(mktemp -d "${RUNNER_TEMP}/atune-python-3-12.XXXXXX")"
+          trap 'rm -rf -- "${leg_dir}"; test ! -e "${leg_dir}"' EXIT
+          export PIP_CACHE_DIR="${leg_dir}/pip-cache"
+          python -m venv "${leg_dir}/venv"
+          leg_python="${leg_dir}/venv/bin/python"
+          "${leg_python}" -c 'import os, sys; expected = tuple(int(part) for part in os.environ["OPTIONAL_PYTHON_VERSION"].split(".")); assert sys.version_info[:3] == expected, sys.version; print(sys.version)'
+          "${leg_python}" -m pip install --disable-pip-version-check --require-hashes \
+            --only-binary=:all: -r .github/release/python-docs-build-requirements.txt
+          "${leg_python}" -m maturin build --release --locked -m crates/atune_py/Cargo.toml \
+            --interpreter "${leg_python}" --out "${leg_dir}/wheels"
+          wheels=("${leg_dir}"/wheels/*.whl)
+          test "${#wheels[@]}" -eq 1
+          "${leg_python}" -m pip install --disable-pip-version-check --no-deps "${wheels[0]}"
+          export TMPDIR="${leg_dir}"
+          PYTHONPATH="" ATUNE_TEST_PYTHON="${leg_python}" "${leg_python}" -m pytest \
+            crates/atune_py/tests/test_installed_wheel.py crates/atune_py/tests/test_canonical_analysis.py -q
+
+  # ---------------------------------------------------------------------------
+  # Check that the repository's Pages site is the one `mkdocs.yml` names and
+  # publishes from a workflow. A job's token carries the job's permissions, so
+  # this read-only call runs here rather than as a step of `deploy`, whose token
+  # can write contents and Pages and mint an OIDC token.
+  # ---------------------------------------------------------------------------
+  pages-identity:
+    # The deploy job's condition: the check runs exactly when a deploy can.
+    if: >-
+      github.event_name == 'release'
+      || (github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 10
+
+    permissions:
+      contents: read
+      pages: read
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      - name: verify Pages identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: uv run --with-requirements docs/requirements.txt python docs/_build/pages.py check
+
+  # ---------------------------------------------------------------------------
   # Publish. `mike` runs its own `mkdocs build` and commits THAT output, which is
   # why the three non-markdown artefacts are assembled by an `on_post_build` hook
   # (docs/_build/assemble.py) rather than copied into `site/` by the job above —
@@ -604,7 +723,7 @@ jobs:
   # `/api/rust/`, `/demo/` and `/bench/` were the only three paths missing.
   # ---------------------------------------------------------------------------
   deploy:
-    needs: build
+    needs: [build, pages-identity]
     # Deployment requires a release or an explicit default-branch dispatch.
     # Ordinary builds never publish, including pushes to main.
     if: >-
@@ -668,11 +787,6 @@ jobs:
           echo "$docs_venv/bin" >> "$GITHUB_PATH"
           uv pip install --require-hashes --only-binary=:all: -r .github/release/python-docs-build-requirements.txt
           uv pip install --no-deps deploy-inputs/*.whl
-
-      - name: verify Pages identity
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: uv run --with-requirements docs/requirements.txt python docs/_build/pages.py check
 
       # Through `env:` for the reason the build job's copy of this step gives, and
       # here it matters more: this job holds `contents: write`.

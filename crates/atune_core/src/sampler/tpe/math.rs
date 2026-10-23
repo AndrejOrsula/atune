@@ -1,5 +1,8 @@
 //! The small numerical toolkit TPE's Parzen estimators need.
 //!
+//! [`erf`] is also the crate's one error function: the Wilcoxon pruner's
+//! normal approximation calls it rather than carrying its own copy.
+//!
 //! Everything here is **in-house**: the standard library's `f64::erf`
 //! is still unstable, and pulling a numerics crate for three special
 //! functions would violate the "core stays light" rule

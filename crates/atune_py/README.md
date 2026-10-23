@@ -44,8 +44,11 @@ limits.
   `FrozenTrial`, and the `Pruned`/`Paused`/`AtuneError` exceptions. On
   GIL-enabled CPython, the GIL is released around Rust ask/tell bookkeeping and
   re-taken only for each objective call, so `n_jobs` gives real parallel
-  bookkeeping while Python objective calls serialize on the GIL. On
-  free-threaded CPython, that serialization disappears.
+  bookkeeping while Python objective calls serialize on the GIL. Outside
+  `optimize`, the study reads and the user-attribute accessors also release
+  the GIL around storage, so other Python threads keep running while one of
+  them waits on disk; `ask`, `tell`, the `Trial` methods and history import
+  still hold it. Free-threaded CPython builds are not shipped.
 - **Run-loop behavior**: `n_trials=None` runs until something else stops the
   study; `timeout` means start no new trial after the deadline, while any
   in-flight trial finishes. `max_resource=` (keyword-only) stops starting

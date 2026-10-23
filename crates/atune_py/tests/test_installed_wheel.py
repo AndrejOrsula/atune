@@ -307,7 +307,7 @@ import atune
 gil_disabled = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 is_cpython = sys.implementation.name == "cpython"
 is_pinned_normal = (
-    is_cpython and sys.version_info[:3] == (3, 10, 12) and not gil_disabled
+    is_cpython and sys.version_info[:3] == (3, 10, 22) and not gil_disabled
 )
 is_pinned_free = (
     is_cpython
@@ -460,7 +460,7 @@ import atune
 gil_disabled = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 is_cpython = sys.implementation.name == "cpython"
 is_pinned_normal = (
-    is_cpython and sys.version_info[:3] == (3, 10, 12) and not gil_disabled
+    is_cpython and sys.version_info[:3] == (3, 10, 22) and not gil_disabled
 )
 is_pinned_free = (
     is_cpython
@@ -1231,3 +1231,304 @@ print(json.dumps({'kinds': [json.loads(p.snapshot())['kind'], json.loads(q.snaps
         tmp_path,
     )
     assert result["kinds"] == ["atune.inrun_population", "atune.ipbt"]
+
+
+def test_installed_wheel_other_threads_are_refused_while_the_owner_runs_ask_tell(
+    tmp_path: Path,
+) -> None:
+    # Live study and trial operations belong to the creating thread. These
+    # intruder threads hammer every storage-touching operation while the owner
+    # runs journal-backed ask/tell rounds and reads, so another thread is ready
+    # to reach the same handles between the owner's calls and while one of its
+    # reads waits on storage with the GIL released. Each must be refused
+    # before it touches any state, and the owner's records must come out
+    # exactly as told.
+    result = _run_installed(
+        r"""
+import json
+import threading
+import time
+
+import atune
+
+ROUNDS = 8
+INTRUDERS = 3
+
+study = atune.create_study(direction="minimize", storage="study.atj", seed=0)
+live = {"trial": None}
+stop = threading.Event()
+ready = threading.Barrier(INTRUDERS + 1)
+guard = threading.Lock()
+refusals = {}
+unexpected = []
+rounds = [0] * INTRUDERS
+
+
+def operations():
+    trial = live["trial"]
+    yield "ask", study.ask
+    yield "trials", lambda: study.trials
+    yield "best_trial", lambda: study.best_trial
+    yield "best_value", lambda: study.best_value
+    yield "best_trials", lambda: study.best_trials
+    yield "get_trials", lambda: study.get_trials(states=["complete"])
+    yield "user_attrs", lambda: study.user_attrs
+    yield "set_user_attr", lambda: study.set_user_attr("intruder", 1)
+    yield "enqueue", lambda: study.enqueue({"x": 0.5})
+    yield "resource_ledger", study.resource_ledger
+    yield "lineage", study.lineage
+    yield "stop", study.stop
+    if trial is not None:
+        yield "tell", lambda: study.tell(trial, -1.0)
+        yield "trial.number", lambda: trial.number
+        yield "trial.suggest_float", lambda: trial.suggest_float("y", 0.0, 1.0)
+
+
+def intruder(index):
+    while True:
+        for name, operation in operations():
+            try:
+                operation()
+            except atune.AtuneError as error:
+                with guard:
+                    if "belongs to another thread" in str(error):
+                        refusals[name] = refusals.get(name, 0) + 1
+                    else:
+                        unexpected.append(f"{name}: {error}")
+            except BaseException as error:
+                with guard:
+                    unexpected.append(f"{name}: {error!r}")
+            else:
+                with guard:
+                    unexpected.append(f"{name} succeeded off its owner thread")
+        rounds[index] += 1
+        if rounds[index] == 1:
+            ready.wait()
+        if stop.is_set():
+            return
+
+
+threads = [threading.Thread(target=intruder, args=(index,)) for index in range(INTRUDERS)]
+for thread in threads:
+    thread.start()
+ready.wait()
+for round_index in range(ROUNDS):
+    trial = study.ask()
+    trial.suggest_float("x", 0.0, 1.0)
+    live["trial"] = trial
+    if round_index == 0:
+        # Two more rounds per intruder guarantee one that started after the
+        # trial became visible, so every trial operation is tried too.
+        seen = list(rounds)
+        while any(rounds[index] < seen[index] + 2 for index in range(INTRUDERS)):
+            time.sleep(0.001)
+    assert len(study.trials) == round_index + 1
+    assert study.best_value == (None if round_index == 0 else 0.0)
+    study.tell(trial, float(round_index))
+live["trial"] = None
+stop.set()
+for thread in threads:
+    thread.join()
+trials = study.trials
+print(json.dumps({
+    "unexpected": unexpected,
+    "refused": sorted(refusals),
+    "numbers": [trial.number for trial in trials],
+    "states": [trial.state for trial in trials],
+    "values": [trial.value for trial in trials],
+    "best_value": study.best_value,
+    "user_attrs": study.user_attrs,
+}))
+""",
+        tmp_path,
+        timeout_seconds=120,
+    )
+    assert result["unexpected"] == []
+    assert result["refused"] == sorted(
+        [
+            "ask",
+            "best_trial",
+            "best_trials",
+            "best_value",
+            "enqueue",
+            "get_trials",
+            "lineage",
+            "resource_ledger",
+            "set_user_attr",
+            "stop",
+            "tell",
+            "trial.number",
+            "trial.suggest_float",
+            "trials",
+            "user_attrs",
+        ]
+    )
+    assert result["numbers"] == list(range(8))
+    assert result["states"] == ["complete"] * 8
+    assert result["values"] == [float(index) for index in range(8)]
+    assert result["best_value"] == 0.0
+    assert result["user_attrs"] == {}
+
+
+def test_installed_wheel_thread_owned_handles_share_one_journal(
+    tmp_path: Path,
+) -> None:
+    # Each thread opens its own handle on one journal-backed study and runs
+    # ask/tell rounds, with reads in between, concurrently with the others.
+    # Handles never cross threads. The reads release the GIL, while `ask` and
+    # `tell` keep it: two handles that recover finalizations at once can lose
+    # the study-wide claim race with "trial lease lost", as worker processes
+    # sharing a journal already can, and this test catches a release that
+    # brings that race into one process. A free-threaded runtime has no GIL to
+    # serialize the handles, so there the race is expected.
+    result = _run_installed(
+        r"""
+import json
+import sysconfig
+import threading
+
+import atune
+
+WORKERS = 4
+ROUNDS = 5
+PATH = "shared.atj"
+
+atune.create_study(direction="minimize", storage=PATH, name="shared", seed=0)
+start = threading.Barrier(WORKERS)
+guard = threading.Lock()
+errors = []
+reads = [0] * WORKERS
+
+
+def worker(index):
+    try:
+        study = atune.load_study(PATH, name="shared")
+        start.wait(timeout=60)
+        for round_index in range(ROUNDS):
+            trial = study.ask()
+            trial.suggest_float("x", 0.0, 1.0)
+            study.tell(trial, float(index * 100 + round_index))
+            assert study.best_trial is not None
+            assert len(study.trials) >= round_index + 1
+            assert study.get_trials(states=["complete"])
+            assert isinstance(study.user_attrs, dict)
+            reads[index] += 1
+        study.set_user_attr(f"worker_{index}", index)
+    except BaseException as error:
+        start.abort()
+        with guard:
+            errors.append(f"worker {index}: {error!r}")
+
+
+threads = [threading.Thread(target=worker, args=(index,)) for index in range(WORKERS)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+final = atune.load_study(PATH, name="shared")
+trials = final.trials
+print(json.dumps({
+    "free_threaded": bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
+    "errors": errors,
+    "reads": reads,
+    "numbers": sorted(trial.number for trial in trials),
+    "states": sorted({trial.state for trial in trials}),
+    "values": sorted(trial.value for trial in trials),
+    "best_value": final.best_value,
+    "user_attrs": final.user_attrs,
+}))
+""",
+        tmp_path,
+        timeout_seconds=120,
+    )
+    # Only the named race may xfail: a worker that loses the finalization
+    # claim aborts the barrier, so the others can fail with BrokenBarrierError,
+    # and every other error is a real failure.
+    raced = [error for error in result["errors"] if "trial lease lost" in error]
+    collateral = [error for error in result["errors"] if "BrokenBarrierError" in error]
+    if (
+        result["free_threaded"]
+        and raced
+        and len(raced) + len(collateral) == len(result["errors"])
+    ):
+        pytest.xfail(
+            "handles that recover finalizations at once race for the study's "
+            f"finalization claim, and no GIL serializes them: {result['errors']}"
+        )
+    assert result["errors"] == []
+    assert result["reads"] == [5, 5, 5, 5]
+    assert result["numbers"] == list(range(20))
+    assert result["states"] == ["complete"]
+    assert result["values"] == sorted(
+        float(worker * 100 + round_index)
+        for worker in range(4)
+        for round_index in range(5)
+    )
+    assert result["best_value"] == 0.0
+    assert result["user_attrs"] == {f"worker_{index}": index for index in range(4)}
+
+
+def test_installed_wheel_storage_wait_lets_other_threads_run(tmp_path: Path) -> None:
+    # A plain file where the journal's lease directory belongs is a legacy
+    # lock, which atune never reclaims: every journal write polls it until it
+    # is gone. Here only a heartbeat thread removes it, after it has ticked,
+    # so `set_user_attr`, a journal write, can return only if it let that
+    # thread run. With a one-minute switch interval and no blocking call
+    # between arming the heartbeat and the write, nothing else hands it the
+    # GIL. A call that holds the GIL stalls until the faulthandler watchdog
+    # dumps every thread's stack and exits.
+    result = _run_installed(
+        r"""
+import faulthandler
+import json
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+import atune
+
+TICKS = 20
+
+faulthandler.dump_traceback_later(30, exit=True)
+journal = Path("study.atj").resolve()
+study = atune.create_study(direction="minimize", storage=str(journal), seed=0)
+lock = Path(str(journal) + ".lock")
+os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+state = {"ticks": 0, "ticks_in_call": 0, "returned": False}
+armed = threading.Event()
+
+
+def heartbeat():
+    armed.wait()
+    while state["ticks"] < TICKS:
+        state["ticks"] += 1
+        if not state["returned"]:
+            state["ticks_in_call"] += 1
+        time.sleep(0.001)
+    lock.unlink()
+
+
+sys.setswitchinterval(60.0)
+thread = threading.Thread(target=heartbeat)
+thread.start()
+armed.set()
+study.set_user_attr("probe", 1)
+state["returned"] = True
+ticks_at_return = state["ticks"]
+thread.join()
+sys.setswitchinterval(0.005)
+faulthandler.cancel_dump_traceback_later()
+print(json.dumps({
+    "ticks_at_return": ticks_at_return,
+    "ticks_in_call": state["ticks_in_call"],
+    "user_attrs": study.user_attrs,
+}))
+""",
+        tmp_path,
+        timeout_seconds=90,
+    )
+    assert result["ticks_at_return"] == 20
+    assert result["ticks_in_call"] == 20
+    assert result["user_attrs"] == {"probe": 1}

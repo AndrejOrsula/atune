@@ -56,6 +56,7 @@
 //! (`parallelism(1)`), so the whole population trajectory, the winner and its
 //! lineage replay bit-for-bit (`docs/concepts/determinism.md`).
 
+use crate::synthetic::splitmix64;
 use atune_core::clock::ManualClock;
 use atune_core::objective::{Outcome, TrialCtx};
 use atune_core::scheduler::{Pbt, Perturb};
@@ -537,15 +538,6 @@ fn unit_noise(seed: u64, segment: u64) -> f64 {
     let hashed = splitmix64(seed ^ splitmix64(segment.wrapping_add(0x9E37_79B9)));
     let unit = (hashed >> 11) as f64 / ((1_u64 << 53) as f64);
     2.0_f64.mul_add(unit, -1.0)
-}
-
-/// The `SplitMix64` finalizer — a fast, well-distributed integer mix, used only
-/// to fabricate reproducible benchmark noise.
-const fn splitmix64(x: u64) -> u64 {
-    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
 }
 
 /// Builds the tuned PBT scheduler the oracle uses over [`ScheduleProblem`].

@@ -13,7 +13,8 @@ mode today, and would need its own design decision before it exists.
 
 ## What one trial costs
 
-Each trial is one synchronous `spacedeck --json run --on <target>` process. The
+Each trial is one synchronous `spacedeck --json run --on <target>` process
+(with `--pick` and its flags when [spacedeck picks the host](#let-spacedeck-pick-the-host)). The
 executor builds its argument vector, waits for spacedeck's `spacedeck/v1` JSON
 envelope, and requires exactly one host result in it. A study that runs trials
 in parallel runs that many spacedeck processes at once; nothing is pooled or
@@ -76,6 +77,34 @@ when it exits or overruns, so nothing it started outlives the trial on the
 driving host. Elsewhere only the spacedeck process itself is killed.
 The envelope it may print is bounded too: one host's retained output, JSON
 escaped, and no more.
+
+### Let spacedeck pick the host
+
+`SpacedeckExecutor::pick` runs each trial on one host that spacedeck chooses
+from the target set, through spacedeck's `run --pick` flags,
+instead of on every host the target names. The target stays the candidate set,
+so `@all` considers every host in spacedeck's inventory. A
+{{ api("atune::exec::SpacedeckPick") }} carries the optional constraints, each
+passed as the `run` flag of the same name:
+
+| Builder method | spacedeck flag | Effect |
+|---|---|---|
+| `window("Europe/Luxembourg,22:00,06:00")` | `--window` | A daily window, `TZ,HH:MM,HH:MM`; outside it no host is admitted and none is contacted |
+| `min_disk_avail("500G")` | `--min-disk-avail` | The free disk a host needs where the command runs |
+| `unattended_idle_hours(2)` | `--unattended-idle-hours` | Excludes a host where another account's interactive session has been idle for less than that many hours; `0` excludes any such session |
+| `prefer(SpacedeckPrefer::MostDisk)` | `--prefer` | Which of equally free hosts to take: {{ api("atune::exec::SpacedeckPrefer") }} |
+
+spacedeck checks the values and ranks the hosts it admits: those with the
+fewest free slots first, then the preference among them (the most available
+disk, the lowest one-minute load average, the coolest hottest GPU, or the
+fewest leased slots), then the host name. It names the chosen host and every
+excluded one on its stderr and in the envelope's `placement`;
+the executor reads only the host result. `pick` itself refuses an empty window
+or size. A pick that admits no host runs nothing: spacedeck refuses it with the
+code `no_eligible_host`, and the trial fails with that code and spacedeck's
+reason. spacedeck's `run` holds no slot, so trials picked at the same time can
+choose the same host; lower the study's parallelism when they must not share
+one.
 
 ## How a result becomes a trial state
 

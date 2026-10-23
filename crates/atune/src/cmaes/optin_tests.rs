@@ -791,8 +791,9 @@ fn the_active_covariance_term_matches_a_hand_computation() {
 
 // ---- separable ------------------------------------------------------------
 
-/// sep-CMA-ES's rates are the full model's times `(d + 2)/3` (Ros & Hansen
-/// 2008), `c_μ` capped at `1 − c₁`; at `d = 1` the factor is `1` and every
+/// sep-CMA-ES keeps the full model's `c₁` and multiplies the reference
+/// `c_μ_full` by `(d + 2)/3` (Ros & Hansen 2008), as the `cmaes` library's
+/// `SepCMA` does (`_sepcma.py`); at `d = 1` the factor is `1` and every
 /// constant coincides.
 #[test]
 fn separable_rates_are_scaled_by_d_plus_two_over_three() {

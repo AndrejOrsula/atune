@@ -20,8 +20,12 @@ ROOT = Path(__file__).resolve().parents[2]
 INPUT = ROOT / "docs" / "requirements.in"
 LOCK = ROOT / "docs" / "requirements.txt"
 CONSTRAINTS = ROOT / "docs" / "requirements-constraints.txt"
+# The resolution floor is the abi3 floor CI's docs jobs run on. Without
+# it, uv resolves for whichever interpreter it finds first, and a runner that
+# also holds a newer managed Python resolves a different lock.
+PYTHON_FLOOR = "3.10"
 COMPILE_COMMAND = (
-    "uv pip compile --upgrade --universal --generate-hashes "
+    "uv pip compile --upgrade --universal --python-version 3.10 --generate-hashes "
     "--constraint docs/requirements-constraints.txt "
     "docs/requirements.in --output-file docs/requirements.txt"
 )
@@ -138,6 +142,8 @@ def check_freshness() -> list[str]:
             "compile",
             "--upgrade",
             "--universal",
+            "--python-version",
+            PYTHON_FLOOR,
             "--generate-hashes",
             "--constraint",
             "docs/requirements-constraints.txt",

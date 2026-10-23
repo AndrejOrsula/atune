@@ -433,7 +433,7 @@ mod tests {
             while controller.records().len() < trials && controller.tick() {}
             let ctx = Context::default();
             let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 300.0));
-            let output = ctx.run_ui(RawInput::default(), |ui| {
+            let output = crate::run_headless(&ctx, RawInput::default(), |ui| {
                 let painter = ui.painter().clone();
                 assert!(paint_gap(&painter, area, &controller, 0.0, palette).is_some());
                 let strips = paint_params(&painter, area, &controller, &[[1.0, 1.0]], palette);

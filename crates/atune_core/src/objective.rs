@@ -293,6 +293,18 @@ impl<'a> TrialCtx<'a> {
         self.run.stop_lease();
     }
 
+    /// The owner token of a lease stopped for a pause or terminal commit and
+    /// not lost.
+    pub(crate) fn stopped_lease(&self) -> Option<crate::storage::TrialOwnerToken> {
+        self.run.stopped_lease()
+    }
+
+    /// Restarts lease renewal after a pause or terminal commit failed and
+    /// left the trial live.
+    pub(crate) fn restart_lease(&mut self) {
+        self.run.restart_lease();
+    }
+
     /// Persists one aligned fan aggregate and applies the scheduler's decision
     /// to the whole logical trial.
     pub(crate) fn report_fan_aggregate(&mut self, step: u64, values: &[f64]) -> Result<()> {

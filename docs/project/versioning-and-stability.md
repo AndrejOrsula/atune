@@ -126,10 +126,13 @@ than corrupting.
 
 ## Rust version
 
-The workspace sets `rust-version = 1.92` and edition 2024. An older toolchain
-refuses the build outright rather than failing halfway through it. An MSRV
-increase is recorded in the [changelog](changelog.md) as a breaking change,
-because for a consumer pinned to an older toolchain it is one.
+The workspace sets `rust-version = 1.92` and edition 2024, and every published
+crate inherits it. An older toolchain refuses the build outright rather than
+failing halfway through it. An MSRV increase is recorded in the
+[changelog](changelog.md) as a breaking change, because for a consumer pinned to
+an older toolchain it is one. The two unpublished GUI crates, `atune_gui` and
+`atune_showcase`, declare `rust-version = 1.95` because egui and eframe 0.37
+need it; they are not part of this promise.
 
 ## Python wheel support
 

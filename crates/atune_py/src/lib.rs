@@ -13,8 +13,12 @@
 //! `Study.optimize(objective, n_trials, ..., n_jobs, ...)` releases the GIL around the
 //! Rust ask/tell bookkeeping and re-takes it only for each objective call, so
 //! Python callers get real parallel bookkeeping even though the objectives
-//! themselves serialize on the GIL. Free-threaded `CPython` builds are not
-//! shipped (`Cargo.toml`); supporting them needs its own native install proof
+//! themselves serialize on the GIL. Outside a run, the study reads and the
+//! user-attribute accessors release the GIL around their storage round trips
+//! too. `ask`, `tell`, the `Trial` methods, history import, `create_study` and
+//! `load_study` still hold it; the `study` module says why for the study
+//! methods. Free-threaded `CPython` builds are not shipped (`Cargo.toml`);
+//! supporting them needs its own native install proof.
 //!
 //! # Extension builds and embedded tests
 //!

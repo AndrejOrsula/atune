@@ -76,8 +76,8 @@ tempfile = "3"
 trycmd = "1.2"
 # `tests/optuna_import.rs` pins the committed Optuna 5 and rustuna journal
 # fixtures by SHA-256 before importing them, without a Python interpreter.
-# Already in the lockfile through `termwiz`; dual MIT OR Apache-2.0.
-sha2 = "0.10"
+# Test-only `sha2` 0.11 is used alongside `termwiz`'s 0.10 dependency.
+sha2 = "0.11.1"
 
 [lints]
 workspace = true

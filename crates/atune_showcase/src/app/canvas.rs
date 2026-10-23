@@ -37,7 +37,7 @@ impl Session {
         } else {
             Sense::hover()
         };
-        let response = ui.interact(plot, ui.id().with("atune-function-map"), sense);
+        let response = ui.interact(plot, ui.scope_id().with("atune-function-map"), sense);
         if let Some(kind) = drawing {
             self.take_brush_input(ui, &response, plot, kind);
         } else {
@@ -221,7 +221,7 @@ impl Session {
             let at = unit_to_screen(plot, marker[0], marker[1]);
             diamond(&painter, at, 7.0);
         }
-        let response = ui.interact(plot, ui.id().with("atune-model-map"), Sense::hover());
+        let response = ui.interact(plot, ui.scope_id().with("atune-model-map"), Sense::hover());
         let reading = response.hover_pos().and_then(|pointer| {
             self.model.picture.as_ref()?;
             if let Some(record) = nearest(records, &problem, plot, pointer) {

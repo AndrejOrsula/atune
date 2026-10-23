@@ -24,10 +24,10 @@ if [[ "${1:-}" == --__run-process-group ]]; then
     exit "$process_status"
 fi
 
-readonly PYTHON_VERSION="3.10.12"
+readonly PYTHON_VERSION="3.10.22"
 readonly SOURCE_ARCHIVE="Python-${PYTHON_VERSION}.tar.xz"
 readonly SOURCE_URL_DEFAULT="https://www.python.org/ftp/python/${PYTHON_VERSION}/${SOURCE_ARCHIVE}"
-readonly SOURCE_SHA256_DEFAULT="afb74bf19130e7a47d10312c8f5e784f24e0527981eab68e20546cfb865830b8"
+readonly SOURCE_SHA256_DEFAULT="c61fe9b1a1a7ec2a0b0388e664187c378a5325a89e3606d220abf5bdfccb2543"
 readonly LLVM_MAJOR_DEFAULT="22"
 readonly JOBS_DEFAULT="2"
 readonly TIMEOUT_DEFAULT="1800"
@@ -53,14 +53,14 @@ usage() {
     cat <<'EOF'
 Usage: build_python_safety_runtime.sh [options]
 
-Build pinned CPython 3.10.12 with AddressSanitizer, shared libpython, a shared
+Build pinned CPython 3.10.22 with AddressSanitizer, shared libpython, a shared
 Clang ASan runtime, and pymalloc disabled, into an isolated output tree.  An
 absent --output creates a private mktemp tree.  An existing non-empty output
 is rejected.
 
 Options:
   --output DIR             isolated evidence/build root (default: mktemp)
-  --archive FILE           local Python-3.10.12.tar.xz (otherwise download)
+  --archive FILE           local Python-3.10.22.tar.xz (otherwise download)
   --source-url URL         source URL when downloading (requires matching hash)
   --source-sha256 HASH     expected source archive SHA-256
   --cc PATH                Clang executable (default: $CC or clang)

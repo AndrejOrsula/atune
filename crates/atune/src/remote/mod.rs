@@ -41,7 +41,13 @@
 //!   lifetime. The current [`Storage`](atune_core::storage::Storage) `sync` and snapshot seams materialize a
 //!   complete backend result before the page cache can admit it; the cache bound
 //!   therefore limits retained encoded accounting, not that transient backend
-//!   allocation or the page/session container overhead.
+//!   allocation or the page/session container overhead. The client bounds its
+//!   side too: a `sync` or snapshot walk whose page cannot advance, or that
+//!   runs past a fixed page budget, fails with a `Storage` error instead of
+//!   spinning, and a trial whose encoded reports would exceed
+//!   [`DEFAULT_MAX_PAGE_SESSION_BYTES`] fails with a `ResourceLimit` error,
+//!   even from a server whose `with_max_page_session_bytes` was raised above
+//!   it: the client cannot learn the server's setting.
 //! - **Frame cap, both directions.** Every frame *read* is capped at 64 MiB so a
 //!   peer cannot size an allocation, and every frame *write* is capped too: an
 //!   over-cap frame is never transmitted, because the peer's reader rejects it at
@@ -57,7 +63,11 @@
 //!   connection broken and ordinary calls fail fast without touching its
 //!   desynced socket. Lifecycle V1 calls carry an operation id; they instead
 //!   reconnect and replay the exact request against the server ledger, so a
-//!   committed reservation or claim is not orphaned by a lost response.
+//!   committed reservation or claim is not orphaned by a lost response. A
+//!   reconnect that reaches a restarted server finds no ledger and replays
+//!   nothing: a lifecycle mutation then fails with
+//!   [`Error::OutcomeUncertain`](atune_core::error::Error::OutcomeUncertain),
+//!   since it may have committed before the restart.
 //! - **A number per call, so an *offset* stream is not a silent one.** The rules
 //!   above all catch a stream that is broken. None of them can catch one that is
 //!   merely shifted — a peer emitting one surplus frame leaves every later

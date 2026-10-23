@@ -574,9 +574,20 @@ mod tests {
         ));
         #[cfg(feature = "remote")]
         assert!(matches!(
-            open_storage_read_only("atune://127.0.0.1:9999"),
+            open_storage_read_only(&closed_remote_spec()),
             Err(atune_core::error::Error::Storage(_))
         ));
+    }
+
+    /// An `atune://` spec for a loopback port nothing listens on: bound
+    /// ephemerally and released, rather than a fixed port that another
+    /// process on the host may own.
+    #[cfg(feature = "remote")]
+    fn closed_remote_spec() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("atune://127.0.0.1:{port}")
     }
 
     #[cfg(feature = "remote")]
@@ -846,9 +857,9 @@ mod tests {
     #[test]
     fn atune_url_with_remote_is_wired_and_fails_cleanly() {
         use atune_core::error::Error;
-        let err = open_storage("atune://127.0.0.1:1")
+        let err = open_storage(&closed_remote_spec())
             .err()
-            .expect("nothing is listening on port 1");
+            .expect("nothing is listening on a released ephemeral port");
         assert!(
             matches!(err, Error::Storage(_)),
             "a failed connect is a typed storage error: {err:?}"

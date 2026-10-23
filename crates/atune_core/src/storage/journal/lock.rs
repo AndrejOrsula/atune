@@ -29,6 +29,13 @@
 //! Renewal refuses a revoked epoch. The epoch and identity are checked again
 //! before a lease is released or a journal mutation is appended.
 //!
+//! A marker that exists but is not a complete marker for the observed owner,
+//! such as the empty file a breaker killed between creating and writing it
+//! leaves behind, is neither a fence nor absence. The breaker stops there,
+//! and the waiter keeps its ordinary backoff and reports its timeout with the
+//! marker path. Like a pre-lease lock below, it is never removed
+//! automatically: nothing in it proves whose it is or that its writer is gone.
+//!
 //! A pre-lease symlink/file is still readable for diagnostics and mixed-version
 //! timeout messages, but it is never automatically reclaimed: without a
 //! renewable epoch there is no proof that a wall-clock age means abandonment.
@@ -160,8 +167,10 @@ impl FileLock {
     /// # Errors
     ///
     /// [`Error::Storage`] if the lease cannot be created for any reason other
-    /// than contention, or if the timeout expires. A lost lease is reported as
-    /// [`Error::LeaseLost`] by [`assert_current`](Self::assert_current).
+    /// than contention, or if the timeout expires. A timeout whose last stale
+    /// break stopped at an incomplete revoke marker names that marker. A lost
+    /// lease is reported as [`Error::LeaseLost`] by
+    /// [`assert_current`](Self::assert_current).
     #[expect(
         clippy::too_many_lines,
         reason = "candidate preparation, atomic publication, and stale-break ordering form one lease acquisition protocol"
@@ -304,17 +313,33 @@ impl FileLock {
                 observation = None;
                 false
             };
-            if may_break {
-                break_stale(path, &held);
-                continue;
-            }
+            // Only a completed break retries publication at once. Every other
+            // attempt waits out the ordinary backoff and timeout, so a break
+            // that cannot progress never turns the wait into a busy loop.
+            let blocked_by = if may_break {
+                match break_stale(path, &held) {
+                    StaleBreak::Broken => continue,
+                    StaleBreak::Kept => None,
+                    StaleBreak::Blocked(marker) => Some(marker),
+                }
+            } else {
+                None
+            };
 
             if started.elapsed() >= timeout {
                 let held = read_owner(path)
                     .map_or_else(|| "an unreadable owner".to_owned(), Owner::describe);
+                let blocked = blocked_by.map_or_else(String::new, |marker| {
+                    format!(
+                        "; reclaim is blocked by revoke marker {}, which is not a complete \
+                         marker for that owner: remove it once no worker is still breaking \
+                         this lock",
+                        marker.display()
+                    )
+                });
                 record_lock_acquisition(started, acquisition_outcome(contended, Outcome::Failed));
                 return Err(Error::Storage(format!(
-                    "journal lock {} is held by {held}: timed out after {timeout_millis} ms",
+                    "journal lock {} is held by {held}: timed out after {timeout_millis} ms{blocked}",
                     path.display()
                 )));
             }
@@ -978,24 +1003,48 @@ fn remove_append_ticket(path: &Path, nonce: u64) -> bool {
     }
 }
 
+/// What one [`break_stale`] attempt achieved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StaleBreak {
+    /// The observed generation is gone; publication may be retried at once.
+    Broken,
+    /// The observed generation was left in place: it renewed, a racing
+    /// breaker or successor intervened, or a filesystem step failed.
+    Kept,
+    /// The observed epoch's revoke marker exists but is not a complete
+    /// matching marker, so it is neither this breaker's fence nor absence. A
+    /// breaker killed between creating and writing it leaves this state, and
+    /// nothing removes it automatically.
+    Blocked(PathBuf),
+}
+
 /// Fences and breaks a lease after the caller has proved that its identity and
 /// epoch remained unchanged for the local grace period. The claim is unique
 /// to `held.nonce`; the append ticket is removed before the claim, so a stale
 /// writer cannot publish after the successor takes over. The final
 /// `remove_dir` is intentionally not recursive, so a successor published
 /// between the two operations remains intact.
-fn break_stale(path: &Path, held: &Owner) {
+///
+/// Only [`StaleBreak::Broken`] means the old generation is gone. The caller
+/// must not retry immediately after any other result.
+fn break_stale(path: &Path, held: &Owner) -> StaleBreak {
     if is_lease_directory(path) {
         let revoke = revoke_path(path, held.nonce, held.epoch);
         if !ensure_revoke_marker(&revoke, held) {
-            return;
+            // `symlink_metadata` sees a dangling symlink too: any present
+            // non-matching path blocks this epoch's reclaim until removed.
+            return if revoke.symlink_metadata().is_ok() {
+                StaleBreak::Blocked(revoke)
+            } else {
+                StaleBreak::Kept
+            };
         }
 
         // A renewal increments the epoch. Re-reading after the revoke means a
         // successful renewal wins over the stale snapshot; a renewal racing
         // after this point sees the revoke marker and loses the lease.
         let Some(current) = read_owner(path) else {
-            return;
+            return StaleBreak::Kept;
         };
         if current != *held
             || !matches!(
@@ -1010,20 +1059,20 @@ fn break_stale(path: &Path, held: &Owner) {
                 RevokeMarkerState::Matching
             )
         {
-            return;
+            return StaleBreak::Kept;
         }
 
         // This is the hard append fence. A stale writer may still have an
         // already-open file descriptor, but its ticket pathname is gone and
         // append never recreates it; the later rename can therefore only fail.
         if !remove_append_ticket(path, held.nonce) {
-            return;
+            return StaleBreak::Kept;
         }
 
         // A renewal may have been in flight while the ticket was fenced. Do
         // not remove the claim unless the observed epoch is still unchanged.
         let Some(current) = read_owner(path) else {
-            return;
+            return StaleBreak::Kept;
         };
         if current != *held
             || !matches!(
@@ -1038,7 +1087,7 @@ fn break_stale(path: &Path, held: &Owner) {
                 RevokeMarkerState::Matching
             )
         {
-            return;
+            return StaleBreak::Kept;
         }
 
         let _ = std::fs::remove_file(claim_path(path, held.nonce));
@@ -1074,13 +1123,15 @@ fn break_stale(path: &Path, held: &Owner) {
             ) {
                 let _ = std::fs::remove_file(&revoke);
             }
+            return StaleBreak::Broken;
         }
     }
+    StaleBreak::Kept
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FileLock, Owner, break_stale};
+    use super::{FileLock, Owner, StaleBreak, break_stale};
     use crate::clock::{Clock, ManualClock};
     use crate::id::WorkerId;
     use crate::telemetry::METRICS_TARGET;
@@ -1378,7 +1429,7 @@ mod tests {
         // This is a stale breaker that retained an old observation and runs
         // after the successor has been published. The identity/epoch recheck
         // must make it a no-op.
-        break_stale(&path, &observed);
+        assert_eq!(break_stale(&path, &observed), StaleBreak::Kept);
         assert_eq!(super::read_owner(&path).unwrap().worker, WorkerId::new(2));
         assert_ne!(super::read_owner(&path).unwrap().nonce, observed.nonce);
         drop(old);
@@ -1428,7 +1479,10 @@ mod tests {
         )
         .unwrap();
         clock.set(5_011);
-        break_stale(&path, &held);
+        assert_eq!(
+            break_stale(&path, &held),
+            StaleBreak::Blocked(super::revoke_path(&path, held.nonce, held.epoch))
+        );
 
         assert_eq!(super::read_owner(&path).unwrap().worker, WorkerId::new(1));
         drop(old);
@@ -1478,9 +1532,72 @@ mod tests {
         old.lease
             .renew()
             .expect_err("an expired lease cannot renew");
-        break_stale(&path, &held);
+        assert_eq!(
+            break_stale(&path, &held),
+            StaleBreak::Blocked(super::revoke_path(&path, held.nonce, held.epoch))
+        );
         assert_eq!(super::read_owner(&path).unwrap().worker, WorkerId::new(1));
         drop(old);
+    }
+
+    #[test]
+    fn empty_revoke_marker_for_a_stale_lease_times_out_naming_the_marker() {
+        const TIMEOUT_MILLIS: u64 = 50;
+        // Slack for a loaded host. A contender that never returns fails the
+        // test at this deadline instead of hanging the suite.
+        const SLACK: Duration = Duration::from_secs(30);
+        let dir = super::super::tests::temp_dir("lock-revoke-empty");
+        let path = dir.path().join("study.jsonl.lock");
+        let clock = Arc::new(ManualClock::new(6_500));
+        let mut old = lock(&path, 1, &clock, 10);
+        stop_renewer(&mut old);
+        let held = super::read_owner(&path).unwrap();
+
+        // A breaker killed between `create_new` and the write leaves an empty
+        // marker for the epoch it observed. Zero grace makes every attempt a
+        // stale-break attempt, so the contender meets that marker on its first
+        // observation instead of depending on a real-time grace window.
+        let marker = super::revoke_path(&path, held.nonce, held.epoch);
+        std::fs::File::create(&marker).unwrap();
+        let (done, outcome) = std::sync::mpsc::channel();
+        let contender_path = path.clone();
+        let contender_clock: Arc<dyn Clock> = Arc::<ManualClock>::clone(&clock);
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let result = FileLock::acquire(
+                &contender_path,
+                WorkerId::new(2),
+                &contender_clock,
+                0,
+                TIMEOUT_MILLIS,
+            )
+            .map(drop);
+            let _ = done.send(result);
+        });
+        let err = outcome
+            .recv_timeout(Duration::from_millis(TIMEOUT_MILLIS) + SLACK)
+            .expect("acquire must return its timeout error, not spin on the marker")
+            .expect_err("an incomplete revoke marker is never a fence");
+        assert!(started.elapsed() >= Duration::from_millis(TIMEOUT_MILLIS));
+        let message = err.to_string();
+        assert!(
+            message.contains(&format!("timed out after {TIMEOUT_MILLIS} ms")),
+            "{message}"
+        );
+        assert!(
+            message.contains(&marker.display().to_string()),
+            "the timeout names the marker an operator must remove: {message}"
+        );
+        assert_eq!(super::read_owner(&path).unwrap().worker, WorkerId::new(1));
+
+        // Removing the named marker is the whole manual recovery.
+        std::fs::remove_file(&marker).unwrap();
+        let clock_dyn: Arc<dyn Clock> = clock;
+        let reclaimed = FileLock::acquire(&path, WorkerId::new(2), &clock_dyn, 0, TIMEOUT_MILLIS)
+            .expect("zero grace reclaims once the marker is gone");
+        assert_eq!(super::read_owner(&path).unwrap().worker, WorkerId::new(2));
+        drop(old);
+        drop(reclaimed);
     }
 
     #[test]

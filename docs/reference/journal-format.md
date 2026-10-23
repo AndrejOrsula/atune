@@ -102,7 +102,7 @@ A trial was created.
 
 ### `"kind": "transition"`
 
-A trial changed state. Only ever written by the caller that *won* the transition, so replay applies it unconditionally.
+A trial changed state. Only ever written by the caller that *won* the transition; replay still refuses one whose `from` is not the trial's current state, whose move the state machine forbids, or that names a lifecycle-managed trial.
 
 `Op::Transition`. Fields:
 

@@ -50,7 +50,7 @@ const SPACEDECK_ENVELOPE_LIMIT: usize = 6 * 2 * (8 << 20) + (1 << 20);
 /// envelope; this local deadline only bounds a CLI that hangs. The margin
 /// covers a cold connection's dial and key exchange, which spacedeck bounds at
 /// 25 s by default and twice that through a `ProxyJump`, plus its kill grace.
-const SPACEDECK_DEADLINE_GRACE: Duration = Duration::from_secs(60);
+const SPACEDECK_DEADLINE_GRACE: Duration = Duration::from_mins(1);
 
 /// A `run` envelope, or the error envelope spacedeck prints when it refuses
 /// the command before any host runs (an unknown host, a missing plan): that
@@ -116,6 +116,116 @@ struct RunResult {
     error: Option<String>,
 }
 
+/// Which of equally free hosts a [`SpacedeckPick`] takes: spacedeck's
+/// `run --prefer`.
+///
+/// It only breaks a tie. Among the hosts a pick admits, spacedeck first keeps
+/// those with the fewest free slots; the preference chooses among them, and
+/// the host name breaks any tie left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SpacedeckPrefer {
+    /// The host with the most available disk space.
+    MostDisk,
+    /// The host with the lowest one-minute load average.
+    LeastLoaded,
+    /// The host whose hottest GPU is coolest; [`LeastLoaded`](Self::LeastLoaded)
+    /// where no GPU reports a temperature.
+    Coolest,
+    /// The host running the fewest jobs, by leased slots.
+    FewestJobs,
+}
+
+impl SpacedeckPrefer {
+    /// The `--prefer` value spacedeck parses.
+    const fn as_flag(self) -> &'static str {
+        match self {
+            Self::MostDisk => "most-disk",
+            Self::LeastLoaded => "least-loaded",
+            Self::Coolest => "coolest",
+            Self::FewestJobs => "fewest-jobs",
+        }
+    }
+}
+
+/// Placement for [`SpacedeckExecutor::pick`]: spacedeck's `run --pick`
+/// flag, which runs each trial on one host it chooses from the
+/// executor's target set instead of on every host the target names.
+///
+/// Every option is optional and maps to the `run` flag of the same name;
+/// spacedeck validates the values and documents how it ranks the hosts it
+/// admits. A pick that admits no host runs nothing, and the trial fails with
+/// spacedeck's `no_eligible_host` refusal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpacedeckPick {
+    window: Option<String>,
+    min_disk_avail: Option<String>,
+    unattended_idle_hours: Option<u32>,
+    prefer: Option<SpacedeckPrefer>,
+}
+
+impl SpacedeckPick {
+    /// A pick with no constraints beyond spacedeck's own (reservations,
+    /// pinned identities and a free slot).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The daily window the pick must fall in, as spacedeck's `--window`
+    /// spells it: `TZ,HH:MM,HH:MM`, such as `Europe/Luxembourg,22:00,06:00`.
+    /// Outside it every host is excluded.
+    #[must_use]
+    pub fn window(mut self, window: &str) -> Self {
+        self.window = Some(window.to_owned());
+        self
+    }
+
+    /// The free disk space a host needs where the command runs, as
+    /// spacedeck's `--min-disk-avail` spells it: `200G` or `512M`.
+    #[must_use]
+    pub fn min_disk_avail(mut self, size: &str) -> Self {
+        self.min_disk_avail = Some(size.to_owned());
+        self
+    }
+
+    /// Excludes a host where another account's interactive session has been
+    /// idle for less than `hours` (spacedeck's `--unattended-idle-hours`);
+    /// `0` excludes a host with any such session.
+    #[must_use]
+    pub const fn unattended_idle_hours(mut self, hours: u32) -> Self {
+        self.unattended_idle_hours = Some(hours);
+        self
+    }
+
+    /// Which of equally free hosts to take (spacedeck's `--prefer`); see
+    /// [`SpacedeckPrefer`] for where it applies.
+    #[must_use]
+    pub const fn prefer(mut self, prefer: SpacedeckPrefer) -> Self {
+        self.prefer = Some(prefer);
+        self
+    }
+
+    /// The `run` arguments this pick adds after `--on <target>`. Each value
+    /// is joined to its flag with `=`, so none can be read as a flag.
+    fn args(&self) -> Vec<String> {
+        let mut args = vec!["--pick".to_owned()];
+        if let Some(window) = &self.window {
+            args.push(format!("--window={window}"));
+        }
+        if let Some(size) = &self.min_disk_avail {
+            args.push(format!("--min-disk-avail={size}"));
+        }
+        if let Some(hours) = self.unattended_idle_hours {
+            args.push(format!("--unattended-idle-hours={hours}"));
+        }
+        if let Some(prefer) = self.prefer {
+            args.push(format!("--prefer={}", prefer.as_flag()));
+        }
+        args
+    }
+}
+
 /// Runs each trial as a spacedeck-placed command.
 ///
 /// [`ENV_SPACEDECK_CLI`] names the spacedeck executable when the default
@@ -128,6 +238,7 @@ pub struct SpacedeckExecutor {
     target: String,
     cli: String,
     timeout: Option<Duration>,
+    pick: Option<SpacedeckPick>,
     /// [`SPACEDECK_ENVELOPE_LIMIT`]; a field so tests can use a small bound.
     envelope_limit: usize,
     /// [`SPACEDECK_DEADLINE_GRACE`]; a field so tests need not wait it out.
@@ -167,6 +278,7 @@ impl SpacedeckExecutor {
             target,
             cli: std::env::var(ENV_SPACEDECK_CLI).unwrap_or_else(|_| DEFAULT_SPACEDECK_CLI.into()),
             timeout: None,
+            pick: None,
             envelope_limit: SPACEDECK_ENVELOPE_LIMIT,
             deadline_grace: SPACEDECK_DEADLINE_GRACE,
         })
@@ -191,6 +303,32 @@ impl SpacedeckExecutor {
     pub const fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
+    }
+
+    /// Runs each trial on one host spacedeck picks from the target set, as
+    /// `pick` constrains it, instead of on every host the target names.
+    ///
+    /// The target stays the candidate set (`--on`), so a pick from `@all`
+    /// considers every inventory host. spacedeck holds no slot for a `run`,
+    /// so two trials picked at once can land on the same host.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidSpace`] when a window or size is empty or
+    /// contains a NUL. spacedeck checks their syntax when a trial runs.
+    pub fn pick(mut self, pick: SpacedeckPick) -> Result<Self> {
+        for (flag, value) in [
+            ("--window", pick.window.as_deref()),
+            ("--min-disk-avail", pick.min_disk_avail.as_deref()),
+        ] {
+            if value.is_some_and(|value| value.trim().is_empty() || value.contains('\0')) {
+                return Err(Error::InvalidSpace(format!(
+                    "spacedeck {flag} must be non-empty and contain no NUL"
+                )));
+            }
+        }
+        self.pick = Some(pick);
+        Ok(self)
     }
 
     /// Runs the executor through the study's ordinary optimize loop.
@@ -244,6 +382,9 @@ impl SpacedeckExecutor {
             .arg("run")
             .arg("--on")
             .arg(&self.target);
+        if let Some(pick) = &self.pick {
+            command.args(pick.args());
+        }
         if let Some(timeout) = self.timeout {
             command
                 .arg("--timeout")
@@ -276,7 +417,10 @@ impl SpacedeckExecutor {
         if result.status != "ok" && result.exit.is_none() {
             return Err(Error::objective(SubprocessError::new(format!(
                 "spacedeck could not run the trial: {}",
-                result.error.unwrap_or(result.status)
+                tail_message(
+                    result.error.unwrap_or(result.status).as_bytes(),
+                    STDERR_IN_MESSAGE_LIMIT
+                )
             ))));
         }
         match result.exit {
@@ -284,7 +428,7 @@ impl SpacedeckExecutor {
                 let objective = parse_objective(result.stdout.as_bytes()).map_err(|err| {
                     Error::objective(SubprocessError::new(format!(
                         "remote objective output was invalid: {err}; stderr: {}",
-                        result.stderr
+                        tail_message(result.stderr.as_bytes(), STDERR_IN_MESSAGE_LIMIT)
                     )))
                 })?;
                 if let Some((step, reference)) = parse_checkpoint(result.stdout.as_bytes()) {
@@ -295,11 +439,14 @@ impl SpacedeckExecutor {
             Some(code) if code == super::PRUNE_EXIT_CODE => Err(Error::TrialPruned),
             Some(code) => Err(Error::objective(SubprocessError::new(format!(
                 "remote objective exited with {code}: {}",
-                result.stderr
+                tail_message(result.stderr.as_bytes(), STDERR_IN_MESSAGE_LIMIT)
             )))),
             None => Err(Error::objective(SubprocessError::new(format!(
                 "spacedeck result omitted payload exit status: {}",
-                result.error.unwrap_or(result.status)
+                tail_message(
+                    result.error.unwrap_or(result.status).as_bytes(),
+                    STDERR_IN_MESSAGE_LIMIT
+                )
             )))),
         }
     }
@@ -389,12 +536,12 @@ fn whole_millis_up(timeout: Duration) -> Duration {
 #[cfg(all(test, unix))]
 #[expect(clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
-    use super::SpacedeckExecutor;
+    use super::{SpacedeckExecutor, SpacedeckPick, SpacedeckPrefer};
+    use crate::error::Error;
     use crate::exec::CommandTemplate;
     use crate::space::{Distribution, ParamSpec, SpaceSchema};
     use crate::study::{Budget, Study, StudyConfig};
     use crate::trial::{FrozenTrial, TrialState};
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
     fn schema() -> SpaceSchema {
@@ -421,15 +568,24 @@ mod tests {
         let answer = root.join("envelope.json");
         std::fs::write(&answer, envelope).unwrap();
         let cli = root.join("spacedeck");
-        std::fs::write(
-            &cli,
-            format!(
+        // A child writes the script, not this process: a writable descriptor
+        // held here is inherited by any child another test spawns meanwhile,
+        // and executing the script while that child lives fails with
+        // ETXTBSY ("Text file busy").
+        let written = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                "sh",
+            ])
+            .arg(&cli)
+            .arg(format!(
                 "#!/bin/sh\n{body}\ncat '{}'\nexit {exit}\n",
                 answer.to_str().unwrap()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ))
+            .status()
+            .unwrap();
+        assert!(written.success(), "writing the fake spacedeck: {written}");
 
         let schema = schema();
         let executor = configure(
@@ -473,7 +629,8 @@ mod tests {
             case \" $* \" in *\" --on @test \"*) ;; *) exit 16 ;; esac\n\
             case \" $* \" in *\" -- trainer --lr=\"*) ;; *) exit 17 ;; esac\n\
             case \" $* \" in *\" --timeout 1500ms \"*) ;; *) exit 18 ;; esac\n\
-            case \" $* \" in *\" --env ATUNE_PARAM_lr \"*) ;; *) exit 19 ;; esac";
+            case \" $* \" in *\" --env ATUNE_PARAM_lr \"*) ;; *) exit 19 ;; esac\n\
+            case \" $* \" in *\" --pick \"*) exit 20 ;; *) ;; esac";
         let trial = run_one(
             "ok",
             checks,
@@ -482,6 +639,83 @@ mod tests {
         );
         assert_eq!(trial.state, TrialState::Complete);
         assert_eq!(trial.values.as_deref(), Some(&[1.25][..]));
+    }
+
+    /// a pick passes spacedeck's `run --pick` flags after the unchanged
+    /// `--on` set, each value joined to its flag, before the timeout and the
+    /// forwarded environment.
+    #[test]
+    fn a_pick_runs_the_trial_on_one_host_spacedeck_chooses() {
+        let checks = "case \" $* \" in *\" --on @test --pick \
+            --window=Europe/Luxembourg,22:00,06:00 --min-disk-avail=500G \
+            --unattended-idle-hours=2 --prefer=most-disk --timeout 1500ms \"*) ;; \
+            *) exit 21 ;; esac\n\
+            case \" $* \" in *\" -- trainer --lr=\"*) ;; *) exit 22 ;; esac";
+        let envelope = r#"{"schema":"spacedeck/v1","placement":{"chosen":"b","excluded":[{"host":"a","reason":"free disk 1G is below 500G"}]},"results":[{"host":"b","status":"ok","exit":0,"stdout":"0.75\n","duration_ms":1}]}"#;
+        let trial = run_one_with("pick", checks, envelope, 0, |executor| {
+            executor
+                .pick(
+                    SpacedeckPick::new()
+                        .window("Europe/Luxembourg,22:00,06:00")
+                        .min_disk_avail("500G")
+                        .unattended_idle_hours(2)
+                        .prefer(SpacedeckPrefer::MostDisk),
+                )
+                .unwrap()
+        });
+        assert_eq!(trial.state, TrialState::Complete, "{:?}", trial.error);
+        assert_eq!(trial.values.as_deref(), Some(&[0.75][..]));
+
+        let bare =
+            "case \" $* \" in *\" --on @test --pick --timeout 1500ms \"*) ;; *) exit 23 ;; esac";
+        let trial = run_one_with(
+            "pick-bare",
+            bare,
+            &ok_row(r#""ok","exit":0,"stdout":"1\n""#),
+            0,
+            |executor| executor.pick(SpacedeckPick::new()).unwrap(),
+        );
+        assert_eq!(trial.state, TrialState::Complete, "{:?}", trial.error);
+    }
+
+    /// A pick that admits no host is spacedeck's `no_eligible_host` refusal,
+    /// which fails the trial with the reason.
+    #[test]
+    fn a_pick_that_admits_no_host_fails_the_trial() {
+        let refusal = r#"{"schema":"spacedeck/v1","ok":false,"code":"no_eligible_host","error":"no host in the set is eligible","excluded":[{"host":"a","reason":"outside the placement window: closed"}]}"#;
+        let trial = run_one_with("pick-refused", "", refusal, 2, |executor| {
+            executor
+                .pick(SpacedeckPick::new().window("UTC,02:00,03:00"))
+                .unwrap()
+        });
+        assert_eq!(trial.state, TrialState::Failed);
+        let error = trial.error.as_deref().unwrap_or_default();
+        assert!(
+            error.contains("refused the run (no_eligible_host): no host in the set is eligible"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_pick_refuses_an_empty_or_nul_value() {
+        let executor = || {
+            SpacedeckExecutor::new(
+                &schema(),
+                "@test",
+                CommandTemplate::new("trainer", ["--lr={lr}"]).unwrap(),
+            )
+            .unwrap()
+        };
+        for pick in [
+            SpacedeckPick::new().window(" "),
+            SpacedeckPick::new().window("UTC,22:00\0,06:00"),
+            SpacedeckPick::new().min_disk_avail(""),
+        ] {
+            assert!(
+                matches!(executor().pick(pick.clone()), Err(Error::InvalidSpace(_))),
+                "{pick:?}"
+            );
+        }
     }
 
     #[test]
@@ -511,6 +745,40 @@ mod tests {
         ] {
             let trial = run_one(name, "", &envelope, 3);
             assert_eq!(trial.state, TrialState::Failed, "{name}");
+        }
+    }
+
+    /// a failing payload's stderr and spacedeck's per-host error text
+    /// reach the trial's error as their tail, within the same bound as the
+    /// CLI's own stderr, never whole (spacedeck keeps up to 8 MiB per stream).
+    #[test]
+    fn remote_failure_text_is_cut_to_its_tail() {
+        let text = format!("HEAD{}TAIL", "x".repeat(64 * 1024));
+        for (name, status) in [
+            (
+                "stderr-exit",
+                format!(r#""failed","exit":3,"stderr":"{text}""#),
+            ),
+            (
+                "stderr-invalid",
+                format!(r#""ok","exit":0,"stdout":"no number","stderr":"{text}""#),
+            ),
+            (
+                "error-unreachable",
+                format!(r#""unreachable","error":"{text}""#),
+            ),
+            ("error-no-exit", format!(r#""ok","error":"{text}""#)),
+        ] {
+            let trial = run_one(name, "", &ok_row(&status), 3);
+            assert_eq!(trial.state, TrialState::Failed, "{name}");
+            let error = trial.error.as_deref().unwrap_or_default();
+            assert!(error.ends_with("TAIL"), "{name}: {error}");
+            assert!(!error.contains("HEAD"), "{name}");
+            assert!(
+                error.chars().count() < super::STDERR_IN_MESSAGE_LIMIT + 200,
+                "{name}: {} chars",
+                error.chars().count()
+            );
         }
     }
 
@@ -654,6 +922,95 @@ mod tests {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// The run envelope against spacedeck's own fixtures: `spacedeck-run-envelope-v1.json`
+    /// and `spacedeck-run-envelope-v1-truncated.json` are byte copies of
+    /// `crates/spacedeck_core/tests/fixtures/run_envelope_v1.json` and
+    /// `run_envelope_v1_truncated.json` at spacedeck commit
+    /// `b427516a978d0db8733e74cabd4753b7994b3c51`, pinned here by SHA-256.
+    /// Under this adapter's single-result contract the producer's multi-host
+    /// answer and its truncated answer are refused, and each of the
+    /// multi-host answer's results, alone in an otherwise unchanged envelope,
+    /// is accepted with its fields intact. This does not establish handling of
+    /// envelopes the producer does not emit.
+    #[test]
+    fn spacedeck_producer_envelopes_meet_the_single_result_contract() {
+        use sha2::{Digest, Sha256};
+
+        const LOSSLESS: &[u8] =
+            include_bytes!("../../tests/fixtures/spacedeck-run-envelope-v1.json");
+        const TRUNCATED: &[u8] =
+            include_bytes!("../../tests/fixtures/spacedeck-run-envelope-v1-truncated.json");
+        let sha256 = |bytes: &[u8]| {
+            Sha256::digest(bytes)
+                .iter()
+                .fold(String::new(), |mut hex, byte| {
+                    use std::fmt::Write as _;
+                    let _ = write!(hex, "{byte:02x}");
+                    hex
+                })
+        };
+        assert_eq!(
+            sha256(LOSSLESS),
+            "6c7004fcc6c3bce96f31b1ad2f191520d74764596002a897102e61b4312bd26c"
+        );
+        assert_eq!(
+            sha256(TRUNCATED),
+            "00ce3314611daefa767e338c06fcccd7f072e04ca6d0976cc652ad04ca0222f1"
+        );
+
+        let lossless: super::RunEnvelope = serde_json::from_slice(LOSSLESS).unwrap();
+        let error = lossless.into_single_result().unwrap_err().to_string();
+        assert!(
+            error.contains("spacedeck returned 3 host results; exactly one is required"),
+            "{error}"
+        );
+        let truncated: super::RunEnvelope = serde_json::from_slice(TRUNCATED).unwrap();
+        let error = truncated.into_single_result().unwrap_err().to_string();
+        assert!(
+            error.contains("spacedeck truncated the trial's output"),
+            "{error}"
+        );
+
+        let mut envelope: serde_json::Value = serde_json::from_slice(LOSSLESS).unwrap();
+        let results = envelope["results"].as_array().unwrap().clone();
+        assert_eq!(results.len(), 3);
+        for expected in results {
+            let host = expected["host"].as_str().unwrap().to_owned();
+            envelope["results"] = serde_json::Value::Array(vec![expected.clone()]);
+            let single: super::RunEnvelope = serde_json::from_value(envelope.clone()).unwrap();
+            let result = single
+                .into_single_result()
+                .unwrap_or_else(|error| panic!("{host}: {error}"));
+            assert_eq!(
+                result.status,
+                expected["status"].as_str().unwrap(),
+                "{host}"
+            );
+            assert_eq!(
+                result.exit,
+                expected["exit"]
+                    .as_i64()
+                    .map(|exit| i32::try_from(exit).unwrap()),
+                "{host}"
+            );
+            assert_eq!(
+                result.stdout,
+                expected["stdout"].as_str().unwrap_or_default(),
+                "{host}"
+            );
+            assert_eq!(
+                result.stderr,
+                expected["stderr"].as_str().unwrap_or_default(),
+                "{host}"
+            );
+            assert_eq!(
+                result.error.as_deref(),
+                expected["error"].as_str(),
+                "{host}"
+            );
         }
     }
 }

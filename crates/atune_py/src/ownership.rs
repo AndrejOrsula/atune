@@ -161,13 +161,13 @@ fn report_cleanup_failure(
 /// The rendered message is not safe to log from here and never becomes one.
 /// `Error::Storage` carries whatever the backend said, which for the remote
 /// backend is an `atune://host:port` specification and for the journal and
-/// `sqlite` backends is a filesystem path; `NotFound`, `Conflict`, `Unsupported`
-/// and `Backpressure` carry free-form context assembled elsewhere; `Objective`
-/// wraps an arbitrary user error whose text is entirely outside this crate's
-/// control. A variant name is a closed, compile-time set, so it can be read by
-/// a log aggregator without any of that following it there. A coarse label that
-/// still identifies the failure mode is a cheap loss; a path in an aggregator
-/// is not one that can be taken back.
+/// `sqlite` backends is a filesystem path; `NotFound`, `Conflict`, `Unsupported`,
+/// `OutcomeUncertain` and `Backpressure` carry free-form context assembled
+/// elsewhere; `Objective` wraps an arbitrary user error whose text is entirely
+/// outside this crate's control. A variant name is a closed, compile-time set,
+/// so it can be read by a log aggregator without any of that following it
+/// there. A coarse label that still identifies the failure mode is a cheap
+/// loss; a path in an aggregator is not one that can be taken back.
 ///
 /// `atune_facade::Error` is `#[non_exhaustive]`, so a variant added upstream
 /// falls through to `other` rather than breaking the build. That default is the
@@ -189,6 +189,7 @@ fn error_kind(error: &atune_facade::Error) -> &'static str {
         Error::ResourceLimit { .. } => "resource_limit",
         Error::Unsupported(_) => "unsupported",
         Error::LeaseLost => "lease_lost",
+        Error::OutcomeUncertain(_) => "outcome_uncertain",
         Error::Conflict(_) => "conflict",
         Error::NotFound(_) => "not_found",
         Error::Storage(_) => "storage",

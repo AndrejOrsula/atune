@@ -79,7 +79,7 @@ pub mod nsga2;
 pub mod nsga3;
 mod qmc;
 mod random;
-mod tpe;
+pub(crate) mod tpe;
 
 pub use dehb::{DEFAULT_CROSSOVER_PROB, DEFAULT_MUTATION_FACTOR, Dehb, MAX_TOTAL_POP_SIZE};
 pub use grid::Grid;

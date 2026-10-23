@@ -908,8 +908,17 @@ mod tests {
         OutboxRecord, SnapshotConsistency, TerminalOutcome,
     };
     use atune_core::study::{Direction, StudyView};
-    use egui::{Context, RawInput, Rect, pos2, vec2};
+    use egui::{Context, FullOutput, RawInput, Rect, pos2, vec2};
     use std::collections::BTreeMap;
+
+    /// One headless pass over the viewer. No renderer consumes its texture
+    /// updates (the font atlas), so they are discarded on purpose: since egui
+    /// 0.36 dropping an unapplied `TexturesDelta` fails a debug assertion.
+    fn run_headless(ctx: &Context, input: RawInput, app: &mut GuiApp) -> FullOutput {
+        let mut output = ctx.run_ui(input, |ui| app.render(ui));
+        output.textures_delta.clear();
+        output
+    }
 
     /// A headless frame with a real screen rect (no window, no GPU): every view,
     /// on every demo study, must render without panicking. This exercises the
@@ -926,7 +935,7 @@ mod tests {
                     screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 640.0))),
                     ..Default::default()
                 };
-                let output = ctx.run_ui(input, |ui| app.render(ui));
+                let output = run_headless(&ctx, input, &mut app);
                 assert!(
                     !output.shapes.is_empty(),
                     "view {view:?} on study {study} drew nothing"
@@ -992,7 +1001,7 @@ mod tests {
             ..Default::default()
         };
         let mut app = GuiApp::new(vec![data]);
-        let output = ctx.run_ui(input, |ui| app.render(ui));
+        let output = run_headless(&ctx, input, &mut app);
         assert!(
             output
                 .shapes
@@ -1024,7 +1033,7 @@ mod tests {
             ..Default::default()
         };
         let mut app = GuiApp::new(vec![data]);
-        let output = ctx.run_ui(input, |ui| app.render(ui));
+        let output = run_headless(&ctx, input, &mut app);
         assert!(!output.shapes.is_empty(), "pending status still renders");
         assert!(
             output
@@ -1051,7 +1060,7 @@ mod tests {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
             ..Default::default()
         };
-        let output = ctx.run_ui(input, |ui| app.render(ui));
+        let output = run_headless(&ctx, input, &mut app);
         assert!(
             output
                 .shapes
@@ -1093,7 +1102,7 @@ mod tests {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 640.0))),
                 ..Default::default()
             };
-            let output = ctx.run_ui(input, |ui| app.render(ui));
+            let output = run_headless(&ctx, input, &mut app);
             assert!(
                 !output.shapes.is_empty(),
                 "empty study view {view:?} drew nothing"
@@ -1154,7 +1163,7 @@ mod tests {
             for view in ViewKind::ALL {
                 app.study = study;
                 app.view = view;
-                let output = ctx.run_ui(input.clone(), |ui| app.render(ui));
+                let output = run_headless(&ctx, input.clone(), &mut app);
                 assert!(
                     !output.shapes.is_empty(),
                     "canonical study {study} view {view:?} must render safely"
@@ -1169,7 +1178,7 @@ mod tests {
         ] {
             app.study = study;
             app.view = view;
-            let output = ctx.run_ui(input.clone(), |ui| app.render(ui));
+            let output = run_headless(&ctx, input.clone(), &mut app);
             assert!(
                 output
                     .shapes

@@ -110,6 +110,9 @@
 use atune_bench::cmaes_bench::{
     CONDITION, Landscape, RunReport, Searcher, rayleigh, run, run_cmaes,
 };
+use support::{mean, median};
+
+mod support;
 
 /// The seeds every quality claim is checked over.
 ///
@@ -169,23 +172,6 @@ const HEADLINE_MEAN_RATIO: f64 = 1.8;
 const ABLATION_RATE: f64 = 0.60;
 
 // ================================================================ small statistics
-
-/// The mean of a series.
-fn mean(values: &[f64]) -> f64 {
-    values.iter().sum::<f64>() / values.len() as f64
-}
-
-/// The median of a series.
-fn median(values: &[f64]) -> f64 {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let n = sorted.len();
-    if n.is_multiple_of(2) {
-        f64::midpoint(sorted[n / 2 - 1], sorted[n / 2])
-    } else {
-        sorted[n / 2]
-    }
-}
 
 /// Asserts that `wins` out of `n` seeds is at least `min_rate`.
 ///

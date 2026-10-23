@@ -820,12 +820,11 @@ mod tests {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
             ..Default::default()
         };
-        Context::default()
-            .run_ui(input, |ui| {
-                s.show(ui);
-            })
-            .shapes
-            .len()
+        crate::run_headless(&Context::default(), input, |ui| {
+            s.show(ui);
+        })
+        .shapes
+        .len()
     }
 
     #[test]
@@ -1017,7 +1016,7 @@ mod tests {
                 ..Default::default()
             };
             let mut busy = false;
-            let _ = ctx.run_ui(input, |ui| busy = s.show_timed(ui, &clock));
+            crate::run_headless(&ctx, input, |ui| busy = s.show_timed(ui, &clock));
             frames += 1;
             if !busy {
                 break;
@@ -1054,7 +1053,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let _ = self.ctx.run_ui(input, |ui| {
+            crate::run_headless(&self.ctx, input, |ui| {
                 s.show(ui);
             });
         }
@@ -1274,7 +1273,7 @@ mod tests {
             ..Default::default()
         };
         let mut busy = false;
-        let _ = ctx.run_ui(input, |ui| busy = s.show_timed(ui, &clock));
+        crate::run_headless(ctx, input, |ui| busy = s.show_timed(ui, &clock));
         busy
     }
 

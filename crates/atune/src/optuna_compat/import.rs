@@ -920,6 +920,20 @@ fn build_param(param: &PendingParam) -> Result<(Distribution, ParamValue)> {
     map_distribution(distribution, internal, &param.name)
 }
 
+/// A distribution's `log` flag: absent means linear, and anything but a
+/// boolean is malformed, as a non-numeric `step` is. Optuna always writes a
+/// boolean, so reading another value as `false` would silently turn a
+/// log-scale parameter linear.
+fn log_attribute(value: Option<&Value>, param_name: &str) -> Result<bool> {
+    match value {
+        None => Ok(false),
+        Some(Value::Bool(log)) => Ok(*log),
+        Some(_) => Err(malformed(format!(
+            "param `{param_name}` log is not a boolean"
+        ))),
+    }
+}
+
 /// The core distribution/value mapping (Optuna → atune).
 fn map_distribution(
     distribution: &Value,
@@ -948,7 +962,7 @@ fn map_distribution(
             let high = attr("high")
                 .and_then(tolerant_f64)
                 .ok_or_else(|| malformed(format!("param `{param_name}` float high missing")))?;
-            let log = attr("log").and_then(Value::as_bool).unwrap_or(false);
+            let log = log_attribute(attr("log"), param_name)?;
             let step = match attr("step") {
                 None | Some(Value::Null) => None,
                 Some(value) => Some(tolerant_f64(value).ok_or_else(|| {
@@ -965,7 +979,7 @@ fn map_distribution(
             let high = attr("high")
                 .and_then(tolerant_i64)
                 .ok_or_else(|| malformed(format!("param `{param_name}` int high missing")))?;
-            let log = attr("log").and_then(Value::as_bool).unwrap_or(false);
+            let log = log_attribute(attr("log"), param_name)?;
             let step = match attr("step") {
                 None => 1,
                 Some(value) => tolerant_i64(value).ok_or_else(|| {

@@ -111,6 +111,9 @@
 )]
 
 use atune_bench::nsga2_bench::{MoProblem, MoReport, MoSearcher, POPULATION, run_with_population};
+use support::{mean, median};
+
+mod support;
 
 /// The seeds every quality claim is checked over.
 ///
@@ -256,23 +259,6 @@ const DTLZ2_SPREAD_RATE: f64 = 0.90;
 const DTLZ2_MIN_SPREAD: f64 = 0.80;
 
 // ================================================================ small statistics
-
-/// The mean of a series.
-fn mean(values: &[f64]) -> f64 {
-    values.iter().sum::<f64>() / values.len() as f64
-}
-
-/// The median of a series.
-fn median(values: &[f64]) -> f64 {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let n = sorted.len();
-    if n.is_multiple_of(2) {
-        f64::midpoint(sorted[n / 2 - 1], sorted[n / 2])
-    } else {
-        sorted[n / 2]
-    }
-}
 
 /// Asserts that `wins` out of `n` seeds is at least `min_rate`, reporting the
 /// measured rate either way.

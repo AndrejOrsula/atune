@@ -4,7 +4,9 @@ description = "Live in-browser optimization demo for the atune hyperparameter op
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# egui/eframe 0.37 need Rust 1.95. The published crates keep the workspace's
+# 1.92; the two `publish = false` GUI crates declare their own line.
+rust-version = "1.95"
 license.workspace = true
 repository.workspace = true
 keywords.workspace = true
@@ -38,7 +40,10 @@ atune = { workspace = true, features = ["cmaes", "gp", "pb2", "carbs"] }
 # `StudyObservation`. Its `system` default is off so the browser build stays
 # OS-free.
 atune_gui = { path = "../atune_gui", default-features = false }
-egui = { version = "0.35", default-features = false }
+# `monochrome_emoji_fonts`: the same bundled glyphs as `atune_gui` (see there).
+egui = { version = "0.37", default-features = false, features = [
+    "monochrome_emoji_fonts",
+] }
 # The test functions' `cos` and `exp`: the same pure-Rust code natively and in
 # the wasm build, so host and browser evaluate them bit for bit alike (glibc's
 # `cos` and wasm's differ in the last bit at some points). Already in the lock
@@ -46,7 +51,7 @@ egui = { version = "0.35", default-features = false }
 libm = "0.2"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-eframe = { version = "0.35", default-features = false, features = [
+eframe = { version = "0.37", default-features = false, features = [
     "glow",
     "default_fonts",
 ] }

@@ -844,6 +844,19 @@ impl JournalState {
     /// the writer — which is how [`FrozenTrial::worker`] finally gets a writer
     /// (fail-over has to know whose trial a stale heartbeat belongs to).
     ///
+    /// Replay and live writes share this fold, and replay trusts committed
+    /// records: a live write reaches it only after its `plan_*` validation,
+    /// and replay does not rerun that validation. The arms check only what
+    /// folding needs (known studies and trials, derived identities, counters)
+    /// plus an ordinary transition's `from` state and legality, the final-value
+    /// count, attribute keys, state-scope owners and lifecycle fences.
+    /// `ParamsBatch` skips the planner's compatibility and support checks, and
+    /// `ParamsBatch`, `Report`, `SetError` and `Heartbeat` skip its refusal of
+    /// finished and lifecycle-managed trials, so a hand-edited or corrupt
+    /// journal can carry ops the planner would reject. That is the documented
+    /// contract ([`JournalStorage`](crate::storage::JournalStorage)); a new
+    /// replay check changes it.
+    ///
     /// # Errors
     ///
     /// [`Error::Storage`] if the op cannot be applied — an unknown trial, an

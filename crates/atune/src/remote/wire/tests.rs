@@ -7,11 +7,11 @@ use super::{
     ClientHello, ClientRole, DEFAULT_PAGE_BYTES, FRAME_RESERVE, FrozenTrialRepr, LIFECYCLE_VERSION,
     LifecycleChoicesRepr, LifecycleOutboxCursorRepr, LifecycleOutboxKeyRepr,
     LifecycleOutboxPageItemRepr, LifecycleOutboxPageRepr, LifecycleOutboxPageRequestRepr,
-    LifecycleResponseEnvelope, LifecycleV1Response, MAX_FRAME_BYTES, MIN_PAGE_BYTES, PageLimit,
-    Payload, Request, RequestEnvelope, RequestEnvelopeRef, ResponseEnvelope, ResponseEnvelopeRef,
-    ServerHello, WIRE_VERSION, WireError, WireF64, WireResult, chunk_sync_page, chunk_trial,
-    chunk_trial_with_work, encode_frame, encoded_len, encoded_len_frozen_trial, read_frame,
-    trim_outbox_page_response, write_frame,
+    LifecycleResponseEnvelope, LifecycleV1Response, MAX_FRAME_BYTES, MIN_PAGE_BYTES,
+    OUTCOME_UNCERTAIN_PREFIX, PageLimit, Payload, Request, RequestEnvelope, RequestEnvelopeRef,
+    ResponseEnvelope, ResponseEnvelopeRef, ServerHello, WIRE_VERSION, WireError, WireF64,
+    WireResult, chunk_sync_page, chunk_trial, chunk_trial_with_work, encode_frame, encoded_len,
+    encoded_len_frozen_trial, read_frame, trim_outbox_page_response, write_frame,
 };
 use atune_core::error::Error;
 use atune_core::id::{StudyId, TrialId, TrialNumber, WorkerId};
@@ -601,10 +601,14 @@ fn read_frame_surfaces_a_socket_timeout_instead_of_hanging() {
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    // Accept, then stay silent — never send a byte.
+    // Accept, then stay silent — never send a byte — and hold the connection
+    // open until the client is done, so a slow client sees its timeout, never
+    // the peer's EOF. The hold is bounded: a `read_frame` that ignored the
+    // timeout and blocked would otherwise hang the suite instead of failing.
+    let (done, wait) = std::sync::mpsc::channel::<()>();
     let server = std::thread::spawn(move || {
         let _held = listener.accept().unwrap();
-        std::thread::sleep(Duration::from_millis(500));
+        let _ = wait.recv_timeout(Duration::from_secs(30));
     });
 
     let stream = TcpStream::connect(addr).unwrap();
@@ -627,6 +631,7 @@ fn read_frame_surfaces_a_socket_timeout_instead_of_hanging() {
         start.elapsed() < Duration::from_secs(5),
         "read_frame must not have hung"
     );
+    drop(done);
     let _ = server.join();
 }
 
@@ -679,6 +684,7 @@ fn wire_error_preserves_the_matched_variants() {
         },
         Error::Unsupported("capability".into()),
         Error::LeaseLost,
+        Error::OutcomeUncertain("commit".into()),
         Error::Storage("io".into()),
     ];
     for original in cases {
@@ -700,9 +706,33 @@ fn wire_error_preserves_the_matched_variants() {
             (Error::OutOfRange { param: a, .. }, Error::OutOfRange { param: b, .. }) => {
                 assert_eq!(a, b);
             }
+            (Error::OutcomeUncertain(a), Error::OutcomeUncertain(b)) => {
+                assert_eq!(a, b, "the uncertain operation's description must survive");
+            }
             other => panic!("variant not preserved: {other:?}"),
         }
     }
+}
+
+/// an uncertain outcome rides the existing `Storage` arm, so the v5
+/// grammar is unchanged. A peer built before the variant existed has no arm
+/// for it; a new arm would fail that peer's response decode and poison its
+/// connection, whereas this frame still decodes there as `Error::Storage`
+/// text that names the uncertainty.
+#[test]
+fn outcome_uncertain_keeps_the_v5_storage_grammar() {
+    let description = "sqlite: atomic import commit failed: disk I/O error";
+    let original = Error::OutcomeUncertain(description.to_owned());
+    let json = serde_json::to_string(&WireError::from_error(&original)).unwrap();
+    assert_eq!(
+        json,
+        format!(r#"{{"Storage":"{OUTCOME_UNCERTAIN_PREFIX}{description}"}}"#)
+    );
+    let back: WireError = serde_json::from_str(&json).unwrap();
+    assert!(
+        matches!(back.into_error(), Error::OutcomeUncertain(ref rebuilt) if rebuilt == description),
+        "{json}"
+    );
 }
 
 #[test]

@@ -93,6 +93,30 @@ fn split_point_grows_sub_linearly_and_keeps_both_sets_nonempty() {
     }
 }
 
+/// The sub-linear split is the *uncapped* form of Optuna's
+/// `hyperopt_default_gamma`, `min(ceil(0.25·√n), 25)`: atune's earlier
+/// default, which every `with_*(false)` builder restores bit for bit,
+/// never had the cap. The two agree while `ceil(gamma·√n) ≤ 25`, that is up to
+/// `n = (25 / gamma)²`: 10,000 ranked observations at the default `gamma`,
+/// 625 at `gamma = 1`.
+#[test]
+fn split_point_is_hyperopt_default_gamma_without_its_cap() {
+    assert_eq!(split_point(10_000, 0.25), 25, "0.25·√10,000 = 25");
+    assert_eq!(split_point(10_001, 0.25), 26, "Optuna caps this at 25");
+    assert_eq!(split_point(1_000_000, 0.25), 250);
+    assert_eq!(split_point(625, 1.0), 25);
+    assert_eq!(split_point(626, 1.0), 26, "Optuna's rule has no factor");
+    // Below the cap, the integer form of `ceil(0.25·√n)`: the least `k` with
+    // `16·k² ≥ n`.
+    for n in 2..=10_000_usize {
+        let mut k = 0;
+        while 16 * k * k < n {
+            k += 1;
+        }
+        assert_eq!(split_point(n, 0.25), k.clamp(1, n - 1), "n={n}");
+    }
+}
+
 /// The linear split, on by default, is Optuna's `default_gamma`,
 /// `min(ceil(0.1·n), 25)`, clamped like the `gamma` rule so both sets stay
 /// non-empty.

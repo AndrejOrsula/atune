@@ -25,7 +25,7 @@ hand-written and is never touched.
 
 <!-- Begin auto-generated errors -->
 
-`atune_core::Error` — re-exported as `atune::Error` — has 19 variants, declared in `crates/atune_core/src/error.rs`. The enum is `#[non_exhaustive]`: matching on it needs a wildcard arm, and a new variant is not a breaking change.
+`atune_core::Error` — re-exported as `atune::Error` — has 20 variants, declared in `crates/atune_core/src/error.rs`. The enum is `#[non_exhaustive]`: matching on it needs a wildcard arm, and a new variant is not a breaking change.
 
 ### `Error::TrialPruned`
 
@@ -131,6 +131,16 @@ The selected backend does not provide the requested atomic capability.
 **Message:** `trial lease lost`
 
 An ownership-fenced operation was attempted with a stale owner/epoch token or stale lease observation.
+
+### `Error::OutcomeUncertain`
+
+**Message:** `outcome uncertain: {0}`
+
+A mutation was submitted, but whether it committed is unknown.
+
+The call failed where the change may or may not have become durable: `SQLite` reported an error from an atomic import's `COMMIT`, or a remote lifecycle mutation lost its response and the reconnect reached a restarted server, whose replay ledger is gone. Do not retry blindly with a fresh operation id, which can apply the change twice. Replay the same operation id where the backend still offers it, or observe the durable state first and resubmit only what is missing.
+
+`is_retryable` is `false` for this variant.
 
 ### `Error::Conflict`
 

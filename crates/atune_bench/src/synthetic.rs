@@ -240,8 +240,9 @@ fn unit_noise(seed: u64, step: u64) -> f64 {
 ///
 /// Used only to fabricate reproducible benchmark noise, never as a study seed
 /// (that is [`seed_for`](atune_core::seed::seed_for)'s job) and never as a
-/// cryptographic hash.
-const fn splitmix64(x: u64) -> u64 {
+/// cryptographic hash. The PBT, online and DEHB benches draw their noise
+/// through this same function.
+pub(crate) const fn splitmix64(x: u64) -> u64 {
     let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);

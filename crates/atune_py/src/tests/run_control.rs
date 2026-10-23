@@ -144,13 +144,14 @@ def objective(trial):
 
 # No trial bound at all: the timeout is the only stop condition there is.
 unbounded = atune.create_study(direction="minimize", seed=0)
-unbounded.optimize(objective, n_trials=None, timeout=0.3)
+unbounded.optimize(objective, n_trials=None, timeout=2.0)
 unbounded_states = [t.state for t in unbounded.trials]
 unbounded_values = [t.value for t in unbounded.trials]
 
-# A bound the timeout must cut short: 1000 trials of 50 ms cannot fit in 0.3 s.
+# A bound the timeout must cut short: 1000 trials of 50 ms cannot fit in 2 s.
+# Both windows outlast a loaded runner's stall before the first trial.
 bounded = atune.create_study(direction="minimize", seed=0)
-bounded.optimize(objective, n_trials=1000, timeout=0.3)
+bounded.optimize(objective, n_trials=1000, timeout=2.0)
 bounded_n = len(bounded.trials)
 bounded_states = [t.state for t in bounded.trials]
 

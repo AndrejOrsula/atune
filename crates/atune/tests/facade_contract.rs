@@ -1148,6 +1148,11 @@ mod oniro_facade {
         pb2 variant atune::pb2::Explore::Perturb;
         pb2 variant atune::pb2::Explore::Pb2;
         pb2 type atune::pb2::Exploit;
+
+        // Added as an additive change: the typed "may have committed"
+        // error, which `Error` being `#[non_exhaustive]` lets v1 grow by.
+        // Appended so the earlier lines stay a byte-identical prefix.
+        base variant atune::Error::OutcomeUncertain;
     }
 
     /// The fixture's first lines: the contract, its version and the format.

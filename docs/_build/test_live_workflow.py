@@ -24,6 +24,9 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/rust.yml"
 RELEASE_WORKFLOW = ROOT / ".github/workflows/release-staging.yml"
 WHEEL_WORKFLOW = ROOT / ".github/workflows/wheels.yml"
+DOCS_WORKFLOW = ROOT / ".github/workflows/docs.yml"
+SANITIZER_WORKFLOW = ROOT / ".github/workflows/sanitizer.yml"
+SANITIZER_BUILDER = ROOT / ".github/release/build_python_safety_runtime.sh"
 CONSUMER_TOOL = ROOT / ".github/release/stage_crate_consumers.py"
 CONSUMERS = runpy.run_path(CONSUMER_TOOL)
 
@@ -39,6 +42,15 @@ RELEASE_OR_DEFAULT_DISPATCH = (
     "github.event.repository.default_branch))"
 )
 
+# The reference interpreter for CI is the final CPython 3.10 release.
+REFERENCE_PYTHON = "3.10.22"
+# setup-python's last CPython 3.10 asset for macOS arm64 and for Windows.
+FINAL_BINARY_PYTHON = "3.10.11"
+# The optional newer-interpreter leg.
+OPTIONAL_PYTHON = "3.12.15"
+OPTIONAL_PYTHON_JOB = "python-3-12"
+SETUP_PYTHON = "actions/setup-python@"
+
 EXPECTED_WHEEL_PLATFORMS: list[tuple[Any, ...]] = [
     (
         ["self-hosted", "Linux", "X64", "docker-build"],
@@ -46,7 +58,7 @@ EXPECTED_WHEEL_PLATFORMS: list[tuple[Any, ...]] = [
         "x86_64",
         "x86_64-unknown-linux-gnu",
         "2_17",
-        "3.10.12",
+        REFERENCE_PYTHON,
     ),
     (
         ["self-hosted", "Linux", "ARM64", "docker-build"],
@@ -54,7 +66,7 @@ EXPECTED_WHEEL_PLATFORMS: list[tuple[Any, ...]] = [
         "aarch64",
         "aarch64-unknown-linux-gnu",
         "2_17",
-        "3.10.12",
+        REFERENCE_PYTHON,
     ),
     (
         ["self-hosted", "macOS", "X64"],
@@ -62,7 +74,7 @@ EXPECTED_WHEEL_PLATFORMS: list[tuple[Any, ...]] = [
         "x86_64",
         "x86_64-apple-darwin",
         "",
-        "3.10.12",
+        REFERENCE_PYTHON,
     ),
     (
         ["self-hosted", "macOS", "ARM64"],
@@ -70,7 +82,7 @@ EXPECTED_WHEEL_PLATFORMS: list[tuple[Any, ...]] = [
         "aarch64",
         "aarch64-apple-darwin",
         "",
-        "3.10.11",
+        FINAL_BINARY_PYTHON,
     ),
     (
         ["self-hosted", "Windows", "X64"],
@@ -78,7 +90,7 @@ EXPECTED_WHEEL_PLATFORMS: list[tuple[Any, ...]] = [
         "x64",
         "x86_64-pc-windows-msvc",
         "",
-        "3.10.11",
+        FINAL_BINARY_PYTHON,
     ),
 ]
 EXPECTED_STAGING_PREFLIGHT: list[tuple[Any, str, str]] = [
@@ -749,7 +761,7 @@ def test_docs_jobs_create_distinct_venvs_without_replacing_runner_temp_files(
         == "install the wheel and the documentation build's Python tools"
     )
     python_version = parsed["env"]["PYTHON_VERSION"]
-    assert python_version == "3.10.12"
+    assert python_version == REFERENCE_PYTHON
     test_python = sys.executable
     test_python_version = sys.version.split()[0]
 
@@ -836,3 +848,134 @@ def test_docs_jobs_create_distinct_venvs_without_replacing_runner_temp_files(
     assert github_path.read_text(encoding="utf-8").splitlines() == [
         f"{path}/bin" for path in allocated
     ]
+
+
+def setup_python_pins() -> list[tuple[str, str, str, dict[str, Any]]]:
+    """Resolve every setup-python selector to (workflow, job, version, platform)."""
+
+    pins: list[tuple[str, str, str, dict[str, Any]]] = []
+    for path in WORKFLOW_FILES:
+        parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for job_name, job in parsed["jobs"].items():
+            env = {**parsed.get("env", {}), **job.get("env", {})}
+            for step in job.get("steps", []):
+                if not step.get("uses", "").startswith(SETUP_PYTHON):
+                    continue
+                selector = str(step["with"]["python-version"])
+                if selector == "${{ matrix.platform.python }}":
+                    for platform in job["strategy"]["matrix"]["platform"]:
+                        pins.append((path.name, job_name, platform["python"], platform))
+                    continue
+                match = re.fullmatch(r"\$\{\{ env\.(\w+) \}\}", selector)
+                version = env[match.group(1)] if match else selector
+                pins.append((path.name, job_name, version, {}))
+    return pins
+
+
+def test_every_setup_python_selects_the_reference_interpreter() -> None:
+    pins = setup_python_pins()
+    assert len(pins) >= 20, pins
+    optional = [(path, job) for path, job, pin, _ in pins if pin == OPTIONAL_PYTHON]
+    assert optional == [("docs.yml", OPTIONAL_PYTHON_JOB)]
+    for path, job, version, platform in pins:
+        if version == FINAL_BINARY_PYTHON:
+            assert (platform.get("os"), platform.get("arch")) in {
+                ("macos", "aarch64"),
+                ("windows", "x64"),
+            }, (path, job, platform)
+        elif version != OPTIONAL_PYTHON:
+            assert version == REFERENCE_PYTHON, (path, job, version)
+
+    for path in WORKFLOW_FILES:
+        parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+        scopes = [parsed.get("env", {})]
+        scopes.extend(job.get("env", {}) for job in parsed["jobs"].values())
+        for scope in scopes:
+            for key, value in scope.items():
+                if key == "OPTIONAL_PYTHON_VERSION":
+                    assert (path.name, value) == ("docs.yml", OPTIONAL_PYTHON)
+                elif key.endswith("PYTHON_VERSION"):
+                    assert value == REFERENCE_PYTHON, (path.name, key, value)
+        # Outside comments, a CPython 3.10 patch release is only ever one of
+        # the two above, so no run script can pin a third.
+        allowed = {REFERENCE_PYTHON, FINAL_BINARY_PYTHON}
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for number, line in enumerate(lines, 1):
+            if line.lstrip().startswith("#"):
+                continue
+            for version in re.findall(r"\b3\.10\.\d+\b", line):
+                assert version in allowed, f"{path.name}:{number}: {line.strip()}"
+
+
+def test_sanitizer_builds_the_reference_interpreter() -> None:
+    parsed = yaml.safe_load(SANITIZER_WORKFLOW.read_text(encoding="utf-8"))
+    assert parsed["env"]["PYTHON_VERSION"] == REFERENCE_PYTHON
+    builder = SANITIZER_BUILDER.read_text(encoding="utf-8")
+    pins = re.findall(r'^readonly PYTHON_VERSION="([^"]+)"$', builder, re.MULTILINE)
+    assert pins == [REFERENCE_PYTHON]
+    assert f"Build pinned CPython {REFERENCE_PYTHON} with AddressSanitizer" in builder
+
+
+def test_optional_python_leg_is_non_blocking_and_runs_installed_wheel_suites() -> None:
+    parsed = yaml.safe_load(DOCS_WORKFLOW.read_text(encoding="utf-8"))
+    assert parsed["env"]["OPTIONAL_PYTHON_VERSION"] == OPTIONAL_PYTHON
+    job = parsed["jobs"][OPTIONAL_PYTHON_JOB]
+    # Optional: the job can fail without failing the run.
+    assert job["continue-on-error"] is True
+    assert "strategy" not in job
+    for name, other in parsed["jobs"].items():
+        needs = other.get("needs", [])
+        needs = [needs] if isinstance(needs, str) else needs
+        assert OPTIONAL_PYTHON_JOB not in needs, name
+    setup = [
+        step["with"]["python-version"]
+        for step in job["steps"]
+        if step.get("uses", "").startswith(SETUP_PYTHON)
+    ]
+    assert setup == ["${{ env.OPTIONAL_PYTHON_VERSION }}"]
+    script = next(
+        step["run"]
+        for step in job["steps"]
+        if step.get("name") == "installed-wheel Python regressions on CPython 3.12"
+    )
+    for required in (
+        'python -m venv "${leg_dir}/venv"',
+        "--require-hashes",
+        "--only-binary=:all:",
+        "-r .github/release/python-docs-build-requirements.txt",
+        "maturin build --release --locked -m crates/atune_py/Cargo.toml",
+        'test "${#wheels[@]}" -eq 1',
+        '--no-deps "${wheels[0]}"',
+        'PYTHONPATH="" ATUNE_TEST_PYTHON="${leg_python}" "${leg_python}" -m pytest',
+        "crates/atune_py/tests/test_installed_wheel.py",
+        "crates/atune_py/tests/test_canonical_analysis.py",
+    ):
+        assert required in script, required
+
+    # The leg refuses any interpreter but the declared one.
+    probe = re.search(r"-c '([^']*OPTIONAL_PYTHON_VERSION[^']*)'", script)
+    assert probe is not None
+    current = ".".join(str(part) for part in sys.version_info[:3])
+    other = REFERENCE_PYTHON if current == OPTIONAL_PYTHON else OPTIONAL_PYTHON
+    environment = dict(os.environ)
+    environment.pop("LD_PRELOAD", None)
+    accepted = subprocess.run(
+        [sys.executable, "-c", probe.group(1)],
+        env={**environment, "OPTIONAL_PYTHON_VERSION": current},
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert accepted.returncode == 0, accepted.stderr
+    assert accepted.stdout.strip() == sys.version
+    refused = subprocess.run(
+        [sys.executable, "-c", probe.group(1)],
+        env={**environment, "OPTIONAL_PYTHON_VERSION": other},
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert refused.returncode != 0
+    assert "AssertionError" in refused.stderr

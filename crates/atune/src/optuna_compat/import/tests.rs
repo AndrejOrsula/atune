@@ -1066,3 +1066,30 @@ fn system_template(system: JsonValue) -> String {
 }
 
 include!("tests/outcome_mapping.rs");
+
+/// Optuna always writes `log` as a boolean, so anything else is a
+/// malformed journal, as a non-numeric `step` is, instead of silently turning
+/// a log-scale parameter linear.
+#[test]
+fn a_non_boolean_log_attribute_is_malformed() {
+    for name in ["FloatDistribution", "IntDistribution"] {
+        let doc = |log: &str| -> JsonValue {
+            serde_json::from_str(&format!(
+                r#"{{"name":"{name}","attributes":{{"low":1,"high":100,{log}}}}}"#
+            ))
+            .unwrap()
+        };
+        for log in [r#""log":"true""#, r#""log":1"#, r#""log":null"#] {
+            let error = super::map_distribution(&doc(log), 10.0, "x").unwrap_err();
+            assert!(
+                matches!(&error, Error::Storage(message) if message.contains("log is not a boolean")),
+                "{name} {log}: {error}"
+            );
+        }
+        let (logged, _) = super::map_distribution(&doc(r#""log":true"#), 10.0, "x").unwrap();
+        let (absent, _) = super::map_distribution(&doc(r#""unused":0"#), 10.0, "x").unwrap();
+        let (linear, _) = super::map_distribution(&doc(r#""log":false"#), 10.0, "x").unwrap();
+        assert_ne!(logged, linear, "{name}");
+        assert_eq!(absent, linear, "{name}");
+    }
+}

@@ -52,11 +52,12 @@ fn stop_at_count(
     states: Option<Vec<String>>,
 ) -> PyResult<()> {
     let _ = trial;
+    let py = study.py();
     let study = study.borrow();
     let states: Option<Vec<TrialState>> = states
         .map(|states| states.iter().map(|state| state_from_str(state)).collect())
         .transpose()?;
-    if study.callback_trial_count(states.as_deref())? >= n_trials {
+    if study.callback_trial_count(py, states.as_deref())? >= n_trials {
         study.stop()?;
     }
     Ok(())

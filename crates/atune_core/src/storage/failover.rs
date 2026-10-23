@@ -312,6 +312,12 @@ pub fn fail_over_stale(
             policy.worker()
         );
         let requeue = policy.requeue();
+        let previous_owner = observation.owner().ok_or_else(|| {
+            Error::Storage(format!(
+                "stale trial {} has no owner in its observation",
+                trial.id
+            ))
+        })?;
         let mut intent = FinalizationIntent::new();
         if requeue {
             intent = intent.with_effect(OutboxEffectIntent::replacement(
@@ -345,33 +351,44 @@ pub fn fail_over_stale(
             observation.epoch(),
             OperationId::NONE,
         );
-        policy.clear_probe(study, trial.id)?;
-        let previous_owner = observation.owner().ok_or_else(|| {
-            Error::Storage(format!(
-                "stale trial {} has no owner in its observation",
-                trial.id
-            ))
-        })?;
-        let key = OutboxKey::new(trial.id, previous_owner, observation.epoch());
-        let replacement = if requeue {
-            match lifecycle.create_replacement(OutboxEffectKey::new(key, 0))? {
-                ReplacementOutcome::Created(reservation)
-                | ReplacementOutcome::AlreadyCreated(reservation) => Some(reservation.trial_id()),
-                ReplacementOutcome::Exhausted => None,
-            }
-        } else {
-            None
-        };
-        tracing::warn!(
-            target: "atune_core::storage",
-            study_id = study.get(),
-            trial_id = trial.id.get(),
-            previous_worker_id = previous_owner.get(),
-            replacement_trial_id = ?replacement.map(TrialId::get),
-            requeued = replacement.is_some(),
-            event = "stale_trial_failed_over",
-            "stale trial failed over"
+        // The trial is failed from here on, so it is logged before this sweep
+        // can stop: an error below or on a later trial loses only the
+        // caller's report, never the record of a committed fail-over.
+        // The durable outbox creates a replacement the error left uncreated
+        // on the next sweep.
+        let finished = finish_fail_over(
+            lifecycle,
+            policy,
+            study,
+            &trial,
+            previous_owner,
+            observation,
+            requeue,
         );
+        match &finished {
+            Ok(replacement) => tracing::warn!(
+                target: "atune_core::storage",
+                study_id = study.get(),
+                trial_id = trial.id.get(),
+                previous_worker_id = previous_owner.get(),
+                replacement_trial_id = ?replacement.map(TrialId::get),
+                requeued = replacement.is_some(),
+                event = "stale_trial_failed_over",
+                "stale trial failed over"
+            ),
+            // Whether a replacement exists is unknown here: a backend may
+            // have created it before reporting the error.
+            Err(error) => tracing::warn!(
+                target: "atune_core::storage",
+                study_id = study.get(),
+                trial_id = trial.id.get(),
+                previous_worker_id = previous_owner.get(),
+                error = %error,
+                event = "stale_trial_failed_over",
+                "stale trial failed over; the sweep stopped after its commit"
+            ),
+        }
+        let replacement = finished?;
         failed.push(FailedOver {
             trial: trial.id,
             previous_owner: Some(previous_owner),
@@ -379,6 +396,39 @@ pub fn fail_over_stale(
         });
     }
     Ok(failed)
+}
+
+#[cfg(test)]
+std::thread_local! { static FAIL_REPLACEMENT_OF: std::cell::Cell<Option<TrialId>> = const { std::cell::Cell::new(None) }; }
+
+/// The steps after `trial`'s stale failure committed: forget its probe and
+/// create its replacement when `requeue` is on.
+fn finish_fail_over(
+    lifecycle: &dyn TrialLifecycleStorage,
+    policy: &FailoverPolicy,
+    study: StudyId,
+    trial: &FrozenTrial,
+    previous_owner: WorkerId,
+    observation: LeaseObservation,
+    requeue: bool,
+) -> Result<Option<TrialId>> {
+    policy.clear_probe(study, trial.id)?;
+    if !requeue {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    if FAIL_REPLACEMENT_OF.with(std::cell::Cell::get) == Some(trial.id) {
+        return Err(Error::Storage(
+            "injected: create_replacement faulted".into(),
+        ));
+    }
+    let key = OutboxKey::new(trial.id, previous_owner, observation.epoch());
+    let replacement = match lifecycle.create_replacement(OutboxEffectKey::new(key, 0))? {
+        ReplacementOutcome::Created(reservation)
+        | ReplacementOutcome::AlreadyCreated(reservation) => Some(reservation.trial_id()),
+        ReplacementOutcome::Exhausted => None,
+    };
+    Ok(replacement)
 }
 
 /// Reads all study outbox pages into a compact set of replacement effect keys.
@@ -927,5 +977,135 @@ mod tests {
             fail_over_stale(&storage, study, 2_000, &policy).unwrap(),
             [] as [FailedOver; 0]
         );
+    }
+
+    /// Raises the process-global `tracing` gates once so a scoped subscriber
+    /// is consulted at all; see `study::handle`'s `open_the_global_gates`
+    /// for the measured reason.
+    fn open_the_global_gates() {
+        struct Permissive;
+        impl tracing::Subscriber for Permissive {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, _event: &tracing::Event<'_>) {}
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // Err means another test set one first, which is just as good.
+            let _ = tracing::subscriber::set_global_default(Permissive);
+        });
+    }
+
+    /// a fault after a stale failure committed (here, creating its
+    /// replacement) still logs that trial's fail-over before the sweep
+    /// returns the error, and the next sweep's outbox recovery creates the
+    /// replacement the fault left uncreated.
+    #[test]
+    fn a_fault_after_a_committed_failure_still_logs_it() {
+        use std::sync::{Arc, Mutex};
+
+        /// Disarms the injected fault even if the sweep panics.
+        struct Disarm;
+        impl Drop for Disarm {
+            fn drop(&mut self) {
+                super::FAIL_REPLACEMENT_OF.with(|fail| fail.set(None));
+            }
+        }
+
+        #[derive(Default)]
+        struct FailedOverEvents(Arc<Mutex<Vec<u64>>>);
+
+        #[derive(Default)]
+        struct Row {
+            event: bool,
+            trial: Option<u64>,
+        }
+
+        impl tracing::field::Visit for Row {
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "event" && value == "stale_trial_failed_over" {
+                    self.event = true;
+                }
+            }
+
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                if field.name() == "trial_id" {
+                    self.trial = Some(value);
+                }
+            }
+        }
+
+        impl tracing::Subscriber for FailedOverEvents {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.target() == "atune_core::storage"
+            }
+
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut row = Row::default();
+                event.record(&mut row);
+                if let (true, Some(trial)) = (row.event, row.trial) {
+                    self.0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(trial);
+                }
+            }
+
+            fn enter(&self, _: &tracing::span::Id) {}
+
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        open_the_global_gates();
+        let storage = MemStorage::new();
+        let study = storage.create_study(StudyConfig::new("failover")).unwrap();
+        let first = running(&storage, study, None, WorkerId::new(2), 0);
+        let second = running(&storage, study, None, WorkerId::new(2), 0);
+        let policy = FailoverPolicy::new(1_000, WorkerId::new(3)).with_requeue(true);
+        assert_eq!(
+            fail_over_stale(&storage, study, 0, &policy).unwrap(),
+            [] as [FailedOver; 0]
+        );
+
+        let events = FailedOverEvents::default();
+        let logged = Arc::clone(&events.0);
+        let disarm = Disarm;
+        super::FAIL_REPLACEMENT_OF.with(|fail| fail.set(Some(second)));
+        let swept = tracing::subscriber::with_default(events, || {
+            fail_over_stale(&storage, study, 1_000, &policy)
+        });
+        drop(disarm);
+        swept.expect_err("the injected fault must reach the caller");
+        assert_eq!(*logged.lock().unwrap(), [first.get(), second.get()]);
+        for trial in [first, second] {
+            assert_eq!(storage.get_trial(trial).unwrap().state, TrialState::Failed);
+        }
+
+        fail_over_stale(&storage, study, 2_000, &policy).unwrap();
+        let (history, _) = storage.sync(study, crate::storage::Cursor::BEGIN).unwrap();
+        let replacements = latest_snapshots(history)
+            .into_iter()
+            .filter(|trial| trial.state == TrialState::Waiting)
+            .count();
+        assert_eq!(replacements, 2, "both failed trials have a replacement");
     }
 }

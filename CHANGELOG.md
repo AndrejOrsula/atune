@@ -69,4 +69,10 @@ full.
   one-parameter marginal from compact per-subtree rows that `StudyView` clones
   share, and splits without cloning observations: per ask at 10⁵ trials is
   10.2× that at 10⁴, down from 16.7×, with seeded output unchanged bit for bit.
+- `Pb2` fits its model to at most the newest 512 improvement rows by report
+  step, the window GP-EI and CARBS use, so a decision's model fit no
+  longer grows with the study; collecting the rows still reads every trial.
+  The default lineage path kept every row and
+  `with_segments` kept 256; seeded output changes only for a study past those
+  counts.
 <!-- --8<-- [end:body] -->

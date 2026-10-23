@@ -21,8 +21,9 @@ pub const DEFAULT_BUDGET: u64 = 100;
 /// The smallest trial budget the page offers: a 2 × 2 Grid lattice.
 ///
 /// A budget has no upper limit: GP-EI, CARBS and the model map fit their
-/// Gaussian processes to the most recent `atune::gp::MAX_TRAIN` trials, so a
-/// trial's cost stops growing there.
+/// Gaussian processes to the most recent `atune::gp::MAX_TRAIN` trials, and PB2
+/// fits its model to the newest `atune::pb2::MAX_OBSERVATIONS` improvement rows,
+/// so a trial's model-fitting cost stops growing there.
 pub const MIN_BUDGET: u64 = 4;
 
 /// The most points per axis of Grid's lattice: the side of the largest square

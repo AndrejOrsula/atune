@@ -43,10 +43,17 @@
 //!   report before `c`'s first: `p` may keep training after the fork).
 //!
 //! Roots (no parent) contribute no observation, exactly as PB2 drops the first,
-//! `NaN`, `diff` of each trial. At an exploit, PB2 fits the [`TvGp`] to
+//! `NaN`, `diff` of each trial. Only a child that occupies the population as
+//! [`Pbt`](atune_core::scheduler::Pbt#pruned-members-and-small-populations)
+//! defines it — running, paused, completed or pruned, never failed or waiting —
+//! can contribute, so a pruned child's latest report is model data just as a
+//! completed child's is. It contributes when its parent is still in the study
+//! and has a report at the fork, its latest report lies after that anchor, both
+//! values and the rate are finite, and its parameters map into the hypercube.
+//! At an exploit, PB2 fits the [`TvGp`] to the newest [`MAX_OBSERVATIONS`] of
 //! those triples and, at the **current** time `t*`, picks the `θ` maximizing
-//! `μ(t*, θ) + β·σ(t*, θ)` over a seeded candidate set — the configuration with the
-//! best modelled improvement *right now*, which tracks the drifting optimum.
+//! `μ(t*, θ) + β·σ(t*, θ)` over a seeded candidate set — the configuration with
+//! the best modelled improvement *right now*, which tracks the drifting optimum.
 //!
 //! # Everything PBT's contract says still holds
 //!
@@ -172,9 +179,15 @@ const INITIAL_REFINE_STEP: f64 = 0.2;
 /// field is **not** exploited (its deficit is within the noise).
 const FIRE_MARGIN: f64 = 1.0;
 
-/// The most segment observations [`Pb2::with_segments`] keeps: the newest, by
-/// report step (the in-run controller's default observation cap).
-pub const MAX_SEGMENT_OBSERVATIONS: usize = 256;
+/// The most improvement rows a decision fits the GP to, on the default
+/// lineage path and on [`Pb2::with_segments`]'s alike.
+///
+/// The fit is cubic in the rows, so without a cap every decision of a long
+/// study would cost more than the last. The rows kept are the newest: those
+/// with the latest report steps, and among rows at one step those of the
+/// higher trial numbers. The window is [`gp::MAX_TRAIN`](crate::gp::MAX_TRAIN),
+/// the one [`GpEi`](crate::gp::GpEi) and CARBS fit their completed trials to.
+pub const MAX_OBSERVATIONS: usize = crate::gp::MAX_TRAIN;
 
 /// How many ranked candidates [`Pb2::with_sibling_diversity`] tries before it
 /// accepts a duplicate configuration.
@@ -569,7 +582,7 @@ impl Pb2 {
     /// not see the fork step, so this is approximate when the copied
     /// checkpoint is older, and it is skipped under a shrink-and-perturb
     /// [restart](Pb2::with_restart), whose starting state was never measured.
-    /// The newest [`MAX_SEGMENT_OBSERVATIONS`] rows are kept.
+    /// The newest [`MAX_OBSERVATIONS`] rows are kept, as on the default path.
     #[must_use]
     pub const fn with_segments(mut self, on: bool) -> Self {
         self.segments = on;
@@ -1419,7 +1432,8 @@ fn theta_of(trial: &FrozenTrial, axes: &[(String, Distribution)]) -> Option<Vec<
 /// lineage: for a trial `c` with parent `p` (both occupants with a value), the
 /// oriented per-unit-time improvement over `p`'s value at the fork
 /// ([`fork_anchor`]), at `c`'s report time, with `c`'s `θ`. Roots contribute
-/// nothing (PB2 drops the first `NaN` diff).
+/// nothing (PB2 drops the first `NaN` diff). The newest [`MAX_OBSERVATIONS`]
+/// rows are kept ([`keep_newest`]).
 fn collect_observations(
     view: &StudyView,
     axes: &[(String, Distribution)],
@@ -1464,7 +1478,22 @@ fn collect_observations(
             start: oriented(v_p, direction),
         });
     }
+    keep_newest(&mut observations);
     observations
+}
+
+/// Keeps the newest [`MAX_OBSERVATIONS`] of `observations`, which arrive in
+/// trial-number order with each trial's rows in step order: the rows with the
+/// latest report steps, and at the cut-off step those of the higher trial
+/// numbers. A list within the window is left as it is.
+fn keep_newest(observations: &mut Vec<Observation>) {
+    if observations.len() > MAX_OBSERVATIONS {
+        // Reversed first, the stable sort breaks a step tie toward the higher
+        // trial number.
+        observations.reverse();
+        observations.sort_by(|a, b| b.time.total_cmp(&a.time));
+        observations.truncate(MAX_OBSERVATIONS);
+    }
 }
 
 /// The parent report a forked `child`'s improvement is measured from: the
@@ -1501,8 +1530,8 @@ fn fork_anchor(parent: &FrozenTrial, child: &FrozenTrial, obj: usize) -> Option<
 /// earlier oriented value. A forked child's first pair starts at its parent's
 /// report one interval before the child's first boundary, unless
 /// `skip_fork_anchor` (a shrink-and-perturb restart's start was never
-/// measured). The newest [`MAX_SEGMENT_OBSERVATIONS`] rows by step are kept, in
-/// view order within a step.
+/// measured). The newest [`MAX_OBSERVATIONS`] rows are kept
+/// ([`keep_newest`]).
 fn collect_segments(
     view: &StudyView,
     axes: &[(String, Distribution)],
@@ -1559,11 +1588,7 @@ fn collect_segments(
             previous = Some((step, value));
         }
     }
-    if observations.len() > MAX_SEGMENT_OBSERVATIONS {
-        // Stable: rows of one step keep view order.
-        observations.sort_by(|a, b| b.time.total_cmp(&a.time));
-        observations.truncate(MAX_SEGMENT_OBSERVATIONS);
-    }
+    keep_newest(&mut observations);
     observations
 }
 

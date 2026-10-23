@@ -4,7 +4,9 @@ description = "egui/eframe study-visualization GUI for the atune hyperparameter 
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# egui/eframe 0.37 need Rust 1.95. The published crates keep the workspace's
+# 1.92; the two `publish = false` GUI crates declare their own line.
+rust-version = "1.95"
 license.workspace = true
 repository.workspace = true
 keywords.workspace = true
@@ -58,16 +60,26 @@ atune_core.workspace = true
 atune = { workspace = true, features = ["importance", "diagnose"] }
 # The immediate-mode GUI toolkit. `default-features = false` keeps it lean; every
 # chart is hand-drawn with `egui::Painter`, so there is no `egui_plot` edge and
-# each chart's geometry stays a pure, headless-testable function.
-egui = { version = "0.35", default-features = false }
+# each chart's geometry stays a pure, headless-testable function. Since egui
+# 0.37, `default_fonts` no longer bundles the two monochrome emoji fonts;
+# `monochrome_emoji_fonts` keeps them, so every glyph the views draw comes from
+# the same fonts, natively and in the browser, as before the upgrade.
+egui = { version = "0.37", default-features = false, features = [
+    "monochrome_emoji_fonts",
+] }
 
 # Native windowing + the glow / OpenGL backend. `x11` + `wayland` so the Linux
 # binary can open a window under either display server; both are loaded
 # dynamically, so no system dev libraries are needed to build or link.
+# eframe 0.37 made the OS clipboard optional: `clipboard` keeps copying a
+# selected label's text to the system clipboard. The viewer draws no
+# hyperlink, so `links` (the `webbrowser` edge) stays off, and `system_fonts`
+# stays off because it draws with the bundled fonts only.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-eframe = { version = "0.35", default-features = false, features = [
+eframe = { version = "0.37", default-features = false, features = [
     "glow",
     "default_fonts",
+    "clipboard",
     "x11",
     "wayland",
     "__screenshot",
@@ -78,7 +90,7 @@ tracing-subscriber = { workspace = true, features = ["tracing-log"] }
 
 # The browser build: eframe on glow → WebGL2, `default_fonts`, no winit/glutin.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-eframe = { version = "0.35", default-features = false, features = [
+eframe = { version = "0.37", default-features = false, features = [
     "glow",
     "default_fonts",
 ] }

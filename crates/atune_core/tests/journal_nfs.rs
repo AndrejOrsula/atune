@@ -413,10 +413,15 @@ fn concurrent_snapshot_publishers_never_expose_a_torn_snapshot() {
 
     // Meanwhile, open the journal many times. Every open reads whatever
     // snapshot is currently published; each must succeed and reconstruct the
-    // exact study, whether it used a snapshot or fell back to the log.
+    // exact study, whether it used a snapshot or fell back to the log. The
+    // race runs for at least 400 ms and, on a loaded machine, on until six
+    // opens have raced the publishers (at most 30 s), so the count below
+    // measures work done rather than the machine's speed.
     let started = Instant::now();
     let mut opens = 0_usize;
-    while started.elapsed() < Duration::from_millis(400) {
+    while started.elapsed() < Duration::from_millis(400)
+        || (opens <= 5 && started.elapsed() < Duration::from_secs(30))
+    {
         let reader = JournalStorage::open(&path).expect("open never sees a torn snapshot");
         let (deltas, _) = reader.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
         assert_eq!(

@@ -912,12 +912,12 @@ fn segments_read_every_interval_including_roots_and_fork_anchors() {
     assert_eq!(minimized[0].start, -1.0);
 
     let mut long = view(Direction::Maximize);
-    let reports: Vec<(u64, f64)> = (1..=300).map(|s| (s, s as f64)).collect();
+    let reports: Vec<(u64, f64)> = (1..=600).map(|s| (s, s as f64)).collect();
     long.upsert(trajectory(0, &reports, 0.1, None));
     let capped = super::collect_segments(&long, &axes, 0, Direction::Maximize, 1, false);
-    assert_eq!(capped.len(), super::MAX_SEGMENT_OBSERVATIONS);
-    assert_eq!(capped[0].time, 300.0, "the newest rows are kept");
-    assert_eq!(capped.last().unwrap().time, 45.0);
+    assert_eq!(capped.len(), super::MAX_OBSERVATIONS);
+    assert_eq!(capped[0].time, 600.0, "the newest rows are kept");
+    assert_eq!(capped.last().unwrap().time, 89.0);
 }
 
 /// Parents keep training after a fork, so a parent's latest report can come
@@ -949,6 +949,35 @@ fn lineage_observation_uses_parent_value_at_fork_when_parent_keeps_running() {
     let minimized = super::collect_observations(&v, &axes, 0, Direction::Minimize);
     let got: Vec<(f64, f64)> = minimized.iter().map(|o| (o.y, o.start)).collect();
     assert_eq!(got, vec![(-2.0, -1.0), (-3.0, -2.0), (-1.0, -1.0)]);
+}
+
+/// The default lineage path fits at most the newest window of improvement
+/// rows, the one GP-EI and CARBS use, so a long study's decisions stop
+/// growing. Newest is by report step, and among rows at one step the higher
+/// trial numbers.
+#[test]
+fn lineage_observations_keep_the_newest_window() {
+    let window = super::MAX_OBSERVATIONS;
+    assert_eq!(window, crate::gp::MAX_TRAIN, "GP-EI's window");
+    let mut v = view(Direction::Maximize);
+    v.upsert(trajectory(0, &[(1, 0.0)], 0.1, None));
+    // Children 1..=601 fork from the root: two report at each step from 2 to
+    // 301, and child 601 alone at step 302.
+    for n in 1..=601_u64 {
+        let step = 1 + n.div_ceil(2);
+        v.upsert(trajectory(n, &[(step, n as f64)], 0.2, Some(0)));
+    }
+    let axes = super::tunable_axes(
+        v.all().next().unwrap(),
+        &std::collections::BTreeSet::default(),
+    );
+    let rows = super::collect_observations(&v, &axes, 0, Direction::Maximize);
+    assert_eq!(rows.len(), window, "{} rows fitted", rows.len());
+    assert_eq!(rows[0].time, 302.0, "the newest row is kept first");
+    // Child 601, then 255 full steps (301 down to 47), then one of the two
+    // rows at step 46: child 90's, `(90 - 0) / (46 - 1)`, not child 89's.
+    let last = rows.last().unwrap();
+    assert_eq!((last.time, last.y), (46.0, 2.0));
 }
 
 #[test]

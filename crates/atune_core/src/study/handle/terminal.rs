@@ -32,6 +32,10 @@ impl Study {
     /// Non-consuming terminal boundary for adapters that must preserve a live
     /// operation when the atomic terminal commit fails.
     ///
+    /// While the failed call left the trial `Running` under this context, the
+    /// context keeps renewing its lease, so a retry is not raced by stale
+    /// fail-over.
+    ///
     /// Once terminal state and initial outbox intent commit, later callback
     /// failures are recoverable through [`recover_finalizations`](Self::recover_finalizations).
     #[doc(hidden)]
@@ -284,11 +288,14 @@ impl Study {
     /// Recoverable non-consuming form of [`tell_paused`](Self::tell_paused).
     #[doc(hidden)]
     pub fn tell_paused_recoverable(&self, ctx: &mut TrialCtx<'_>) -> Result<()> {
-        let Some(admission) = self.admit_or_state_free()? else {
-            return self.tell_paused_state_free(ctx);
-        };
-        let result = self.tell_paused_recoverable_owned(ctx, &admission);
-        self.complete_finalization_owned(admission, result)
+        if let Some(admission) = self.admit_or_state_free()? {
+            let result = self.tell_paused_recoverable_owned(ctx, &admission);
+            let result = self.keep_live_lease(ctx, result);
+            self.complete_finalization_owned(admission, result)
+        } else {
+            let result = self.tell_paused_state_free(ctx);
+            self.keep_live_lease(ctx, result)
+        }
     }
 
     /// Pauses without finalization admission: the `Running -> Paused`
@@ -501,8 +508,51 @@ impl Study {
 
     // ----------------------------------------------------------------- private
 
+    /// Restarts the renewer a failed terminal or pause call joined while the
+    /// trial is still `Running` under `ctx`'s owner token.
+    ///
+    /// The decision reads the trial's ownership, not the error: an owned
+    /// commit also reports `LeaseLost` for a stale study finalization owner,
+    /// which leaves the trial `Running` under this context, and an ordinary
+    /// error can hide a commit that landed. A still-owned trial keeps its
+    /// heartbeat, so a stale sweep cannot fail it over before a retry. A trial
+    /// that left `Running` or changed owner keeps its renewer stopped, so a
+    /// retry still replays a landed commit idempotently.
+    ///
+    /// An owned call checks before it completes its finalization admission:
+    /// that cleanup can rescan and drive other trials' outboxes for longer
+    /// than the fail-over grace.
+    ///
+    /// When the observation itself fails the renewer restarts. Its fenced
+    /// renewals re-check ownership, so a wrong restart only marks the context
+    /// lost (a retry of a landed commit then reports `LeaseLost`, and the
+    /// durable outbox stays recoverable), whereas a wrong stop would let a
+    /// sweep fail a still-owned trial over.
+    fn keep_live_lease(&self, ctx: &mut TrialCtx<'_>, result: Result<()>) -> Result<()> {
+        if result.is_err()
+            && let Some(token) = ctx.stopped_lease()
+        {
+            let owned = match self
+                .lifecycle()
+                .and_then(|lifecycle| lifecycle.observe(token.trial_id()))
+            {
+                Ok(lease) => {
+                    lease.state() == TrialState::Running
+                        && lease.owner() == Some(token.worker())
+                        && lease.epoch() == token.epoch()
+                }
+                Err(_) => true,
+            };
+            if owned {
+                ctx.restart_lease();
+            }
+        }
+        result
+    }
+
     /// Commits terminal outcome plus initial callback/effect state, then drives
-    /// its durable outbox. A failed atomic commit leaves `ctx` live and usable.
+    /// its durable outbox. A failed call leaves `ctx` live and usable while
+    /// the trial stays `Running` under it ([`keep_live_lease`](Self::keep_live_lease)).
     pub(super) fn terminal_ctx(
         &self,
         ctx: &mut TrialCtx<'_>,
@@ -516,18 +566,21 @@ impl Study {
         // outbox request in this live drain.
         let operation = self.trial_operation(meta.id);
         let lifecycle = self.lifecycle()?;
-        let Some(admission) = self.admit_or_state_free()? else {
+        if let Some(admission) = self.admit_or_state_free()? {
+            let result = self
+                .terminal_ctx_owned(ctx, outcome, retry, token, operation, lifecycle, &admission);
+            let result = self.keep_live_lease(ctx, result);
+            self.complete_finalization_owned(admission, result)
+        } else {
             // A same-handle finalizer cannot be joined from a callback:
             // doing so would wait on the very callback that is trying to
             // re-enter the handle. Commit only the state-free terminal
             // intent and let the active drainer rescan it. A durable
             // owner on another handle follows the same path, but the
             // recovery attempt below reports typed backpressure.
-            return self.terminal_ctx_state_free(ctx, &outcome, retry, operation, lifecycle);
-        };
-        let result =
-            self.terminal_ctx_owned(ctx, outcome, retry, token, operation, lifecycle, &admission);
-        self.complete_finalization_owned(admission, result)
+            let result = self.terminal_ctx_state_free(ctx, &outcome, retry, operation, lifecycle);
+            self.keep_live_lease(ctx, result)
+        }
     }
 
     #[expect(

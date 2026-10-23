@@ -137,10 +137,11 @@ impl eframe::App for NativeReadinessApp {
     }
 }
 
-/// Applies only the settings needed by deterministic visual evidence runs.
-/// Ordinary launches retain eframe's existing theme, scale, and animation
-/// defaults.
+/// Applies the viewer's widget look, then the settings needed by
+/// deterministic visual evidence runs. Ordinary launches retain eframe's
+/// existing theme, scale, and animation defaults.
 fn configure_context(ctx: &egui::Context, visual_capture: bool) {
+    keep_widget_look(ctx);
     if !visual_capture {
         return;
     }
@@ -149,6 +150,37 @@ fn configure_context(ctx: &egui::Context, visual_capture: bool) {
     ctx.style_mut_of(egui::Theme::Dark, |style| {
         style.animation_time = 0.0;
         style.scroll_animation = egui::style::ScrollAnimation::none();
+    });
+}
+
+/// Keeps the sidebar's widgets as they were drawn before egui 0.37.
+///
+/// egui 0.37 made buttons roomier and corners rounder ("Some style tweaks:
+/// roomier buttons and a larger corner radius", egui PRs 8617 and 8445): the
+/// button padding grew from 4 x 1 to 8 x 2 points, the interaction height
+/// from 18 to 20 points, widget corner radii from 2-3 to 4-6 points, and the
+/// dark theme's buttons got darker fills and brighter text. These are the
+/// egui 0.35 defaults, for both themes, so the native viewer and the browser
+/// gallery keep their layout and their visual evidence.
+fn keep_widget_look(ctx: &egui::Context) {
+    use egui::{Color32, CornerRadius, Stroke};
+    ctx.all_styles_mut(|style| {
+        style.spacing.button_padding = egui::vec2(4.0, 1.0);
+        style.spacing.interact_size = egui::vec2(40.0, 18.0);
+        let widgets = &mut style.visuals.widgets;
+        widgets.noninteractive.corner_radius = CornerRadius::same(2);
+        widgets.inactive.corner_radius = CornerRadius::same(2);
+        widgets.hovered.corner_radius = CornerRadius::same(3);
+        widgets.active.corner_radius = CornerRadius::same(2);
+        widgets.open.corner_radius = CornerRadius::same(2);
+    });
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        let widgets = &mut style.visuals.widgets;
+        widgets.inactive.weak_bg_fill = Color32::from_gray(60);
+        widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_gray(180));
+        widgets.hovered.weak_bg_fill = Color32::from_gray(70);
+        widgets.hovered.fg_stroke = Stroke::new(1.5, Color32::from_gray(240));
+        widgets.active.weak_bg_fill = Color32::from_gray(55);
     });
 }
 
@@ -306,7 +338,7 @@ pub fn start_gallery() {
     use eframe::wasm_bindgen::closure::Closure;
 
     console_error_panic_hook::set_once();
-    // eframe 0.35 emits renderer failures through `log`. Install its browser
+    // eframe emits renderer failures through `log`. Install its browser
     // bridge before starting WebRunner so those failures reach the captured
     // console. An existing logger is preserved: repeated startup returns a
     // SetLoggerError, which is deliberately consumed rather than panicking.
@@ -395,4 +427,42 @@ pub fn start_gallery() {
             .request_animation_frame(ready.unchecked_ref())
             .expect("failed to schedule readiness frame");
     });
+}
+
+#[cfg(test)]
+mod widget_look_tests {
+    use super::configure_context;
+
+    #[test]
+    fn both_themes_keep_the_pre_0_37_widget_metrics() {
+        let ctx = egui::Context::default();
+        configure_context(&ctx, false);
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let style = ctx.style_of(theme);
+            assert_eq!(
+                style.spacing.button_padding,
+                egui::vec2(4.0, 1.0),
+                "{theme:?}"
+            );
+            assert_eq!(
+                style.spacing.interact_size,
+                egui::vec2(40.0, 18.0),
+                "{theme:?}"
+            );
+            let widgets = &style.visuals.widgets;
+            assert_eq!(widgets.inactive.corner_radius, egui::CornerRadius::same(2));
+            assert_eq!(widgets.hovered.corner_radius, egui::CornerRadius::same(3));
+        }
+        let dark = ctx.style_of(egui::Theme::Dark);
+        assert_eq!(
+            dark.visuals.widgets.inactive.weak_bg_fill,
+            egui::Color32::from_gray(60)
+        );
+        let light = ctx.style_of(egui::Theme::Light);
+        assert_eq!(
+            light.visuals.widgets.inactive.weak_bg_fill,
+            egui::Visuals::light().widgets.inactive.weak_bg_fill,
+            "the light theme's fills did not change"
+        );
+    }
 }

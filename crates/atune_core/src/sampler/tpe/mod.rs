@@ -36,7 +36,7 @@
 //! | Ingredient | Default here | With the setting off | Optuna |
 //! |---|---|---|---|
 //! | startup | first `n_startup_trials` (default 10) are uniform random | — | same default |
-//! | split quantile | [`with_linear_split`](Tpe::with_linear_split): `min(ceil(0.1·n), 25)` | `n_good = ceil(gamma·√n)`, `gamma = 0.25` | `TPESampler`'s default is the linear one; `hyperopt_default_gamma` is the sub-linear one |
+//! | split quantile | [`with_linear_split`](Tpe::with_linear_split): `min(ceil(0.1·n), 25)` | `n_good = ceil(gamma·√n)`, `gamma = 0.25` | `TPESampler`'s default is the linear one; `hyperopt_default_gamma`, `min(ceil(0.25·√n), 25)`, is the sub-linear one with a cap |
 //! | numeric density | adaptive truncated-Gaussian mixture + broad prior at 0.5 | — | same (adaptive Parzen) |
 //! | numeric bandwidth | [`with_optuna_bandwidth`](Tpe::with_optuna_bandwidth): gaps among each estimator's observations, floor `width / min(100, n + 2)` per estimator | larger neighbour gap (prior mean included), floor `1/n` shared by `l` and `g` | Optuna's magic clip without endpoints |
 //! | categorical density | weighted counts + uniform prior mass | — | same |
@@ -55,11 +55,14 @@
 //!
 //! The default linear-capped split, `min(ceil(0.1·n), 25)`, is
 //! `TPESampler`'s own default. [`with_linear_split(false)`](Tpe::with_linear_split)
-//! selects the sub-linear `ceil(gamma·√n)` (Optuna's
-//! `hyperopt_default_gamma`), which keeps the "good" set small and sharply
-//! focused as the study grows, so `l(x)` tracks the current best region
-//! rather than diluting across a linearly-growing quantile; it was atune's
-//! earlier default, and [`with_gamma`](Tpe::with_gamma) sets its factor.
+//! selects the sub-linear `ceil(gamma·√n)`, which keeps the "good" set small
+//! and sharply focused as the study grows, so `l(x)` tracks the current best
+//! region rather than diluting across a linearly-growing quantile; it was
+//! atune's earlier default, and [`with_gamma`](Tpe::with_gamma) sets its
+//! factor. It is Optuna's `hyperopt_default_gamma`, `min(ceil(0.25·√n), 25)`,
+//! without the cap: the two agree while `ceil(gamma·√n) ≤ 25`, up to 10,000
+//! ranked observations at the default `gamma`. The cap is left out because
+//! the `false` builders restore the earlier default bit for bit.
 //!
 //! ## Group decomposition, precisely
 //!
@@ -170,7 +173,7 @@
 // the determinism contract — `docs/concepts/determinism.md`.
 
 mod joint;
-mod math;
+pub(crate) mod math;
 mod motpe;
 mod observe;
 mod parzen;
@@ -533,9 +536,10 @@ impl Tpe {
     /// ranked observations, the `default_gamma` that Optuna's `TPESampler`
     /// uses unless told otherwise, and [`with_gamma`](Tpe::with_gamma) is not
     /// read (it is still validated). Off (the earlier default), it holds
-    /// `ceil(gamma·√n)` (Optuna's `hyperopt_default_gamma`). Either rule is clamped so both sets stay
-    /// non-empty, and the multi-objective HSSP split takes its size from the
-    /// same rule.
+    /// `ceil(gamma·√n)`: Optuna's `hyperopt_default_gamma` without its cap at
+    /// 25, so the two agree up to `n = (25 / gamma)²`. Either rule is clamped
+    /// so both sets stay non-empty, and the multi-objective HSSP split takes
+    /// its size from the same rule.
     ///
     /// ```
     /// use atune_core::sampler::Tpe;
@@ -1409,6 +1413,11 @@ const fn draw_cat(draw: Draw) -> Option<u32> {
 }
 
 /// `n_good = ceil(gamma·√n)`, clamped so both sets are non-empty for `n ≥ 2`.
+///
+/// Uncapped, unlike Optuna's `hyperopt_default_gamma`,
+/// `min(ceil(0.25·√n), 25)`: this is atune's earlier default, which the
+/// `false` builders restore bit for bit ("The two splits" in the module
+/// documentation).
 ///
 /// A `NaN` `gamma` is treated as the default rather than passed through.
 /// [`f64::clamp`] returns `NaN` for a `NaN` input, and `NaN as usize` is `0`,

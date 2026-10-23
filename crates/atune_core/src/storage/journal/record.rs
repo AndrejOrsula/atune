@@ -469,7 +469,9 @@ pub(super) enum Op {
         template: Option<TrialTemplateRepr>,
     },
     /// A trial changed state. Only ever written by the caller that *won* the
-    /// transition, so replay applies it unconditionally.
+    /// transition; replay still refuses one whose `from` is not the trial's
+    /// current state, whose move the state machine forbids, or that names a
+    /// lifecycle-managed trial.
     Transition {
         /// The trial.
         trial: TrialId,

@@ -208,7 +208,10 @@ pub(crate) fn value_at_step(trial: &FrozenTrial, step: u64, obj: usize) -> Optio
 /// reports. Everything else (`Complete`, `Pruned`, `Running`, `Paused`) that
 /// reported at the rung is a legitimate occupant, including a trial that was
 /// itself pruned *at* that rung and a still-running trial that has passed it
-/// (the asynchronous part of ASHA).
+/// (the asynchronous part of ASHA). The same admission makes a pruned trial an
+/// eligible [`Pbt`](super::Pbt) exploit donor, and the facade's PB2 mirrors
+/// this predicate, so a pruned trial is also PB2 model data. Both are intended
+/// and documented on [`Pbt`](super::Pbt#pruned-members-and-small-populations).
 pub(super) const fn occupies_population(state: TrialState) -> bool {
     matches!(
         state,

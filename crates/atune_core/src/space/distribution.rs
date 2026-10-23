@@ -938,6 +938,14 @@ impl Distribution {
     /// `d.contains(&d.from_unit(u).unwrap())` holds for every `u` — the result
     /// is always a point of the support, not merely a value inside the bounds.
     ///
+    /// Numeric bounds come back exactly: `u = 0` gives `low` and `u = 1` gives
+    /// `high` (or the last grid point below it), on a logarithmic scale too,
+    /// where `exp(ln x)` is not the identity in `f64`. Interior round trips,
+    /// `from_unit(to_unit(v))`, are exact up to `f64` rounding, which for a
+    /// logarithmic integer is about `v · ln v · 2^-52`. Once that passes half
+    /// a step, from about `2^46` for unit steps, the round trip can return a
+    /// neighbouring integer; the result is still a point of the support.
+    ///
     /// Categorical coordinates use `floor(u * n)`, clamped to `n - 1`, which
     /// is the exact inverse of the cell-centre mapping used by `to_unit`.
     ///
@@ -960,7 +968,7 @@ impl Distribution {
                 step,
             } => {
                 let raw = if *log {
-                    lerp(low.ln(), high.ln(), u).exp()
+                    log_lerp(*low, *high, u)
                 } else {
                     lerp(*low, *high, u)
                 };
@@ -1026,7 +1034,7 @@ impl Distribution {
                     ParamValue::I64(i128_to_i64_clamped(snapped, *low, *high))
                 } else {
                     let raw = if *log {
-                        lerp(int_to_f64(*low).ln(), int_to_f64(*high).ln(), u).exp()
+                        log_lerp(int_to_f64(*low), int_to_f64(*high), u)
                     } else {
                         lerp(int_to_f64(*low), int_to_f64(*high), u)
                     };
@@ -1084,6 +1092,21 @@ fn lerp(low: f64, high: f64, u: f64) -> f64 {
         high
     } else {
         low.mul_add(1.0 - u, high * u)
+    }
+}
+
+/// Interpolates between positive finite ordered bounds in log space.
+///
+/// [`lerp`] returns `ln low` or `ln high` exactly at the unit endpoints, but
+/// `exp(ln x)` is not the identity in `f64` (`exp(ln 7)` is
+/// `6.999999999999999`), so the endpoints return the bounds themselves.
+fn log_lerp(low: f64, high: f64, u: f64) -> f64 {
+    if u <= 0.0 {
+        low
+    } else if u >= 1.0 {
+        high
+    } else {
+        lerp(low.ln(), high.ln(), u).exp()
     }
 }
 
@@ -1490,6 +1513,71 @@ mod tests {
             let u = d.to_unit(&f(v)).unwrap();
             let back = d.from_unit(u).unwrap().as_f64().unwrap();
             assert!((back - v).abs() <= 1e-9 * v.abs(), "v = {v}, back = {back}");
+        }
+    }
+
+    /// A logarithmic float's bounds come back exactly at the unit endpoints,
+    /// so `from_unit(to_unit(bound)) == bound`. `exp(ln x)` is not the
+    /// identity in `f64`: computed through the logarithms, `float_log(1, 7)`
+    /// mapped `1.0` to `6.999999999999999` and `float_log(10, 100)` mapped
+    /// `0.0` to `10.000000000000002`.
+    #[test]
+    fn log_float_from_unit_returns_the_bounds_exactly() {
+        for (low, high) in [
+            (1.0, 7.0),
+            (10.0, 100.0),
+            (1e-6, 1e3),
+            (0.3, 0.7),
+            (1e-300, 1e300),
+            (3.0, 3.0),
+        ] {
+            let d = Distribution::float_log(low, high).unwrap();
+            assert_eq!(d.from_unit(0.0).unwrap(), f(low), "{d:?} at u = 0");
+            assert_eq!(d.from_unit(1.0).unwrap(), f(high), "{d:?} at u = 1");
+            assert_eq!(d.from_unit(-0.5).unwrap(), f(low), "{d:?} below 0");
+            assert_eq!(d.from_unit(1.5).unwrap(), f(high), "{d:?} above 1");
+            for bound in [low, high] {
+                let u = d.to_unit(&f(bound)).unwrap();
+                assert_eq!(
+                    d.from_unit(u).unwrap(),
+                    f(bound),
+                    "{d:?}: round trip of {bound} through u = {u}"
+                );
+            }
+        }
+    }
+
+    /// A logarithmic integer round trip, `from_unit(to_unit(v)) == v`, is
+    /// exact while `exp(ln v)` stays within half a step of `v`. Its error grows
+    /// as about `v · ln v · 2^-52`, so the documented limit is `2^46`. On
+    /// `int_log(1, 2^53)`, 2,000 random values per binade first miss just
+    /// below `2^47` and miss about a third of the time in `[2^47, 2^48)`.
+    /// Beyond the limit the result is still a point of the support, near `v`.
+    #[test]
+    fn log_int_round_trips_are_exact_below_the_documented_limit() {
+        let two_to_53 = 1_i64 << 53;
+        for d in [
+            Distribution::int_log(1, two_to_53).unwrap(),
+            Distribution::int_log(3, 1 << 46).unwrap(),
+        ] {
+            for exponent in 1..=46_u32 {
+                let top = 1_i64 << exponent;
+                for v in [top - 1, top, top + 1, top + top / 3] {
+                    if !d.contains(&i(v)) {
+                        continue;
+                    }
+                    let u = d.to_unit(&i(v)).unwrap();
+                    assert_eq!(d.from_unit(u).unwrap(), i(v), "{d:?} at {v}");
+                }
+            }
+        }
+        // Past the limit: still on the support and close, not exact.
+        let d = Distribution::int_log(1, two_to_53).unwrap();
+        for v in [(1_i64 << 50) + 12_345, (1_i64 << 52) + 7] {
+            let back = d.from_unit(d.to_unit(&i(v)).unwrap()).unwrap();
+            assert!(d.contains(&back), "{back:?}");
+            let back = back.as_i64().unwrap();
+            assert!((back - v).abs() < 1 << 10, "v = {v}, back = {back}");
         }
     }
 

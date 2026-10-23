@@ -38,3 +38,18 @@ pub mod problem;
 pub mod training;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
+
+/// Runs one headless egui pass for a test and discards its texture updates.
+///
+/// No renderer consumes them (the font atlas, the maps' textures), and since
+/// egui 0.36 dropping an unapplied `TexturesDelta` fails a debug assertion.
+#[cfg(test)]
+pub(crate) fn run_headless(
+    ctx: &egui::Context,
+    input: egui::RawInput,
+    run_ui: impl FnMut(&mut egui::Ui),
+) -> egui::FullOutput {
+    let mut output = ctx.run_ui(input, run_ui);
+    output.textures_delta.clear();
+    output
+}

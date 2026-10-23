@@ -60,7 +60,7 @@ impl core::fmt::Debug for Renewer {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Renewer")
             .field("lost", &self.is_lost())
-            .field("running", &self.worker.is_some())
+            .field("running", &self.is_running())
             .finish_non_exhaustive()
     }
 }
@@ -151,6 +151,17 @@ impl Renewer {
     /// Whether the claim was marked lost.
     pub(crate) fn is_lost(&self) -> bool {
         self.lost.load(Ordering::SeqCst)
+    }
+
+    /// Whether the worker has not been [stopped](Self::stop) yet.
+    pub(crate) const fn is_running(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    /// Marks the claim lost without a worker, for an owner that cannot start
+    /// the renewer meant to replace this stopped one.
+    pub(crate) fn mark_lost(&self) {
+        self.lost.store(true, Ordering::SeqCst);
     }
 
     /// Stops and joins the worker. Idempotent.

@@ -1081,11 +1081,11 @@ fn bounded_capture_keeps_the_objective_tail() {
 fn a_timeout_kills_the_child_and_fails_the_trial() {
     let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
     let template = CommandTemplate::new(child_bin(), NO_ARGS).unwrap();
-    // The child would sleep ten seconds; the timeout is 200 ms.
+    // The child would sleep thirty seconds; the timeout is 200 ms.
     let exec = Subprocess::new(schema.clone(), template)
         .unwrap()
         .timeout(Duration::from_millis(200))
-        .env("CHILD_SLEEP_MS", "10000")
+        .env("CHILD_SLEEP_MS", "30000")
         .env("CHILD_STDOUT", "0.0");
 
     let study = Study::builder()
@@ -1095,8 +1095,10 @@ fn a_timeout_kills_the_child_and_fails_the_trial() {
         .unwrap();
     let started = std::time::Instant::now();
     exec.run(&study).unwrap();
+    // Half the child's own 30 s: a missed kill cannot pass, and a loaded
+    // runner has seconds of headroom over the 200 ms timeout.
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(15),
         "the timeout did not kill the child promptly"
     );
 

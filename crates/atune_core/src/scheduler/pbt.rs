@@ -339,7 +339,8 @@ fn clamp_i64(value: i64, dist: Option<&Distribution>) -> i64 {
 /// [`report`](crate::objective::TrialCtx::report)s there; PBT ranks it; the child
 /// it forks resumes the winner. The population at a decision is every trial
 /// that has reported at that step and is still rankable — running and paused
-/// trials *and* finished ones alike (see `occupies_population`) — so it
+/// trials *and* finished ones alike (see
+/// [pruned members](Pbt#pruned-members-and-small-populations)) — so it
 /// accumulates over the study rather than being capped by
 /// [`parallelism(N)`](crate::study::StudyBuilder::parallelism); a
 /// single-threaded run forks once enough trials have crossed the same
@@ -357,6 +358,32 @@ fn clamp_i64(value: i64, dist: Option<&Distribution>) -> i64 {
 /// in-place replacement would want a small **additive** seam — a companion
 /// [`Command`](crate::scheduler::Command) that stops the parent, emitted
 /// alongside the fork. This is reported, not silently worked around.
+///
+/// # Pruned members and small populations
+///
+/// A trial occupies the population by its state:
+/// [`Running`](crate::trial::TrialState::Running),
+/// [`Paused`](crate::trial::TrialState::Paused),
+/// [`Complete`](crate::trial::TrialState::Complete) and
+/// [`Pruned`](crate::trial::TrialState::Pruned) trials rank at every step they
+/// reported, and [`Failed`](crate::trial::TrialState::Failed) and
+/// [`Waiting`](crate::trial::TrialState::Waiting) trials never do. A pruned
+/// trial therefore stays eligible, because pruning ends its training, not the
+/// measurements it already reported: when it is among the best at a step it can
+/// be the donor whose parameters and checkpoint an exploit copies.
+///
+/// Both quantiles count whole trials, rounded down, over the population at the
+/// step with the reporter included: of `n` trials, the worst
+/// `floor(bottom_fraction · n)` may exploit and the best
+/// `floor(top_fraction · n)` may be copied
+/// ([`with_bottom_fraction`](Pbt::with_bottom_fraction),
+/// [`with_top_fraction`](Pbt::with_top_fraction)). While either count is zero
+/// every report [continues](Decision::Continue), so a baseline forms before
+/// anything is copied. With the default fractions of 0.2, a population of four
+/// or fewer never exploits, and the first exploit at a step needs five trials
+/// to have reported there. A nonzero fraction `f` names nobody until at least
+/// `1/f` trials have; a zero fraction names nobody at all, so no report
+/// exploits.
 ///
 /// # Single-seed vs multi-seed
 ///

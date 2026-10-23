@@ -567,8 +567,8 @@ pub mod exec {
         CappedRun, CommandTemplate, DEFAULT_PARAM_PREFIX, ENV_CHECKPOINT, ENV_EVALUATE, ENV_RECIPE,
         ENV_RESTART_MODE, ENV_RESTART_NOISE, ENV_RESTART_SEED, ENV_RESTART_SHRINK, ENV_SEED,
         ENV_SPACEDECK_CLI, ENV_STUDY, ENV_TRIAL, ENV_TRIAL_EPOCH, ENV_TRIAL_NUMBER,
-        ENV_TRIAL_WORKER, PRUNE_EXIT_CODE, SpacedeckExecutor, Subprocess, SubprocessError,
-        run_capped, run_capped_in_parent_group,
+        ENV_TRIAL_WORKER, PRUNE_EXIT_CODE, SpacedeckExecutor, SpacedeckPick, SpacedeckPrefer,
+        Subprocess, SubprocessError, run_capped, run_capped_in_parent_group,
     };
 }
 

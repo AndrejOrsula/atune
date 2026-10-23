@@ -20,7 +20,7 @@ env:
   LC_ALL: C
   MSRV: "1.92.0"
   CURRENT_RUST: "1.98.0"
-  PYTHON_VERSION: "3.10.12"
+  PYTHON_VERSION: "3.10.22"
   MATURIN_VERSION: "1.15.0"
   PIP_VERSION: "25.3"
   TRUNK_VERSION: "0.21.14"
@@ -75,7 +75,7 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # upstream commit of 2026-08-05
         with:
           toolchain: ${{ matrix.rust }}
 
@@ -103,11 +103,12 @@ jobs:
           # Native labels preserve the supported matrix even when a platform
           # runner is unavailable. Linux manylinux builds additionally require
           # the Docker-capable `docker-build` label and prove Docker below.
-          - { runner: [self-hosted, Linux, X64, docker-build], os: linux, arch: x86_64, target: x86_64-unknown-linux-gnu, manylinux: "2_17", python: "3.10.12" }
-          - { runner: [self-hosted, Linux, ARM64, docker-build], os: linux, arch: aarch64, target: aarch64-unknown-linux-gnu, manylinux: "2_17", python: "3.10.12" }
-          - { runner: [self-hosted, macOS, X64], os: macos, arch: x86_64, target: x86_64-apple-darwin, manylinux: "", python: "3.10.12" }
-          # setup-python has no 3.10.12 macOS arm64 asset; 3.10.11 is the
-          # oldest exact arm64 build and still exercises the abi3-py310 floor.
+          - { runner: [self-hosted, Linux, X64, docker-build], os: linux, arch: x86_64, target: x86_64-unknown-linux-gnu, manylinux: "2_17", python: "3.10.22" }
+          - { runner: [self-hosted, Linux, ARM64, docker-build], os: linux, arch: aarch64, target: aarch64-unknown-linux-gnu, manylinux: "2_17", python: "3.10.22" }
+          - { runner: [self-hosted, macOS, X64], os: macos, arch: x86_64, target: x86_64-apple-darwin, manylinux: "", python: "3.10.22" }
+          # setup-python has no macOS arm64 asset after 3.10.11 (none for
+          # 3.10.12 through 3.10.22), and 3.10.11 still exercises the
+          # abi3-py310 floor.
           - { runner: [self-hosted, macOS, ARM64], os: macos, arch: aarch64, target: aarch64-apple-darwin, manylinux: "", python: "3.10.11" }
           # The final CPython 3.10 Windows installer is likewise 3.10.11.
           - { runner: [self-hosted, Windows, X64], os: windows, arch: x64, target: x86_64-pc-windows-msvc, manylinux: "", python: "3.10.11" }
@@ -349,7 +350,7 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # upstream commit of 2026-08-05
         with:
           toolchain: ${{ env.MSRV }}
 
@@ -483,7 +484,7 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # upstream commit of 2026-08-05
         with:
           toolchain: ${{ env.CURRENT_RUST }}
           targets: wasm32-unknown-unknown

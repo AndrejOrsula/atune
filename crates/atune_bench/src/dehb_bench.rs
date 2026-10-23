@@ -92,6 +92,7 @@
 
 use crate::problem::Problem;
 use crate::sampler::SamplerKind;
+use crate::synthetic::splitmix64;
 use atune_core::Result;
 use atune_core::clock::ManualClock;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
@@ -840,16 +841,6 @@ fn unit_noise(config: u64, fidelity: u64, seed: u64) -> f64 {
 fn unit_draw(seed: u64, index: u64) -> f64 {
     let hashed = splitmix64(seed ^ splitmix64(index.wrapping_add(0x9E37_79B9)));
     (hashed >> 11) as f64 / ((1_u64 << 53) as f64)
-}
-
-/// The `SplitMix64` finalizer — used only to fabricate reproducible benchmark
-/// noise, never to seed a study (that is
-/// [`seed_for`](atune_core::seed::seed_for)'s job).
-const fn splitmix64(x: u64) -> u64 {
-    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
 }
 
 #[cfg(test)]

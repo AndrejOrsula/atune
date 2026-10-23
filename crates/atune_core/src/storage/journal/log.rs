@@ -356,6 +356,25 @@ impl Log {
         Ok(records)
     }
 
+    /// Folds one validated record into `state` and moves the cursor past it,
+    /// for both formats.
+    ///
+    /// The cursor moves only once `apply` has succeeded, and in the same step,
+    /// so an error later in a batch leaves every earlier record applied
+    /// exactly once and behind the cursor; the next catch-up resumes at the
+    /// failing record instead of re-applying them.
+    fn apply_and_advance(
+        &mut self,
+        state: &mut JournalState,
+        record: &OpRecord,
+        end: u64,
+    ) -> Result<()> {
+        state.apply(&record.op, record.at_millis, record.worker)?;
+        self.ops = record.seq;
+        self.applied = end;
+        Ok(())
+    }
+
     fn catch_up_v6(&mut self, state: &mut JournalState) -> Result<u64> {
         let chain = self.chain(self.tip.as_ref())?;
         let mut count = 0;
@@ -367,9 +386,7 @@ impl Log {
                 if record.seq != self.ops + 1 {
                     return Err(extent::corrupt("reader sequence mismatch"));
                 }
-                state.apply(&record.op, record.at_millis, record.worker)?;
-                self.ops = record.seq;
-                self.applied = end;
+                self.apply_and_advance(state, &record, end)?;
                 count += 1;
             }
             // A snapshot may already cover several earlier extents. Skipping
@@ -609,13 +626,15 @@ impl Log {
     /// V6 follows the published head back to the cached applied tip and applies
     /// the new extents forward. Unpublished tails are ignored; short committed
     /// extents are corruption. Legacy streams advance only past complete lines
-    /// and ignore an incomplete trailing record.
+    /// and ignore an incomplete trailing record. Both advance the cursor with
+    /// each applied record.
     ///
     /// # Errors
     ///
     /// [`Error::Storage`] if the file shrank under us, if a complete record
     /// does not parse, if its sequence number is not the expected one, or if
-    /// applying it fails.
+    /// applying it fails. Records applied before the failing one stay applied
+    /// and behind the cursor, so a later call resumes at the failing record.
     pub(super) fn catch_up(&mut self, state: &mut JournalState) -> Result<u64> {
         // A writer publishes by replacing the inode. Reopen before every
         // catch-up so handles created before that replacement follow the
@@ -640,8 +659,6 @@ impl Log {
         }
 
         let mut reader = self.reader_from(self.applied)?;
-        let mut applied = self.applied;
-        let mut ops = self.ops;
         let mut partial = 0;
         let mut count = 0_u64;
         loop {
@@ -660,17 +677,19 @@ impl Log {
                 partial = as_u64(bytes.len());
                 break;
             }
+            let applied = self.applied;
+            let end = applied.checked_add(as_u64(bytes.len())).ok_or_else(|| {
+                Error::Storage("journal: applied byte offset overflowed".to_owned())
+            })?;
             if bytes.iter().all(u8::is_ascii_whitespace) {
                 // A blank line costs nothing to skip and makes a hand-edited
                 // file forgiving.
-                applied = applied.checked_add(as_u64(bytes.len())).ok_or_else(|| {
-                    Error::Storage("journal: applied byte offset overflowed".to_owned())
-                })?;
+                self.applied = end;
                 continue;
             }
             match decode_limited(&bytes, applied, self.limits)? {
                 Line::Op(record) => {
-                    let expected = ops.checked_add(1).ok_or_else(|| {
+                    let expected = self.ops.checked_add(1).ok_or_else(|| {
                         Error::Storage("journal: record sequence overflowed".to_owned())
                     })?;
                     if record.seq != expected {
@@ -683,8 +702,9 @@ impl Log {
                         )));
                     }
                     self.limits.check_u64_records(expected)?;
-                    state.apply(&record.op, record.at_millis, record.worker)?;
-                    ops = expected;
+                    // Advance per record, as v6 does: a later error in this
+                    // batch must not leave `state` ahead of the cursor.
+                    self.apply_and_advance(state, &record, end)?;
                     count = count.checked_add(1).ok_or_else(|| {
                         Error::Storage("journal: record count overflowed".to_owned())
                     })?;
@@ -696,13 +716,8 @@ impl Log {
                     )));
                 }
             }
-            applied = applied.checked_add(as_u64(bytes.len())).ok_or_else(|| {
-                Error::Storage("journal: applied byte offset overflowed".to_owned())
-            })?;
         }
 
-        self.applied = applied;
-        self.ops = ops;
         self.partial = partial;
         Ok(count)
     }

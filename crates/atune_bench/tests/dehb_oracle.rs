@@ -61,6 +61,9 @@ use atune_bench::dehb_bench::{
     DeKnobs, MfReport, MultiFidelity, run_dehb, run_full_fidelity, run_on_ladder,
 };
 use atune_bench::sampler::SamplerKind;
+use support::{mean, median};
+
+mod support;
 
 /// The seeds every headline claim is checked over — a margin that only holds for
 /// one seed is not a result (`docs/project/contributing.md#numerical-validation`), and neither is one
@@ -79,23 +82,6 @@ const BUDGET: u64 = 1440;
 
 /// The matched budget for the four-rung `1 → 27` ladder (5 cycles of 405 units).
 const WIDE_BUDGET: u64 = 2025;
-
-/// The mean of a series (the aggregate the seed-robust claims are stated on).
-fn mean(values: &[f64]) -> f64 {
-    values.iter().sum::<f64>() / values.len() as f64
-}
-
-/// The median of a series.
-fn median(values: &[f64]) -> f64 {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let n = sorted.len();
-    if n.is_multiple_of(2) {
-        f64::midpoint(sorted[n / 2 - 1], sorted[n / 2])
-    } else {
-        sorted[n / 2]
-    }
-}
 
 /// Asserts that `wins` out of `n` seeds is at least `min_rate`.
 ///

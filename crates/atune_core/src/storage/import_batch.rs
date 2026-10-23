@@ -113,6 +113,10 @@ pub trait AtomicImportStorage: Send + Sync {
     ///
     /// Returns a backend error when publication fails. An incompatible trial
     /// is reported in the successful result as an explicit skip.
+    /// [`Error::OutcomeUncertain`] means the backend cannot tell whether its
+    /// commit point was reached (`SQLite` reports it for a failed `COMMIT`):
+    /// the batch may have been published, so read the destination before
+    /// submitting it again.
     fn import_batch(&self, batch: &ImportBatch) -> Result<ImportBatchResult>;
 }
 

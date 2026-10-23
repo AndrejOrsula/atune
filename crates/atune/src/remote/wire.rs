@@ -156,6 +156,15 @@ pub(crate) const PAGE_ITEM_TOO_LARGE_PREFIX: &str = "remote page item exceeds pa
 /// while the client still rebuilds `Error::Backpressure`.
 pub(crate) const BACKPRESSURE_PREFIX: &str = "remote backpressure: ";
 
+/// Prefix carried in the existing `WireError::Storage` arm for a typed core
+/// [`Error::OutcomeUncertain`], as [`BACKPRESSURE_PREFIX`] is for
+/// backpressure. Keeping the wire arm unchanged preserves v5 grammar: a peer
+/// built before the variant decodes the frame as `Error::Storage` text that
+/// still says the outcome is uncertain, instead of failing on an unknown arm
+/// and poisoning its connection, while a current peer rebuilds the variant.
+pub(crate) const OUTCOME_UNCERTAIN_PREFIX: &str =
+    "remote outcome uncertain; it may have committed, so do not retry blindly: ";
+
 /// Stable marker for a committed atomic import whose result could not be
 /// acknowledged. The marker stays in the existing `Storage` wire arm so v5
 /// peers do not need a new grammar variant to fail closed.
@@ -1267,7 +1276,9 @@ pub(crate) enum WireError {
     /// [`Error::ResourceLimit`].
     ResourceLimit { resource: String, limit: usize },
     /// [`Error::Storage`] — and the catch-all for any variant a Storage method
-    /// is not documented to return (its `Display` text is preserved).
+    /// is not documented to return (its `Display` text is preserved). It also
+    /// carries [`Error::Backpressure`] and [`Error::OutcomeUncertain`] behind
+    /// stable prefixes, so those typed errors need no new v5 grammar arm.
     Storage(String),
     /// [`Error::Unsupported`].
     Unsupported(String),
@@ -1307,6 +1318,9 @@ impl WireError {
             Error::LeaseLost => Self::LeaseLost,
             Error::Backpressure(message) => {
                 Self::Storage(format!("{BACKPRESSURE_PREFIX}{message}"))
+            }
+            Error::OutcomeUncertain(message) => {
+                Self::Storage(format!("{OUTCOME_UNCERTAIN_PREFIX}{message}"))
             }
             Error::Storage(message) if message.starts_with("remote page session expired") => {
                 Self::PageRestart(message.clone())
@@ -1352,6 +1366,9 @@ impl WireError {
             }
             Self::Storage(message) if message.starts_with(BACKPRESSURE_PREFIX) => {
                 Error::Backpressure(message[BACKPRESSURE_PREFIX.len()..].to_owned())
+            }
+            Self::Storage(message) if message.starts_with(OUTCOME_UNCERTAIN_PREFIX) => {
+                Error::OutcomeUncertain(message[OUTCOME_UNCERTAIN_PREFIX.len()..].to_owned())
             }
             Self::Storage(message) => Error::Storage(message),
         }

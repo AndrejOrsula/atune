@@ -425,8 +425,13 @@ macro_rules! lifecycle_proxy {
             },
             acquire | this,
             request | { TrialLifecycleStorage::acquire_finalization(&this.inner, request) },
+            release | this,
+            token | { TrialLifecycleStorage::release_finalization(&this.inner, token) },
             fenced | this,
             request | { TrialLifecycleStorage::fenced_mutate(&this.inner, request) },
+            fenced_owned | this,
+            owner,
+            request | { TrialLifecycleStorage::mutate_owned(&this.inner, owner, request) },
             terminal | this,
             request,
             intent | { TrialLifecycleStorage::terminal_with_intent(&this.inner, request, intent) },
@@ -440,7 +445,9 @@ macro_rules! lifecycle_proxy {
         renew |$renew_self:ident, $renew_request:ident| $renew_body:block,
         terminal_owned |$terminal_self:ident, $terminal_owner:ident, $terminal_request:ident, $terminal_intent:ident| $terminal_body:block,
         acquire |$acquire_self:ident, $acquire_request:ident| $acquire_body:block,
+        release |$release_self:ident, $release_token:ident| $release_body:block,
         fenced |$fenced_self:ident, $fenced_request:ident| $fenced_body:block,
+        fenced_owned |$owned_self:ident, $owned_owner:ident, $owned_request:ident| $owned_body:block,
         terminal |$free_self:ident, $free_request:ident, $free_intent:ident| $free_body:block $(,)?
     ) => {
         impl TrialLifecycleStorage for $ty {
@@ -483,8 +490,12 @@ macro_rules! lifecycle_proxy {
                 TrialLifecycleStorage::renew_finalization(&self.inner, token)
             }
 
-            fn release_finalization(&self, token: crate::storage::FinalizationToken) -> Result<()> {
-                TrialLifecycleStorage::release_finalization(&self.inner, token)
+            fn release_finalization(
+                &self,
+                $release_token: crate::storage::FinalizationToken,
+            ) -> Result<()> {
+                let $release_self = self;
+                $release_body
             }
 
             fn claim(&self, $claim_request: ClaimRequest) -> Result<TrialOwnerToken> {
@@ -538,10 +549,11 @@ macro_rules! lifecycle_proxy {
 
             fn mutate_owned(
                 &self,
-                owner: crate::storage::FinalizationToken,
-                request: FencedMutationRequest,
+                $owned_owner: crate::storage::FinalizationToken,
+                $owned_request: FencedMutationRequest,
             ) -> Result<()> {
-                TrialLifecycleStorage::mutate_owned(&self.inner, owner, request)
+                let $owned_self = self;
+                $owned_body
             }
 
             fn advance_outbox_owned(
@@ -1026,6 +1038,22 @@ struct LeaseHooks {
     hide_lifecycle_after_claim: AtomicBool,
     /// Whether an owned terminal commit waits for the trial renewer to settle.
     probe_terminal: AtomicBool,
+    /// Terminal commits (owned or state-free) still to refuse with a backend
+    /// fault, before reaching storage.
+    terminal_failures: AtomicUsize,
+    /// Owned terminal commits still to send under a stale study finalization
+    /// owner (the next fence), which storage refuses with `LeaseLost` while
+    /// the trial stays `Running` under its own token.
+    stale_finalization_owners: AtomicUsize,
+    /// Owned terminal commits still to commit and then report as failed, as
+    /// a lost response would.
+    terminal_lost_responses: AtomicUsize,
+    /// Fenced mutations (a pause among them) still to refuse with a backend
+    /// fault, before reaching storage.
+    fenced_failures: AtomicUsize,
+    /// Study finalization releases still to hold until the trial renewer has
+    /// renewed twice more, as a slow cleanup rescan would.
+    renewals_during_release: AtomicUsize,
     /// Errors the next study finalization acquisitions return, in order,
     /// before reaching storage; an empty script passes every call through.
     acquire_script: Mutex<std::collections::VecDeque<Error>>,
@@ -1279,6 +1307,16 @@ lifecycle_proxy!(
     owner,
     request,
     intent | {
+        if take_one(&this.hooks.terminal_failures) {
+            return Err(Error::Storage(
+                "injected owned terminal commit failure".into(),
+            ));
+        }
+        let owner = if take_one(&this.hooks.stale_finalization_owners) {
+            crate::storage::FinalizationToken::new(owner.study(), owner.fence().wrapping_add(1))
+        } else {
+            owner
+        };
         let probe = this.hooks.probe_terminal.load(Ordering::SeqCst);
         if probe {
             this.hooks
@@ -1293,6 +1331,11 @@ lifecycle_proxy!(
                 .wait_until("the trial renewer to tick or exit", |progress| {
                     progress.renewer_exited || progress.renewals_after_terminal > 0
                 });
+        }
+        if committed.is_ok() && take_one(&this.hooks.terminal_lost_responses) {
+            return Err(Error::Storage(
+                "injected: owned terminal response lost".into(),
+            ));
         }
         committed
     },
@@ -1309,8 +1352,24 @@ lifecycle_proxy!(
             None => TrialLifecycleStorage::acquire_finalization(&this.inner, request),
         }
     },
+    release | this,
+    token | {
+        if take_one(&this.hooks.renewals_during_release) {
+            // A live renewer ticks within its interval; a stopped one never
+            // does, and this times out.
+            let seen = this.hooks.progress().renewals;
+            this.hooks.wait_until(
+                "two trial renewals during the finalization cleanup",
+                |progress| progress.renewals >= seen + 2,
+            );
+        }
+        TrialLifecycleStorage::release_finalization(&this.inner, token)
+    },
     fenced | this,
     request | {
+        if take_one(&this.hooks.fenced_failures) {
+            return Err(Error::Storage("injected fenced mutation failure".into()));
+        }
         let committed = TrialLifecycleStorage::fenced_mutate(&this.inner, request);
         if committed.is_ok() && take_one(&this.hooks.fenced_lost_responses) {
             return Err(Error::Storage(
@@ -1319,12 +1378,27 @@ lifecycle_proxy!(
         }
         committed
     },
+    fenced_owned | this,
+    owner,
+    request | {
+        if take_one(&this.hooks.fenced_failures) {
+            return Err(Error::Storage(
+                "injected owned fenced mutation failure".into(),
+            ));
+        }
+        TrialLifecycleStorage::mutate_owned(&this.inner, owner, request)
+    },
     terminal | this,
     request,
     intent | {
         this.hooks
             .state_free_terminals
             .fetch_add(1, Ordering::SeqCst);
+        if take_one(&this.hooks.terminal_failures) {
+            return Err(Error::Storage(
+                "injected state-free terminal commit failure".into(),
+            ));
+        }
         TrialLifecycleStorage::terminal_with_intent(&this.inner, request, intent)
     },
 );

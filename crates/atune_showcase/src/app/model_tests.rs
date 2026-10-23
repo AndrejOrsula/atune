@@ -242,7 +242,7 @@ fn worker_failure_is_observed_while_the_map_is_off() {
     let fake = attach(&mut session);
     session.view.map = ModelMap::Off;
     fake.borrow_mut().failed = true;
-    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+    crate::run_headless(&ctx, egui::RawInput::default(), |ui| {
         session.show(ui);
     });
     assert_eq!(session.model_source(), "inline");

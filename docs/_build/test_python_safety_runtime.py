@@ -23,7 +23,7 @@ def _executable(path: Path, body: str) -> Path:
 
 
 def _archive(tmp_path: Path, *, include_symlink: bool = False) -> tuple[Path, str]:
-    source = tmp_path / "source" / "Python-3.10.12"
+    source = tmp_path / "source" / "Python-3.10.22"
     source.mkdir(parents=True)
     _executable(
         source / "configure",
@@ -37,11 +37,11 @@ def _archive(tmp_path: Path, *, include_symlink: bool = False) -> tuple[Path, st
         'printf \'%s\\n\' "$LDFLAGS" > "$FAKE_CONFIGURE_LDFLAGS"\n'
         'printf \'%s\\n\' "${LD_LIBRARY_PATH-UNSET}" > "$FAKE_CONFIGURE_LIBRARY_PATH"\n',
     )
-    archive = tmp_path / "Python-3.10.12.tar.xz"
+    archive = tmp_path / "Python-3.10.22.tar.xz"
     with tarfile.open(archive, mode="w:xz") as bundle:
-        bundle.add(source, arcname="Python-3.10.12")
+        bundle.add(source, arcname="Python-3.10.22")
         if include_symlink:
-            link = tarfile.TarInfo("Python-3.10.12/untrusted-link")
+            link = tarfile.TarInfo("Python-3.10.22/untrusted-link")
             link.type = tarfile.SYMTYPE
             link.linkname = "/tmp"
             bundle.addfile(link)
@@ -360,7 +360,7 @@ def test_builder_runs_isolated_fake_build_and_retains_identity_metadata(
         if "=" in line
     )
     assert metadata["status"] == "success"
-    assert metadata["python_version"] == "3.10.12"
+    assert metadata["python_version"] == "3.10.22"
     assert metadata["source_sha256_expected"] == archive_sha256
     assert metadata["compiler"] == str(compiler)
     assert metadata["asan_runtime"] == compiler_env["FAKE_ASAN_RUNTIME"]
@@ -717,7 +717,7 @@ def test_builder_rejects_mismatched_cxx_major_before_build(tmp_path: Path) -> No
     assert "clang version 22.1.8" in cc_version
     assert "clang version 21.1.8" in cxx_version
     assert not configure_marker.exists()
-    assert not (output / "source" / "Python-3.10.12" / "configure").exists()
+    assert not (output / "source" / "Python-3.10.22" / "configure").exists()
     metadata = dict(
         line.split("=", 1)
         for line in (output / "metadata.txt").read_text(encoding="utf-8").splitlines()

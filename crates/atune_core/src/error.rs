@@ -149,6 +149,20 @@ pub enum Error {
     #[error("trial lease lost")]
     LeaseLost,
 
+    /// A mutation was submitted, but whether it committed is unknown.
+    ///
+    /// The call failed where the change may or may not have become durable:
+    /// `SQLite` reported an error from an atomic import's `COMMIT`, or a
+    /// remote lifecycle mutation lost its response and the reconnect reached
+    /// a restarted server, whose replay ledger is gone. Do not retry blindly
+    /// with a fresh operation id, which can apply the change twice. Replay the
+    /// same operation id where the backend still offers it, or observe the
+    /// durable state first and resubmit only what is missing.
+    ///
+    /// [`is_retryable`](Error::is_retryable) is `false` for this variant.
+    #[error("outcome uncertain: {0}")]
+    OutcomeUncertain(String),
+
     /// The requested operation contradicts durable state.
     ///
     /// The canonical case is mutating a finished trial: `Complete`, `Pruned`
@@ -239,8 +253,9 @@ impl Error {
     ///
     /// Lost races and stale lease observations can be transient. This is a retry
     /// hint, not a guarantee that replaying an arbitrary operation is safe.
-    /// `Study::optimize` uses it when `ask` fails before the objective runs;
-    /// failed-trial retries are a study-level concern.
+    /// [`Error::OutcomeUncertain`] is never retryable: the failed mutation may
+    /// already have committed. `Study::optimize` uses it when `ask` fails before
+    /// the objective runs; failed-trial retries are a study-level concern.
     #[must_use]
     pub const fn is_retryable(&self) -> bool {
         matches!(self, Self::LostRace | Self::LeaseLost)
@@ -275,6 +290,21 @@ mod tests {
         assert!(!Error::TrialPruned.is_paused(), "prune is not a pause");
         assert!(!Error::TrialPaused.is_retryable());
         assert_eq!(Error::TrialPaused.to_string(), "trial paused");
+    }
+
+    #[test]
+    fn outcome_uncertain_is_typed_and_never_retryable() {
+        let err = Error::OutcomeUncertain("commit reported an I/O error".into());
+        assert!(
+            !err.is_retryable(),
+            "a mutation that may have committed must not be retried blindly"
+        );
+        assert!(!err.is_pruned());
+        assert!(!err.is_paused());
+        assert_eq!(
+            err.to_string(),
+            "outcome uncertain: commit reported an I/O error"
+        );
     }
 
     #[test]

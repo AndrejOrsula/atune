@@ -96,6 +96,20 @@ Observers (`StudyReader::refresh`, `atune top`) rehydrate the full snapshot on
 every refresh. The `atune_core::storage::journal` module documentation owns the
 lease cadence; `atune_core::telemetry::Metric` documents the journal metrics.
 
+Replay trusts what the journal committed. Opening a journal, or catching up on
+what other workers appended, applies each committed record through the same
+step a live write takes after its own checks have passed, and does not repeat
+those checks. It still refuses a record it cannot apply consistently, such as a
+gap in the record sequence, an extent whose checksum disagrees, an unknown study
+or trial, or a state change the trial's current state does not allow, but a
+well-formed record that a live write would have rejected is applied as written.
+A hand-edited or corrupt journal can therefore carry operations no live write
+accepts: a parameter recorded under a distribution that conflicts with the one
+already recorded for it, or outside its own distribution, and a parameter,
+report, error message or heartbeat recorded against a finished trial or one
+that the lifecycle protocol manages. Checking every record again would cost
+every open, so atune does not.
+
 ## Naming one
 
 The Rust facade and CLI name each backend with a single string. Python's
@@ -134,7 +148,9 @@ same complete claim stays unchanged for one grace period on the contender's
 local monotonic clock. A generation-bound append ticket prevents a late old
 writer from publishing after takeover. Pre-lease lock files are diagnosed but
 never auto-broken; coordinated cleanup is required before mixing old and new
-writers. The real-NFS ignored test is the evidence boundary for a mount's
+writers. Likewise, a worker killed while breaking a stale lease can leave an
+incomplete revoke marker that stops reclaim; a lock timeout reached after the
+lease went stale names the file to remove. The real-NFS ignored test is the evidence boundary for a mount's
 exclusive-create and atomic-rename behavior.
 
 **Across machines without a shared filesystem**, the remote backend is the

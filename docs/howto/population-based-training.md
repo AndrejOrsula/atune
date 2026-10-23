@@ -102,9 +102,25 @@ population at a decision is every trial that has reported at that step and is
 still rankable — running and paused trials *and* finished ones alike — so it
 accumulates over the study rather than being capped by `parallelism` (the
 example runs single-threaded and still forks). What matters is that enough
-trials report at the *same* aligned steps: with only a handful having reached
-a step, "the bottom 20%" is less than one trial and no exploit fires there
-yet.
+trials report at the *same* aligned steps, because both quantiles count whole
+trials, rounded down. Of `n` trials at a step, the reporter included, the worst
+`floor(0.2 × n)` may exploit and the best `floor(0.2 × n)` may be copied, and
+while either count is zero every trial continues, so a baseline forms before
+anything is copied. With the default fractions a step therefore needs five
+trials before any of them can exploit; four or fewer never do. A smaller
+fraction, set with `Pbt::with_bottom_fraction` or `with_top_fraction`
+(Python's `bottom_fraction` and `top_fraction`), needs a larger population: a
+nonzero fraction `f` names nobody until at least `1/f` trials have reported at
+the step, and a zero fraction names nobody at all.
+
+**A pruned trial stays in the population.** Pruning ends a trial's training,
+not the reports it already made, and those are real measurements. A trial
+pruned after it reported at a step — because its own objective stopped it,
+say — still ranks there, and if it is among the best it can be the donor whose
+parameters and checkpoint an exploit copies. `Pb2` can use a pruned child's
+latest report as model data under the same conditions as a completed child's.
+Only failed trials, and waiting ones, which have not reported, are left out of
+the population.
 
 **Declare where trials end.** Without a horizon PBT cannot tell a trial's final
 report from an interior one, so a worst-ranked final report forks a child with
@@ -203,8 +219,11 @@ its steps to be charged at all.
 
 `Pb2` replaces PBT's random perturbation with one chosen by a time-varying
 GP-bandit: instead of multiplying by 0.8 or 1.2, it proposes the perturbation its
-model expects to help most given what the population has done so far. It is behind
-the `pb2` feature, which implies `gp` — see the
+model expects to help most given what the population has done so far. Each
+decision fits that model to at most the newest 512 improvement rows by report
+step, the window GP-EI and CARBS use, so the fit's cost stops growing in a long
+study; gathering the rows still reads every trial.
+It is behind the `pb2` feature, which implies `gp` — see the
 [feature reference](../reference/features.md).
 
 Reach for it when perturbation is the bottleneck: a population that exploits

@@ -84,7 +84,8 @@ Python lock freshness is checked in CI by
 `python3 .github/release/check_python_locks.py` (`release-staging.yml`).
 
 Also run `cargo check --workspace --all-targets --all-features` as the
-workspace-wide all-feature compilation check. PyO3's deprecated
+workspace-wide all-feature compilation check (with the two GUI exclusions on
+1.92.0, as below). PyO3's deprecated
 `extension-module` feature is not forwarded through Cargo: maturin sets
 `PYO3_BUILD_EXTENSION_MODULE` only for wheel builds, leaving Rust test binaries
 able to link libpython.
@@ -101,6 +102,31 @@ Four traps in that list, each of which has cost this project a bug:
   live in exactly one feature set; CI runs the combinations individually — ten
   solo-feature test runs today — and so should you if you touched feature-gated
   code.
+
+### Two toolchain lines
+
+The published crates (`atune_core`, `atune_derive`, `atune`, `atune_cli`) and
+the other members build on Rust 1.92, the MSRV. The two `publish = false` GUI
+crates, `atune_gui` and `atune_showcase`, declare `rust-version = 1.95`
+because egui and eframe 0.37 need it. On Rust 1.95 or newer the gates
+above run as written. On 1.92.0, add `--exclude atune_gui --exclude
+atune_showcase` to every workspace-wide command (gates 2, 3, 4 and 8, and the
+all-feature check), then run the GUI crates' gates on 1.95.0:
+
+```sh
+cargo +1.92.0 clippy --locked --workspace --exclude atune_gui --exclude atune_showcase --all-targets --all-features -- -D warnings
+cargo +1.95.0 clippy --locked -p atune_gui -p atune_showcase --all-targets --all-features -- -D warnings
+cargo +1.95.0 test --locked -p atune_gui -p atune_showcase --all-targets
+cargo +1.95.0 check --locked -p atune_gui --target wasm32-unknown-unknown --no-default-features
+cargo +1.95.0 check --locked -p atune_showcase --target wasm32-unknown-unknown --all-targets
+```
+
+CI does the same: the `MSRV` jobs exclude the two crates, the `gui` job in
+`rust.yml` (its `GUI_RUST` variable) runs their Clippy, tests, doctests,
+rustdoc and wasm builds, and `docs.yml` builds the wasm demo on that
+toolchain. Shared dependencies must still build on 1.92, so a lockfile change
+also needs `cargo +1.92.0 check --locked --workspace --exclude atune_gui
+--exclude atune_showcase --all-targets --all-features` and gate 7 on 1.92.0.
 
 The Optuna interop gate uses an isolated CPython 3.10 environment installed with
 `python -m pip install --require-hashes --only-binary=:all: -r .github/release/python-interop-requirements.txt`.
@@ -144,22 +170,26 @@ exclude reparameterized duplicates. Preserve valid evaluation order and RNG
 draws; a changed seeded trajectory needs review, and regenerating a golden is
 not a repair.
 
-When fixing a lint, check Clippy on stable, 1.98.0, and the 1.92 MSRV. A stable
-suggestion may exceed the MSRV, and a lint expectation may stop firing on one
-toolchain; restructure the code when the fix is not portable.
+When fixing a lint, check Clippy on stable, 1.98.0, and the crate's MSRV line:
+1.92 for the published crates, 1.95 for `atune_gui` and `atune_showcase`. A
+stable suggestion may exceed the MSRV, and a lint expectation may stop firing
+on one toolchain; restructure the code when the fix is not portable. The 1.95
+Clippy run also lints the workspace crates the GUI crates depend on.
 
 ### Command environment
 
 A local gate predicts CI only when it runs on CI's toolchain with CI's code
-generation. CI runs every gate on Rust 1.92.0 (the `MSRV` variable in
-`.github/workflows/rust.yml`) with no compiler wrapper and no extra
-`rustflags`. The repository deliberately carries no `rust-toolchain.toml`,
-so a local command inherits whatever the host's rustup default and
+generation. CI runs the gates on Rust 1.92.0 (the `MSRV` variable in
+`.github/workflows/rust.yml`), and the GUI crates' gates on Rust 1.95.0 (its
+`GUI_RUST` variable), with no compiler wrapper and no extra `rustflags`.
+The repository deliberately carries no `rust-toolchain.toml`, so a
+local command inherits whatever the host's rustup default and
 `~/.cargo/config.toml` say, and a newer default toolchain disagrees with CI on
 lints. Pin both per session before running the gates:
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.92.0     # or prefix each command: cargo +1.92.0 ...
+                                   # (cargo +1.95.0 ... for the GUI crates)
 export RUSTFLAGS=                  # set but empty: host-wide rustflags no longer apply
 export CARGO_BUILD_RUSTC_WRAPPER=  # no sccache or other compiler wrapper
 unset RUSTC_WRAPPER LD_PRELOAD
@@ -172,7 +202,7 @@ drops a host's `-Ctarget-cpu=native`: code built for the local CPU is not what
 CI or a wheel user runs. A link-only flag can stay, for example
 `RUSTFLAGS=-Clink-arg=-fuse-ld=mold`; code-generation flags (`-Ctarget-cpu`,
 `-Ctarget-feature`, `-Copt-level`) cannot. Newer toolchains are covered by
-the Clippy rule above: stable, 1.98.0, and the 1.92 MSRV.
+the Clippy rule above: stable, 1.98.0, and the 1.92 or 1.95 MSRV line.
 
 On a shared or hybrid-core host, also bound parallelism.
 `available_parallelism()` counts SMT siblings and efficiency cores, so the
@@ -199,14 +229,23 @@ events, injected clocks) over elapsed-time assertions in new tests.
 
 ### CI and hooks
 
-The Rust workflow's `release_gate` and `wasm` jobs run the Rust checks, including
-the per-push extras `cargo dev check-lints`, `cargo dev check-guide-links`, the
-facade's no-default leg, and the GUI's `wasm32` check; its `deny` job runs
+The Rust workflow's `release_gate` and `wasm` jobs run the Rust checks on the
+MSRV, including the per-push extras `cargo dev check-lints`, `cargo dev
+check-guide-links` and the facade's no-default leg; its `gui` job runs the GUI
+crates' checks, their `wasm32` builds included, on 1.95.0; its `deny` job runs
 `cargo deny check advisories bans licenses sources` (pinned `cargo-deny`). The
 documentation workflow owns Python examples, both arms of parity,
 `cargo dev check-api-links` (after a fresh `cargo doc`), the strict site build,
 and the per-crate `docs.rs` builds. Run the full gate list locally; CI jobs split those checks
 across their required build artifacts.
+
+CI's Python interpreter is CPython 3.10.22, the final 3.10 release and the
+`abi3-py310` floor, in every workflow and in the sanitizer build. The
+macOS ARM64 and Windows wheel legs use 3.10.11, the last 3.10 release with a
+`setup-python` asset for those platforms. The documentation workflow's
+`python-3-12` job reruns the installed-wheel regressions on CPython 3.12. It
+is optional: `continue-on-error` reports its failure without failing the run,
+and no other job waits on it.
 
 One more layer exists beside the gates: **pre-commit hooks**
 (`.pre-commit-config.yaml` is the authority; `pre-commit install` turns them
@@ -220,11 +259,12 @@ the 20-test `atune_core` `snapshot` integration target with
 workspace, OS-backed Journal, `faer`, or PyO3 coverage; the ordinary backend
 suite, targeted sanitizer, and free-threaded-runtime evidence own those
 surfaces. Nothing in this table silently depends on the optional hooks.
-The Cargo hooks build, lint, and test the whole workspace, so a commit that
-touches Rust takes as long as gates 2–4 and 8 together, tens of minutes on a
-loaded host. `pre-commit` stashes unstaged changes while it runs: leave
-tracked files alone until it finishes, and after a failure check what it left
-staged before committing again.
+The Cargo hooks build, lint, and test the whole workspace on the active
+toolchain, so they need Rust 1.95 or newer, and a commit that touches Rust
+takes as long as gates 2–4 and 8 together, tens of minutes on a loaded host.
+`pre-commit` stashes unstaged changes while it runs: leave tracked files alone
+until it finishes, and after a failure check what it left staged before
+committing again.
 Format Markdown outside `docs/` with the hook's own pinned `mdformat`
 (`pre-commit run mdformat --files <file>`): newer `mdformat` releases escape
 brackets differently, so a file a newer release accepts can still fail the

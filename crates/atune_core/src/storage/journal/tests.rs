@@ -1908,6 +1908,63 @@ fn a_sequence_gap_is_refused() {
 }
 
 #[test]
+fn legacy_catch_up_keeps_the_records_it_applied_before_a_failing_one() {
+    let dir = temp_dir("legacy-partial-batch");
+    let path = dir.join("study.jsonl");
+    let study = {
+        let storage = JournalStorage::open(&path).unwrap();
+        let study = storage.create_study(StudyConfig::new("partial")).unwrap();
+        for _ in 0..3 {
+            storage.create_trial(study, None).unwrap();
+        }
+        study
+    };
+    // The legacy reader is the one under test; v6 replay already advances
+    // its cursor per record.
+    let full = super::test_support::legacy_bytes(&path);
+    let lines: Vec<&[u8]> = full.split_inclusive(|byte| *byte == b'\n').collect();
+    let [base @ .., valid, late] = lines.as_slice() else {
+        panic!("the fixture ends with two create-trial records");
+    };
+    for line in [valid, late] {
+        assert!(String::from_utf8_lossy(line).contains("\"kind\":\"create-trial\""));
+    }
+    let base = base.concat();
+    std::fs::write(&path, &base).unwrap();
+    let reader = JournalStorage::open_read_only(&path).unwrap();
+    let base_ops = reader.ops().unwrap();
+
+    // One batch: a valid record, then the zero-filled page an NFS client can
+    // expose before another writer's bytes arrive.
+    let mut zeroed = vec![0_u8; late.len() - 1];
+    zeroed.push(b'\n');
+    std::fs::write(&path, [base.as_slice(), valid, &zeroed].concat()).unwrap();
+    let corrupt_at = format!("bad record at byte {}", base.len() + valid.len());
+    let err = reader.ops().unwrap_err();
+    assert!(err.to_string().contains(&corrupt_at), "{err}");
+
+    // The record already folded into state is behind the cursor: a retry
+    // stops at the same corrupt bytes rather than re-applying it.
+    let err = reader.ops().unwrap_err();
+    assert!(err.to_string().contains(&corrupt_at), "{err}");
+    {
+        let inner = reader.inner.lock().unwrap();
+        assert_eq!(inner.log.ops(), base_ops + 1);
+        assert_eq!(
+            inner.log.applied(),
+            u64::try_from(base.len() + valid.len()).unwrap()
+        );
+    }
+
+    // Once the real bytes arrive, the reader continues without duplicating
+    // or rejecting the already-applied trial.
+    std::fs::write(&path, [base.as_slice(), valid, late].concat()).unwrap();
+    assert_eq!(reader.ops().unwrap(), base_ops + 2);
+    let (trials, _) = reader.sync(study, Cursor::BEGIN).unwrap();
+    assert_eq!(trials.len(), 3);
+}
+
+#[test]
 fn state_blobs_survive_the_file() {
     let dir = temp_dir("state");
     let path = dir.join("study.jsonl");

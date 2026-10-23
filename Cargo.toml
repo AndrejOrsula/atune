@@ -46,6 +46,8 @@ resolver = "3"
 version = "0.1.0"
 authors = ["Andrej Orsula <orsula.andrej@gmail.com>"]
 edition = "2024"
+# The published crates' MSRV. The `publish = false` GUI crates `atune_gui` and
+# `atune_showcase` override it with 1.95 for egui/eframe 0.37.
 rust-version = "1.92"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/AndrejOrsula/atune"

@@ -3155,6 +3155,106 @@ fn sqlite_reader_reports_corrupt_outbox_without_rewriting_database() {
     }
 }
 
+thread_local! {
+    /// Makes the next atomic import on this thread panic after its
+    /// interpreter returns, while the outer transaction is still open.
+    pub(super) static PANIC_INSIDE_IMPORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// a panic inside an atomic import rolls its outer transaction back.
+/// The panicked handle then fails closed (its operation gate is poisoned),
+/// but it must not keep holding the database's write lock: another handle on
+/// the same file can still write, and the import left nothing behind.
+#[test]
+fn sqlite_atomic_import_rolls_back_when_it_panics() {
+    let dir = TempDir::new("sqlite-import-panic");
+    let path = dir.join("study.db");
+    let options = || SqliteOptions::new().busy_timeout_millis(250);
+    let panicked = SqliteStorage::with_options(&path, options()).unwrap();
+    let batch = ImportBatch {
+        studies: vec![ImportStudy {
+            config: StudyConfig::new("panicking-import"),
+            user_attrs: atune_core::attrs::UserAttrs::new(),
+        }],
+        trials: Vec::new(),
+    };
+    PANIC_INSIDE_IMPORT.with(|armed| armed.set(true));
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = panicked.import_batch(&batch);
+    }));
+    assert!(unwound.is_err(), "the injected panic must fire");
+    assert!(!PANIC_INSIDE_IMPORT.with(std::cell::Cell::get));
+
+    let other = SqliteStorage::with_options(&path, options()).unwrap();
+    let after = other
+        .create_study(StudyConfig::new("after-panic"))
+        .expect("the panicked import must not keep the database write lock");
+    assert_eq!(
+        after,
+        StudyId::new(1),
+        "the panicked import must leave no study"
+    );
+    drop(panicked);
+}
+
+/// An error from an atomic import's `COMMIT` leaves the import's
+/// outcome unknown, because `SQLite` may report one after the transaction
+/// became durable. It is the typed `OutcomeUncertain`, not `Storage` text a
+/// caller could read as "nothing happened" and resubmit.
+///
+/// The commit fails for real: a TEMP trigger turns the import's study insert
+/// into a dangling row of a TEMP table whose foreign key is deferred, and
+/// `SQLite` checks a deferred foreign key only at `COMMIT`. That failure left
+/// the transaction open and the cleanup rollback undid it, which the caller
+/// still cannot know.
+#[test]
+fn sqlite_atomic_import_commit_failure_is_outcome_uncertain() {
+    let storage = SqliteStorage::in_memory().unwrap();
+    storage
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TABLE commit_parent(id INTEGER PRIMARY KEY);
+             CREATE TEMP TABLE commit_child(
+                 parent INTEGER REFERENCES commit_parent(id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TEMP TRIGGER fail_import_commit AFTER INSERT ON main.study
+             BEGIN INSERT INTO commit_child(parent) VALUES (1); END;",
+        )
+        .unwrap();
+    let batch = ImportBatch {
+        studies: vec![ImportStudy {
+            config: StudyConfig::new("uncertain-import"),
+            user_attrs: atune_core::attrs::UserAttrs::new(),
+        }],
+        trials: Vec::new(),
+    };
+
+    let error = storage.import_batch(&batch).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Error::OutcomeUncertain(message) if message.starts_with("sqlite: atomic import commit")
+        ),
+        "{error:?}"
+    );
+    assert!(!error.is_retryable());
+
+    // The cleanup rollback ran: the handle holds no stray transaction and the
+    // failed import left no study behind.
+    storage
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER temp.fail_import_commit;")
+        .unwrap();
+    assert_eq!(
+        storage
+            .create_study(StudyConfig::new("after-uncertain"))
+            .unwrap(),
+        StudyId::new(1)
+    );
+}
+
 #[test]
 fn sqlite_atomic_import_rolls_back_a_late_failure() {
     let storage = SqliteStorage::in_memory().unwrap();
