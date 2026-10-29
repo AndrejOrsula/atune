@@ -1,746 +1,734 @@
-    #[test]
-    fn system_constraint_list_and_named_keys_merge_in_numeric_then_lexical_order() {
-        let first = system_template(serde_json::json!({
-            "constraints": [-1.0, -2.0], "constraints:1": -3.0,
-            "constraints:10": -10.0, "constraints:2": -4.0,
-            "constraints:a": -5.0, "constraints:z": -6.0,
-            "sampler": {"foreign": true}
-        }));
-        let text = format!(
-            "{{\"op_code\":0,\"study_name\":\"keys\",\"directions\":[1]}}\n{first}{{\"op_code\":9,\"trial_id\":0,\"system_attr\":{{\"constraints:2\":-7.0}}}}\n"
-        );
-        let storage = Arc::new(MemStorage::new());
-        let report = import_journal(Cursor::new(text), storage.as_ref()).unwrap();
-        assert_eq!(report.committed, 1);
-        assert_eq!(report.skipped_total(), 1);
-        let reader = StudyReader::new(storage, StudyId::new(0)).unwrap();
-        assert_eq!(
-            reader.snapshot().view().all().next().unwrap().constraints,
-            vec![-1.0, -3.0, -7.0, -10.0, -5.0, -6.0]
-        );
-    }
+#[test]
+fn system_constraint_list_and_named_keys_merge_in_numeric_then_lexical_order() {
+    let first = system_template(serde_json::json!({
+        "constraints": [-1.0, -2.0], "constraints:1": -3.0,
+        "constraints:10": -10.0, "constraints:2": -4.0,
+        "constraints:a": -5.0, "constraints:z": -6.0,
+        "sampler": {"foreign": true}
+    }));
+    let text = format!(
+        "{{\"op_code\":0,\"study_name\":\"keys\",\"directions\":[1]}}\n{first}{{\"op_code\":9,\"trial_id\":0,\"system_attr\":{{\"constraints:2\":-7.0}}}}\n"
+    );
+    let storage = Arc::new(MemStorage::new());
+    let report = import_journal(Cursor::new(text), storage.as_ref()).unwrap();
+    assert_eq!(report.committed, 1);
+    assert_eq!(report.skipped_total(), 1);
+    let reader = StudyReader::try_new(storage, StudyId::new(0)).unwrap();
+    assert_eq!(
+        reader.snapshot().view().all().next().unwrap().constraints,
+        vec![-1.0, -3.0, -7.0, -10.0, -5.0, -6.0]
+    );
+}
 
-    #[test]
-    fn inconsistent_constraint_keys_abort_even_with_equal_width_and_skipped_trial() {
-        for incompatible_trial in [false, true] {
-            let first = system_template(serde_json::json!({"constraints:a": -1.0}));
-            let mut second: JsonValue =
-                serde_json::from_str(&system_template(serde_json::json!({"constraints:b": -2.0})))
-                    .unwrap();
-            if incompatible_trial {
-                second["params"] = serde_json::json!({"x": 0});
-                second["distributions"] =
-                    serde_json::json!({"x": "{\"name\":\"FutureDistribution\",\"attributes\":{}}"});
-            }
-            let text = format!(
-                "{{\"op_code\":0,\"study_name\":\"keys\",\"directions\":[1]}}\n{first}{second}\n"
-            );
-            let storage = MemStorage::new();
-            let error = import_journal(Cursor::new(text), &storage).unwrap_err();
-            assert!(
-                matches!(error, Error::Incompatible { reason, .. } if reason.contains("constraint key set"))
-            );
-            assert_eq!(storage.study_count().unwrap(), 0);
-            assert_eq!(storage.trial_count().unwrap(), 0);
-        }
-    }
-
-    #[test]
-    fn canonical_constraints_win_over_legacy_alias_and_user_keys_stay_metadata() {
-        let mut op: JsonValue =
-            serde_json::from_str(&system_template(serde_json::json!({"constraints": [-1.0]})))
+#[test]
+fn inconsistent_constraint_keys_abort_even_with_equal_width_and_skipped_trial() {
+    for incompatible_trial in [false, true] {
+        let first = system_template(serde_json::json!({"constraints:a": -1.0}));
+        let mut second: JsonValue =
+            serde_json::from_str(&system_template(serde_json::json!({"constraints:b": -2.0})))
                 .unwrap();
-        op["user_attrs"] = serde_json::json!({"atune:constraints": [99.0, 100.0], "constraints": [5.0], "constraints:metadata": 6.0});
-        let text = format!("{{\"op_code\":0,\"study_name\":\"alias\",\"directions\":[1]}}\n{op}\n");
-        let storage = Arc::new(MemStorage::new());
-        import_journal(Cursor::new(text), storage.as_ref()).unwrap();
-        let reader = StudyReader::new(storage, StudyId::new(0)).unwrap();
-        let snapshot = reader.snapshot();
-        let trial = snapshot.view().all().next().unwrap();
-        assert_eq!(trial.constraints, vec![-1.0]);
-        assert_eq!(trial.user_attrs["constraints"], serde_json::json!([5.0]));
-        assert_eq!(
-            trial.user_attrs["constraints:metadata"],
-            serde_json::json!(6.0)
-        );
-        assert!(!trial.user_attrs.contains_key("atune:constraints"));
-    }
-
-    #[test]
-    fn empty_parameter_names_are_explicit_incompatibilities_in_both_forms() {
-        let distribution = "{\"name\":\"FloatDistribution\",\"attributes\":{\"low\":0,\"high\":1,\"step\":null,\"log\":false}}";
-        let granular = format!(
-            "{{\"op_code\":4,\"study_id\":0}}\n{{\"op_code\":5,\"trial_id\":0,\"param_name\":\"\",\"param_value_internal\":0.5,\"distribution\":{}}}\n",
-            serde_json::to_string(distribution).unwrap()
-        );
-        let template = template_trial_line(
-            "1.0",
-            &serde_json::json!({"": distribution}).to_string(),
-            "{\"\":0.5}",
-            "{}",
-        );
-        let orphan_distribution = template_trial_line(
-            "1.0",
-            &serde_json::json!({"": distribution}).to_string(),
-            "{}",
-            "{}",
-        );
-        for trial in [granular, template, orphan_distribution] {
-            let text =
-                format!("{{\"op_code\":0,\"study_name\":\"empty\",\"directions\":[1]}}\n{trial}");
-            let storage = MemStorage::new();
-            let error = import_journal(Cursor::new(text), &storage).unwrap_err();
-            assert!(
-                matches!(error, Error::Incompatible { reason, .. } if reason.contains("empty parameter names"))
-            );
-            assert_eq!(storage.study_count().unwrap(), 0);
+        if incompatible_trial {
+            second["params"] = serde_json::json!({"x": 0});
+            second["distributions"] =
+                serde_json::json!({"x": "{\"name\":\"FutureDistribution\",\"attributes\":{}}"});
         }
-    }
-
-    #[test]
-    fn discard_trials_is_validated_and_counted_without_removing_trials() {
-        let start = format!(
-            "{{\"op_code\":0,\"study_name\":\"discard\",\"directions\":[1]}}\n{}",
-            system_template(serde_json::json!({}))
+        let text = format!(
+            "{{\"op_code\":0,\"study_name\":\"keys\",\"directions\":[1]}}\n{first}{second}\n"
         );
         let storage = MemStorage::new();
-        let report = import_journal(
-            Cursor::new(format!("{start}{{\"op_code\":10,\"trial_ids\":[0]}}\n")),
-            &storage,
-        )
-        .unwrap();
-        assert_eq!(report.committed, 1);
-        assert_eq!(report.skipped_total(), 1);
-        assert!(report.skipped_notes()[0].contains("trials kept"));
-        for fields in [
-            serde_json::json!({}),
-            serde_json::json!({"trial_ids": null}),
-            serde_json::json!({"trial_ids": ["0"]}),
-            serde_json::json!({"trial_ids": [-1]}),
-            serde_json::json!({"trial_ids": [1]}),
-        ] {
-            let mut op = fields;
-            op["op_code"] = serde_json::json!(10);
-            let storage = MemStorage::new();
-            let error =
-                import_journal(Cursor::new(format!("{start}{op}\n")), &storage).unwrap_err();
-            assert!(matches!(error, Error::Storage(reason) if reason.contains("DISCARD_TRIALS")));
-            assert_eq!(storage.study_count().unwrap(), 0);
-        }
-    }
-
-    #[test]
-    fn naive_offset_and_z_datetimes_are_accepted_and_remain_import_time() {
-        for timestamp in [
-            "2026-10-10T13:09:04.577408+00:00",
-            "2026-10-10T15:09:04.577408+02:00",
-            "2026-10-10T13:09:04.577408Z",
-            "2026-10-10T13:09:04.577408",
-        ] {
-            let mut op: JsonValue =
-                serde_json::from_str(&system_template(serde_json::json!({}))).unwrap();
-            op["datetime_start"] = serde_json::json!(timestamp);
-            op["datetime_complete"] = serde_json::json!(timestamp);
-            let text =
-                format!("{{\"op_code\":0,\"study_name\":\"datetime\",\"directions\":[1]}}\n{op}\n");
-            let storage = MemStorage::new();
-            assert_eq!(
-                import_journal(Cursor::new(text), &storage)
-                    .unwrap()
-                    .committed,
-                1
-            );
-            assert_eq!(
-                storage
-                    .get_trial(TrialId::new(0))
-                    .unwrap()
-                    .created_at_millis,
-                0
-            );
-        }
-    }
-
-    #[test]
-    fn malformed_rustuna_string_attrs_and_constraints_abort_before_mutation() {
-        let start = "{\"op_code\":0,\"study_name\":\"strings\",\"directions\":[1]}\n{\"op_code\":4,\"study_id\":0}\n";
-        for op in [
-            serde_json::json!({"op_code":8,"trial_id":0,"user_attr_str":{"x":null},"user_attr":{"rustuna":null}}),
-            serde_json::json!({"op_code":9,"trial_id":0,"system_attr_str":{"constraints:c":"garbage"}}),
-            serde_json::json!({"op_code":9,"trial_id":0,"system_attr_str":{"constraints:c":"NaN"}}),
-            serde_json::json!({"op_code":9,"trial_id":0,"system_attr":{"constraints:c":"1.0"}}),
-            serde_json::json!({"op_code":9,"trial_id":0,"system_attr":{"constraints":[null]}}),
-        ] {
-            let storage = MemStorage::new();
-            assert!(matches!(
-                import_journal(Cursor::new(format!("{start}{op}\n")), &storage),
-                Err(Error::Storage(_))
-            ));
-            assert_eq!(storage.study_count().unwrap(), 0);
-        }
-    }
-
-    fn template_trial_line(
-        value: &str,
-        distributions: &str,
-        params: &str,
-        user_attrs: &str,
-    ) -> String {
-        template_trial_line_for_study(0, value, distributions, params, user_attrs)
-    }
-
-    fn template_trial_line_for_study(
-        study_id: usize,
-        value: &str,
-        distributions: &str,
-        params: &str,
-        user_attrs: &str,
-    ) -> String {
-        let line = serde_json::json!({
-            "op_code": 4,
-            "study_id": study_id,
-            "state": 1,
-            "value": serde_json::from_str::<serde_json::Value>(value).unwrap(),
-            "values": serde_json::Value::Null,
-            "distributions":
-                serde_json::from_str::<serde_json::Value>(distributions).unwrap(),
-            "params": serde_json::from_str::<serde_json::Value>(params).unwrap(),
-            "user_attrs": serde_json::from_str::<serde_json::Value>(user_attrs).unwrap(),
-            "system_attrs": {},
-            "intermediate_values": {},
-        });
-        format!("{}\n", serde_json::to_string(&line).unwrap())
-    }
-
-    #[test]
-    fn malformed_trial_aborts_before_any_destination_creation() {
-        let text = concat!(
-            r#"{"op_code":0,"study_name":"malformed","directions":[1]}"#,
-            "\n",
-            r#"{"op_code":4,"study_id":0}"#,
-            "\n",
-            r#"{"op_code":5,"trial_id":0,"param_name":"x","param_value_internal":1}"#,
-            "\n",
+        let error = import_journal(Cursor::new(text), &storage).unwrap_err();
+        assert!(
+            matches!(error, Error::Incompatible { reason, .. } if reason.contains("constraint key set"))
         );
-        let storage = MemStorage::new();
-        let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
-        assert!(matches!(error, Error::Storage(_)));
-        assert!(!matches!(error, Error::Incompatible { .. }));
-        storage
-            .study_config(StudyId::new(0))
-            .expect_err("failed import must not publish a study");
-        storage
-            .get_trial(TrialId::new(0))
-            .expect_err("failed import must not publish a trial");
+        assert_eq!(storage.study_count().unwrap(), 0);
+        assert_eq!(storage.trial_count().unwrap(), 0);
     }
+}
 
-    #[test]
-    fn semantic_incompatibility_is_counted_without_a_ghost_trial() {
+#[test]
+fn canonical_constraints_win_over_legacy_alias_and_user_keys_stay_metadata() {
+    let mut op: JsonValue =
+        serde_json::from_str(&system_template(serde_json::json!({"constraints": [-1.0]}))).unwrap();
+    op["user_attrs"] = serde_json::json!({"atune:constraints": [99.0, 100.0], "constraints": [5.0], "constraints:metadata": 6.0});
+    let text = format!("{{\"op_code\":0,\"study_name\":\"alias\",\"directions\":[1]}}\n{op}\n");
+    let storage = Arc::new(MemStorage::new());
+    import_journal(Cursor::new(text), storage.as_ref()).unwrap();
+    let reader = StudyReader::try_new(storage, StudyId::new(0)).unwrap();
+    let snapshot = reader.snapshot();
+    let trial = snapshot.view().all().next().unwrap();
+    assert_eq!(trial.constraints, vec![-1.0]);
+    assert_eq!(trial.user_attrs["constraints"], serde_json::json!([5.0]));
+    assert_eq!(
+        trial.user_attrs["constraints:metadata"],
+        serde_json::json!(6.0)
+    );
+    assert!(!trial.user_attrs.contains_key("atune:constraints"));
+}
+
+#[test]
+fn empty_parameter_names_are_explicit_incompatibilities_in_both_forms() {
+    let distribution = "{\"name\":\"FloatDistribution\",\"attributes\":{\"low\":0,\"high\":1,\"step\":null,\"log\":false}}";
+    let granular = format!(
+        "{{\"op_code\":4,\"study_id\":0}}\n{{\"op_code\":5,\"trial_id\":0,\"param_name\":\"\",\"param_value_internal\":0.5,\"distribution\":{}}}\n",
+        serde_json::to_string(distribution).unwrap()
+    );
+    let template = template_trial_line(
+        "1.0",
+        &serde_json::json!({"": distribution}).to_string(),
+        "{\"\":0.5}",
+        "{}",
+    );
+    let orphan_distribution = template_trial_line(
+        "1.0",
+        &serde_json::json!({"": distribution}).to_string(),
+        "{}",
+        "{}",
+    );
+    for trial in [granular, template, orphan_distribution] {
         let text =
-            complete_template_journal(r#"{"name":"FutureDistribution","attributes":{}}"#, "0");
+            format!("{{\"op_code\":0,\"study_name\":\"empty\",\"directions\":[1]}}\n{trial}");
         let storage = MemStorage::new();
-        let report = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
-        assert_eq!(report.parsed, 1);
-        assert_eq!(report.attempted, 0);
-        assert_eq!(report.committed, 0);
-        assert_eq!(report.incompatible, 1);
-        assert_eq!(report.failed, 0);
-        assert_eq!(report.skipped_total(), 1);
-        storage
-            .get_trial(TrialId::new(0))
-            .expect_err("incompatible import must not publish a trial");
-    }
-
-    #[test]
-    fn importer_calls_atomic_capability_once_without_raw_trial_writes() {
-        let text = concat!(
-            r#"{"op_code":0,"study_name":"atomic-probe","directions":[1]}"#,
-            "\n",
-            r#"{"op_code":4,"study_id":0}"#,
-            "\n",
-            r#"{"op_code":7,"trial_id":0,"step":0,"intermediate_value":0.5}"#,
-            "\n",
-            r#"{"op_code":6,"trial_id":0,"state":1,"values":[1.0]}"#,
-            "\n",
-        );
-        let storage = FaultStorage::with_atomic(FaultPoint::Report, true);
-        let report = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
-        assert_eq!(report.committed, 1);
-        assert_eq!(storage.atomic_calls(), 1);
-        assert_eq!(storage.raw_trial_calls(), 0);
-    }
-
-    #[test]
-    fn unsupported_storage_is_rejected_before_any_writes() {
-        let text = complete_template_journal(
-            r#"{"name":"FloatDistribution","attributes":{"low":0.0,"high":2.0,"log":false,"step":null}}"#,
-            "1.0",
-        );
-        let storage = FaultStorage::new(FaultPoint::Terminal);
-        let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+        let error = import_journal(Cursor::new(text), &storage).unwrap_err();
         assert!(
-            matches!(error, Error::Unsupported(reason) if reason.contains("AtomicImportStorage"))
+            matches!(error, Error::Incompatible { reason, .. } if reason.contains("empty parameter names"))
         );
-        assert_eq!(storage.inner.study_count().unwrap(), 0);
-        assert_eq!(storage.inner.trial_count().unwrap(), 0);
-        assert_eq!(storage.raw_trial_calls(), 0);
+        assert_eq!(storage.study_count().unwrap(), 0);
     }
+}
 
-    #[test]
-    fn atomic_publication_failure_rolls_back_the_complete_import() {
-        let first = complete_template_journal(
-            r#"{"name":"FloatDistribution","attributes":{"low":0.0,"high":2.0,"log":false,"step":null}}"#,
-            "1.0",
-        );
-        let second = complete_template_journal(
-            r#"{"name":"FloatDistribution","attributes":{"low":0.0,"high":2.0,"log":false,"step":null}}"#,
-            "1.5",
-        );
-        let second_trial = second.split_once('\n').unwrap().1;
-        let text = format!("{first}{second_trial}");
-        let storage = FaultStorage::with_late_failure(FaultPoint::Constraints);
-
-        let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
-
-        assert!(matches!(error, Error::Conflict(_)));
-        assert_eq!(storage.atomic_calls(), 1);
-        assert_eq!(storage.inner.study_count().unwrap(), 0);
-        assert_eq!(storage.inner.trial_count().unwrap(), 0);
-        assert_eq!(storage.raw_trial_calls(), 0);
+#[test]
+fn discard_trials_is_validated_and_counted_without_removing_trials() {
+    let start = format!(
+        "{{\"op_code\":0,\"study_name\":\"discard\",\"directions\":[1]}}\n{}",
+        system_template(serde_json::json!({}))
+    );
+    let storage = MemStorage::new();
+    let report = import_journal(
+        Cursor::new(format!("{start}{{\"op_code\":10,\"trial_ids\":[0]}}\n")),
+        &storage,
+    )
+    .unwrap();
+    assert_eq!(report.committed, 1);
+    assert_eq!(report.skipped_total(), 1);
+    assert!(report.skipped_notes()[0].contains("trials kept"));
+    for fields in [
+        serde_json::json!({}),
+        serde_json::json!({"trial_ids": null}),
+        serde_json::json!({"trial_ids": ["0"]}),
+        serde_json::json!({"trial_ids": [-1]}),
+        serde_json::json!({"trial_ids": [1]}),
+    ] {
+        let mut op = fields;
+        op["op_code"] = serde_json::json!(10);
+        let storage = MemStorage::new();
+        let error = import_journal(Cursor::new(format!("{start}{op}\n")), &storage).unwrap_err();
+        assert!(matches!(error, Error::Storage(reason) if reason.contains("DISCARD_TRIALS")));
+        assert_eq!(storage.study_count().unwrap(), 0);
     }
+}
 
-    #[test]
-    fn atomic_first_study_failure_forwards_isolated_shadow_error() {
-        let text = concat!(
-            r#"{"op_code":0,"study_name":"first-failure","directions":[1]}"#,
-            "\n",
-            r#"{"op_code":4,"study_id":0,"state":1,"value":1.0,"values":null,"distributions":{},"params":{},"user_attrs":{},"system_attrs":{},"intermediate_values":{}}"#,
-            "\n",
+#[test]
+fn naive_offset_and_z_datetimes_are_accepted_and_remain_import_time() {
+    for timestamp in [
+        "2026-10-10T13:09:04.577408+00:00",
+        "2026-10-10T15:09:04.577408+02:00",
+        "2026-10-10T13:09:04.577408Z",
+        "2026-10-10T13:09:04.577408",
+    ] {
+        let mut op: JsonValue =
+            serde_json::from_str(&system_template(serde_json::json!({}))).unwrap();
+        op["datetime_start"] = serde_json::json!(timestamp);
+        op["datetime_complete"] = serde_json::json!(timestamp);
+        let text =
+            format!("{{\"op_code\":0,\"study_name\":\"datetime\",\"directions\":[1]}}\n{op}\n");
+        let storage = MemStorage::new();
+        assert_eq!(
+            import_journal(Cursor::new(text), &storage)
+                .unwrap()
+                .committed,
+            1
         );
-        let storage = FaultStorage::with_study_failure(0);
-
-        let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
-
-        assert!(matches!(error, Error::Storage(reason) if reason.contains("index 0")));
-        assert_eq!(storage.atomic_calls(), 1);
-        assert_eq!(storage.inner.study_count().unwrap(), 0);
-        assert_eq!(storage.inner.trial_count().unwrap(), 0);
-    }
-
-    #[test]
-    fn atomic_later_study_failure_forwards_isolated_shadow_error() {
-        let text = concat!(
-            r#"{"op_code":0,"study_name":"first","directions":[1]}"#,
-            "\n",
-            r#"{"op_code":0,"study_name":"later-failure","directions":[1]}"#,
-            "\n",
-            r#"{"op_code":4,"study_id":0,"state":1,"value":1.0,"values":null,"distributions":{},"params":{},"user_attrs":{},"system_attrs":{},"intermediate_values":{}}"#,
-            "\n",
+        assert_eq!(
+            storage
+                .get_trial(TrialId::new(0))
+                .unwrap()
+                .created_at_millis,
+            0
         );
-        let storage = FaultStorage::with_study_failure(1);
-
-        let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
-
-        assert!(matches!(error, Error::Storage(reason) if reason.contains("index 1")));
-        assert_eq!(storage.atomic_calls(), 1);
-        assert_eq!(storage.inner.study_count().unwrap(), 0);
-        assert_eq!(storage.inner.trial_count().unwrap(), 0);
     }
+}
 
-    // These tests exercise the doc-hidden core interpreter directly against an
-    // isolated fault backend. They prove per-trial lifecycle cleanup, not the
-    // all-or-none publication boundary proved by the atomic importer tests.
-    #[test]
-    fn interpreter_fenced_report_fault_aborts_and_cleans_up_claim() {
-        let batch = interpreter_batch(vec![interpreter_trial(
+#[test]
+fn malformed_rustuna_string_attrs_and_constraints_abort_before_mutation() {
+    let start = "{\"op_code\":0,\"study_name\":\"strings\",\"directions\":[1]}\n{\"op_code\":4,\"study_id\":0}\n";
+    for op in [
+        serde_json::json!({"op_code":8,"trial_id":0,"user_attr_str":{"x":null},"user_attr":{"rustuna":null}}),
+        serde_json::json!({"op_code":9,"trial_id":0,"system_attr_str":{"constraints:c":"garbage"}}),
+        serde_json::json!({"op_code":9,"trial_id":0,"system_attr_str":{"constraints:c":"NaN"}}),
+        serde_json::json!({"op_code":9,"trial_id":0,"system_attr":{"constraints:c":"1.0"}}),
+        serde_json::json!({"op_code":9,"trial_id":0,"system_attr":{"constraints":[null]}}),
+    ] {
+        let storage = MemStorage::new();
+        assert!(matches!(
+            import_journal(Cursor::new(format!("{start}{op}\n")), &storage),
+            Err(Error::Storage(_))
+        ));
+        assert_eq!(storage.study_count().unwrap(), 0);
+    }
+}
+
+fn template_trial_line(value: &str, distributions: &str, params: &str, user_attrs: &str) -> String {
+    template_trial_line_for_study(0, value, distributions, params, user_attrs)
+}
+
+fn template_trial_line_for_study(
+    study_id: usize,
+    value: &str,
+    distributions: &str,
+    params: &str,
+    user_attrs: &str,
+) -> String {
+    let line = serde_json::json!({
+        "op_code": 4,
+        "study_id": study_id,
+        "state": 1,
+        "value": serde_json::from_str::<serde_json::Value>(value).unwrap(),
+        "values": serde_json::Value::Null,
+        "distributions":
+            serde_json::from_str::<serde_json::Value>(distributions).unwrap(),
+        "params": serde_json::from_str::<serde_json::Value>(params).unwrap(),
+        "user_attrs": serde_json::from_str::<serde_json::Value>(user_attrs).unwrap(),
+        "system_attrs": {},
+        "intermediate_values": {},
+    });
+    format!("{}\n", serde_json::to_string(&line).unwrap())
+}
+
+#[test]
+fn malformed_trial_aborts_before_any_destination_creation() {
+    let text = concat!(
+        r#"{"op_code":0,"study_name":"malformed","directions":[1]}"#,
+        "\n",
+        r#"{"op_code":4,"study_id":0}"#,
+        "\n",
+        r#"{"op_code":5,"trial_id":0,"param_name":"x","param_value_internal":1}"#,
+        "\n",
+    );
+    let storage = MemStorage::new();
+    let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+    assert!(matches!(error, Error::Storage(_)));
+    assert!(!matches!(error, Error::Incompatible { .. }));
+    let _ = storage
+        .study_config(StudyId::new(0))
+        .expect_err("failed import must not publish a study");
+    let _ = storage
+        .get_trial(TrialId::new(0))
+        .expect_err("failed import must not publish a trial");
+}
+
+#[test]
+fn semantic_incompatibility_is_counted_without_a_ghost_trial() {
+    let text = complete_template_journal(r#"{"name":"FutureDistribution","attributes":{}}"#, "0");
+    let storage = MemStorage::new();
+    let report = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
+    assert_eq!(report.parsed, 1);
+    assert_eq!(report.attempted, 0);
+    assert_eq!(report.committed, 0);
+    assert_eq!(report.incompatible, 1);
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.skipped_total(), 1);
+    let _ = storage
+        .get_trial(TrialId::new(0))
+        .expect_err("incompatible import must not publish a trial");
+}
+
+#[test]
+fn importer_calls_atomic_capability_once_without_raw_trial_writes() {
+    let text = concat!(
+        r#"{"op_code":0,"study_name":"atomic-probe","directions":[1]}"#,
+        "\n",
+        r#"{"op_code":4,"study_id":0}"#,
+        "\n",
+        r#"{"op_code":7,"trial_id":0,"step":0,"intermediate_value":0.5}"#,
+        "\n",
+        r#"{"op_code":6,"trial_id":0,"state":1,"values":[1.0]}"#,
+        "\n",
+    );
+    let storage = FaultStorage::new_with_atomic(FaultPoint::Report, true);
+    let report = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
+    assert_eq!(report.committed, 1);
+    assert_eq!(storage.atomic_calls(), 1);
+    assert_eq!(storage.raw_trial_calls(), 0);
+}
+
+#[test]
+fn unsupported_storage_is_rejected_before_any_writes() {
+    let text = complete_template_journal(
+        r#"{"name":"FloatDistribution","attributes":{"low":0.0,"high":2.0,"log":false,"step":null}}"#,
+        "1.0",
+    );
+    let storage = FaultStorage::new(FaultPoint::Terminal);
+    let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+    assert!(matches!(error, Error::Unsupported(reason) if reason.contains("AtomicImportStorage")));
+    assert_eq!(storage.inner.study_count().unwrap(), 0);
+    assert_eq!(storage.inner.trial_count().unwrap(), 0);
+    assert_eq!(storage.raw_trial_calls(), 0);
+}
+
+#[test]
+fn atomic_publication_failure_rolls_back_the_complete_import() {
+    let first = complete_template_journal(
+        r#"{"name":"FloatDistribution","attributes":{"low":0.0,"high":2.0,"log":false,"step":null}}"#,
+        "1.0",
+    );
+    let second = complete_template_journal(
+        r#"{"name":"FloatDistribution","attributes":{"low":0.0,"high":2.0,"log":false,"step":null}}"#,
+        "1.5",
+    );
+    let second_trial = second.split_once('\n').unwrap().1;
+    let text = format!("{first}{second_trial}");
+    let storage = FaultStorage::new_with_late_failure(FaultPoint::Constraints);
+
+    let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+
+    assert!(matches!(error, Error::Conflict(_)));
+    assert_eq!(storage.atomic_calls(), 1);
+    assert_eq!(storage.inner.study_count().unwrap(), 0);
+    assert_eq!(storage.inner.trial_count().unwrap(), 0);
+    assert_eq!(storage.raw_trial_calls(), 0);
+}
+
+#[test]
+fn atomic_first_study_failure_forwards_isolated_shadow_error() {
+    let text = concat!(
+        r#"{"op_code":0,"study_name":"first-failure","directions":[1]}"#,
+        "\n",
+        r#"{"op_code":4,"study_id":0,"state":1,"value":1.0,"values":null,"distributions":{},"params":{},"user_attrs":{},"system_attrs":{},"intermediate_values":{}}"#,
+        "\n",
+    );
+    let storage = FaultStorage::new_with_study_failure(0);
+
+    let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+
+    assert!(matches!(error, Error::Storage(reason) if reason.contains("index 0")));
+    assert_eq!(storage.atomic_calls(), 1);
+    assert_eq!(storage.inner.study_count().unwrap(), 0);
+    assert_eq!(storage.inner.trial_count().unwrap(), 0);
+}
+
+#[test]
+fn atomic_later_study_failure_forwards_isolated_shadow_error() {
+    let text = concat!(
+        r#"{"op_code":0,"study_name":"first","directions":[1]}"#,
+        "\n",
+        r#"{"op_code":0,"study_name":"later-failure","directions":[1]}"#,
+        "\n",
+        r#"{"op_code":4,"study_id":0,"state":1,"value":1.0,"values":null,"distributions":{},"params":{},"user_attrs":{},"system_attrs":{},"intermediate_values":{}}"#,
+        "\n",
+    );
+    let storage = FaultStorage::new_with_study_failure(1);
+
+    let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+
+    assert!(matches!(error, Error::Storage(reason) if reason.contains("index 1")));
+    assert_eq!(storage.atomic_calls(), 1);
+    assert_eq!(storage.inner.study_count().unwrap(), 0);
+    assert_eq!(storage.inner.trial_count().unwrap(), 0);
+}
+
+// These tests exercise the doc-hidden core interpreter directly against an
+// isolated fault backend. They prove per-trial lifecycle cleanup, not the
+// all-or-none publication boundary proved by the atomic importer tests.
+#[test]
+fn interpreter_fenced_report_fault_aborts_and_cleans_up_claim() {
+    let batch = interpreter_batch(vec![interpreter_trial(
+        Vec::new(),
+        vec![(0, vec![0.5])],
+        None,
+        BatchOutcome::Complete(vec![1.0]),
+    )]);
+    let storage = FaultStorage::new(FaultPoint::Report);
+
+    let error = import_batch::apply_import_batch(&storage, &batch).unwrap_err();
+
+    assert!(matches!(error, Error::Storage(_)));
+    assert_eq!(
+        storage.get_trial(TrialId::new(0)).unwrap().state,
+        TrialState::Failed
+    );
+    assert_eq!(storage.raw_trial_calls(), 0);
+}
+
+#[test]
+fn interpreter_terminal_fault_aborts_and_cleans_up_claim() {
+    let batch = interpreter_batch(vec![interpreter_trial(
+        vec![ParamWrite {
+            name: "x".to_owned(),
+            distribution: Distribution::try_new_with_float(0.0, 2.0).unwrap(),
+            value: ParamValue::F64(1.0),
+        }],
+        Vec::new(),
+        None,
+        BatchOutcome::Complete(vec![1.0]),
+    )]);
+    let storage = FaultStorage::new(FaultPoint::Terminal);
+
+    let error = import_batch::apply_import_batch(&storage, &batch).unwrap_err();
+
+    assert!(matches!(error, Error::Storage(_)));
+    assert_eq!(
+        storage.get_trial(TrialId::new(0)).unwrap().state,
+        TrialState::Failed
+    );
+    assert_eq!(storage.raw_trial_calls(), 0);
+}
+
+#[test]
+fn interpreter_post_claim_incompatibility_leaves_failed_tombstone() {
+    let batch = interpreter_batch(vec![interpreter_trial(
+        Vec::new(),
+        Vec::new(),
+        Some(vec![0.5]),
+        BatchOutcome::Complete(vec![1.0]),
+    )]);
+    let storage = FaultStorage::new(FaultPoint::Constraints);
+
+    let result = import_batch::apply_import_batch(&storage, &batch).unwrap();
+
+    assert!(matches!(
+        result.outcomes.as_slice(),
+        [ImportTrialOutcome::Incompatible { param, reason }]
+            if param == "constraints" && reason.contains("injected post-claim incompatibility")
+    ));
+    let trial = storage.get_trial(TrialId::new(0)).unwrap();
+    assert_eq!(trial.state, TrialState::Failed);
+    assert!(
+        trial
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("injected post-claim incompatibility"))
+    );
+    assert_eq!(storage.raw_trial_calls(), 0);
+}
+
+#[test]
+fn interpreter_lost_abandon_race_is_a_failure_not_an_incompatible_skip() {
+    let batch = interpreter_batch(vec![
+        interpreter_trial(
+            vec![ParamWrite {
+                name: "x".to_owned(),
+                distribution: Distribution::try_new_with_float(0.0, 2.0).unwrap(),
+                value: ParamValue::F64(1.0),
+            }],
             Vec::new(),
-            vec![(0, vec![0.5])],
             None,
             BatchOutcome::Complete(vec![1.0]),
-        )]);
-        let storage = FaultStorage::new(FaultPoint::Report);
-
-        let error = apply_import_batch(&storage, &batch).unwrap_err();
-
-        assert!(matches!(error, Error::Storage(_)));
-        assert_eq!(
-            storage.get_trial(TrialId::new(0)).unwrap().state,
-            TrialState::Failed
-        );
-        assert_eq!(storage.raw_trial_calls(), 0);
-    }
-
-    #[test]
-    fn interpreter_terminal_fault_aborts_and_cleans_up_claim() {
-        let batch = interpreter_batch(vec![interpreter_trial(
-            vec![(
-                "x".to_owned(),
-                Distribution::float(0.0, 2.0).unwrap(),
-                ParamValue::F64(1.0),
-            )],
+        ),
+        interpreter_trial(
+            vec![ParamWrite {
+                name: "x".to_owned(),
+                distribution: Distribution::try_new_with_int(0, 2).unwrap(),
+                value: ParamValue::I64(1),
+            }],
             Vec::new(),
             None,
             BatchOutcome::Complete(vec![1.0]),
-        )]);
-        let storage = FaultStorage::new(FaultPoint::Terminal);
+        ),
+    ]);
+    let storage = FaultStorage::new(FaultPoint::AbandonRace);
 
-        let error = apply_import_batch(&storage, &batch).unwrap_err();
+    let error = import_batch::apply_import_batch(&storage, &batch).unwrap_err();
 
-        assert!(matches!(error, Error::Storage(_)));
+    assert!(matches!(error, Error::LostRace));
+    assert_eq!(
+        storage.get_trial(TrialId::new(0)).unwrap().state,
+        TrialState::Complete
+    );
+    assert_eq!(
+        storage.get_trial(TrialId::new(1)).unwrap().state,
+        TrialState::Waiting
+    );
+    assert_eq!(storage.raw_trial_calls(), 0);
+}
+
+#[test]
+fn sanitizer_only_touches_tokens_outside_strings() {
+    // Bare tokens as values are rewritten; the same words inside a string
+    // are left alone.
+    let line = r#"{"v":Infinity,"w":-Infinity,"x":NaN,"note":"Infinity NaN"}"#;
+    let out = input::sanitize_non_finite(line);
+    assert!(
+        out.contains(r#""note":"Infinity NaN""#),
+        "string untouched: {out}"
+    );
+    let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(value["v"], "@@atune_nonfinite:+inf@@");
+    assert_eq!(value["w"], "@@atune_nonfinite:-inf@@");
+    assert_eq!(value["x"], "@@atune_nonfinite:nan@@");
+    // A line with no token is borrowed unchanged.
+    assert!(matches!(
+        input::sanitize_non_finite(r#"{"a":1.0}"#),
+        std::borrow::Cow::Borrowed(_)
+    ));
+    // A negative number is not mistaken for `-Infinity`.
+    let neg = input::sanitize_non_finite(r#"{"a":-3.5,"b":Infinity}"#);
+    let value: serde_json::Value = serde_json::from_str(&neg).unwrap();
+    assert_eq!(value["a"], -3.5);
+    assert_eq!(value["b"], "@@atune_nonfinite:+inf@@");
+}
+
+#[test]
+fn imports_a_granular_optimize_trial() {
+    // One study, one empty CREATE_TRIAL then the trial_id-keyed stream.
+    let text = concat!(
+        r#"{"op_code":0,"study_name":"g","directions":[1]}"#,
+        "\n",
+        r#"{"op_code":4,"study_id":0,"datetime_start":"2026-01-01T00:00:00.000000"}"#,
+        "\n",
+        r#"{"op_code":5,"trial_id":0,"param_name":"opt","param_value_internal":2,"distribution":"{\"name\": \"CategoricalDistribution\", \"attributes\": {\"choices\": [\"adam\", \"sgd\", \"rmsprop\"]}}"}"#,
+        "\n",
+        r#"{"op_code":7,"trial_id":0,"step":0,"intermediate_value":0.5}"#,
+        "\n",
+        r#"{"op_code":6,"trial_id":0,"state":1,"values":[0.25]}"#,
+        "\n",
+    );
+    let (storage, report) = import(text);
+    assert_eq!(report.studies, 1);
+    assert_eq!(report.trials, 1);
+    assert_eq!(report.parsed, 1);
+    assert_eq!(report.attempted, 1);
+    assert_eq!(report.committed, 1);
+    assert_eq!(report.incompatible, 0);
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.count(), report.trials);
+
+    let config = storage.study_config(StudyId::new(0)).unwrap();
+    assert_eq!(config.name(), "g");
+    assert_eq!(config.directions(), [Direction::Minimize]);
+
+    let trial = storage.get_trial(TrialId::new(0)).unwrap();
+    assert_eq!(trial.state, TrialState::Complete);
+    assert_eq!(trial.single_objective_value(), Some(0.25));
+    // Categorical resolved to the right index (2 = "rmsprop").
+    assert_eq!(trial.params.get("opt"), Some(&ParamValue::Cat(2)));
+    assert!(matches!(
+        trial.distributions.get("opt"),
+        Some(Distribution::Cat { .. })
+    ));
+    assert_eq!(trial.intermediates, vec![(0, vec![0.5])]);
+}
+
+#[test]
+fn maps_int_bool_and_float_distributions() {
+    let text = concat!(
+        r#"{"op_code":0,"study_name":"m","directions":[2]}"#,
+        "\n",
+        r#"{"op_code":4,"study_id":0,"state":1,"value":0.9,"values":null,"distributions":{"units":"{\"name\": \"IntDistribution\", \"attributes\": {\"log\": true, \"step\": 1, \"low\": 1, \"high\": 512}}","norm":"{\"name\": \"CategoricalDistribution\", \"attributes\": {\"choices\": [false, true]}}"},"params":{"units":8,"norm":1},"user_attrs":{},"system_attrs":{},"intermediate_values":{}}"#,
+        "\n",
+    );
+    let (storage, _report) = import(text);
+    let trial = storage.get_trial(TrialId::new(0)).unwrap();
+    assert_eq!(trial.params.get("units"), Some(&ParamValue::I64(8)));
+    assert!(matches!(
+        trial.distributions.get("units"),
+        Some(Distribution::Int { log: true, .. })
+    ));
+    assert_eq!(trial.params.get("norm"), Some(&ParamValue::Bool(true)));
+    assert!(matches!(
+        trial.distributions.get("norm"),
+        Some(Distribution::Bool)
+    ));
+}
+
+#[test]
+fn non_finite_value_survives() {
+    let text = concat!(
+        r#"{"op_code":0,"study_name":"nf","directions":[1]}"#,
+        "\n",
+        r#"{"op_code":4,"study_id":0,"state":1,"value":Infinity,"values":null,"distributions":{},"params":{},"user_attrs":{},"system_attrs":{},"intermediate_values":{}}"#,
+        "\n",
+    );
+    let (storage, _report) = import(text);
+    let trial = storage.get_trial(TrialId::new(0)).unwrap();
+    assert_eq!(trial.state, TrialState::Complete);
+    assert_eq!(trial.single_objective_value(), Some(f64::INFINITY));
+}
+
+#[test]
+fn failed_trial_keeps_its_error_and_system_attrs_are_counted() {
+    let text = concat!(
+        r#"{"op_code":0,"study_name":"f","directions":[1]}"#,
+        "\n",
+        r#"{"op_code":4,"study_id":0,"datetime_start":"x"}"#,
+        "\n",
+        r#"{"op_code":9,"trial_id":0,"system_attr":{"sampler:x":1}}"#,
+        "\n",
+        r#"{"op_code":8,"trial_id":0,"user_attr":{"atune:error":"boom"}}"#,
+        "\n",
+        r#"{"op_code":6,"trial_id":0,"state":3,"values":null}"#,
+        "\n",
+    );
+    let (storage, report) = import(text);
+    let trial = storage.get_trial(TrialId::new(0)).unwrap();
+    assert_eq!(trial.state, TrialState::Failed);
+    assert_eq!(trial.error.as_deref(), Some("boom"));
+    assert!(
+        report.skipped_total() >= 1,
+        "the op-9 system attr is counted"
+    );
+}
+
+#[test]
+fn pruned_trial_takes_the_recorded_value() {
+    let text = concat!(
+        r#"{"op_code":0,"study_name":"p","directions":[1]}"#,
+        "\n",
+        r#"{"op_code":4,"study_id":0,"datetime_start":"x"}"#,
+        "\n",
+        r#"{"op_code":7,"trial_id":0,"step":0,"intermediate_value":0.9}"#,
+        "\n",
+        r#"{"op_code":7,"trial_id":0,"step":1,"intermediate_value":0.55}"#,
+        "\n",
+        r#"{"op_code":6,"trial_id":0,"state":2,"values":[0.7]}"#,
+        "\n",
+    );
+    let (storage, _report) = import(text);
+    let trial = storage.get_trial(TrialId::new(0)).unwrap();
+    assert_eq!(trial.state, TrialState::Pruned);
+    // By design a pruned trial's value is its last reported intermediate,
+    // not the journal's final `values`; the two differ here so the test
+    // can tell which one the import kept.
+    assert_eq!(trial.single_objective_value(), Some(0.55));
+    assert_ne!(trial.single_objective_value(), Some(0.7));
+}
+
+/// Imports one study whose only study attr is `atune:seed_protocol`.
+fn import_seed_protocol(protocol: &str) -> (MemStorage, super::ImportReport) {
+    let study = r#"{"op_code":0,"study_name":"seeds","directions":[1]}"#;
+    import(&format!(
+        "{study}\n{{\"op_code\":2,\"study_id\":0,\"user_attr\":{{\"atune:seed_protocol\":{protocol}}}}}\n"
+    ))
+}
+
+fn imported_seed_protocol(storage: &MemStorage) -> SeedProtocol {
+    storage
+        .study_config(StudyId::new(0))
+        .unwrap()
+        .seed_protocol()
+}
+
+#[test]
+fn an_unsupported_seed_protocol_aggregate_is_rejected_not_defaulted() {
+    for aggregate in [r#""mode""#, "null", "3", r#"["mean"]"#] {
+        let (storage, report) = import_seed_protocol(&format!(
+            r#"{{"tune_seeds":3,"test_seeds":2,"pairing":"paired","aggregate":{aggregate}}}"#
+        ));
+        assert_eq!(report.incompatible, 1, "aggregate {aggregate}");
         assert_eq!(
-            storage.get_trial(TrialId::new(0)).unwrap().state,
-            TrialState::Failed
-        );
-        assert_eq!(storage.raw_trial_calls(), 0);
-    }
-
-    #[test]
-    fn interpreter_post_claim_incompatibility_leaves_failed_tombstone() {
-        let batch = interpreter_batch(vec![interpreter_trial(
-            Vec::new(),
-            Vec::new(),
-            Some(vec![0.5]),
-            BatchOutcome::Complete(vec![1.0]),
-        )]);
-        let storage = FaultStorage::new(FaultPoint::Constraints);
-
-        let result = apply_import_batch(&storage, &batch).unwrap();
-
-        assert!(matches!(
-            result.outcomes.as_slice(),
-            [ImportTrialOutcome::Incompatible { param, reason }]
-                if param == "constraints" && reason.contains("injected post-claim incompatibility")
-        ));
-        let trial = storage.get_trial(TrialId::new(0)).unwrap();
-        assert_eq!(trial.state, TrialState::Failed);
-        assert!(
-            trial
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("injected post-claim incompatibility"))
-        );
-        assert_eq!(storage.raw_trial_calls(), 0);
-    }
-
-    #[test]
-    fn interpreter_lost_abandon_race_is_a_failure_not_an_incompatible_skip() {
-        let batch = interpreter_batch(vec![
-            interpreter_trial(
-                vec![(
-                    "x".to_owned(),
-                    Distribution::float(0.0, 2.0).unwrap(),
-                    ParamValue::F64(1.0),
-                )],
-                Vec::new(),
-                None,
-                BatchOutcome::Complete(vec![1.0]),
-            ),
-            interpreter_trial(
-                vec![(
-                    "x".to_owned(),
-                    Distribution::int(0, 2).unwrap(),
-                    ParamValue::I64(1),
-                )],
-                Vec::new(),
-                None,
-                BatchOutcome::Complete(vec![1.0]),
-            ),
-        ]);
-        let storage = FaultStorage::new(FaultPoint::AbandonRace);
-
-        let error = apply_import_batch(&storage, &batch).unwrap_err();
-
-        assert!(matches!(error, Error::LostRace));
-        assert_eq!(
-            storage.get_trial(TrialId::new(0)).unwrap().state,
-            TrialState::Complete
+            report.skipped_notes(),
+            ["1× study attr `atune:seed_protocol`: `aggregate` is not a supported aggregate label"],
+            "aggregate {aggregate}"
         );
         assert_eq!(
-            storage.get_trial(TrialId::new(1)).unwrap().state,
-            TrialState::Waiting
+            imported_seed_protocol(&storage),
+            SeedProtocol::new(),
+            "a rejected protocol keeps the default, aggregate {aggregate}"
         );
-        assert_eq!(storage.raw_trial_calls(), 0);
     }
+}
 
-    #[test]
-    fn sanitizer_only_touches_tokens_outside_strings() {
-        // Bare tokens as values are rewritten; the same words inside a string
-        // are left alone.
-        let line = r#"{"v":Infinity,"w":-Infinity,"x":NaN,"note":"Infinity NaN"}"#;
-        let out = sanitize_non_finite(line);
-        assert!(
-            out.contains(r#""note":"Infinity NaN""#),
-            "string untouched: {out}"
-        );
-        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(value["v"], "@@atune_nonfinite:+inf@@");
-        assert_eq!(value["w"], "@@atune_nonfinite:-inf@@");
-        assert_eq!(value["x"], "@@atune_nonfinite:nan@@");
-        // A line with no token is borrowed unchanged.
-        assert!(matches!(
-            sanitize_non_finite(r#"{"a":1.0}"#),
-            std::borrow::Cow::Borrowed(_)
+#[test]
+fn an_unknown_seed_protocol_pairing_is_rejected_not_mapped_to_paired() {
+    for pairing in [r#""crossed""#, r#""Paired""#, "1", "null"] {
+        let (storage, report) = import_seed_protocol(&format!(
+            r#"{{"tune_seeds":3,"test_seeds":2,"pairing":{pairing},"aggregate":"median"}}"#
         ));
-        // A negative number is not mistaken for `-Infinity`.
-        let neg = sanitize_non_finite(r#"{"a":-3.5,"b":Infinity}"#);
-        let value: serde_json::Value = serde_json::from_str(&neg).unwrap();
-        assert_eq!(value["a"], -3.5);
-        assert_eq!(value["b"], "@@atune_nonfinite:+inf@@");
+        assert_eq!(report.incompatible, 1, "pairing {pairing}");
+        assert_eq!(
+            report.skipped_notes(),
+            [
+                "1× study attr `atune:seed_protocol`: `pairing` is neither `paired` nor `independent`"
+            ],
+            "pairing {pairing}"
+        );
+        assert_eq!(
+            imported_seed_protocol(&storage),
+            SeedProtocol::new(),
+            "a rejected protocol keeps the default, pairing {pairing}"
+        );
     }
 
-    #[test]
-    fn imports_a_granular_optimize_trial() {
-        // One study, one empty CREATE_TRIAL then the trial_id-keyed stream.
-        let text = concat!(
-            r#"{"op_code":0,"study_name":"g","directions":[1]}"#,
-            "\n",
-            r#"{"op_code":4,"study_id":0,"datetime_start":"2026-01-01T00:00:00.000000"}"#,
-            "\n",
-            r#"{"op_code":5,"trial_id":0,"param_name":"opt","param_value_internal":2,"distribution":"{\"name\": \"CategoricalDistribution\", \"attributes\": {\"choices\": [\"adam\", \"sgd\", \"rmsprop\"]}}"}"#,
-            "\n",
-            r#"{"op_code":7,"trial_id":0,"step":0,"intermediate_value":0.5}"#,
-            "\n",
-            r#"{"op_code":6,"trial_id":0,"state":1,"values":[0.25]}"#,
-            "\n",
-        );
-        let (storage, report) = import(text);
-        assert_eq!(report.studies, 1);
-        assert_eq!(report.trials, 1);
-        assert_eq!(report.parsed, 1);
-        assert_eq!(report.attempted, 1);
-        assert_eq!(report.committed, 1);
-        assert_eq!(report.incompatible, 0);
-        assert_eq!(report.failed, 0);
-        assert_eq!(report.count(), report.trials);
-
-        let config = storage.study_config(StudyId::new(0)).unwrap();
-        assert_eq!(config.name(), "g");
-        assert_eq!(config.directions(), [Direction::Minimize]);
-
-        let trial = storage.get_trial(TrialId::new(0)).unwrap();
-        assert_eq!(trial.state, TrialState::Complete);
-        assert_eq!(trial.single_objective_value(), Some(0.25));
-        // Categorical resolved to the right index (2 = "rmsprop").
-        assert_eq!(trial.params.get("opt"), Some(&ParamValue::Cat(2)));
-        assert!(matches!(
-            trial.distributions.get("opt"),
-            Some(Distribution::Cat { .. })
+    for (label, pairing) in [
+        ("paired", Pairing::Paired),
+        ("independent", Pairing::Independent),
+    ] {
+        let (storage, report) = import_seed_protocol(&format!(
+            r#"{{"tune_seeds":3,"test_seeds":2,"pairing":"{label}","aggregate":"median"}}"#
         ));
-        assert_eq!(trial.intermediates, vec![(0, vec![0.5])]);
-    }
-
-    #[test]
-    fn maps_int_bool_and_float_distributions() {
-        let text = concat!(
-            r#"{"op_code":0,"study_name":"m","directions":[2]}"#,
-            "\n",
-            r#"{"op_code":4,"study_id":0,"state":1,"value":0.9,"values":null,"distributions":{"units":"{\"name\": \"IntDistribution\", \"attributes\": {\"log\": true, \"step\": 1, \"low\": 1, \"high\": 512}}","norm":"{\"name\": \"CategoricalDistribution\", \"attributes\": {\"choices\": [false, true]}}"},"params":{"units":8,"norm":1},"user_attrs":{},"system_attrs":{},"intermediate_values":{}}"#,
-            "\n",
-        );
-        let (storage, _report) = import(text);
-        let trial = storage.get_trial(TrialId::new(0)).unwrap();
-        assert_eq!(trial.params.get("units"), Some(&ParamValue::I64(8)));
-        assert!(matches!(
-            trial.distributions.get("units"),
-            Some(Distribution::Int { log: true, .. })
-        ));
-        assert_eq!(trial.params.get("norm"), Some(&ParamValue::Bool(true)));
-        assert!(matches!(
-            trial.distributions.get("norm"),
-            Some(Distribution::Bool)
-        ));
-    }
-
-    #[test]
-    fn non_finite_value_survives() {
-        let text = concat!(
-            r#"{"op_code":0,"study_name":"nf","directions":[1]}"#,
-            "\n",
-            r#"{"op_code":4,"study_id":0,"state":1,"value":Infinity,"values":null,"distributions":{},"params":{},"user_attrs":{},"system_attrs":{},"intermediate_values":{}}"#,
-            "\n",
-        );
-        let (storage, _report) = import(text);
-        let trial = storage.get_trial(TrialId::new(0)).unwrap();
-        assert_eq!(trial.state, TrialState::Complete);
-        assert_eq!(trial.single_objective_value(), Some(f64::INFINITY));
-    }
-
-    #[test]
-    fn failed_trial_keeps_its_error_and_system_attrs_are_counted() {
-        let text = concat!(
-            r#"{"op_code":0,"study_name":"f","directions":[1]}"#,
-            "\n",
-            r#"{"op_code":4,"study_id":0,"datetime_start":"x"}"#,
-            "\n",
-            r#"{"op_code":9,"trial_id":0,"system_attr":{"sampler:x":1}}"#,
-            "\n",
-            r#"{"op_code":8,"trial_id":0,"user_attr":{"atune:error":"boom"}}"#,
-            "\n",
-            r#"{"op_code":6,"trial_id":0,"state":3,"values":null}"#,
-            "\n",
-        );
-        let (storage, report) = import(text);
-        let trial = storage.get_trial(TrialId::new(0)).unwrap();
-        assert_eq!(trial.state, TrialState::Failed);
-        assert_eq!(trial.error.as_deref(), Some("boom"));
-        assert!(
-            report.skipped_total() >= 1,
-            "the op-9 system attr is counted"
-        );
-    }
-
-    #[test]
-    fn pruned_trial_takes_the_recorded_value() {
-        let text = concat!(
-            r#"{"op_code":0,"study_name":"p","directions":[1]}"#,
-            "\n",
-            r#"{"op_code":4,"study_id":0,"datetime_start":"x"}"#,
-            "\n",
-            r#"{"op_code":7,"trial_id":0,"step":0,"intermediate_value":0.9}"#,
-            "\n",
-            r#"{"op_code":7,"trial_id":0,"step":1,"intermediate_value":0.55}"#,
-            "\n",
-            r#"{"op_code":6,"trial_id":0,"state":2,"values":[0.7]}"#,
-            "\n",
-        );
-        let (storage, _report) = import(text);
-        let trial = storage.get_trial(TrialId::new(0)).unwrap();
-        assert_eq!(trial.state, TrialState::Pruned);
-        // By design a pruned trial's value is its last reported intermediate,
-        // not the journal's final `values`; the two differ here so the test
-        // can tell which one the import kept.
-        assert_eq!(trial.single_objective_value(), Some(0.55));
-        assert_ne!(trial.single_objective_value(), Some(0.7));
-    }
-
-    /// Imports one study whose only study attr is `atune:seed_protocol`.
-    fn import_seed_protocol(protocol: &str) -> (MemStorage, super::ImportReport) {
-        let study = r#"{"op_code":0,"study_name":"seeds","directions":[1]}"#;
-        import(&format!(
-            "{study}\n{{\"op_code\":2,\"study_id\":0,\"user_attr\":{{\"atune:seed_protocol\":{protocol}}}}}\n"
-        ))
-    }
-
-    fn imported_seed_protocol(storage: &MemStorage) -> SeedProtocol {
-        storage
-            .study_config(StudyId::new(0))
-            .unwrap()
-            .seed_protocol()
-    }
-
-    #[test]
-    fn an_unsupported_seed_protocol_aggregate_is_rejected_not_defaulted() {
-        for aggregate in [r#""mode""#, "null", "3", r#"["mean"]"#] {
-            let (storage, report) = import_seed_protocol(&format!(
-                r#"{{"tune_seeds":3,"test_seeds":2,"pairing":"paired","aggregate":{aggregate}}}"#
-            ));
-            assert_eq!(report.incompatible, 1, "aggregate {aggregate}");
-            assert_eq!(
-                report.skipped_notes(),
-                [
-                    "1× study attr `atune:seed_protocol`: `aggregate` is not a supported aggregate label"
-                ],
-                "aggregate {aggregate}"
-            );
-            assert_eq!(
-                imported_seed_protocol(&storage),
-                SeedProtocol::new(),
-                "a rejected protocol keeps the default, aggregate {aggregate}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_unknown_seed_protocol_pairing_is_rejected_not_mapped_to_paired() {
-        for pairing in [r#""crossed""#, r#""Paired""#, "1", "null"] {
-            let (storage, report) = import_seed_protocol(&format!(
-                r#"{{"tune_seeds":3,"test_seeds":2,"pairing":{pairing},"aggregate":"median"}}"#
-            ));
-            assert_eq!(report.incompatible, 1, "pairing {pairing}");
-            assert_eq!(
-                report.skipped_notes(),
-                [
-                    "1× study attr `atune:seed_protocol`: `pairing` is neither `paired` nor `independent`"
-                ],
-                "pairing {pairing}"
-            );
-            assert_eq!(
-                imported_seed_protocol(&storage),
-                SeedProtocol::new(),
-                "a rejected protocol keeps the default, pairing {pairing}"
-            );
-        }
-
-        for (label, pairing) in [
-            ("paired", Pairing::Paired),
-            ("independent", Pairing::Independent),
-        ] {
-            let (storage, report) = import_seed_protocol(&format!(
-                r#"{{"tune_seeds":3,"test_seeds":2,"pairing":"{label}","aggregate":"median"}}"#
-            ));
-            assert_eq!(report.incompatible, 0, "pairing {label}");
-            assert_eq!(
-                imported_seed_protocol(&storage),
-                SeedProtocol::new()
-                    .with_tune_seeds(3)
-                    .with_test_seeds(2)
-                    .with_pairing(pairing)
-                    .with_aggregate(Aggregate::Median),
-                "pairing {label}"
-            );
-        }
-    }
-
-    #[test]
-    fn seed_counts_outside_u32_are_rejected_not_clamped() {
-        for field in ["tune_seeds", "test_seeds"] {
-            for count in ["4294967296", "18446744073709551615", "-1", "2.5", r#""3""#] {
-                let (storage, report) =
-                    import_seed_protocol(&format!(r#"{{"{field}":{count},"pairing":"paired"}}"#));
-                assert_eq!(report.incompatible, 1, "{field}={count}");
-                assert_eq!(
-                    report.skipped_notes(),
-                    [format!(
-                        "1× study attr `atune:seed_protocol`: `{field}` is not an integer in the u32 range"
-                    )],
-                    "{field}={count}"
-                );
-                assert_eq!(
-                    imported_seed_protocol(&storage),
-                    SeedProtocol::new(),
-                    "{field}={count} is rejected, not clamped to u32::MAX"
-                );
-            }
-        }
-
-        // An in-range count is kept exactly (here the study's fan-width cap,
-        // the largest count a study accepts).
-        let (storage, report) = import_seed_protocol(r#"{"tune_seeds":4096,"test_seeds":4096}"#);
-        assert_eq!(report.incompatible, 0);
+        assert_eq!(report.incompatible, 0, "pairing {label}");
         assert_eq!(
             imported_seed_protocol(&storage),
             SeedProtocol::new()
-                .with_tune_seeds(atune_core::seed_protocol::MAX_FAN_WIDTH)
-                .with_test_seeds(atune_core::seed_protocol::MAX_FAN_WIDTH),
+                .with_tune_seeds(3)
+                .with_test_seeds(2)
+                .with_pairing(pairing)
+                .with_aggregate(Aggregate::Median),
+            "pairing {label}"
         );
+    }
+}
+
+#[test]
+fn seed_counts_outside_u32_are_rejected_not_clamped() {
+    for field in ["tune_seeds", "test_seeds"] {
+        for count in ["4294967296", "18446744073709551615", "-1", "2.5", r#""3""#] {
+            let (storage, report) =
+                import_seed_protocol(&format!(r#"{{"{field}":{count},"pairing":"paired"}}"#));
+            assert_eq!(report.incompatible, 1, "{field}={count}");
+            assert_eq!(
+                report.skipped_notes(),
+                [format!(
+                    "1× study attr `atune:seed_protocol`: `{field}` is not an integer in the u32 range"
+                )],
+                "{field}={count}"
+            );
+            assert_eq!(
+                imported_seed_protocol(&storage),
+                SeedProtocol::new(),
+                "{field}={count} is rejected, not clamped to u32::MAX"
+            );
+        }
     }
 
-    #[test]
-    fn multi_objective_directions_and_values() {
-        let text = concat!(
-            r#"{"op_code":0,"study_name":"mo","directions":[1,2]}"#,
-            "\n",
-            r#"{"op_code":4,"study_id":0,"datetime_start":"x"}"#,
-            "\n",
-            r#"{"op_code":6,"trial_id":0,"state":1,"values":[1.5,2.5]}"#,
-            "\n",
-        );
-        let (storage, report) = import(text);
-        assert_eq!(report.trials, 1);
-        let config = storage.study_config(StudyId::new(0)).unwrap();
-        assert_eq!(
-            config.directions(),
-            [Direction::Minimize, Direction::Maximize]
-        );
-        let trial = storage.get_trial(TrialId::new(0)).unwrap();
-        assert_eq!(trial.objective_value(), Some(&[1.5, 2.5][..]));
-    }
+    // An in-range count is kept exactly (here the study's fan-width cap,
+    // the largest count a study accepts).
+    let (storage, report) = import_seed_protocol(r#"{"tune_seeds":4096,"test_seeds":4096}"#);
+    assert_eq!(report.incompatible, 0);
+    assert_eq!(
+        imported_seed_protocol(&storage),
+        SeedProtocol::new()
+            .with_tune_seeds(atune_core::seed_protocol::MAX_FAN_WIDTH)
+            .with_test_seeds(atune_core::seed_protocol::MAX_FAN_WIDTH),
+    );
+}
+
+#[test]
+fn multi_objective_directions_and_values() {
+    let text = concat!(
+        r#"{"op_code":0,"study_name":"mo","directions":[1,2]}"#,
+        "\n",
+        r#"{"op_code":4,"study_id":0,"datetime_start":"x"}"#,
+        "\n",
+        r#"{"op_code":6,"trial_id":0,"state":1,"values":[1.5,2.5]}"#,
+        "\n",
+    );
+    let (storage, report) = import(text);
+    assert_eq!(report.trials, 1);
+    let config = storage.study_config(StudyId::new(0)).unwrap();
+    assert_eq!(
+        config.directions(),
+        [Direction::Minimize, Direction::Maximize]
+    );
+    let trial = storage.get_trial(TrialId::new(0)).unwrap();
+    assert_eq!(trial.objective_value(), Some(&[1.5, 2.5][..]));
+}

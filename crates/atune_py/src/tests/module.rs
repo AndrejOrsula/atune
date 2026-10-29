@@ -2,7 +2,7 @@
 
 use pyo3::prelude::*;
 
-use super::run;
+use super::support;
 
 /// 23. The submodules are **importable**, not merely reachable as attributes.
 ///
@@ -19,7 +19,7 @@ use super::run;
 fn submodules_are_importable() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"submodule_imports",
             cr#"
@@ -85,6 +85,37 @@ n_trials = len(study.trials)
     });
 }
 
+/// The top-level `atune.__all__`, sorted.
+const TOP_LEVEL_NAMES: [&str; 27] = [
+    "AtuneError",
+    "FrozenTrial",
+    "LedgerEntry",
+    "LineageNode",
+    "Mabc",
+    "MaxTrialsCallback",
+    "OnlineTuner",
+    "OutcomeUncertainError",
+    "Paused",
+    "PbtLite",
+    "Pruned",
+    "ReevalEntry",
+    "ReevalReport",
+    "ResourceLedger",
+    "RetryableError",
+    "Study",
+    "StudyDirection",
+    "Trial",
+    "TrialPruned",
+    "TrialState",
+    "__version__",
+    "create_study",
+    "create_trial",
+    "load_study",
+    "pb2",
+    "samplers",
+    "schedulers",
+];
+
 /// 24. Every symbol the `pystub` generator walks is reachable from the live
 ///     module, and the two submodules declare an `__all__`.
 ///
@@ -98,7 +129,7 @@ n_trials = len(study.trials)
 fn the_live_module_carries_the_registries_the_stub_generator_reads() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"stub_registries",
             cr#"
@@ -129,36 +160,7 @@ optimize_doc_starts = atune.Study.optimize.__doc__.startswith("Optimizes")
             .unwrap()
             .extract()
             .unwrap();
-        assert_eq!(
-            top,
-            [
-                "AtuneError",
-                "FrozenTrial",
-                "LedgerEntry",
-                "LineageNode",
-                "Mabc",
-                "MaxTrialsCallback",
-                "OnlineTuner",
-                "Paused",
-                "PbtLite",
-                "Pruned",
-                "ReevalEntry",
-                "ReevalReport",
-                "ResourceLedger",
-                "Study",
-                "StudyDirection",
-                "Trial",
-                "TrialPruned",
-                "TrialState",
-                "__version__",
-                "create_study",
-                "create_trial",
-                "load_study",
-                "pb2",
-                "samplers",
-                "schedulers",
-            ]
-        );
+        assert_eq!(top, TOP_LEVEL_NAMES);
         assert_eq!(
             samplers,
             [
@@ -204,7 +206,7 @@ optimize_doc_starts = atune.Study.optimize.__doc__.startswith("Optimizes")
 fn the_live_module_carries_the_online_tuner_signatures() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"online_registries",
             c"
@@ -234,5 +236,125 @@ online_doc = atune.OnlineTuner.__doc__
             "{pbt_lite_signature}"
         );
         assert!(online_doc.contains("round_rng") && online_doc.contains("intentionally not bound"));
+    });
+}
+
+#[test]
+fn python_surface_named_constraints_and_directions() {
+    crate::init_python();
+    Python::attach(|py| {
+        support::run(py, c"python_surface", c"\
+import atune
+s = atune.create_study(directions=['minimize', 'maximize'], sampler=atune.samplers.Nsga2(population_size=2))
+def objective(t):
+    t.set_constraint('10', '2.5')
+    t.set_constraint('2', -1)
+    t.set_constraint('limit', 0)
+    assert t.constraints == {'10': 2.5, '2': -1.0, 'limit': 0.0}
+    return [1.0, 2.0]
+s.optimize(objective, n_trials=2)
+assert s.trials[0].constraints == [-1.0, 2.5, 0.0]
+");
+    });
+}
+
+/// `Wilcoxon(alpha=)` is validated when the scheduler is built: a level
+/// outside the open interval `(0, 1)` — either endpoint, beyond it, or `NaN` —
+/// raises the core error as `atune.AtuneError`, while an interior level builds.
+#[test]
+fn wilcoxon_refuses_an_alpha_outside_the_open_unit_interval() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"wilcoxon_alpha",
+            cr#"
+import atune
+refused = []
+for alpha in [0.0, 1.0, -0.1, 1.1, float("inf"), float("-inf"), float("nan")]:
+    try:
+        atune.schedulers.Wilcoxon(alpha=alpha)
+    except atune.AtuneError as error:
+        refused.append(str(error))
+accepted = [type(atune.schedulers.Wilcoxon(alpha=a)).__name__ for a in (0.05, 0.5)]
+"#,
+        );
+        let refused: Vec<String> = module.getattr("refused").unwrap().extract().unwrap();
+        assert_eq!(
+            refused.len(),
+            7,
+            "every out-of-range alpha is refused: {refused:?}"
+        );
+        assert!(
+            refused.iter().all(|message| message.contains("alpha")),
+            "{refused:?}"
+        );
+        let accepted: Vec<String> = module.getattr("accepted").unwrap().extract().unwrap();
+        assert_eq!(accepted, ["Scheduler", "Scheduler"]);
+    });
+}
+
+/// a retryable core error and an uncertain commit each raise their own
+/// subclass of `AtuneError`, split as `Error::is_retryable` splits them, so a
+/// caller can retry the first and must inspect state after the second; every
+/// other error, `Backpressure` included, stays a plain `AtuneError`.
+#[test]
+fn retryable_and_uncertain_errors_raise_their_own_classes() {
+    use crate::errors::{AtuneError, OutcomeUncertainError, RetryableError, err_to_py};
+    use atune_facade::Error;
+
+    crate::init_python();
+    Python::attach(|py| {
+        for error in [Error::LostRace, Error::LeaseLost] {
+            let message = error.to_string();
+            let raised = err_to_py(error);
+            assert!(raised.is_instance_of::<RetryableError>(py), "{message}");
+            assert!(raised.is_instance_of::<AtuneError>(py), "{message}");
+            assert!(
+                !raised.is_instance_of::<OutcomeUncertainError>(py),
+                "{message}"
+            );
+            assert_eq!(raised.value(py).to_string(), message);
+        }
+        let uncertain = err_to_py(Error::OutcomeUncertain(
+            "commit reported an I/O error".into(),
+        ));
+        assert!(uncertain.is_instance_of::<OutcomeUncertainError>(py));
+        assert!(uncertain.is_instance_of::<AtuneError>(py));
+        assert!(!uncertain.is_instance_of::<RetryableError>(py));
+        assert_eq!(
+            uncertain.value(py).to_string(),
+            "outcome uncertain: commit reported an I/O error"
+        );
+        for error in [
+            Error::Backpressure("outbox full".into()),
+            Error::Conflict("trial is finished".into()),
+            Error::Storage("disk full".into()),
+        ] {
+            let message = error.to_string();
+            let raised = err_to_py(error);
+            assert!(raised.is_instance_of::<AtuneError>(py), "{message}");
+            assert!(!raised.is_instance_of::<RetryableError>(py), "{message}");
+            assert!(
+                !raised.is_instance_of::<OutcomeUncertainError>(py),
+                "{message}"
+            );
+        }
+
+        let module = support::run(
+            py,
+            c"typed_errors",
+            c"
+import atune
+hierarchy = [
+    issubclass(atune.RetryableError, atune.AtuneError),
+    issubclass(atune.OutcomeUncertainError, atune.AtuneError),
+    issubclass(atune.OutcomeUncertainError, atune.RetryableError),
+    issubclass(atune.RetryableError, atune.OutcomeUncertainError),
+]
+",
+        );
+        let hierarchy: Vec<bool> = module.getattr("hierarchy").unwrap().extract().unwrap();
+        assert_eq!(hierarchy, [true, true, false, false]);
     });
 }

@@ -7,10 +7,7 @@
 //! same five queries, differing only in the sub-select that names the trials
 //! they are interested in.
 
-use super::encode::{
-    from_json, join_f64, no_trial, param_from_columns, seq_bound, sql, state_from_text, to_i64,
-    to_u64,
-};
+use super::encode;
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, TrialNumber, WorkerId};
 use atune_core::space::Distribution;
@@ -37,17 +34,17 @@ const AFTER_CURSOR_LIMITED: &str =
 
 /// One trial's snapshot.
 pub(super) fn load_trial(conn: &Connection, trial: TrialId) -> Result<FrozenTrial> {
-    let id = to_i64(trial.get());
+    let id = encode::to_i64(trial.get());
     let mut trials = base_rows(conn, ONE_TRIAL, rusqlite::params![id])?;
     if trials.is_empty() {
-        return Err(no_trial(trial));
+        return Err(encode::no_trial(trial));
     }
     fill(conn, &mut trials, ONE_TRIAL, rusqlite::params![id])?;
     trials
         .into_values()
         .next()
         .map(|(_, trial)| trial)
-        .ok_or_else(|| no_trial(trial))
+        .ok_or_else(|| encode::no_trial(trial))
 }
 
 /// Every trial of `study` whose last change is strictly after `cursor`.
@@ -56,7 +53,7 @@ pub(super) fn load_deltas(
     study: StudyId,
     cursor: Cursor,
 ) -> Result<Vec<TrialDelta>> {
-    let args = rusqlite::params![to_i64(study.get()), seq_bound(cursor.get())];
+    let args = rusqlite::params![encode::to_i64(study.get()), encode::seq_bound(cursor.get())];
     deltas_matching(conn, AFTER_CURSOR, args)
 }
 
@@ -72,8 +69,12 @@ pub(super) fn load_deltas_limited(
     cursor: Cursor,
     max_trials: usize,
 ) -> Result<(Vec<TrialDelta>, bool)> {
-    let study_id = to_i64(study.get());
-    let args = rusqlite::params![study_id, seq_bound(cursor.get()), row_limit(max_trials)];
+    let study_id = encode::to_i64(study.get());
+    let args = rusqlite::params![
+        study_id,
+        encode::seq_bound(cursor.get()),
+        row_limit(max_trials)
+    ];
     let deltas = deltas_matching(conn, AFTER_CURSOR_LIMITED, args)?;
 
     // A full page and a truncated one are indistinguishable by length, and the
@@ -83,10 +84,10 @@ pub(super) fn load_deltas_limited(
         Some(last) if deltas.len() == max_trials => conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM trial WHERE study = ?1 AND seq > ?2)",
-                rusqlite::params![study_id, seq_bound(last.seq)],
+                rusqlite::params![study_id, encode::seq_bound(last.seq)],
                 |row| row.get::<_, bool>(0),
             )
-            .map_err(|err| sql("checking for a further sync page", &err))?,
+            .map_err(|err| encode::sql("checking for a further sync page", &err))?,
         _ => false,
     };
     Ok((deltas, more))
@@ -136,14 +137,14 @@ fn base_rows(
     let query = format!("SELECT {TRIAL_COLUMNS} FROM trial WHERE id IN ({filter})");
     let mut statement = conn
         .prepare(&query)
-        .map_err(|err| sql("preparing the trial read", &err))?;
+        .map_err(|err| encode::sql("preparing the trial read", &err))?;
     let rows = statement
         .query_map(args, base_from_row)
-        .map_err(|err| sql("reading trials", &err))?;
+        .map_err(|err| encode::sql("reading trials", &err))?;
 
     let mut trials = BTreeMap::new();
     for row in rows {
-        let (seq, trial) = row.map_err(|err| sql("reading a trial row", &err))??;
+        let (seq, trial) = row.map_err(|err| encode::sql("reading a trial row", &err))??;
         trials.insert(trial.id, (seq, trial));
     }
     Ok(trials)
@@ -179,21 +180,21 @@ fn base_from_row(row: &Row<'_>) -> rusqlite::Result<Result<(u64, FrozenTrial)>> 
 
     Ok((|| {
         let mut trial = FrozenTrial::new(
-            TrialId::new(to_u64(id)),
-            TrialNumber::new(to_u64(number)),
-            StudyId::new(to_u64(study)),
-            to_u64(created),
+            TrialId::new(encode::to_u64(id)),
+            TrialNumber::new(encode::to_u64(number)),
+            StudyId::new(encode::to_u64(study)),
+            encode::to_u64(created),
         );
-        trial.state = state_from_text(&state)?;
-        trial.finished_at_millis = finished.map(to_u64);
-        trial.heartbeat_millis = heartbeat.map(to_u64);
+        trial.state = encode::state_from_text(&state)?;
+        trial.finished_at_millis = finished.map(encode::to_u64);
+        trial.heartbeat_millis = heartbeat.map(encode::to_u64);
         trial.retries = u32::try_from(retries)
             .map_err(|_| Error::Storage(format!("sqlite: trial {id} has {retries} retries")))?;
         trial.error = error;
-        trial.worker = worker.map(|raw| WorkerId::new(to_u64(raw)));
-        trial.parent = parent.map(|raw| TrialId::new(to_u64(raw)));
-        trial.user_attrs = from_json("trial user attributes", &user_attrs)?;
-        Ok((to_u64(seq), trial))
+        trial.worker = worker.map(|raw| WorkerId::new(encode::to_u64(raw)));
+        trial.parent = parent.map(|raw| TrialId::new(encode::to_u64(raw)));
+        trial.user_attrs = encode::from_json("trial user attributes", &user_attrs)?;
+        Ok((encode::to_u64(seq), trial))
     })())
 }
 
@@ -203,7 +204,7 @@ fn trial_mut<'a>(
     raw: i64,
     table: &str,
 ) -> Result<&'a mut FrozenTrial> {
-    let id = TrialId::new(to_u64(raw));
+    let id = TrialId::new(encode::to_u64(raw));
     trials
         .get_mut(&id)
         .map(|(_, trial)| trial)
@@ -222,7 +223,7 @@ fn load_params(
     );
     let mut statement = conn
         .prepare(&query)
-        .map_err(|err| sql("preparing the parameter read", &err))?;
+        .map_err(|err| encode::sql("preparing the parameter read", &err))?;
     let rows = statement
         .query_map(args, |row| {
             Ok((
@@ -235,15 +236,16 @@ fn load_params(
                 row.get::<_, Option<String>>(6)?,
             ))
         })
-        .map_err(|err| sql("reading parameters", &err))?;
+        .map_err(|err| encode::sql("reading parameters", &err))?;
 
     for row in rows {
         let (raw, name, kind, num, num_tag, int_value, dist) =
-            row.map_err(|err| sql("reading a parameter row", &err))?;
-        let value = param_from_columns(&name, &kind, num, num_tag.as_deref(), int_value)?;
+            row.map_err(|err| encode::sql("reading a parameter row", &err))?;
+        let value = encode::param_from_columns(&name, &kind, num, num_tag.as_deref(), int_value)?;
         let trial = trial_mut(trials, raw, "trial_param")?;
         if let Some(dist) = dist {
-            let dist: Distribution = from_json(&format!("the distribution of `{name}`"), &dist)?;
+            let dist: Distribution =
+                encode::from_json(&format!("the distribution of `{name}`"), &dist)?;
             trial.distributions.insert(name.clone(), dist);
         }
         trial.params.insert(name, value);
@@ -262,7 +264,7 @@ fn load_values(
     );
     let mut statement = conn
         .prepare(&query)
-        .map_err(|err| sql("preparing the objective read", &err))?;
+        .map_err(|err| encode::sql("preparing the objective read", &err))?;
     let rows = statement
         .query_map(args, |row| {
             Ok((
@@ -271,11 +273,11 @@ fn load_values(
                 row.get::<_, Option<String>>(2)?,
             ))
         })
-        .map_err(|err| sql("reading objective values", &err))?;
+        .map_err(|err| encode::sql("reading objective values", &err))?;
 
     for row in rows {
-        let (raw, value, tag) = row.map_err(|err| sql("reading an objective row", &err))?;
-        let value = join_f64("an objective value", value, tag.as_deref())?;
+        let (raw, value, tag) = row.map_err(|err| encode::sql("reading an objective row", &err))?;
+        let value = encode::join_f64("an objective value", value, tag.as_deref())?;
         trial_mut(trials, raw, "trial_value")?
             .values
             .get_or_insert_default()
@@ -297,20 +299,20 @@ fn load_reports(
     );
     let mut statement = conn
         .prepare(&query)
-        .map_err(|err| sql("preparing the report read", &err))?;
+        .map_err(|err| encode::sql("preparing the report read", &err))?;
     let rows = statement
         .query_map(args, |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
         })
-        .map_err(|err| sql("reading reports", &err))?;
+        .map_err(|err| encode::sql("reading reports", &err))?;
     // `ORDER BY ord` is acceptance order, which is the order the contract keeps
     // (`Storage::report`): a never-seen step is appended even when it is
     // numerically earlier than one already recorded.
     for row in rows {
-        let (raw, step) = row.map_err(|err| sql("reading a report row", &err))?;
+        let (raw, step) = row.map_err(|err| encode::sql("reading a report row", &err))?;
         trial_mut(trials, raw, "trial_report")?
             .intermediates
-            .push((to_u64(step), Vec::new()));
+            .push((encode::to_u64(step), Vec::new()));
     }
 
     let query = format!(
@@ -319,7 +321,7 @@ fn load_reports(
     );
     let mut statement = conn
         .prepare(&query)
-        .map_err(|err| sql("preparing the report-value read", &err))?;
+        .map_err(|err| encode::sql("preparing the report-value read", &err))?;
     let rows = statement
         .query_map(args, |row| {
             Ok((
@@ -329,11 +331,12 @@ fn load_reports(
                 row.get::<_, Option<String>>(3)?,
             ))
         })
-        .map_err(|err| sql("reading report values", &err))?;
+        .map_err(|err| encode::sql("reading report values", &err))?;
 
     for row in rows {
-        let (raw, ord, value, tag) = row.map_err(|err| sql("reading a report-value row", &err))?;
-        let value = join_f64("an intermediate value", value, tag.as_deref())?;
+        let (raw, ord, value, tag) =
+            row.map_err(|err| encode::sql("reading a report-value row", &err))?;
+        let value = encode::join_f64("an intermediate value", value, tag.as_deref())?;
         // Every trial in the map arrived with an empty `intermediates`, filled
         // above in `ord` order, so the acceptance ordinal *is* the index.
         let index = usize::try_from(ord)

@@ -17,6 +17,7 @@ use atune::storage::{Cursor, JournalOptions, JournalStorage, MemStorage, Storage
 use atune::study::{Budget, Study, StudyConfig};
 use atune::trial::TrialState;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -113,7 +114,7 @@ impl Options {
             repeats: 1,
             out: PathBuf::new(),
         };
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         while let Some(flag) = args.next() {
             if !seen.insert(flag.clone()) {
                 return Err(format!("duplicate flag: {flag}").into());
@@ -154,18 +155,8 @@ impl Options {
         {
             return Err("backends must be mem,journal,sqlite".into());
         }
-        if options
-            .trials
-            .iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            .len()
-            != options.trials.len()
-            || options
-                .backends
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                != options.backends.len()
+        if options.trials.iter().collect::<BTreeSet<_>>().len() != options.trials.len()
+            || options.backends.iter().collect::<BTreeSet<_>>().len() != options.backends.len()
         {
             return Err("duplicate trial count or backend".into());
         }
@@ -254,19 +245,19 @@ fn run_row(
         // admission cap and the default snapshot collection-entry cap. Opt in
         // explicitly for this authorized scale workload;
         // keep production defaults and the timed ask/suggest/tell path intact.
-        "journal" => Arc::new(JournalStorage::with_options(
+        "journal" => Arc::new(JournalStorage::try_new_with_options(
             path.with_extension("atj"),
             JournalOptions::new()
                 .max_journal_bytes(512 * 1024 * 1024)
                 .max_records(8 * 1024 * 1024),
         )?),
-        "sqlite" => Arc::new(SqliteStorage::open(path.with_extension("db"))?),
+        "sqlite" => Arc::new(SqliteStorage::try_new(path.with_extension("db"))?),
         _ => return Err(format!("unsupported backend: {backend}").into()),
     };
     let study = Study::builder()
         .storage(Arc::clone(&storage))
         .sampler(arm.sampler())
-        .budget(Budget::trials(u64::try_from(trials)?))
+        .budget(Budget::new_with_trials(u64::try_from(trials)?))
         .create(StudyConfig::new("overhead").with_seed(u64::from(seed)))?;
     let window = trials.min(100.max(trials / 100));
     let mut samples = Vec::with_capacity(window);

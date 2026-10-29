@@ -2,10 +2,10 @@
 //!
 //! The same advisory engine as `atune doctor` and the report's *Findings*
 //! section runs here as text lines. Native study loading uses
-//! [`Diagnosis::compute_snapshot`] over the canonical hydrated snapshot;
-//! bundled browser demos use [`Diagnosis::compute`] over their immutable
-//! [`StudyView`]. Both paths use sampler `None` — a viewer has no
-//! `--sampler` flag and a study records no sampler, so the two
+//! [`atune::diagnose::Diagnosis::compute_snapshot`] over the canonical hydrated
+//! snapshot; bundled browser demos use [`atune::diagnose::Diagnosis::compute`]
+//! over their immutable [`StudyView`]. Both paths use sampler `None` — a viewer
+//! has no `--sampler` flag and a study records no sampler, so the two
 //! sampler-dependent findings are omitted exactly as `atune doctor` without
 //! `--sampler` omits them. The rules that did not run are listed under
 //! *Not checked*, and the closing caption says where to get the sampler ones.
@@ -17,7 +17,6 @@
 //! engine's `Inert` rule runs PED-ANOVA, which has no business inside an
 //! immediate-mode redraw.
 
-use atune::diagnose::{Diagnosis, MIN_TRIALS_TO_DIAGNOSE};
 use atune_core::study::StudySnapshot;
 use atune_core::study::StudyView;
 
@@ -25,21 +24,24 @@ use atune_core::study::StudyView;
 /// stanza (message, fix, optional paste-ready `try:`) or the all-clear line,
 /// then the rules that did not run; or the single too-few line.
 pub(crate) fn finding_lines(view: &StudyView) -> Vec<String> {
-    finding_lines_for(&Diagnosis::compute(view, None))
+    finding_lines_for(&atune::diagnose::Diagnosis::compute(view, None))
 }
 
 /// Renders findings from one canonical hydrated observer snapshot. The policy,
 /// constraints, and trial population therefore come from the same observation
 /// as the GUI's best, history, Pareto, and importance views.
 pub(crate) fn finding_lines_snapshot(snapshot: &StudySnapshot) -> Vec<String> {
-    finding_lines_for(&Diagnosis::compute_snapshot(snapshot, None))
+    finding_lines_for(&atune::diagnose::Diagnosis::compute_snapshot(
+        snapshot, None,
+    ))
 }
 
-fn finding_lines_for(diagnosis: &Diagnosis) -> Vec<String> {
+fn finding_lines_for(diagnosis: &atune::diagnose::Diagnosis) -> Vec<String> {
     if diagnosis.insufficient_data {
         return vec![format!(
             "Too few trials to say anything yet ({} completed; the doctor needs at least {}).",
-            diagnosis.completed, MIN_TRIALS_TO_DIAGNOSE,
+            diagnosis.completed,
+            atune::diagnose::MIN_TRIALS_TO_DIAGNOSE,
         )];
     }
     if diagnosis.findings.is_empty() && diagnosis.unchecked.is_empty() {
@@ -99,9 +101,10 @@ mod tests {
         trial.state = TrialState::Complete;
         trial.values = Some(vec![value]);
         trial.params.insert("x", ParamValue::F64(x));
-        trial
-            .distributions
-            .insert("x".to_owned(), Distribution::float(0.0, 100.0).unwrap());
+        trial.distributions.insert(
+            "x".to_owned(),
+            Distribution::try_new_with_float(0.0, 100.0).unwrap(),
+        );
         trial
     }
 

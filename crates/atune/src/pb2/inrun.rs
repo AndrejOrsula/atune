@@ -26,7 +26,7 @@
 //! use atune::pb2::{Explore, InRunPopulation};
 //! use atune::{Distribution, ParamSpec, SpaceSchema};
 //!
-//! let space = SpaceSchema::new([ParamSpec::new("lr", Distribution::float_log(1e-5, 1e-2)?)?])?;
+//! let space = SpaceSchema::try_new([ParamSpec::try_new("lr", Distribution::try_new_with_log_float(1e-5, 1e-2)?)?])?;
 //! let mut population = InRunPopulation::builder(space, 4).seed(7).explore(Explore::Pb2).build()?;
 //! for boundary in 1..=6_u32 {
 //!     for member in 0..population.members() {
@@ -54,7 +54,7 @@
 //! - **Start fitness is a GP input** (`MultiTaskPB2`, Hog et al., TMLR 2025):
 //!   improvement depends on where a learner starts; the query fixes it at the
 //!   donor's fitness.
-//! - **Estimated noise** ([`TvGp::fit_noisy`]) instead of a fixed jitter.
+//! - **Estimated noise** ([`TvGp::try_new_with_noise`]) instead of a fixed jitter.
 //! - **Time is the decision round**, not a span normalized to `[0, 1]`, so the
 //!   forgetting factor `(1 − ε)^(Δround/2)` genuinely discounts old rounds.
 //! - **Boundary-local batch diversity**: every kept member's `θ` and every
@@ -86,12 +86,12 @@
 //! run-wide counter shared by all members, such as environment transitions.
 //! After an exploit the recipient keeps its own counter; its next improvement
 //! is measured from the donor's fitness over the interval it trains.
+use super::scheduler::{INITIAL_REFINE_STEP, PERTURB_UNIT_STEP};
 use super::{
-    DEFAULT_CANDIDATES, DEFAULT_REFINEMENT_ROUNDS, INITIAL_REFINE_STEP, MAX_CANDIDATES,
-    MIN_OBSERVATIONS, PERTURB_UNIT_STEP, TvGp, auto_beta, count_as_f64, oriented,
+    DEFAULT_CANDIDATES, DEFAULT_REFINEMENT_ROUNDS, MAX_CANDIDATES, MIN_OBSERVATIONS, TvGp,
 };
 use atune_core::error::{Error, Result};
-use atune_core::seed::{Stream, rng_from_seed, seed_for};
+use atune_core::seed::Stream;
 use atune_core::space::{Assignment, Distribution, SpaceSchema};
 use atune_core::storage::StateBlob;
 use atune_core::study::Direction;
@@ -147,6 +147,7 @@ pub enum Explore {
 
 /// One exploit decision: copy learner `donor` into `recipient`, then give the
 /// recipient `params`.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Exploit {
     /// The member whose learner state is overwritten.
@@ -159,6 +160,7 @@ pub struct Exploit {
 
 /// One step of a member's schedule: the parameters in force from `progress`
 /// onward (in the host's progress units).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LineageEntry {
     /// The progress at which these parameters took effect.
@@ -338,7 +340,7 @@ impl InRunPopulation {
             state.feasible = false;
             return Ok(());
         }
-        let value = oriented(fitness, direction);
+        let value = super::scheduler::oriented(fitness, direction);
         if let Some((start_progress, start)) = state.anchor
             && progress > start_progress
         {
@@ -375,7 +377,11 @@ impl InRunPopulation {
     /// space (a malformed distribution).
     pub fn decide(&mut self) -> Result<Vec<Exploit>> {
         self.commit_staged();
-        let mut rng = rng_from_seed(seed_for(self.config.seed, self.round, Stream::Scheduler));
+        let mut rng = atune_core::seed::rng_from_seed(atune_core::seed::seed_for(
+            self.config.seed,
+            self.round,
+            Stream::Scheduler,
+        ));
         let ready = self.config.ready_reports;
         let mut eligible: Vec<(usize, f64)> = self
             .members
@@ -404,7 +410,8 @@ impl InRunPopulation {
             .take(donor_count)
             .map(|(index, _)| *index)
             .collect();
-        for (index, _) in eligible.iter().rev().take(k) {
+        let worst_eligible_members = eligible.iter().rev().take(k);
+        for (index, _) in worst_eligible_members {
             if !recipients.contains(index) {
                 recipients.push(*index);
             }
@@ -474,7 +481,7 @@ impl InRunPopulation {
         let state = Snapshot {
             axes: self.config.axes.clone(),
             seed: self.config.seed,
-            settings: Settings::of(&self.config),
+            settings: Settings::new(&self.config),
             round: self.round,
             members: self.members.clone(),
             observations: self.observations.clone(),
@@ -520,7 +527,7 @@ impl InRunPopulation {
         if state.seed != self.config.seed {
             return Err("seed does not match".into());
         }
-        if state.settings != Settings::of(&self.config) {
+        if state.settings != Settings::new(&self.config) {
             return Err("builder settings do not match".into());
         }
         if state.members.len() != self.members.len() {
@@ -638,11 +645,11 @@ impl InRunPopulation {
             .map(|o| with_start(&o.theta, use_start.then(|| start_scale.unit(o.start))))
             .collect();
         let targets: Vec<f64> = self.observations.iter().map(|o| o.y).collect();
-        let gp = TvGp::fit_noisy(&times, &inputs, &targets).ok()?;
+        let gp = TvGp::try_new_with_noise(&times, &inputs, &targets).ok()?;
         Some(Model {
             gp,
             start_scale,
-            beta: auto_beta(self.observations.len()),
+            beta: super::scheduler::auto_beta(self.observations.len()),
         })
     }
 
@@ -824,9 +831,9 @@ struct Proposal {
 
 /// A configuration already live (or proposed) this round.
 #[derive(Debug, Clone, Copy)]
-struct Taken<'a> {
-    theta: &'a [f64],
-    params: &'a Assignment,
+struct Taken<'candidate_data> {
+    theta: &'candidate_data [f64],
+    params: &'candidate_data Assignment,
     start: Option<f64>,
 }
 
@@ -880,9 +887,9 @@ fn quantile_count(eligible: usize, quantile: f64) -> usize {
     if eligible < 2 {
         return 0;
     }
-    let target = count_as_f64(eligible) * quantile;
+    let target = crate::gp::linalg::count_as_f64(eligible) * quantile;
     let mut k = 1;
-    while k < eligible / 2 && count_as_f64(k + 1) <= target {
+    while k < eligible / 2 && crate::gp::linalg::count_as_f64(k + 1) <= target {
         k += 1;
     }
     k.min(eligible / 2)
@@ -948,7 +955,7 @@ struct Settings {
 }
 
 impl Settings {
-    fn of(config: &Config) -> Self {
+    fn new(config: &Config) -> Self {
         Self {
             direction: config.direction,
             explore: config.explore,
@@ -1054,8 +1061,10 @@ impl InRunPopulationBuilder {
         self
     }
 
-    /// The cap on retained GP observations, at least the minimum the GP needs
-    /// (default [`DEFAULT_MAX_OBSERVATIONS`]).
+    /// The cap on retained GP observations, in
+    /// [`MIN_OBSERVATIONS`]..=
+    /// [`MAX_OBSERVATIONS`](super::MAX_OBSERVATIONS) (default
+    /// [`DEFAULT_MAX_OBSERVATIONS`]).
     #[must_use]
     pub const fn max_observations(mut self, cap: usize) -> Self {
         self.max_observations = cap;
@@ -1134,9 +1143,10 @@ impl InRunPopulationBuilder {
         {
             return invalid(format!("trust_region must be in (0, 1], got {radius}"));
         }
-        if self.max_observations < MIN_OBSERVATIONS {
+        if !(MIN_OBSERVATIONS..=super::MAX_OBSERVATIONS).contains(&self.max_observations) {
             return invalid(format!(
-                "max_observations must be at least {MIN_OBSERVATIONS}, got {}",
+                "max_observations must be in {MIN_OBSERVATIONS}..={}, got {}",
+                super::MAX_OBSERVATIONS,
                 self.max_observations
             ));
         }
@@ -1159,7 +1169,11 @@ impl InRunPopulationBuilder {
         let axes = self.validated_axes()?;
         let invalid =
             |detail: String| Err(Error::InvalidSpace(format!("in-run population: {detail}")));
-        let mut rng = rng_from_seed(seed_for(self.seed, 0, Stream::Sampler));
+        let mut rng = atune_core::seed::rng_from_seed(atune_core::seed::seed_for(
+            self.seed,
+            0,
+            Stream::Sampler,
+        ));
         let n = self.members;
         let mut thetas = vec![vec![0.0; axes.len()]; n];
         for axis in 0..axes.len() {
@@ -1168,7 +1182,8 @@ impl InRunPopulationBuilder {
                 strata.swap(i, rng.random_range(0..=i));
             }
             for (theta, stratum) in thetas.iter_mut().zip(strata) {
-                theta[axis] = (count_as_f64(stratum) + rng.random::<f64>()) / count_as_f64(n);
+                theta[axis] = (crate::gp::linalg::count_as_f64(stratum) + rng.random::<f64>())
+                    / crate::gp::linalg::count_as_f64(n);
             }
         }
         let mut members = Vec::with_capacity(n);
@@ -1246,9 +1261,13 @@ mod tests {
     use atune_core::study::Direction;
 
     fn space() -> SpaceSchema {
-        SpaceSchema::new([
-            ParamSpec::new("lr", Distribution::float_log(1e-5, 1e-1).unwrap()).unwrap(),
-            ParamSpec::new("batch", Distribution::int(16, 512).unwrap()).unwrap(),
+        SpaceSchema::try_new([
+            ParamSpec::try_new(
+                "lr",
+                Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
+            )
+            .unwrap(),
+            ParamSpec::try_new("batch", Distribution::try_new_with_int(16, 512).unwrap()).unwrap(),
         ])
         .unwrap()
     }
@@ -1325,32 +1344,43 @@ mod tests {
         let mut missing = Assignment::new();
         missing.insert("lr", ParamValue::F64(3e-4));
 
-        InRunPopulation::builder(space(), 2)
+        let _ = InRunPopulation::builder(space(), 2)
             .initial(0, missing)
             .build()
             .unwrap_err();
 
-        InRunPopulation::builder(space(), 2)
+        let _ = InRunPopulation::builder(space(), 2)
             .initial(2, params)
             .build()
             .unwrap_err();
-        InRunPopulation::builder(space(), 1).build().unwrap_err();
+        let _ = InRunPopulation::builder(space(), 1).build().unwrap_err();
 
-        InRunPopulation::builder(space(), 4)
+        let _ = InRunPopulation::builder(space(), 4)
             .quantile(0.6)
             .build()
             .unwrap_err();
-        let cat = SpaceSchema::new([ParamSpec::new("a", Distribution::Bool).unwrap()]).unwrap();
-        InRunPopulation::builder(cat, 2).build().unwrap_err();
+        let cat =
+            SpaceSchema::try_new([ParamSpec::try_new("a", Distribution::Bool).unwrap()]).unwrap();
+        let _ = InRunPopulation::builder(cat, 2).build().unwrap_err();
+
+        // the observation cap is bounded by what the GP can train on.
+        let _ = InRunPopulation::builder(space(), 2)
+            .max_observations(super::super::MAX_OBSERVATIONS)
+            .build()
+            .unwrap();
+        let _ = InRunPopulation::builder(space(), 2)
+            .max_observations(super::super::MAX_OBSERVATIONS + 1)
+            .build()
+            .unwrap_err();
     }
 
     #[test]
     fn report_rejects_unknown_members_and_decreasing_progress() {
         let mut p = InRunPopulation::builder(space(), 2).build().unwrap();
-        p.report(2, 1.0, 0.0, true).unwrap_err();
+        let _ = p.report(2, 1.0, 0.0, true).unwrap_err();
         p.report(0, 2.0, 0.0, true).unwrap();
-        p.report(0, 1.0, 0.0, true).unwrap_err();
-        p.report(0, f64::NAN, 0.0, true).unwrap_err();
+        let _ = p.report(0, 1.0, 0.0, true).unwrap_err();
+        let _ = p.report(0, f64::NAN, 0.0, true).unwrap_err();
     }
 
     #[test]
@@ -1554,16 +1584,20 @@ mod tests {
             .unwrap();
         drive(&mut p, 2);
         let blob = p.snapshot().unwrap();
-        let narrower = SpaceSchema::new([
-            ParamSpec::new("lr", Distribution::float_log(1e-4, 1e-1).unwrap()).unwrap(),
-            ParamSpec::new("batch", Distribution::int(16, 512).unwrap()).unwrap(),
+        let narrower = SpaceSchema::try_new([
+            ParamSpec::try_new(
+                "lr",
+                Distribution::try_new_with_log_float(1e-4, 1e-1).unwrap(),
+            )
+            .unwrap(),
+            ParamSpec::try_new("batch", Distribution::try_new_with_int(16, 512).unwrap()).unwrap(),
         ])
         .unwrap();
         let mut other = InRunPopulation::builder(narrower, 4)
             .seed(9)
             .build()
             .unwrap();
-        other.restore(&blob).unwrap_err();
+        let _ = other.restore(&blob).unwrap_err();
 
         for (kind, version) in [
             ("atune.ipbt", super::INRUN_BLOB_VERSION),
@@ -1589,7 +1623,7 @@ mod tests {
             .seed(9)
             .build()
             .unwrap();
-        q.restore(&corrupt).unwrap_err();
+        let _ = q.restore(&corrupt).unwrap_err();
 
         let mut state: super::Snapshot = blob.decode().unwrap();
         state.observations[0].round = u64::MAX;
@@ -1599,20 +1633,20 @@ mod tests {
             &state,
         )
         .unwrap();
-        q.restore(&future).unwrap_err();
+        let _ = q.restore(&future).unwrap_err();
 
         let mut minimize = InRunPopulation::builder(space(), 4)
             .seed(9)
             .direction(Direction::Minimize)
             .build()
             .unwrap();
-        minimize.restore(&blob).unwrap_err();
+        let _ = minimize.restore(&blob).unwrap_err();
         let mut perturb = InRunPopulation::builder(space(), 4)
             .seed(9)
             .explore(Explore::Perturb)
             .build()
             .unwrap();
-        perturb.restore(&blob).unwrap_err();
+        let _ = perturb.restore(&blob).unwrap_err();
         q.restore(&blob).unwrap();
     }
 
@@ -1625,12 +1659,11 @@ mod tests {
         drive(&mut source, 2);
         let blob = source.snapshot().unwrap();
         let mut state: super::Snapshot = blob.decode().unwrap();
-        let member = state
+        let (member, (progress, fitness)) = state
             .members
             .iter_mut()
-            .find(|member| member.anchor.is_some())
+            .find_map(|member| member.anchor.map(|anchor| (member, anchor)))
             .expect("a driven member has an anchor");
-        let (progress, fitness) = member.anchor.unwrap();
         member.anchor = Some((progress + 1.0, fitness));
         let corrupt = atune_core::storage::StateBlob::encode(
             super::INRUN_BLOB_KIND,
@@ -1653,7 +1686,7 @@ mod tests {
     #[test]
     fn trust_region_bounds_pb2_proposals() {
         for bad in [0.0, -0.1, 1.5, f64::NAN] {
-            InRunPopulation::builder(space(), 4)
+            let _ = InRunPopulation::builder(space(), 4)
                 .trust_region(Some(bad))
                 .build()
                 .unwrap_err();
@@ -1727,11 +1760,12 @@ mod tests {
 
     #[test]
     fn initial_assignments_are_kept_exactly() {
-        let wide =
-            SpaceSchema::new([
-                ParamSpec::new("x", Distribution::int(i64::MIN, i64::MAX).unwrap()).unwrap(),
-            ])
-            .unwrap();
+        let wide = SpaceSchema::try_new([ParamSpec::try_new(
+            "x",
+            Distribution::try_new_with_int(i64::MIN, i64::MAX).unwrap(),
+        )
+        .unwrap()])
+        .unwrap();
         let mut params = Assignment::new();
         params.insert("x", ParamValue::I64(1));
         let p = InRunPopulation::builder(wide, 2)
@@ -1840,6 +1874,6 @@ mod tests {
             .seed(9)
             .build()
             .unwrap();
-        wrong.restore(&blob).unwrap_err();
+        let _ = wrong.restore(&blob).unwrap_err();
     }
 }

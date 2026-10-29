@@ -3,12 +3,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{Event, MessageEvent, Worker, WorkerOptions, WorkerType};
 
 use super::Shared;
 use crate::model_job::{ModelReply, ModelRequest, ModelService};
-use crate::model_worker::{decode_reply, encode_request, kind};
+use crate::model_worker;
 
 #[derive(Default)]
 struct Inbox {
@@ -51,7 +52,7 @@ impl WorkerService {
         let message = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
             let mut inbox = messages.borrow_mut();
             let data = event.data();
-            match kind(&data).as_deref() {
+            match model_worker::kind(&data).as_deref() {
                 Ok("ready") => {
                     inbox.ready = true;
                     for queued in core::mem::take(&mut inbox.queued) {
@@ -62,7 +63,7 @@ impl WorkerService {
                     }
                 }
                 Ok("error") | Err(_) => inbox.failed = true,
-                _ => match decode_reply(&data) {
+                _ => match model_worker::decode_reply(&data) {
                     Ok(reply) => inbox.replies.push(reply),
                     Err(_) => inbox.failed = true,
                 },
@@ -90,7 +91,8 @@ impl WorkerService {
 
 impl ModelService for WorkerService {
     fn request(&mut self, request: ModelRequest) -> Result<(), String> {
-        let message = encode_request(request).map_err(|_| "model request encoding failed")?;
+        let message =
+            model_worker::encode_request(request).map_err(|_| "model request encoding failed")?;
         let mut inbox = self.inbox.borrow_mut();
         if inbox.failed {
             return Err("model worker unavailable".into());

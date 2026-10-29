@@ -2,7 +2,7 @@
 
 use pyo3::prelude::*;
 
-use super::run;
+use super::support;
 
 /// 25. A second `create_study` on a storage that already holds one
 ///     **raises**, rather than silently starting a second study whose trials
@@ -17,7 +17,7 @@ use super::run;
 fn a_second_create_study_on_a_non_empty_storage_raises() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"second_create",
             cr#"
@@ -113,7 +113,7 @@ except BaseException as error:
 fn load_study_continues_a_journal_backed_study() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"load_journal",
             cr#"
@@ -171,7 +171,7 @@ best_number = loaded.best_trial.number
 fn load_study_continues_a_sqlite_backed_study() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"load_sqlite",
             cr#"
@@ -216,7 +216,7 @@ numbers = [trial.number for trial in loaded.trials]
 fn load_study_verifies_the_requested_name() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"load_name_check",
             cr#"
@@ -273,7 +273,7 @@ unnamed = atune.load_study(path) is not None
         // binding itself must persist the scheduler marker that another
         // process (notably CLI ask/tell) uses to reject ambiguous composition.
         let path: String = module.getattr("path").unwrap().extract().unwrap();
-        let storage = atune_facade::storage::JournalStorage::open(path).unwrap();
+        let storage = atune_facade::storage::JournalStorage::try_new(path).unwrap();
         let id = match atune_facade::atune_core::study::StudyLocator::new(&storage)
             .load_only()
             .unwrap()
@@ -302,7 +302,7 @@ unnamed = atune.load_study(path) is not None
 fn load_study_on_an_empty_storage_says_there_is_no_study() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"load_empty",
             cr#"
@@ -354,7 +354,7 @@ absent = outcome(lambda: atune.load_study(missing))
 fn create_study_load_if_exists_reopens_instead_of_raising() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"load_if_exists",
             cr#"
@@ -412,7 +412,7 @@ except BaseException as error:
 fn concurrent_create_has_one_winner() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"concurrent_create",
             cr#"
@@ -467,7 +467,7 @@ fn binding_catalog_create_is_atomic_across_threads() {
         let first_barrier = Arc::clone(&barrier);
         let first = scope.spawn(move || {
             first_barrier.wait();
-            crate::create_if_empty(
+            crate::study_factory::create_if_empty(
                 first_storage.as_ref(),
                 atune_facade::StudyConfig::new("race"),
             )
@@ -476,7 +476,7 @@ fn binding_catalog_create_is_atomic_across_threads() {
         let second_barrier = Arc::clone(&barrier);
         let second = scope.spawn(move || {
             second_barrier.wait();
-            crate::create_if_empty(
+            crate::study_factory::create_if_empty(
                 second_storage.as_ref(),
                 atune_facade::StudyConfig::new("race"),
             )

@@ -4,7 +4,7 @@
 
 use atune_gui::StudyObservation;
 
-use super::paint::{function_map, picture, upload};
+use super::paint;
 use super::{
     Colors, LANDSCAPE_SLICE, LEARNER_LANDSCAPE, LandscapeJob, MODEL_SLICE, ModelJob, ModelKey,
     Session,
@@ -26,7 +26,7 @@ impl Session {
         }
         let config = self.controller.config();
         self.observation = self.controller.snapshot().and_then(|snapshot| {
-            StudyObservation::from_snapshot(
+            StudyObservation::try_new(
                 config.problem.name(),
                 format!(
                     "{} · {} · seed {}",
@@ -63,12 +63,12 @@ impl Session {
         if !problem.is_learner() {
             self.landscape = None;
             self.function_map = heatmap::shaded(problem, heatmap::grid(problem))
-                .map(|shaded| function_map(ctx, problem, shaded));
+                .map(|shaded| paint::function_map(ctx, problem, shaded));
             return false;
         }
         if let Some(shaded) = LEARNER_LANDSCAPE.get() {
             self.landscape = None;
-            self.function_map = Some(function_map(ctx, problem, shaded.clone()));
+            self.function_map = Some(paint::function_map(ctx, problem, shaded.clone()));
             return false;
         }
         self.function_map = None;
@@ -102,7 +102,7 @@ impl Session {
                 return false;
             };
             let _ = LEARNER_LANDSCAPE.set(shaded.clone());
-            self.function_map = Some(function_map(ctx, problem, shaded));
+            self.function_map = Some(paint::function_map(ctx, problem, shaded));
             return false;
         }
         if job
@@ -123,7 +123,10 @@ impl Session {
                     *pixel = [empty.r(), empty.g(), empty.b()];
                 }
             }
-            job.texture = Some((job.sampling.done(), upload(ctx, "function-map", &raster)));
+            job.texture = Some((
+                job.sampling.done(),
+                paint::upload(ctx, "function-map", &raster),
+            ));
         }
         true
     }
@@ -140,7 +143,11 @@ impl Session {
             .iter()
             .filter(|record| record.outcome == TrialOutcome::Complete)
             .count();
-        let want: ModelKey = (self.controller.generation(), completed, map);
+        let want = ModelKey {
+            generation: self.controller.generation(),
+            completed,
+            map,
+        };
         if self.model_service.is_some() {
             self.refresh_worker_model(ctx, want);
             if self.model_service.is_some() {
@@ -155,7 +162,7 @@ impl Session {
         // A new run or map makes the old picture wrong, not just stale.
         if state
             .shown
-            .is_some_and(|(generation, _, shown)| generation != want.0 || shown != map)
+            .is_some_and(|shown| shown.generation != want.generation || shown.map != map)
         {
             state.shown = None;
             state.picture = None;
@@ -163,12 +170,12 @@ impl Session {
         if state
             .job
             .as_ref()
-            .is_some_and(|((generation, _, job_map), _)| *generation != want.0 || *job_map != map)
+            .is_some_and(|(key, _)| key.generation != want.generation || key.map != map)
         {
             state.job = None;
         }
         if state.shown != Some(want) && state.job.is_none() {
-            if let Some(belief) = Belief::fit(&self.controller) {
+            if let Some(belief) = Belief::new(&self.controller) {
                 let size = model_job::size(belief.points());
                 state.job = Some((
                     want,
@@ -205,7 +212,7 @@ impl Session {
                     size: job.size,
                     values: job.values,
                 };
-                let mut painted = picture(
+                let mut painted = paint::picture(
                     ctx,
                     &self.controller.config().problem,
                     map,
@@ -238,7 +245,7 @@ impl Session {
         let state = &mut self.model;
         if state
             .shown
-            .is_some_and(|key| key.0 != want.0 || key.2 != want.2)
+            .is_some_and(|key| key.generation != want.generation || key.map != want.map)
         {
             state.shown = None;
             state.picture = None;
@@ -255,10 +262,10 @@ impl Session {
                         continue;
                     }
                     state.picture = raster.map(|raster| {
-                        picture(
+                        paint::picture(
                             ctx,
                             &self.controller.config().problem,
-                            key.2,
+                            key.map,
                             raster,
                             self.function_map.as_ref().map(|f| f.range),
                         )
@@ -281,7 +288,7 @@ impl Session {
                 }
             }
         }
-        if want.2 == crate::belief::ModelMap::Off {
+        if want.map == crate::belief::ModelMap::Off {
             state.shown = Some(want);
             state.picture = None;
             return;

@@ -19,10 +19,13 @@
     reason = "a failing assertion is the point of a test"
 )]
 
+use atune::Result;
 use atune::clock::ManualClock;
-use atune::prelude::*;
-use atune::space::Assignment;
+use atune::objective::{Outcome, TrialCtx};
+use atune::space::{Assignment, Scale};
+use atune::study::{Budget, Study, StudyConfig};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// How many trials each run evaluates.
 const TRIALS: u64 = 64;
@@ -43,14 +46,14 @@ fn objective(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
 
 /// Runs a whole study on `parallelism` threads and returns what it sampled.
 ///
-/// A fresh [`MemStorage`] every time, so nothing survives between runs but the
+/// A fresh [`atune::storage::MemStorage`] every time, so nothing survives between runs but the
 /// seed. The clock is a [`ManualClock`] frozen at `0`: if any result depended
 /// on wall time, this would be the run that proves it.
 fn run(parallelism: usize) -> ParamsByNumber {
     let study = Study::builder()
         .parallelism(parallelism)
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(TRIALS))
+        .budget(Budget::new_with_trials(TRIALS))
         .create(StudyConfig::new("rastrigin").with_seed(SEED))
         .unwrap();
 
@@ -108,7 +111,7 @@ fn parallel_and_sequential_runs_sample_identically() {
 fn a_different_seed_samples_differently() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(TRIALS))
+        .budget(Budget::new_with_trials(TRIALS))
         .create(StudyConfig::new("rastrigin").with_seed(SEED + 1))
         .unwrap();
     study.optimize(objective).unwrap();

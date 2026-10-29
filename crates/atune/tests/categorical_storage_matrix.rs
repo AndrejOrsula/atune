@@ -18,7 +18,7 @@ use atune_core::trial::FrozenTrial;
 const PARAMETER: &str = "choice";
 
 fn mixed_choices() -> CatChoices {
-    CatChoices::from_typed([
+    CatChoices::try_new_with_typed_choices([
         ("bool-choice", CatChoiceValue::Bool(true)),
         ("i64-choice", CatChoiceValue::I64(-9)),
         (
@@ -46,9 +46,10 @@ struct MatrixFixture {
 
 fn populate(storage: &dyn Storage, name: &str) -> MatrixFixture {
     let choices = mixed_choices();
-    let distribution = Distribution::cat(choices.clone());
-    let space = SpaceSchema::new([ParamSpec::new(PARAMETER, distribution.clone()).unwrap()])
-        .expect("categorical schema is valid");
+    let distribution = Distribution::new_with_categorical_choices(choices.clone());
+    let space =
+        SpaceSchema::try_new([ParamSpec::try_new(PARAMETER, distribution.clone()).unwrap()])
+            .expect("categorical schema is valid");
     let config = StudyConfig::new(name).with_space(space);
     let study = storage
         .create_study(config.clone())
@@ -162,13 +163,13 @@ fn mixed_categorical_values_round_trip_through_journal_reopen() {
     let temp = TempDir::new("journal");
     let path = temp.path().join("categorical.atj");
     let fixture = {
-        let storage = JournalStorage::open(&path).unwrap();
+        let storage = JournalStorage::try_new(&path).unwrap();
         let fixture = populate(&storage, "categorical-journal");
         assert_matrix(&storage, &fixture);
         fixture
     };
 
-    let reopened = JournalStorage::open(&path).unwrap();
+    let reopened = JournalStorage::try_new(&path).unwrap();
     assert_matrix(&reopened, &fixture);
 }
 
@@ -181,13 +182,13 @@ fn mixed_categorical_values_round_trip_through_sqlite_reopen() {
     let temp = TempDir::new("sqlite");
     let path = temp.path().join("categorical.db");
     let fixture = {
-        let storage = SqliteStorage::open(&path).unwrap();
+        let storage = SqliteStorage::try_new(&path).unwrap();
         let fixture = populate(&storage, "categorical-sqlite");
         assert_matrix(&storage, &fixture);
         fixture
     };
 
-    let reopened = SqliteStorage::open(&path).unwrap();
+    let reopened = SqliteStorage::try_new(&path).unwrap();
     assert_matrix(&reopened, &fixture);
 }
 
@@ -197,7 +198,7 @@ fn mixed_categorical_values_round_trip_through_remote_private_wire() {
     use atune::storage::RemoteStorage;
     use std::sync::Arc;
 
-    let storage = RemoteStorage::serve_embedded(Arc::new(MemStorage::new())).unwrap();
+    let storage = RemoteStorage::try_new_embedded(Arc::new(MemStorage::new())).unwrap();
     let fixture = populate(&storage, "categorical-remote");
     assert_matrix(&storage, &fixture);
 }
@@ -222,11 +223,15 @@ fn legacy_untagged_string_fixture_remains_storage_compatible() {
     );
 
     let distribution: Distribution = serde_json::from_str(LEGACY_DISTRIBUTION_FIXTURE).unwrap();
-    assert_eq!(distribution, Distribution::cat(choices));
+    assert_eq!(
+        distribution,
+        Distribution::new_with_categorical_choices(choices)
+    );
 
     let storage = MemStorage::new();
     let space =
-        SpaceSchema::new([ParamSpec::new(PARAMETER, distribution.clone()).unwrap()]).unwrap();
+        SpaceSchema::try_new([ParamSpec::try_new(PARAMETER, distribution.clone()).unwrap()])
+            .unwrap();
     let study = storage
         .create_study(StudyConfig::new("legacy-categorical").with_space(space))
         .unwrap();
@@ -248,7 +253,7 @@ fn legacy_untagged_string_fixture_remains_storage_compatible() {
 
 #[test]
 fn categorical_schema_rejects_duplicates_non_finite_values_and_unknown_versions() {
-    let duplicate = CatChoices::from_typed([
+    let duplicate = CatChoices::try_new_with_typed_choices([
         ("same", CatChoiceValue::Bool(true)),
         ("same", CatChoiceValue::I64(1)),
     ])
@@ -257,7 +262,8 @@ fn categorical_schema_rejects_duplicates_non_finite_values_and_unknown_versions(
 
     for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let error =
-            CatChoices::from_typed([("non-finite", CatChoiceValue::F64(value))]).unwrap_err();
+            CatChoices::try_new_with_typed_choices([("non-finite", CatChoiceValue::F64(value))])
+                .unwrap_err();
         assert!(error.to_string().contains("non-finite"), "{error}");
     }
 
@@ -304,7 +310,7 @@ fn remote_unknown_wire_version_fails_loud() {
         writer.flush().unwrap();
     });
 
-    let error = RemoteStorage::connect(address).unwrap_err();
+    let error = RemoteStorage::try_new(address).unwrap_err();
     assert!(
         error.to_string().contains("wire version mismatch"),
         "{error}"

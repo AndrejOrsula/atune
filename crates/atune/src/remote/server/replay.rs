@@ -6,12 +6,11 @@ use super::{
     DEFAULT_LIFECYCLE_WAIT_TIMEOUT, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_LIFECYCLE_OWNERS,
     DEFAULT_MAX_LIFECYCLE_WAITERS,
 };
-use crate::remote::wire::{
-    LifecycleAttempt, LifecycleOperationId, WireError, WireResult, encoded_len,
-};
-use atune_core::telemetry::{Metric, Outcome, record};
+use crate::remote::wire::{self, LifecycleAttempt, LifecycleOperationId, WireError, WireResult};
+use atune_core::telemetry::{Metric, Outcome};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Completed V1 lifecycle mutations, shared by every connection a server
@@ -43,12 +42,17 @@ impl ReplayEntry {
     pub(super) fn new(request: Vec<u8>, response: WireResult) -> Self {
         let bytes = request
             .len()
-            .saturating_add(encoded_len(&response).unwrap_or(usize::MAX));
+            .saturating_add(wire::encoded_len(&response).unwrap_or(usize::MAX));
         Self {
             request,
             response,
             bytes,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn response(&self) -> WireResult {
+        self.response.clone()
     }
 }
 
@@ -65,7 +69,7 @@ pub(super) struct ReplayCache {
 impl ReplayCache {
     /// An empty ledger holding at most `capacity` completed mutations and
     /// accounting for `byte_capacity` encoded request/response bytes.
-    pub(super) fn with_limits(capacity: usize, byte_capacity: usize) -> Self {
+    pub(super) fn new_with_limits(capacity: usize, byte_capacity: usize) -> Self {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
@@ -83,9 +87,14 @@ impl ReplayCache {
     /// Records a completed mutation, evicting oldest entries until both caps
     /// hold. An entry larger than the byte cap is deliberately not retained;
     /// a later replay is safely unavailable rather than silently re-executed.
-    pub(super) fn record(&mut self, operation: LifecycleOperationId, entry: ReplayEntry) {
+    pub(super) fn record(
+        &mut self,
+        operation: LifecycleOperationId,
+        entry: ReplayEntry,
+    ) -> Vec<(LifecycleOperationId, usize, usize)> {
+        let mut evictions = Vec::new();
         if entry.bytes > self.byte_capacity {
-            return;
+            return evictions;
         }
         if let Some(previous) = self.entries.remove(&operation) {
             self.bytes = self.bytes.saturating_sub(previous.bytes);
@@ -100,23 +109,10 @@ impl ReplayCache {
             };
             if let Some(entry) = self.entries.remove(&evicted) {
                 self.bytes = self.bytes.saturating_sub(entry.bytes);
-                record(
-                    Metric::RemoteReplayEviction,
-                    Outcome::Ok,
-                    1,
-                    evicted.telemetry_operation(),
-                );
-                tracing::debug!(
-                    target: "atune::remote",
-                    event = "replay_eviction",
-                    reason = "completed_ledger_bound",
-                    operation = evicted.telemetry_operation().get(),
-                    entries = self.entries.len() as u64,
-                    bytes = self.bytes as u64,
-                    "remote lifecycle replay entry evicted"
-                );
+                evictions.push((evicted, self.entries.len(), self.bytes));
             }
         }
+        evictions
     }
 
     #[cfg(test)]
@@ -133,12 +129,12 @@ impl ReplayCache {
 #[derive(Debug)]
 pub(super) struct InFlight {
     request: Vec<u8>,
-    result: Mutex<Option<WireResult>>,
-    ready: Condvar,
+    pub(super) result: Mutex<Option<WireResult>>,
+    pub(super) ready: Condvar,
 }
 
 impl InFlight {
-    fn new(request: Vec<u8>) -> Self {
+    pub(super) fn new(request: Vec<u8>) -> Self {
         Self {
             request,
             result: Mutex::new(None),
@@ -148,45 +144,90 @@ impl InFlight {
 
     /// Waits for the owner's result until `deadline`; `None` (a wait timeout
     /// too large for an `Instant`) waits without one.
-    pub(super) fn wait_until(&self, deadline: Option<Instant>) -> WireResult {
-        let mut result = self.result.lock().unwrap_or_else(PoisonError::into_inner);
-        while result.is_none() {
-            let Some(deadline) = deadline else {
-                result = self
-                    .ready
-                    .wait(result)
-                    .unwrap_or_else(PoisonError::into_inner);
-                continue;
-            };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return WireResult::Err(WireError::ReplayUnavailable(
-                    "lifecycle owner is still in flight; outcome is unknown after the waiter deadline"
-                        .to_owned(),
-                ));
-            }
-            let (next, timeout) = self
-                .ready
-                .wait_timeout(result, remaining)
-                .unwrap_or_else(PoisonError::into_inner);
-            result = next;
-            if timeout.timed_out() && result.is_none() {
-                return WireResult::Err(WireError::ReplayUnavailable(
-                    "lifecycle owner is still in flight; outcome is unknown after the waiter deadline"
-                        .to_owned(),
-                ));
-            }
+    pub(super) fn wait_until(
+        &self,
+        deadline: Option<Instant>,
+        shutdown: &AtomicBool,
+    ) -> Result<WireResult, WireError> {
+        #[cfg(test)]
+        {
+            self.wait_until_inner(deadline, shutdown, None)
         }
-        result.as_ref().cloned().unwrap_or_else(|| {
-            WireResult::Err(WireError::Storage(
-                "remote lifecycle waiter was notified without a result".to_owned(),
-            ))
-        })
+        #[cfg(not(test))]
+        {
+            self.wait_until_inner(deadline, shutdown)
+        }
     }
 
-    fn finish(&self, response: WireResult) {
-        let mut result = self.result.lock().unwrap_or_else(PoisonError::into_inner);
-        if result.is_none() {
+    #[cfg(test)]
+    pub(super) fn wait_until_with_signal(
+        &self,
+        deadline: Option<Instant>,
+        shutdown: &AtomicBool,
+        wait_started: &std::sync::mpsc::SyncSender<()>,
+    ) -> Result<WireResult, WireError> {
+        self.wait_until_inner(deadline, shutdown, Some(wait_started))
+    }
+
+    fn wait_until_inner(
+        &self,
+        deadline: Option<Instant>,
+        shutdown: &AtomicBool,
+        #[cfg(test)] wait_started: Option<&std::sync::mpsc::SyncSender<()>>,
+    ) -> Result<WireResult, WireError> {
+        let mut result = self
+            .result
+            .lock()
+            .map_err(|_| uncertain_error("remote lifecycle in-flight result lock is poisoned"))?;
+        while result.is_none() {
+            if shutdown.load(Ordering::Acquire) {
+                return Ok(outcome_uncertain(
+                    "remote server shutdown interrupted an in-flight lifecycle operation",
+                ));
+            }
+            let interval = Duration::from_millis(100);
+            let wait_for = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(WireResult::Err(WireError::ReplayUnavailable(
+                            "lifecycle owner is still in flight; outcome is unknown after the waiter deadline"
+                                .to_owned(),
+                        )));
+                    }
+                    remaining.min(interval)
+                }
+                None => interval,
+            };
+            #[cfg(test)]
+            if let Some(wait_started) = wait_started {
+                let _ = wait_started.send(());
+            }
+            let Ok((next, timeout)) = self.ready.wait_timeout(result, wait_for) else {
+                return Err(uncertain_error(
+                    "remote lifecycle in-flight condition variable is poisoned",
+                ));
+            };
+            result = next;
+            if timeout.timed_out()
+                && result.is_none()
+                && deadline.is_some_and(|end| Instant::now() >= end)
+            {
+                return Ok(WireResult::Err(WireError::ReplayUnavailable(
+                    "lifecycle owner is still in flight; outcome is unknown after the waiter deadline"
+                        .to_owned(),
+                )));
+            }
+        }
+        Ok(result.as_ref().cloned().unwrap_or_else(|| {
+            outcome_uncertain("remote lifecycle waiter was notified without a result")
+        }))
+    }
+
+    pub(super) fn finish(&self, response: WireResult) {
+        if let Ok(mut result) = self.result.lock()
+            && result.is_none()
+        {
             *result = Some(response);
         }
         self.ready.notify_all();
@@ -196,6 +237,7 @@ impl InFlight {
 #[derive(Debug)]
 pub(super) struct ReplayCoordinator {
     pub(super) state: Arc<Mutex<ReplayState>>,
+    shutdown: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -216,6 +258,7 @@ pub(super) enum ReplayDecision {
     Return(Box<WireResult>),
     Wait {
         inflight: Arc<InFlight>,
+        shutdown: Arc<AtomicBool>,
         permit: WaiterPermit,
     },
     Execute(OwnerPermit),
@@ -240,8 +283,9 @@ impl Drop for WaiterPermit {
             return;
         }
         self.active = false;
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.waiters = state.waiters.saturating_sub(1);
+        if let Ok(mut state) = self.state.lock() {
+            state.waiters = state.waiters.saturating_sub(1);
+        }
     }
 }
 
@@ -266,7 +310,7 @@ impl OwnerPermit {
             &self.state,
             self.operation,
             &self.inflight,
-            self.request.clone(),
+            std::mem::take(&mut self.request),
             response,
             true,
         );
@@ -278,23 +322,18 @@ impl Drop for OwnerPermit {
         if !self.active {
             return;
         }
+        let response = outcome_uncertain(
+            "lifecycle owner dropped before completion; outcome is unknown and was not retried",
+        );
         self.active = false;
-        let response = WireResult::Err(WireError::ReplayUnavailable(
-            "lifecycle owner dropped before completion; outcome is unknown and was not retried"
-                .to_owned(),
-        ));
-        // A destructor must not turn cleanup into a second panic. The result
-        // and waiter wake-up still happen even if a tracing callback panics.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            complete_owner(
-                &self.state,
-                self.operation,
-                &self.inflight,
-                self.request.clone(),
-                response,
-                true,
-            );
-        }));
+        complete_owner(
+            &self.state,
+            self.operation,
+            &self.inflight,
+            std::mem::take(&mut self.request),
+            response,
+            false,
+        );
     }
 }
 
@@ -307,11 +346,16 @@ fn complete_owner(
     inflight: &Arc<InFlight>,
     request: Vec<u8>,
     response: WireResult,
-    resume_panic: bool,
+    emit_diagnostics: bool,
 ) {
-    let entry = ReplayEntry::new(request, response.clone());
-    let recording = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut state = state_ref.lock().unwrap_or_else(PoisonError::into_inner);
+    // Publish before cache bookkeeping and diagnostics. Once published, a
+    // later panic cannot replace the known outcome with an unknown one.
+    inflight.finish(response.clone());
+    let entry = ReplayEntry::new(request, response);
+    let evictions = {
+        let Ok(mut state) = state_ref.lock() else {
+            return;
+        };
         let is_current = state
             .inflight
             .get(&operation)
@@ -321,20 +365,37 @@ fn complete_owner(
         }
         state.inflight.remove(&operation);
         state.owners = state.owners.saturating_sub(1);
-        state.completed.record(operation, entry);
-    }));
-    // Always publish the result after the identity check. This wakes waiters
-    // even when cache diagnostics or accounting panicked.
-    inflight.finish(response);
-    if resume_panic && let Err(payload) = recording {
-        std::panic::resume_unwind(payload);
+        state.completed.record(operation, entry)
+    };
+    if emit_diagnostics {
+        emit_evictions(evictions);
+    }
+}
+
+fn emit_evictions(evictions: Vec<(LifecycleOperationId, usize, usize)>) {
+    for (evicted, entries, bytes) in evictions {
+        atune_core::telemetry::record(
+            Metric::RemoteReplayEviction,
+            Outcome::Ok,
+            1,
+            evicted.telemetry_operation(),
+        );
+        tracing::debug!(
+            target: "atune::remote",
+            event = "replay_eviction",
+            reason = "completed_ledger_bound",
+            operation = evicted.telemetry_operation().get(),
+            entries = entries as u64,
+            bytes = bytes as u64,
+            "remote lifecycle replay entry evicted"
+        );
     }
 }
 
 impl ReplayCoordinator {
     #[cfg(test)]
-    pub(super) fn with_limits(entries: usize, bytes: usize) -> Self {
-        Self::with_all_limits(
+    pub(super) fn new_with_limits(entries: usize, bytes: usize) -> Self {
+        Self::new_with_all_limits(
             entries,
             bytes,
             DEFAULT_MAX_LIFECYCLE_OWNERS,
@@ -344,7 +405,7 @@ impl ReplayCoordinator {
         )
     }
 
-    pub(super) fn with_all_limits(
+    pub(super) fn new_with_all_limits(
         entries: usize,
         bytes: usize,
         owners: usize,
@@ -355,7 +416,7 @@ impl ReplayCoordinator {
         let max_activity = max_connections.saturating_sub(2).max(1);
         Self {
             state: Arc::new(Mutex::new(ReplayState {
-                completed: ReplayCache::with_limits(entries, bytes),
+                completed: ReplayCache::new_with_limits(entries, bytes),
                 inflight: HashMap::new(),
                 shutting_down: false,
                 owners: 0,
@@ -365,6 +426,7 @@ impl ReplayCoordinator {
                 max_activity,
                 waiter_timeout,
             })),
+            shutdown: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -373,21 +435,24 @@ impl ReplayCoordinator {
         operation: LifecycleOperationId,
         request: Vec<u8>,
         attempt: LifecycleAttempt,
-    ) -> ReplayDecision {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.shutting_down {
-            return ReplayDecision::Return(Box::new(WireResult::Err(
-                WireError::ReplayUnavailable(
-                    "remote server is shutting down; lifecycle request did not execute".to_owned(),
-                ),
-            )));
+    ) -> Result<ReplayDecision, WireError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| uncertain_error("remote lifecycle replay coordinator lock is poisoned"))?;
+        if state.shutting_down || self.shutdown.load(Ordering::Acquire) {
+            return Ok(ReplayDecision::Return(Box::new(outcome_uncertain(
+                "remote server is shutting down; lifecycle outcome is unknown",
+            ))));
         }
         if let Some(entry) = state.completed.lookup(&operation) {
             if entry.request == request {
-                return ReplayDecision::Return(Box::new(entry.response.clone()));
+                return Ok(ReplayDecision::Return(Box::new(entry.response.clone())));
             }
-            return ReplayDecision::Return(Box::new(WireResult::Err(WireError::Conflict(
-                "lifecycle operation id was reused with a different request".to_owned(),
+            return Ok(ReplayDecision::Return(Box::new(WireResult::Err(
+                WireError::Conflict(
+                    "lifecycle operation id was reused with a different request".to_owned(),
+                ),
             ))));
         }
         if let Some(inflight) = state.inflight.get(&operation).cloned() {
@@ -395,51 +460,54 @@ impl ReplayCoordinator {
                 if state.waiters >= state.max_waiters
                     || state.owners.saturating_add(state.waiters) >= state.max_activity
                 {
-                    return ReplayDecision::Return(Box::new(WireResult::Err(
+                    return Ok(ReplayDecision::Return(Box::new(WireResult::Err(
                         WireError::Storage(
                             "remote backpressure: lifecycle duplicate waiter capacity is full; request did not execute"
                                 .to_owned(),
                         ),
-                    )));
+                    ))));
                 }
                 state.waiters = state.waiters.saturating_add(1);
-                return ReplayDecision::Wait {
+                return Ok(ReplayDecision::Wait {
                     inflight,
+                    shutdown: Arc::clone(&self.shutdown),
                     permit: WaiterPermit {
                         state: Arc::clone(&self.state),
                         deadline: Instant::now().checked_add(state.waiter_timeout),
                         active: true,
                     },
-                };
+                });
             }
-            return ReplayDecision::Return(Box::new(WireResult::Err(WireError::Conflict(
-                "lifecycle operation id was reused with a different request".to_owned(),
+            return Ok(ReplayDecision::Return(Box::new(WireResult::Err(
+                WireError::Conflict(
+                    "lifecycle operation id was reused with a different request".to_owned(),
+                ),
             ))));
         }
         if matches!(attempt, LifecycleAttempt::Replay) {
-            return ReplayDecision::Return(Box::new(WireResult::Err(WireError::ReplayUnavailable(
+            return Ok(ReplayDecision::Return(Box::new(WireResult::Err(WireError::ReplayUnavailable(
                 "operation result was evicted, expired, or belongs to another server incarnation"
                     .to_owned(),
-            ))));
+            )))));
         }
         if state.owners >= state.max_owners
             || state.owners.saturating_add(state.waiters) >= state.max_activity
         {
-            return ReplayDecision::Return(Box::new(WireResult::Err(WireError::Storage(
+            return Ok(ReplayDecision::Return(Box::new(WireResult::Err(WireError::Storage(
                 "remote backpressure: lifecycle owner capacity is full; request did not execute"
                     .to_owned(),
-            ))));
+            )))));
         }
         let inflight = Arc::new(InFlight::new(request));
         state.owners = state.owners.saturating_add(1);
         state.inflight.insert(operation, Arc::clone(&inflight));
-        ReplayDecision::Execute(OwnerPermit {
+        Ok(ReplayDecision::Execute(OwnerPermit {
             state: Arc::clone(&self.state),
             operation,
             request: inflight.request.clone(),
             inflight,
             active: true,
-        })
+        }))
     }
 
     pub(super) fn finish(owner: OwnerPermit, response: WireResult) {
@@ -449,26 +517,38 @@ impl ReplayCoordinator {
     /// Stops new lifecycle admission and wakes every duplicate waiter before
     /// handler joins begin. Owners already inside backend work remain tracked;
     /// their completion cannot overwrite the explicit shutdown result.
-    pub(super) fn shutdown(&self) {
+    pub(super) fn shutdown(&self) -> Result<(), WireError> {
+        self.shutdown.store(true, Ordering::Release);
         let inflight = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.state.lock().map_err(|_| {
+                uncertain_error(
+                    "remote lifecycle replay coordinator lock is poisoned during shutdown",
+                )
+            })?;
             state.shutting_down = true;
             state.inflight.values().cloned().collect::<Vec<_>>()
         };
-        let response = WireResult::Err(WireError::ReplayUnavailable(
-            "remote server is shutting down; lifecycle outcome is unavailable".to_owned(),
-        ));
+        let response =
+            outcome_uncertain("remote server is shutting down; lifecycle outcome is unknown");
         for operation in inflight {
             operation.finish(response.clone());
         }
+        Ok(())
     }
 
     #[cfg(test)]
-    pub(super) fn cache_len(&self) -> usize {
+    pub(super) fn cache_len(&self) -> Result<usize, WireError> {
         self.state
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .completed
-            .len()
+            .map(|state| state.completed.len())
+            .map_err(|_| uncertain_error("remote lifecycle replay coordinator lock is poisoned"))
     }
+}
+
+fn uncertain_error(message: &str) -> WireError {
+    WireError::from_error(&atune_core::Error::OutcomeUncertain(message.to_owned()))
+}
+
+fn outcome_uncertain(message: &str) -> WireResult {
+    WireResult::Err(uncertain_error(message))
 }

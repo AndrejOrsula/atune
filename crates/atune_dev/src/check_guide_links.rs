@@ -88,7 +88,6 @@
 
 use crate::error::{Error, Result};
 use crate::generate_all;
-use crate::generated_doc::repo_root;
 use crate::markdown::{self, SITE_PAGE_PREFIX};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -204,7 +203,7 @@ const NOT_A_PAGE: [&str; 3] = ["api/rust/", "demo/", "bench/"];
 /// Collected rather than short-circuited, for the reason `check-api-links` collects
 /// them: whoever has just renamed a page wants the whole list.
 pub fn run() -> core::result::Result<(), Vec<Error>> {
-    let root = repo_root();
+    let root = crate::generated_doc::repo_root();
     let mut files: Vec<PathBuf> = Vec::new();
     let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
     if let Err(error) = collect_files(root, &mut files, &mut visited) {
@@ -396,22 +395,44 @@ fn heading_ids(text: &str) -> BTreeSet<String> {
 }
 
 /// Removes Markdown link destinations and inline formatting before slugging.
+///
+/// A run of underscores between two alphanumeric characters (`foo_bar`,
+/// `foo__bar`) is literal text, as in Python-Markdown, whose underscore
+/// emphasis never opens or closes inside a word; the toc slug keeps it.
 fn strip_heading_markup(content: &str) -> String {
+    let chars: Vec<char> = content.chars().collect();
     let mut plain = String::new();
     let mut in_link_target = false;
     let mut in_html_tag = false;
-    for ch in content.chars() {
+    for (index, &ch) in chars.iter().enumerate() {
         match ch {
             '(' if plain.ends_with(']') => in_link_target = true,
             ')' if in_link_target => in_link_target = false,
             '<' => in_html_tag = true,
             '>' if in_html_tag => in_html_tag = false,
             _ if in_link_target || in_html_tag => {}
+            '_' if is_intraword_underscore(&chars, index) => plain.push(ch),
             '*' | '_' | '`' | '~' | '[' | ']' | '!' => {}
             _ => plain.push(ch),
         }
     }
     plain
+}
+
+/// Whether the underscore run holding `chars[index]` has an alphanumeric
+/// character on both sides.
+fn is_intraword_underscore(chars: &[char], index: usize) -> bool {
+    let start = chars[..index]
+        .iter()
+        .rposition(|&ch| ch != '_')
+        .map_or(0, |at| at + 1);
+    let end = chars[index..]
+        .iter()
+        .position(|&ch| ch != '_')
+        .map_or(chars.len(), |at| index + at);
+    let before = start.checked_sub(1).map(|at| chars[at]);
+    let after = chars.get(end).copied();
+    before.is_some_and(char::is_alphanumeric) && after.is_some_and(char::is_alphanumeric)
 }
 
 /// Whether a citation can escape the guide tree when mapped back to a source page.
@@ -636,7 +657,7 @@ fn collect_files(
                 continue;
             }
             Err(error) => {
-                let relative = relative_to_root(repo_root(), &path)
+                let relative = relative_to_root(crate::generated_doc::repo_root(), &path)
                     .unwrap_or_else(|| path.display().to_string());
                 return Err(Error::io(relative, error));
             }
@@ -652,9 +673,9 @@ fn collect_files(
 
 /// A path as the repository-relative, `/`-separated string a message should name.
 ///
-/// [`repo_root`] is `…/crates/atune_dev/../..`, so a child path carries the `../..`
-/// in the middle and cannot simply be string-stripped; it is canonicalised on both
-/// sides first.
+/// [`crate::generated_doc::repo_root`] is `…/crates/atune_dev/../..`, so a child path
+/// carries the `../..` in the middle and cannot simply be string-stripped; it is
+/// canonicalised on both sides first.
 fn relative_to_root(root: &Path, path: &Path) -> Option<String> {
     let root = root.canonicalize().ok()?;
     let path = path.canonicalize().ok()?;
@@ -687,9 +708,8 @@ fn unclassifiable(detail: String) -> Error {
 mod tests {
     use super::{
         NOT_A_PAGE, REPOSITORY_DOCS_PREFIXES, SITE_PAGE_PREFIX, VERSION_EXEMPT, check_page_exists,
-        check_repository_form, heading_ids, page_source, run, site_citations,
+        check_repository_form, heading_ids, page_source, site_citations,
     };
-    use crate::generated_doc::repo_root;
     use crate::markdown;
 
     /// The file form, which is the one the sweep met and the tests quote.
@@ -709,7 +729,7 @@ mod tests {
         // The gate itself, as a test: a change that reintroduces a repository link or
         // renames a guide page out from under a citation fails `cargo test` too,
         // rather than only in whichever job runs the command.
-        if let Err(failures) = run() {
+        if let Err(failures) = super::run() {
             let listed: Vec<String> = failures.iter().map(ToString::to_string).collect();
             panic!(
                 "check-guide-links found {}:\n{}",
@@ -830,7 +850,7 @@ mod tests {
         // added here is swept by nothing.
         use super::REGISTRY_CRATES;
         for src in REGISTRY_CRATES {
-            let manifest = repo_root()
+            let manifest = crate::generated_doc::repo_root()
                 .join(src.trim_end_matches("/src"))
                 .join("Cargo.toml");
             let text = std::fs::read_to_string(&manifest).unwrap();
@@ -870,7 +890,7 @@ mod tests {
         // passing vacuously.
         assert_eq!(VERSION_EXEMPT.len(), 1);
         let (path, _) = VERSION_EXEMPT[0];
-        let text = std::fs::read_to_string(repo_root().join(path)).unwrap();
+        let text = std::fs::read_to_string(crate::generated_doc::repo_root().join(path)).unwrap();
         let has_offending = text
             .lines()
             .flat_map(site_citations)
@@ -913,7 +933,7 @@ mod tests {
             );
             // Without the skip the check would demand this, which nothing writes.
             assert!(
-                !repo_root()
+                !crate::generated_doc::repo_root()
                     .join(page_source(&format!("{tree}atune/trait.Storage.html")))
                     .is_file()
             );
@@ -922,7 +942,7 @@ mod tests {
 
     #[test]
     fn a_citation_of_a_missing_page_names_the_file_it_looked_for() {
-        let root = repo_root();
+        let root = crate::generated_doc::repo_root();
         assert!(
             check_page_exists(root, "crates/atune/src/lib.rs", 7, "concepts/storage/").is_none()
         );
@@ -994,20 +1014,30 @@ mod tests {
     }
 
     #[test]
-    fn toc_ids_follow_the_configured_ascii_slug_and_duplicate_rules() {
+    fn toc_ids_follow_the_configured_slug_and_duplicate_rules() {
         assert_eq!(
-            heading_ids("# First heading\n# First heading\n# A {#custom-id}\n"),
-            ["a-custom-id", "first-heading", "first-heading_1"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect()
+            heading_ids(
+                "# First heading\n# First heading\n# A {#custom-id}\n# foo_bar\n# _emphasis_ \
+                 and __init__\n# a.b\n"
+            ),
+            [
+                "a-custom-id",
+                "first-heading",
+                "first-heading_1",
+                "foo_bar",
+                "emphasis-and-init",
+                "ab"
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
         );
     }
 
     #[test]
     fn a_parent_path_citation_is_rejected() {
         let error = check_page_exists(
-            repo_root(),
+            crate::generated_doc::repo_root(),
             "crates/atune/src/lib.rs",
             12,
             "../repository-only/",

@@ -25,7 +25,8 @@
 use crate::attrs::UserAttrs;
 use crate::error::Result;
 use crate::id::{StudyId, TrialId, TrialNumber, WorkerId};
-use crate::seed::{Stream, seed_for};
+use crate::seed;
+use crate::seed::Stream;
 use crate::seed_protocol::ReplicateResult;
 use crate::space::{Assignment, Distribution};
 use serde::{Deserialize, Serialize};
@@ -135,6 +136,7 @@ impl core::fmt::Display for TrialState {
 /// — and neither are intermediate
 /// values, which are keyed by the study's declared
 /// [`ResourceUnit`](crate::study::ResourceUnit).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrozenTrial {
     /// Storage-global identity.
@@ -376,7 +378,7 @@ impl FrozenTrial {
     /// The lightweight handle a sampler sees, given the study's seed.
     #[must_use]
     pub fn meta(&self, study_seed: u64) -> TrialMeta {
-        TrialMeta::derive(self.id, self.number, study_seed)
+        TrialMeta::new_with_study_seed(self.id, self.number, study_seed)
     }
 }
 
@@ -384,6 +386,7 @@ impl FrozenTrial {
 ///
 /// Deliberately smaller than [`FrozenTrial`]: creation only establishes
 /// identity, ordinal and birth time. Anything else is a subsequent write.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrialRecord {
     /// Storage-global identity.
@@ -398,6 +401,26 @@ pub struct TrialRecord {
     pub created_at_millis: u64,
 }
 
+impl TrialRecord {
+    /// Creates a record for a newly created trial.
+    #[must_use]
+    pub const fn new(
+        id: TrialId,
+        number: TrialNumber,
+        study: StudyId,
+        state: TrialState,
+        created_at_millis: u64,
+    ) -> Self {
+        Self {
+            id,
+            number,
+            study,
+            state,
+            created_at_millis,
+        }
+    }
+}
+
 /// A request to create a trial with something already decided.
 ///
 /// Covers two cases:
@@ -408,6 +431,7 @@ pub struct TrialRecord {
 /// - **forks**: a child of `parent`, used by PBT-style schedulers. Storage
 ///   persists the reference onto [`FrozenTrial::parent`] and does nothing
 ///   else with it.
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TrialTemplate {
     /// Parameters that must not be sampled.
@@ -419,7 +443,7 @@ pub struct TrialTemplate {
 impl TrialTemplate {
     /// A template with fixed parameters and no parent.
     #[must_use]
-    pub fn fixed(params: Assignment) -> Self {
+    pub fn new_with_fixed_params(params: Assignment) -> Self {
         Self {
             fixed: params,
             parent: None,
@@ -428,7 +452,7 @@ impl TrialTemplate {
 
     /// A template that forks `parent`, carrying mutated parameters.
     #[must_use]
-    pub fn fork(parent: TrialId, mutation: Assignment) -> Self {
+    pub fn new_with_parent_and_mutation(parent: TrialId, mutation: Assignment) -> Self {
         Self {
             fixed: mutation,
             parent: Some(parent),
@@ -462,9 +486,10 @@ impl TrialTemplate {
 /// use atune_core::seed::{Stream, seed_for};
 /// use atune_core::trial::TrialMeta;
 ///
-/// let meta = TrialMeta::derive(TrialId::new(99), TrialNumber::new(3), 42);
+/// let meta = TrialMeta::new_with_study_seed(TrialId::new(99), TrialNumber::new(3), 42);
 /// assert_eq!(meta.sampler_seed, seed_for(42, 3, Stream::Sampler));
 /// ```
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TrialMeta {
     /// Storage-global identity.
@@ -488,11 +513,11 @@ impl TrialMeta {
 
     /// Builds a handle, deriving the sampler seed from the study seed.
     #[must_use]
-    pub const fn derive(id: TrialId, number: TrialNumber, study_seed: u64) -> Self {
+    pub const fn new_with_study_seed(id: TrialId, number: TrialNumber, study_seed: u64) -> Self {
         Self {
             id,
             number,
-            sampler_seed: seed_for(study_seed, number.get(), Stream::Sampler),
+            sampler_seed: seed::seed_for(study_seed, number.get(), Stream::Sampler),
         }
     }
 }
@@ -507,6 +532,7 @@ impl TrialMeta {
 /// The journal backend may refine the wire format into finer-grained ops
 /// (`param written`, `value reported`); it will still be able to present them
 /// as whole-trial deltas here, so this type is not a dead end.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrialDelta {
     /// Monotonically increasing sequence number within the study. A
@@ -546,7 +572,7 @@ pub fn require_objective_value(trial: &FrozenTrial) -> Result<&[f64]> {
 mod tests {
     use super::{FrozenTrial, TrialDelta, TrialMeta, TrialState, TrialTemplate};
     use crate::id::{StudyId, TrialId, TrialNumber};
-    use crate::seed::{Stream, seed_for};
+    use crate::seed::Stream;
     use crate::space::{Assignment, ParamValue};
 
     fn trial() -> FrozenTrial {
@@ -652,7 +678,8 @@ mod tests {
             "a failed trial contributes no objective value"
         );
         assert_eq!(trial.error.as_deref(), Some("boom"), "but keeps its error");
-        super::require_objective_value(&trial).expect_err("missing objective value must fail");
+        let _ =
+            super::require_objective_value(&trial).expect_err("missing objective value must fail");
     }
 
     #[test]
@@ -666,22 +693,25 @@ mod tests {
     /// trial *number* — never of the id.
     #[test]
     fn trial_meta_precomputes_the_sampler_seed_from_the_number() {
-        let a = TrialMeta::derive(TrialId::new(1), TrialNumber::new(5), 77);
-        let b = TrialMeta::derive(TrialId::new(999), TrialNumber::new(5), 77);
+        let a = TrialMeta::new_with_study_seed(TrialId::new(1), TrialNumber::new(5), 77);
+        let b = TrialMeta::new_with_study_seed(TrialId::new(999), TrialNumber::new(5), 77);
         assert_eq!(
             a.sampler_seed, b.sampler_seed,
             "id must not affect the seed"
         );
-        assert_eq!(a.sampler_seed, seed_for(77, 5, Stream::Sampler));
+        assert_eq!(
+            a.sampler_seed,
+            crate::seed::seed_for(77, 5, Stream::Sampler)
+        );
 
-        let other = TrialMeta::derive(TrialId::new(1), TrialNumber::new(6), 77);
+        let other = TrialMeta::new_with_study_seed(TrialId::new(1), TrialNumber::new(6), 77);
         assert_ne!(a.sampler_seed, other.sampler_seed);
 
         let manual = TrialMeta::new(TrialId::new(1), TrialNumber::new(5), 12);
         assert_eq!(manual.sampler_seed, 12);
         assert_eq!(
             trial().meta(77).sampler_seed,
-            seed_for(77, 3, Stream::Sampler)
+            crate::seed::seed_for(77, 3, Stream::Sampler)
         );
     }
 
@@ -691,11 +721,11 @@ mod tests {
 
         let mut fixed = Assignment::new();
         fixed.insert("lr", ParamValue::F64(0.1));
-        let enqueued = TrialTemplate::fixed(fixed.clone());
+        let enqueued = TrialTemplate::new_with_fixed_params(fixed.clone());
         assert_eq!(enqueued.parent, None);
         assert!(!enqueued.is_empty());
 
-        let forked = TrialTemplate::fork(TrialId::new(4), fixed);
+        let forked = TrialTemplate::new_with_parent_and_mutation(TrialId::new(4), fixed);
         assert_eq!(forked.parent, Some(TrialId::new(4)));
         assert_eq!(forked.fixed.get("lr"), Some(&ParamValue::F64(0.1)));
     }

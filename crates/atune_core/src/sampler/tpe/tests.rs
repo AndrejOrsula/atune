@@ -14,7 +14,7 @@
 )]
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
-use super::motpe::{motpe_reference, split_multi_objective};
+use super::super::motpe;
 use super::{
     Draw, Obs, ParamEstimator, Tpe, decompose, linear_split_point, normalize_loss, recency_weights,
     split_point,
@@ -23,6 +23,7 @@ use crate::clock::ManualClock;
 use crate::error::Result;
 use crate::id::{StudyId, TrialId, TrialNumber};
 use crate::objective::{Outcome, TrialCtx};
+use crate::pareto::ViolationRank;
 use crate::sampler::{Random, Sampler};
 use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
 use crate::study::{Budget, Direction, Study, StudyConfig, StudyView};
@@ -31,6 +32,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const STUDY: StudyId = StudyId::new(1);
+
+fn violation_rank(values: &[f64]) -> ViolationRank {
+    ViolationRank::from_constraints(values)
+}
 
 /// The earlier default sampler: [`Tpe::new`] with the six promoted modelling
 /// settings (multivariate, discrete kernels, log scoring, linear split,
@@ -49,7 +54,7 @@ const fn legacy() -> Tpe {
 // ------------------------------------------------------------- construction
 
 fn meta(number: u64, seed: u64) -> TrialMeta {
-    TrialMeta::derive(TrialId::new(number + 1), TrialNumber::new(number), seed)
+    TrialMeta::new_with_study_seed(TrialId::new(number + 1), TrialNumber::new(number), seed)
 }
 
 /// A completed trial recording a single float parameter and an objective.
@@ -178,7 +183,7 @@ fn invalid_tpe_configuration_is_rejected_at_use() {
     let space = sphere_space();
     let view = StudyView::new(STUDY, vec![Direction::Minimize], Some(space.clone()));
     let trial = meta(0, 42);
-    let dist = Distribution::float(-5.0, 5.0).unwrap();
+    let dist = Distribution::try_new_with_float(-5.0, 5.0).unwrap();
 
     for sampler in [
         Tpe::new().with_gamma(f64::NAN),
@@ -187,9 +192,9 @@ fn invalid_tpe_configuration_is_rejected_at_use() {
         Tpe::new().with_prior_weight(f64::INFINITY),
         Tpe::new().with_prior_weight(0.0),
     ] {
-        sampler.infer_relative_space(&view).unwrap_err();
-        sampler.sample_relative(&view, &trial, &space).unwrap_err();
-        sampler
+        let _ = sampler.infer_relative_space(&view).unwrap_err();
+        let _ = sampler.sample_relative(&view, &trial, &space).unwrap_err();
+        let _ = sampler
             .sample_independent(&view, &trial, "x", &dist)
             .unwrap_err();
     }
@@ -244,11 +249,11 @@ fn recency_weights_ramp_up_towards_the_present() {
 /// while still running — the classic silent TPE bug.
 #[test]
 fn density_ratio_prefers_the_good_region_not_the_bad_one() {
-    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     // Good trials cluster near 0.2, bad ones near 0.8.
     let good: Vec<(Draw, f64)> = (0..20).map(|_| (Draw::Unit(0.2), 1.0)).collect();
     let bad: Vec<(Draw, f64)> = (0..20).map(|_| (Draw::Unit(0.8), 1.0)).collect();
-    let estimator = ParamEstimator::build(&dist, &good, &bad, 1.0, 0.01);
+    let estimator = ParamEstimator::new(&dist, &good, &bad, 1.0, 0.01);
 
     let score_good_region = estimator.score(Draw::Unit(0.2));
     let score_bad_region = estimator.score(Draw::Unit(0.8));
@@ -264,11 +269,11 @@ fn density_ratio_prefers_the_good_region_not_the_bad_one() {
 /// The categorical acquisition points at the category the good trials chose.
 #[test]
 fn categorical_density_ratio_prefers_the_good_category() {
-    let dist = Distribution::cat_labels(["a", "b", "c"]).unwrap();
+    let dist = Distribution::try_new_with_categorical_labels(["a", "b", "c"]).unwrap();
     // Good trials chose category 0; bad trials chose category 2.
     let good: Vec<(Draw, f64)> = (0..10).map(|_| (Draw::Cat(0), 1.0)).collect();
     let bad: Vec<(Draw, f64)> = (0..10).map(|_| (Draw::Cat(2), 1.0)).collect();
-    let estimator = ParamEstimator::build(&dist, &good, &bad, 1.0, 0.01);
+    let estimator = ParamEstimator::new(&dist, &good, &bad, 1.0, 0.01);
     assert!(estimator.score(Draw::Cat(0)) > estimator.score(Draw::Cat(2)));
 }
 
@@ -279,7 +284,7 @@ fn categorical_density_ratio_prefers_the_good_category() {
 /// A wrong split or a flipped argmax would land it near the bad region instead.
 #[test]
 fn model_group_samples_near_the_good_region() {
-    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let name = "x";
     // 40 observations: objective is minimized near x = 0.25, worst near x = 0.9.
     let mut obs = Vec::new();
@@ -290,7 +295,7 @@ fn model_group_samples_near_the_good_region() {
             number: k,
             loss: objective,
             losses: vec![objective],
-            violation: 0.0,
+            violation: ViolationRank::ZERO,
             coords: BTreeMap::from([(name.to_owned(), Draw::Unit(x))]),
             pending: false,
             moved: false,
@@ -313,7 +318,7 @@ fn model_group_samples_near_the_good_region() {
 /// parameters that always co-occur share a group, others split off.
 #[test]
 fn decompose_partitions_parameters_by_co_occurrence() {
-    let f = Distribution::float(0.0, 1.0).unwrap();
+    let f = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
 
     // Trials 0,1 record {a, b}; trials 2,3 record {a, c}. So `a` appears in all
@@ -360,8 +365,8 @@ fn decompose_partitions_parameters_by_co_occurrence() {
 /// with and without the pending trials present and showing the sample moves.
 #[test]
 fn constant_liar_repels_the_sample_from_pending_trials() {
-    let dist = Distribution::float(0.0, 1.0).unwrap();
-    let space = SpaceSchema::new([ParamSpec::new("x", dist.clone()).unwrap()]).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new("x", dist.clone()).unwrap()]).unwrap();
 
     // History: objective = x, minimized, so the good region is small x. Without
     // any pending trial, TPE proposes a small x.
@@ -423,18 +428,30 @@ fn constant_liar_repels_the_sample_from_pending_trials() {
 /// including log and stepped — well past the startup phase.
 #[test]
 fn every_sampled_value_is_in_support_for_every_kind() {
-    let space = SpaceSchema::new([
-        ParamSpec::new("cont", Distribution::float(-2.5, 6.0).unwrap()).unwrap(),
-        ParamSpec::new("log", Distribution::float_log(1e-5, 1e-1).unwrap()).unwrap(),
-        ParamSpec::new("step", Distribution::float_step(0.0, 11.0, 3.0).unwrap()).unwrap(),
-        ParamSpec::new("ints", Distribution::int(-7, 7).unwrap()).unwrap(),
-        ParamSpec::new("intlog", Distribution::int_log(1, 1024).unwrap()).unwrap(),
-        ParamSpec::new(
-            "cat",
-            Distribution::cat_labels(["adam", "sgd", "rms"]).unwrap(),
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new("cont", Distribution::try_new_with_float(-2.5, 6.0).unwrap()).unwrap(),
+        ParamSpec::try_new(
+            "log",
+            Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
         )
         .unwrap(),
-        ParamSpec::new("flag", Distribution::boolean()).unwrap(),
+        ParamSpec::try_new(
+            "step",
+            Distribution::try_new_with_stepped_float(0.0, 11.0, 3.0).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("ints", Distribution::try_new_with_int(-7, 7).unwrap()).unwrap(),
+        ParamSpec::try_new(
+            "intlog",
+            Distribution::try_new_with_log_int(1, 1024).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new(
+            "cat",
+            Distribution::try_new_with_categorical_labels(["adam", "sgd", "rms"]).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("flag", Distribution::new_with_boolean()).unwrap(),
     ])
     .unwrap();
 
@@ -443,7 +460,7 @@ fn every_sampled_value_is_in_support_for_every_kind() {
     let study = Study::builder()
         .sampler(Arc::new(Tpe::new()))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(60))
+        .budget(Budget::new_with_trials(60))
         .create(
             StudyConfig::new("support")
                 .with_seed(7)
@@ -456,7 +473,10 @@ fn every_sampled_value_is_in_support_for_every_kind() {
             ctx.suggest_f64("log", 1e-5..=1e-1, Scale::Log)?;
             // The stepped grid has no `suggest_f64` sugar, so ask for it with the
             // exact distribution the space declares.
-            ctx.suggest("step", &Distribution::float_step(0.0, 11.0, 3.0)?)?;
+            ctx.suggest(
+                "step",
+                &Distribution::try_new_with_stepped_float(0.0, 11.0, 3.0)?,
+            )?;
             ctx.suggest_int("ints", -7..=7, Scale::Linear)?;
             ctx.suggest_int("intlog", 1..=1024, Scale::Log)?;
             ctx.suggest_cat("cat", &["adam", "sgd", "rms"])?;
@@ -490,7 +510,7 @@ fn independent_path_is_covered_and_in_support() {
     let study = Study::builder()
         .sampler(Arc::new(Tpe::new().with_startup_trials(5)))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(40))
+        .budget(Budget::new_with_trials(40))
         .create(StudyConfig::new("dbr").with_seed(3)) // no declared space
         .unwrap();
     study
@@ -503,7 +523,7 @@ fn independent_path_is_covered_and_in_support() {
         .unwrap();
 
     let view = study.view().unwrap();
-    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     for trial in view.all() {
         if let Some(value) = trial.params.get("x") {
             assert!(dist.contains(value), "{value:?} out of support");
@@ -530,9 +550,9 @@ fn param_map(study: &Study) -> BTreeMap<u64, Assignment> {
 }
 
 fn sphere_space() -> SpaceSchema {
-    SpaceSchema::new([
-        ParamSpec::new("x", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
-        ParamSpec::new("y", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
+    SpaceSchema::try_new([
+        ParamSpec::try_new("x", Distribution::try_new_with_float(-5.0, 5.0).unwrap()).unwrap(),
+        ParamSpec::try_new("y", Distribution::try_new_with_float(-5.0, 5.0).unwrap()).unwrap(),
     ])
     .unwrap()
 }
@@ -547,7 +567,7 @@ fn tpe_sphere_study(seed: u64, trials: u64) -> Study {
     Study::builder()
         .sampler(Arc::new(Tpe::new()))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(trials))
+        .budget(Budget::new_with_trials(trials))
         .create(
             StudyConfig::new("determinism")
                 .with_seed(seed)
@@ -590,7 +610,7 @@ fn a_resumed_study_continues_identically_through_memstorage() {
         .storage(Arc::<MemStorage>::clone(&storage))
         .sampler(Arc::new(Tpe::new()))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(20))
+        .budget(Budget::new_with_trials(20))
         .create(
             StudyConfig::new("determinism")
                 .with_seed(99)
@@ -605,7 +625,7 @@ fn a_resumed_study_continues_identically_through_memstorage() {
         .storage(storage)
         .sampler(Arc::new(Tpe::new()))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(40))
+        .budget(Budget::new_with_trials(40))
         .load(id)
         .unwrap();
     resumed.optimize(sphere).unwrap();
@@ -644,11 +664,11 @@ fn a_journal_reopen_reconstructs_tpe_deterministically() {
         let id = {
             let first = Study::builder()
                 .storage(Arc::new(
-                    JournalStorage::open(dir.join("study.jsonl")).unwrap(),
+                    JournalStorage::try_new(dir.join("study.jsonl")).unwrap(),
                 ))
                 .sampler(Arc::new(Tpe::new()))
                 .clock(Arc::new(ManualClock::new(0)))
-                .budget(Budget::trials(20))
+                .budget(Budget::new_with_trials(20))
                 .create(
                     StudyConfig::new("journal")
                         .with_seed(7)
@@ -661,11 +681,11 @@ fn a_journal_reopen_reconstructs_tpe_deterministically() {
         };
         let resumed = Study::builder()
             .storage(Arc::new(
-                JournalStorage::open(dir.join("study.jsonl")).unwrap(),
+                JournalStorage::try_new(dir.join("study.jsonl")).unwrap(),
             ))
             .sampler(Arc::new(Tpe::new()))
             .clock(Arc::new(ManualClock::new(0)))
-            .budget(Budget::trials(40))
+            .budget(Budget::new_with_trials(40))
             .load(id)
             .unwrap();
         resumed.optimize(sphere).unwrap();
@@ -690,7 +710,7 @@ fn parallelism_does_not_corrupt_the_sampler() {
     let study = Study::builder()
         .sampler(Arc::new(Tpe::new()))
         .parallelism(4)
-        .budget(Budget::trials(80))
+        .budget(Budget::new_with_trials(80))
         .create(
             StudyConfig::new("parallel")
                 .with_seed(5)
@@ -701,7 +721,7 @@ fn parallelism_does_not_corrupt_the_sampler() {
 
     let view = study.view().unwrap();
     assert_eq!(view.completed().count(), 80, "every trial finished");
-    let dist = Distribution::float(-5.0, 5.0).unwrap();
+    let dist = Distribution::try_new_with_float(-5.0, 5.0).unwrap();
     for trial in view.all() {
         for name in ["x", "y"] {
             if let Some(value) = trial.params.get(name) {
@@ -727,7 +747,7 @@ fn best_value(
     let study = Study::builder()
         .sampler(sampler)
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(trials))
+        .budget(Budget::new_with_trials(trials))
         .create(StudyConfig::new("bench").with_seed(seed).with_space(space))
         .unwrap();
     study.optimize(objective).unwrap();
@@ -784,9 +804,9 @@ fn assert_tpe_beats_random(
 /// SPHERE — the smooth convex bowl. TPE should crush random here.
 #[test]
 fn tpe_beats_random_on_sphere() {
-    let space = SpaceSchema::new([
-        ParamSpec::new("x", Distribution::float(-5.12, 5.12).unwrap()).unwrap(),
-        ParamSpec::new("y", Distribution::float(-5.12, 5.12).unwrap()).unwrap(),
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new("x", Distribution::try_new_with_float(-5.12, 5.12).unwrap()).unwrap(),
+        ParamSpec::try_new("y", Distribution::try_new_with_float(-5.12, 5.12).unwrap()).unwrap(),
     ])
     .unwrap();
     assert_tpe_beats_random("sphere", space, 150, 30.0, |ctx| {
@@ -799,9 +819,9 @@ fn tpe_beats_random_on_sphere() {
 /// RASTRIGIN — highly multimodal. TPE still finds a deeper basin than random.
 #[test]
 fn tpe_beats_random_on_rastrigin() {
-    let space = SpaceSchema::new([
-        ParamSpec::new("x", Distribution::float(-5.12, 5.12).unwrap()).unwrap(),
-        ParamSpec::new("y", Distribution::float(-5.12, 5.12).unwrap()).unwrap(),
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new("x", Distribution::try_new_with_float(-5.12, 5.12).unwrap()).unwrap(),
+        ParamSpec::try_new("y", Distribution::try_new_with_float(-5.12, 5.12).unwrap()).unwrap(),
     ])
     .unwrap();
     assert_tpe_beats_random("rastrigin", space, 200, 3.0, |ctx| {
@@ -816,9 +836,9 @@ fn tpe_beats_random_on_rastrigin() {
 /// is the one that catches a per-parameter model that ignores correlation.
 #[test]
 fn tpe_beats_random_on_booth() {
-    let space = SpaceSchema::new([
-        ParamSpec::new("x", Distribution::float(-10.0, 10.0).unwrap()).unwrap(),
-        ParamSpec::new("y", Distribution::float(-10.0, 10.0).unwrap()).unwrap(),
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new("x", Distribution::try_new_with_float(-10.0, 10.0).unwrap()).unwrap(),
+        ParamSpec::try_new("y", Distribution::try_new_with_float(-10.0, 10.0).unwrap()).unwrap(),
     ])
     .unwrap();
     assert_tpe_beats_random("booth", space, 200, 30.0, |ctx| {
@@ -863,7 +883,7 @@ fn startup_phase_matches_random_bit_for_bit() {
 /// only `x ≥ 0.5` is feasible, so the proposal lands in the feasible region.
 #[test]
 fn a_feasibility_first_split_samples_the_feasible_region() {
-    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let name = "x";
     let observations = |tpe: &Tpe| {
         (0..40_u64)
@@ -874,9 +894,9 @@ fn a_feasibility_first_split_samples_the_feasible_region() {
                     loss: (x - 0.25).powi(2),
                     losses: vec![(x - 0.25).powi(2)],
                     violation: if tpe.constraints() {
-                        (0.5 - x).max(0.0)
+                        violation_rank(&[(0.5 - x).max(0.0)])
                     } else {
-                        0.0
+                        ViolationRank::ZERO
                     },
                     coords: BTreeMap::from([(name.to_owned(), Draw::Unit(x))]),
                     pending: false,
@@ -921,14 +941,17 @@ fn only_constraint_aware_tpe_reads_constraints() {
 /// keeps chasing the infeasible optimum `x = 0.25`.
 #[test]
 fn a_constraint_aware_study_concentrates_on_the_constrained_optimum() {
-    let space =
-        SpaceSchema::new([ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap()])
-            .unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new(
+        "x",
+        Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+    )
+    .unwrap()])
+    .unwrap();
     let near_the_boundary = |tpe: Tpe| {
         let study = Study::builder()
             .sampler(Arc::new(tpe))
             .clock(Arc::new(ManualClock::new(0)))
-            .budget(Budget::trials(60))
+            .budget(Budget::new_with_trials(60))
             .create(
                 StudyConfig::new("constrained")
                     .with_seed(11)
@@ -971,7 +994,7 @@ fn a_loaded_study_hydrates_constraints_only_for_a_sampler_that_reads_them() {
     let first = Study::builder()
         .storage(Arc::<crate::storage::MemStorage>::clone(&storage))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(5))
+        .budget(Budget::new_with_trials(5))
         .create(
             StudyConfig::new("resume")
                 .with_seed(3)
@@ -1013,18 +1036,30 @@ fn a_loaded_study_hydrates_constraints_only_for_a_sampler_that_reads_them() {
 /// including log, stepped, integer and log-integer, plus a categorical and a
 /// boolean.
 fn mixed_space() -> SpaceSchema {
-    SpaceSchema::new([
-        ParamSpec::new("cont", Distribution::float(-2.5, 6.0).unwrap()).unwrap(),
-        ParamSpec::new("log", Distribution::float_log(1e-5, 1e-1).unwrap()).unwrap(),
-        ParamSpec::new("step", Distribution::float_step(0.0, 11.0, 3.0).unwrap()).unwrap(),
-        ParamSpec::new("ints", Distribution::int(-7, 7).unwrap()).unwrap(),
-        ParamSpec::new("intlog", Distribution::int_log(1, 1024).unwrap()).unwrap(),
-        ParamSpec::new(
-            "cat",
-            Distribution::cat_labels(["adam", "sgd", "rms"]).unwrap(),
+    SpaceSchema::try_new([
+        ParamSpec::try_new("cont", Distribution::try_new_with_float(-2.5, 6.0).unwrap()).unwrap(),
+        ParamSpec::try_new(
+            "log",
+            Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
         )
         .unwrap(),
-        ParamSpec::new("flag", Distribution::boolean()).unwrap(),
+        ParamSpec::try_new(
+            "step",
+            Distribution::try_new_with_stepped_float(0.0, 11.0, 3.0).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("ints", Distribution::try_new_with_int(-7, 7).unwrap()).unwrap(),
+        ParamSpec::try_new(
+            "intlog",
+            Distribution::try_new_with_log_int(1, 1024).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new(
+            "cat",
+            Distribution::try_new_with_categorical_labels(["adam", "sgd", "rms"]).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("flag", Distribution::new_with_boolean()).unwrap(),
     ])
     .unwrap()
 }
@@ -1034,7 +1069,10 @@ fn mixed_objective(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
     let cont = ctx.suggest_f64("cont", -2.5..=6.0, Scale::Linear)?;
     let log = ctx.suggest_f64("log", 1e-5..=1e-1, Scale::Log)?;
     let step = ctx
-        .suggest("step", &Distribution::float_step(0.0, 11.0, 3.0)?)?
+        .suggest(
+            "step",
+            &Distribution::try_new_with_stepped_float(0.0, 11.0, 3.0)?,
+        )?
         .as_f64()
         .unwrap_or(0.0);
     let ints = ctx.suggest_int("ints", -7..=7, Scale::Linear)?;
@@ -1053,7 +1091,7 @@ fn mixed_study(sampler: Tpe, seed: u64, trials: u64) -> Study {
     let study = Study::builder()
         .sampler(Arc::new(sampler))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(trials))
+        .budget(Budget::new_with_trials(trials))
         .create(
             StudyConfig::new("opt-in")
                 .with_seed(seed)
@@ -1246,7 +1284,7 @@ fn sharpening_acts_only_with_the_multivariate_kernel() {
 /// distribution: one moved observation makes the decision the unsharpened one.
 #[test]
 fn sharpening_stands_aside_once_the_space_moved() {
-    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let observations = |moved_at: Option<u64>| -> Vec<Obs> {
         (0..40_u64)
             .map(|k| {
@@ -1256,7 +1294,7 @@ fn sharpening_stands_aside_once_the_space_moved() {
                     number: k,
                     loss: objective,
                     losses: vec![objective],
-                    violation: 0.0,
+                    violation: ViolationRank::ZERO,
                     coords: BTreeMap::from([("x".to_owned(), Draw::Unit(x))]),
                     pending: false,
                     moved: moved_at == Some(k),
@@ -1283,14 +1321,16 @@ fn the_default_grows_an_open_range_to_a_distant_optimum() {
         let study = Study::builder()
             .sampler(Arc::new(Tpe::new()))
             .clock(Arc::new(ManualClock::new(0)))
-            .budget(Budget::trials(120))
+            .budget(Budget::new_with_trials(120))
             .create(StudyConfig::new("open-range").with_seed(seed))
             .unwrap();
         study
             .optimize(|ctx| {
                 let x = ctx.suggest_open_f64(
                     "x",
-                    crate::space::Open::linear(0.0..=10.0).up().limit(..=200.0),
+                    crate::space::Open::new_with_linear(0.0..=10.0)
+                        .up()
+                        .limit(..=200.0),
                 )?;
                 Ok(Outcome::from((x - 100.0) * (x - 100.0)))
             })
@@ -1307,7 +1347,7 @@ fn define_by_run_study(sampler: Tpe, seed: u64, trials: u64) -> Study {
     let study = Study::builder()
         .sampler(Arc::new(sampler.with_startup_trials(5)))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(trials))
+        .budget(Budget::new_with_trials(trials))
         .create(StudyConfig::new("dbr-opt-in").with_seed(seed))
         .unwrap();
     study.optimize(mixed_objective).unwrap();
@@ -1372,8 +1412,8 @@ fn each_opt_in_setting_is_deterministic_and_stays_in_support() {
 /// opt-in setting on: running trials enter the joint mixtures' bad set.
 #[test]
 fn constant_liar_repels_under_the_opt_in_kernels() {
-    let dist = Distribution::float(0.0, 1.0).unwrap();
-    let space = SpaceSchema::new([ParamSpec::new("x", dist.clone()).unwrap()]).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new("x", dist.clone()).unwrap()]).unwrap();
     let mut base = StudyView::new(STUDY, vec![Direction::Minimize], Some(space.clone()));
     for k in 0..30_u64 {
         let x = f64::from(u32::try_from(k).unwrap()) / 30.0;
@@ -1408,10 +1448,10 @@ fn constant_liar_repels_under_the_opt_in_kernels() {
 /// good corner moves the joint proposal away from it.
 #[test]
 fn constant_liar_repels_the_joint_proposal_in_two_dimensions() {
-    let dist = Distribution::float(0.0, 1.0).unwrap();
-    let space = SpaceSchema::new([
-        ParamSpec::new("x", dist.clone()).unwrap(),
-        ParamSpec::new("y", dist.clone()).unwrap(),
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new("x", dist.clone()).unwrap(),
+        ParamSpec::try_new("y", dist.clone()).unwrap(),
     ])
     .unwrap();
     // A trial at `(x, y)`: complete with `objective`, or running without one.
@@ -1480,16 +1520,18 @@ fn constant_liar_repels_the_joint_proposal_in_two_dimensions() {
 /// discrete kernels.
 #[test]
 fn log_scoring_equals_linear_scoring_where_nothing_underflows() {
-    let float = Distribution::float(0.0, 1.0).unwrap();
+    let float = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let good: Vec<(Draw, f64)> = (0..12)
         .map(|k| (Draw::Unit(0.2 + 0.01 * f64::from(k)), 1.0))
         .collect();
     let bad: Vec<(Draw, f64)> = (0..30)
         .map(|k| (Draw::Unit(f64::from(k) / 30.0), 1.0))
         .collect();
-    let numeric = ParamEstimator::build(&float, &good, &bad, 1.0, 0.02);
-    let ints = Distribution::int(0, 20).unwrap();
-    let discrete = ParamEstimator::build_with(&ints, &good, &bad, 1.0, 0.02, true);
+    let numeric = ParamEstimator::new(&float, &good, &bad, 1.0, 0.02);
+    let ints = Distribution::try_new_with_int(0, 20).unwrap();
+    let discrete = ParamEstimator::new_with_bandwidth_and_discrete_kernels(
+        &ints, &good, &bad, 1.0, 0.02, true,
+    );
     for k in 0..=20 {
         let x = f64::from(k) / 20.0;
         for estimator in [&numeric, &discrete] {
@@ -1498,7 +1540,7 @@ fn log_scoring_equals_linear_scoring_where_nothing_underflows() {
             assert!((linear - log).abs() < 1e-12, "x = {x}: {linear} vs {log}");
         }
     }
-    let cat = Distribution::cat_labels(["a", "b", "c"]).unwrap();
+    let cat = Distribution::try_new_with_categorical_labels(["a", "b", "c"]).unwrap();
     let good = [
         (Draw::Cat(0), 1.0),
         (Draw::Cat(0), 1.0),
@@ -1506,8 +1548,8 @@ fn log_scoring_equals_linear_scoring_where_nothing_underflows() {
     ];
     let bad = [(Draw::Cat(2), 1.0), (Draw::Cat(1), 1.0)];
     for estimator in [
-        ParamEstimator::build(&cat, &good, &bad, 1.0, 0.02),
-        ParamEstimator::build_with(&cat, &good, &bad, 1.0, 0.02, true),
+        ParamEstimator::new(&cat, &good, &bad, 1.0, 0.02),
+        ParamEstimator::new_with_bandwidth_and_discrete_kernels(&cat, &good, &bad, 1.0, 0.02, true),
     ] {
         for c in 0..3 {
             let linear = estimator.score_with(Draw::Cat(c), false);
@@ -1529,8 +1571,8 @@ fn log_scoring_equals_linear_scoring_where_nothing_underflows() {
 /// difference on the floor.
 #[test]
 fn log_scoring_moves_the_proposal_where_the_linear_mixture_floors() {
-    let dist = Distribution::float(0.0, 1.0).unwrap();
-    let space = SpaceSchema::new([ParamSpec::new("x", dist.clone()).unwrap()]).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new("x", dist.clone()).unwrap()]).unwrap();
     // 28 bad trials 0.005 apart on [0.43, 0.565], and the two best at 0.9 and
     // 0.95: with 30 observations the bandwidth floor is 1/30.
     let mut view = StudyView::new(STUDY, vec![Direction::Minimize], Some(space.clone()));
@@ -1575,11 +1617,13 @@ fn log_scoring_moves_the_proposal_where_the_linear_mixture_floors() {
 /// argmax, and the sign is the default's: good beats bad.
 #[test]
 fn discrete_kernels_prefer_the_good_grid_point() {
-    let ints = Distribution::int(0, 10).unwrap();
+    let ints = Distribution::try_new_with_int(0, 10).unwrap();
     let at = |v: i64| Draw::Unit(ints.to_unit(&ParamValue::I64(v)).unwrap());
     let good: Vec<(Draw, f64)> = (0..10).map(|_| (at(3), 1.0)).collect();
     let bad: Vec<(Draw, f64)> = (0..10).map(|_| (at(8), 1.0)).collect();
-    let estimator = ParamEstimator::build_with(&ints, &good, &bad, 1.0, 0.01, true);
+    let estimator = ParamEstimator::new_with_bandwidth_and_discrete_kernels(
+        &ints, &good, &bad, 1.0, 0.01, true,
+    );
     let scores: Vec<f64> = (0..=10)
         .map(|v| estimator.score_with(at(v), true))
         .collect();
@@ -1607,9 +1651,9 @@ fn discrete_kernels_prefer_the_good_grid_point() {
 /// differs. Measured here: 50 of 64 wins, mean `ln best` −4.16 against −2.94.
 #[test]
 fn multivariate_follows_a_correlated_valley() {
-    let space = SpaceSchema::new([
-        ParamSpec::new("x", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
-        ParamSpec::new("y", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new("x", Distribution::try_new_with_float(-5.0, 5.0).unwrap()).unwrap(),
+        ParamSpec::try_new("y", Distribution::try_new_with_float(-5.0, 5.0).unwrap()).unwrap(),
     ])
     .unwrap();
     let valley = |ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
@@ -1659,7 +1703,7 @@ fn motpe_splits_a_partial_front_with_hssp() {
         number,
         loss: losses[0],
         losses,
-        violation: 0.0,
+        violation: ViolationRank::ZERO,
         coords: BTreeMap::new(),
         pending,
         moved: false,
@@ -1672,7 +1716,7 @@ fn motpe_splits_a_partial_front_with_hssp() {
         make(4, vec![0.0, 0.0], true),
     ];
     assert!(!Tpe::new().hssp());
-    let (good, bad) = split_multi_objective(observations, 2).unwrap();
+    let (good, bad) = motpe::split_multi_objective(observations, 2).unwrap();
     assert_eq!(
         good.iter().map(|obs| obs.number).collect::<Vec<_>>(),
         [0, 1]
@@ -1682,7 +1726,7 @@ fn motpe_splits_a_partial_front_with_hssp() {
         [2, 3, 4],
         "pending observations stay in the bad set even with optimistic liar values"
     );
-    let reference = motpe_reference(&[vec![1.0, 3.0], vec![2.0, 2.0], vec![3.0, 1.0]], 2);
+    let reference = motpe::motpe_reference(&[vec![1.0, 3.0], vec![2.0, 2.0], vec![3.0, 1.0]], 2);
     assert!((reference[0] - 3.3).abs() < 1e-12);
     assert!((reference[1] - 3.3).abs() < 1e-12);
 }
@@ -1696,11 +1740,11 @@ fn motpe_splits_a_partial_front_with_hssp() {
 /// compares lower (`-0.0` against `+0.0`).
 #[test]
 fn tied_pending_rows_never_enter_the_good_set() {
-    let make = |number: u64, loss: f64, violation: f64, pending: bool| Obs {
+    let make = |number: u64, loss: f64, violation: &[f64], pending: bool| Obs {
         number,
         loss,
         losses: Vec::new(),
-        violation,
+        violation: violation_rank(violation),
         coords: BTreeMap::new(),
         pending,
         moved: false,
@@ -1708,16 +1752,16 @@ fn tied_pending_rows_never_enter_the_good_set() {
     let numbers = |rows: &[Obs]| rows.iter().map(|obs| obs.number).collect::<Vec<_>>();
 
     // One completed row and nineteen pending rows tied with it.
-    let mut tied = vec![make(0, 1.0, 0.0, false)];
-    tied.extend((1..20).map(|number| make(number, 1.0, 0.0, true)));
+    let mut tied = vec![make(0, 1.0, &[], false)];
+    tied.extend((1..20).map(|number| make(number, 1.0, &[], true)));
     // Two completed rows and three pending rows tied on violation and loss,
     // one of them with the negative zero the liar can carry.
     let constrained = vec![
-        make(0, 0.0, 2.0, false),
-        make(1, 0.0, 2.0, false),
-        make(2, -0.0, 2.0, true),
-        make(3, 0.0, 2.0, true),
-        make(4, 0.0, 2.0, true),
+        make(0, 0.0, &[2.0], false),
+        make(1, 0.0, &[2.0], false),
+        make(2, -0.0, &[2.0], true),
+        make(3, 0.0, &[2.0], true),
+        make(4, 0.0, &[2.0], true),
     ];
     let settings = [
         Tpe::new(),
@@ -1777,8 +1821,8 @@ fn motpe_view(dist: &Distribution, space: &SpaceSchema) -> StudyView {
 /// that differs from the fallback's.
 #[test]
 fn motpe_samples_from_a_multi_objective_view() {
-    let dist = Distribution::float(0.0, 1.0).unwrap();
-    let space = SpaceSchema::new([ParamSpec::new("x", dist.clone()).unwrap()]).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new("x", dist.clone()).unwrap()]).unwrap();
     let view = motpe_view(&dist, &space);
     let tpe = Tpe::new()
         .with_hssp(true)
@@ -1802,8 +1846,8 @@ fn motpe_samples_from_a_multi_objective_view() {
 /// sub-linear rule takes `ceil(0.5·√20) = 3`.
 #[test]
 fn motpe_takes_its_good_set_size_from_the_linear_split() {
-    let dist = Distribution::float(0.0, 1.0).unwrap();
-    let space = SpaceSchema::new([ParamSpec::new("x", dist.clone()).unwrap()]).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new("x", dist.clone()).unwrap()]).unwrap();
     let view = motpe_view(&dist, &space);
     let sample = |tpe: Tpe| {
         tpe.with_hssp(true)
@@ -1828,8 +1872,8 @@ fn motpe_takes_its_good_set_size_from_the_linear_split() {
 /// multi-objective studies.
 #[test]
 fn motpe_disabled_matches_default_seeded_output() {
-    let dist = Distribution::float(0.0, 1.0).unwrap();
-    let space = SpaceSchema::new([ParamSpec::new("x", dist.clone()).unwrap()]).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new("x", dist.clone()).unwrap()]).unwrap();
     let view = motpe_view(&dist, &space);
     let trial = meta(100, 5);
     let default = Tpe::new().sample_relative(&view, &trial, &space).unwrap();
@@ -1844,8 +1888,8 @@ fn motpe_disabled_matches_default_seeded_output() {
 /// separate sampler instances and independently rebuilt views.
 #[test]
 fn motpe_is_deterministic_across_repeated_sequences() {
-    let dist = Distribution::float(0.0, 1.0).unwrap();
-    let space = SpaceSchema::new([ParamSpec::new("x", dist.clone()).unwrap()]).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new("x", dist.clone()).unwrap()]).unwrap();
     let run = || {
         let mut view = motpe_view(&dist, &space);
         let tpe = Tpe::new()
@@ -1885,27 +1929,152 @@ fn motpe_is_deterministic_across_repeated_sequences() {
 /// every infeasible trial, then fills any remaining good slots by violation.
 #[test]
 fn motpe_preserves_feasibility_first_ordering() {
-    let make = |number: u64, losses: Vec<f64>, violation: f64| Obs {
+    let make = |number: u64, losses: Vec<f64>, violation: &[f64]| Obs {
         number,
         loss: losses[0],
         losses,
-        violation,
+        violation: violation_rank(violation),
         coords: BTreeMap::new(),
         pending: false,
         moved: false,
     };
     let observations = vec![
-        make(0, vec![3.0, 3.0], 0.0),
-        make(1, vec![0.0, 0.0], 0.5),
-        make(2, vec![2.0, 2.0], 0.25),
-        make(3, vec![1.0, 1.0], 0.8),
+        make(0, vec![3.0, 3.0], &[]),
+        make(1, vec![0.0, 0.0], &[0.5]),
+        make(2, vec![2.0, 2.0], &[0.25]),
+        make(3, vec![1.0, 1.0], &[0.8]),
     ];
-    let (good, bad) = split_multi_objective(observations, 2).unwrap();
+    let (good, bad) = motpe::split_multi_objective(observations, 2).unwrap();
     assert_eq!(
         good.iter().map(|obs| obs.number).collect::<Vec<_>>(),
         [0, 2]
     );
     assert_eq!(bad.iter().map(|obs| obs.number).collect::<Vec<_>>(), [1, 3]);
+}
+
+/// a NaN constraint is infeasible and ranks after every finite
+/// violation, so once the feasible and finite-violation trials run out it
+/// fills the good set in trial order, rather than falling outside both the
+/// feasible and the infeasible set and leaving the good set short.
+#[test]
+fn motpe_ranks_a_nan_violation_after_every_finite_one() {
+    let make = |number: u64, losses: Vec<f64>, violation: &[f64]| Obs {
+        number,
+        loss: losses[0],
+        losses,
+        violation: violation_rank(violation),
+        coords: BTreeMap::new(),
+        pending: false,
+        moved: false,
+    };
+    let observations = vec![
+        make(0, vec![3.0, 3.0], &[]),
+        make(1, vec![0.0, 0.0], &[f64::NAN]),
+        make(2, vec![2.0, 2.0], &[0.25]),
+        make(3, vec![1.0, 1.0], &[f64::NAN]),
+    ];
+    let (good, bad) = motpe::split_multi_objective(observations, 3).unwrap();
+    assert_eq!(
+        good.iter().map(|obs| obs.number).collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    assert_eq!(bad.iter().map(|obs| obs.number).collect::<Vec<_>>(), [3]);
+}
+
+/// Finite constraint vectors whose naive totals overflow keep their order in
+/// the gathered TPE rows, the cached scalar history, and the constant liar.
+#[test]
+fn tpe_preserves_extreme_constraint_order_across_general_and_scalar_paths() {
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new("x", dist.clone()).unwrap()]).unwrap();
+    let mut view = StudyView::new(STUDY, vec![Direction::Minimize], Some(space));
+    let constraints = [[1.1e308, 1.1e308], [1.0e308, 1.0e308]];
+    for (number, (x, objective, constraint)) in
+        [(0.1, -10.0, constraints[0]), (0.9, 10.0, constraints[1])]
+            .into_iter()
+            .enumerate()
+    {
+        let number = number as u64;
+        let mut trial =
+            FrozenTrial::new(TrialId::new(number + 1), TrialNumber::new(number), STUDY, 0);
+        trial.state = TrialState::Complete;
+        trial.values = Some(vec![objective]);
+        trial.constraints = constraint.to_vec();
+        trial.params.insert("x", ParamValue::F64(x));
+        trial.distributions.insert("x".to_owned(), dist.clone());
+        view.upsert(trial);
+    }
+    let mut pending = FrozenTrial::new(TrialId::new(3), TrialNumber::new(2), STUDY, 0);
+    pending.state = TrialState::Running;
+    pending.params.insert("x", ParamValue::F64(0.5));
+    pending.distributions.insert("x".to_owned(), dist.clone());
+    view.upsert(pending);
+
+    let tpe = Tpe::new()
+        .with_constraints(true)
+        .with_multivariate(false)
+        .with_constant_liar(true)
+        .with_startup_trials(0)
+        .with_gamma(0.5)
+        .with_ei_candidates(32);
+    let params = [("x", &dist)];
+    let rows = tpe.gather(&view, Direction::Minimize, &params);
+    let (good, bad) = tpe.split_good_bad(rows.clone()).unwrap();
+    assert_eq!(good.iter().map(|row| row.number).collect::<Vec<_>>(), [1]);
+    assert_eq!(
+        bad.iter().map(|row| row.number).collect::<Vec<_>>(),
+        [0, 2],
+        "the high violation wins over its better objective and earlier number; liar stays last"
+    );
+
+    let low = violation_rank(&constraints[1]);
+    let high = violation_rank(&constraints[0]);
+    assert!(low < high);
+    assert_eq!(rows[0].violation, high);
+    assert_eq!(rows[1].violation, low);
+    assert_eq!(rows[2].violation, high, "liar inherits the worst rank");
+    let history: Vec<_> = view
+        .scalar_float_history("x")
+        .map(|(_, _, _, violation, _)| violation)
+        .collect();
+    assert_eq!(history, [high, low, ViolationRank::ZERO]);
+
+    let meta = meta(100, 7);
+    let general = tpe.model_group(&params, rows, &meta).unwrap()[0].1;
+    let scalar = tpe
+        .sample_single(&view, Direction::Minimize, &meta, "x", &dist)
+        .unwrap();
+    assert_eq!(
+        scalar, general,
+        "fast scalar history must match general gathering"
+    );
+}
+
+/// MOTPE orders infeasible finite vectors by their exact rank even when both
+/// displayed `f64` totals overflow, independently of trial and objective order.
+#[test]
+fn motpe_preserves_extreme_constraint_order() {
+    let mut view = StudyView::new(STUDY, vec![Direction::Minimize, Direction::Minimize], None);
+    for (number, (values, constraints)) in [
+        (vec![-10.0, -10.0], vec![1.1e308, 1.1e308]),
+        (vec![10.0, 10.0], vec![1.0e308, 1.0e308]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let number = number as u64;
+        let mut trial =
+            FrozenTrial::new(TrialId::new(number + 1), TrialNumber::new(number), STUDY, 0);
+        trial.state = TrialState::Complete;
+        trial.values = Some(values);
+        trial.constraints = constraints;
+        view.upsert(trial);
+    }
+    let tpe = Tpe::new().with_constraints(true);
+    let rows = tpe.gather_multi(&view, &[]);
+    let (good, bad) = motpe::split_multi_objective(rows, 1).unwrap();
+    assert_eq!(good.iter().map(|row| row.number).collect::<Vec<_>>(), [1]);
+    assert_eq!(bad.iter().map(|row| row.number).collect::<Vec<_>>(), [0]);
 }
 
 /// MOTPE's boundary selection reaches the exact WFG path through HSSP above
@@ -1923,7 +2092,7 @@ fn motpe_boundary_selection_supports_more_than_three_objectives() {
         number,
         loss: losses[0],
         losses,
-        violation: 0.0,
+        violation: ViolationRank::ZERO,
         coords: BTreeMap::new(),
         pending: false,
         moved: false,
@@ -1934,8 +2103,8 @@ fn motpe_boundary_selection_supports_more_than_three_objectives() {
         .enumerate()
         .map(|(number, row)| make(number as u64, row))
         .collect();
-    let first = split_multi_objective(observations.clone(), 2).unwrap();
-    let second = split_multi_objective(observations, 2).unwrap();
+    let first = motpe::split_multi_objective(observations.clone(), 2).unwrap();
+    let second = motpe::split_multi_objective(observations, 2).unwrap();
     assert_eq!(
         first.0.iter().map(|obs| obs.number).collect::<Vec<_>>(),
         second.0.iter().map(|obs| obs.number).collect::<Vec<_>>()
@@ -1964,8 +2133,8 @@ fn motpe_boundary_selection_supports_more_than_three_objectives() {
 /// off the study is drawn uniformly, exactly as [`Random`] draws it.
 #[test]
 fn motpe_hssp_cuts_a_four_objective_front_through_the_sampler() {
-    let dist = Distribution::float(0.0, 1.0).unwrap();
-    let space = SpaceSchema::new([ParamSpec::new("x", dist.clone()).unwrap()]).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new("x", dist.clone()).unwrap()]).unwrap();
     let mut rows = vec![
         (0.15, vec![1.99, 2.01, 2.01, 2.01]),
         (0.1, vec![1.0, 4.0, 4.0, 4.0]),

@@ -21,7 +21,7 @@
 //! kernel covers every distribution kind.
 // Design provenance: the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
 
-use super::linalg::count_as_f64;
+use super::linalg;
 
 /// `√5`, the Matérn-5/2 shape constant.
 pub const SQRT5: f64 = 2.236_067_977_499_79;
@@ -254,7 +254,7 @@ impl ArdMatern52 {
             .iter()
             .map(|w| -0.5 * w.ln())
             .sum();
-        let mean_lengthscale = (log_sum / count_as_f64(count)).exp();
+        let mean_lengthscale = (log_sum / linalg::count_as_f64(count)).exp();
         Self {
             inverse_squared_lengthscales,
             categorical,

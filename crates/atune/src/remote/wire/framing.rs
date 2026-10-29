@@ -3,8 +3,7 @@
 
 use super::{
     ATOMIC_IMPORT_UNKNOWN_PREFIX, LifecycleResponseEnvelope, LifecycleV1Response, MAX_FRAME_BYTES,
-    PAGE_ITEM_TOO_LARGE_PREFIX, Payload, ResponseEnvelopeRef, WireError, WireResult, encoded_len,
-    set_io_deadline,
+    PAGE_ITEM_TOO_LARGE_PREFIX, Payload, ResponseEnvelopeRef, WireError, WireResult,
 };
 use serde::Serialize;
 use std::io::{self, BufRead, BufReader, Write};
@@ -57,7 +56,7 @@ pub(crate) fn encode_frame<T: Serialize>(value: &T, cap: usize) -> io::Result<Op
     // space proportional to an untrusted/backend-sized payload. The second
     // serialization is bounded by the same cap for ordinary deterministic
     // serde values used by this protocol.
-    let size = encoded_len(value)?;
+    let size = super::representation::encoded_len(value)?;
     if size > cap {
         return Ok(None);
     }
@@ -187,7 +186,7 @@ pub(crate) fn trim_outbox_page_response(
         return Ok(());
     }
     loop {
-        let size = encoded_len(&ResponseEnvelopeRef {
+        let size = super::representation::encoded_len(&ResponseEnvelopeRef {
             seq,
             request_id,
             result: response,
@@ -282,7 +281,7 @@ pub(crate) fn read_frame_with_deadline(
         if Instant::now() >= deadline {
             return Err(frame_deadline_exceeded());
         }
-        set_io_deadline(reader.get_ref(), deadline);
+        super::handshake::set_io_deadline(reader.get_ref(), deadline);
         let chunk = match reader.fill_buf() {
             Ok(chunk) => chunk,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -334,7 +333,7 @@ pub(crate) fn write_frame_with_deadline<T: Serialize>(
         if Instant::now() >= deadline {
             return Err(frame_deadline_exceeded());
         }
-        set_io_deadline(stream, deadline);
+        super::handshake::set_io_deadline(stream, deadline);
         let mut writer = stream;
         match writer.write(&bytes[written..]) {
             Ok(0) => {
@@ -351,7 +350,7 @@ pub(crate) fn write_frame_with_deadline<T: Serialize>(
     if Instant::now() >= deadline {
         return Err(frame_deadline_exceeded());
     }
-    set_io_deadline(stream, deadline);
+    super::handshake::set_io_deadline(stream, deadline);
     let mut writer = stream;
     writer.flush()
 }

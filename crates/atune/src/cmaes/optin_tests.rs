@@ -12,7 +12,7 @@
 
 #![expect(clippy::float_cmp, reason = "tests compare exact values")]
 
-use super::margin::{self, cell_limits, norm_cdf, norm_upper_quantile};
+use super::margin;
 use super::{Cmaes, Constants, Settings, WARM_START_ALPHA, linalg};
 use atune_core::error::Error;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
@@ -32,26 +32,44 @@ fn legacy() -> Cmaes {
 
 /// `d` floats `x0 … x{d-1}` on `[-1, 1]`.
 fn floats(d: usize) -> SpaceSchema {
-    SpaceSchema::new(
-        (0..d).map(|i| {
-            ParamSpec::new(format!("x{i}"), Distribution::float(-1.0, 1.0).unwrap()).unwrap()
-        }),
-    )
+    SpaceSchema::try_new((0..d).map(|i| {
+        ParamSpec::try_new(
+            format!("x{i}"),
+            Distribution::try_new_with_float(-1.0, 1.0).unwrap(),
+        )
+        .unwrap()
+    }))
     .unwrap()
 }
 
 /// A space with two floats, a linear integer, a stepped integer, a log integer,
 /// a stepped float, a categorical and a boolean.
 fn mixed() -> SpaceSchema {
-    SpaceSchema::new([
-        ParamSpec::new("x0", Distribution::float(-1.0, 1.0).unwrap()).unwrap(),
-        ParamSpec::new("lr", Distribution::float_log(1e-4, 1e-1).unwrap()).unwrap(),
-        ParamSpec::new("n", Distribution::int(0, 10).unwrap()).unwrap(),
-        ParamSpec::new("k", Distribution::int_step(0, 100, 5).unwrap()).unwrap(),
-        ParamSpec::new("width", Distribution::int_log(8, 512).unwrap()).unwrap(),
-        ParamSpec::new("p", Distribution::float_step(0.0, 1.0, 0.125).unwrap()).unwrap(),
-        ParamSpec::new("opt", Distribution::cat_labels(["adam", "sgd"]).unwrap()).unwrap(),
-        ParamSpec::new("amp", Distribution::boolean()).unwrap(),
+    SpaceSchema::try_new([
+        ParamSpec::try_new("x0", Distribution::try_new_with_float(-1.0, 1.0).unwrap()).unwrap(),
+        ParamSpec::try_new(
+            "lr",
+            Distribution::try_new_with_log_float(1e-4, 1e-1).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("n", Distribution::try_new_with_int(0, 10).unwrap()).unwrap(),
+        ParamSpec::try_new(
+            "k",
+            Distribution::try_new_with_stepped_int(0, 100, 5).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("width", Distribution::try_new_with_log_int(8, 512).unwrap()).unwrap(),
+        ParamSpec::try_new(
+            "p",
+            Distribution::try_new_with_stepped_float(0.0, 1.0, 0.125).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new(
+            "opt",
+            Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("amp", Distribution::new_with_boolean()).unwrap(),
     ])
     .unwrap()
 }
@@ -65,7 +83,7 @@ fn view_with(space: &SpaceSchema, direction: Direction) -> StudyView {
 }
 
 fn meta(n: u64, seed: u64) -> TrialMeta {
-    TrialMeta::derive(TrialId::new(100 + n), TrialNumber::new(n), seed)
+    TrialMeta::new_with_study_seed(TrialId::new(100 + n), TrialNumber::new(n), seed)
 }
 
 fn finished(n: u64, params: Assignment, value: f64) -> FrozenTrial {
@@ -192,12 +210,14 @@ fn sources(count: u64, centre: f64) -> Vec<FrozenTrial> {
             params.insert("x1", ParamValue::F64(x1));
             let value = (x0 - centre).powi(2) + (x1 - centre).powi(2);
             let mut trial = finished(n, params, value);
-            trial
-                .distributions
-                .insert("x0".into(), Distribution::float(-1.0, 1.0).unwrap());
-            trial
-                .distributions
-                .insert("x1".into(), Distribution::float(-1.0, 1.0).unwrap());
+            trial.distributions.insert(
+                "x0".into(),
+                Distribution::try_new_with_float(-1.0, 1.0).unwrap(),
+            );
+            trial.distributions.insert(
+                "x1".into(),
+                Distribution::try_new_with_float(-1.0, 1.0).unwrap(),
+            );
             trial
         })
         .collect()
@@ -246,11 +266,11 @@ fn every_setting_off_is_the_earlier_default_bit_for_bit() {
         "a default blob must not grow new keys: {text}"
     );
     assert_eq!(
-        Constants::with_settings(5, 8, Settings::default()),
+        Constants::new_with_settings(5, 8, Settings::default()),
         Constants::new(5, 8)
     );
     assert!(
-        plain.generation() >= 10,
+        plain.generation().unwrap() >= 10,
         "the run must span many generations"
     );
 }
@@ -333,7 +353,7 @@ fn a_v1_blob_restores_only_with_optuna_init_off_and_says_so() {
         original.after_trial(&study, &trial).unwrap();
         study.upsert(trial);
     }
-    assert!(original.generation() > 0);
+    assert!(original.generation().unwrap() > 0);
     let v1 = original.state().unwrap().unwrap();
     assert_eq!((v1.kind.as_str(), v1.version), ("cmaes", 1));
 
@@ -396,7 +416,7 @@ fn optuna_init_has_one_independent_startup_and_sigma_sixth() {
         .sample_relative(&study, &startup_meta, &space)
         .unwrap();
     for spec in &space {
-        let expected = super::Random::new()
+        let expected = atune_core::sampler::Random::new()
             .draw(startup_meta.sampler_seed, spec.name(), spec.distribution())
             .unwrap();
         assert_eq!(startup.get(spec.name()), Some(&expected), "{}", spec.name());
@@ -408,8 +428,8 @@ fn optuna_init_has_one_independent_startup_and_sigma_sixth() {
 
     let _ = cmaes.sample_relative(&study, &meta(1, 77), &space).unwrap();
     assert_eq!(cmaes.initial_sigma(), 1.0 / 6.0);
-    assert_eq!(cmaes.sigma(), Some(1.0 / 6.0));
-    assert_eq!(cmaes.generation(), 0);
+    assert_eq!(cmaes.sigma().unwrap(), Some(1.0 / 6.0));
+    assert_eq!(cmaes.generation().unwrap(), 0);
 
     let explicit = legacy().with_optuna_init(true).with_initial_sigma(0.2);
     assert_eq!(explicit.initial_sigma(), 0.2);
@@ -468,7 +488,7 @@ fn optuna_init_resumes_and_rejects_a_different_initialized_setting() {
         sampler.after_trial(&study, &trial).unwrap();
         study.upsert(trial);
     }
-    assert!(sampler.generation() > 0);
+    assert!(sampler.generation().unwrap() > 0);
     let blob = sampler.state().unwrap().unwrap();
     assert_eq!(blob.version, 2);
     assert!(
@@ -477,7 +497,7 @@ fn optuna_init_resumes_and_rejects_a_different_initialized_setting() {
     );
     assert_eq!(legacy().state().unwrap().unwrap().version, 1);
 
-    legacy()
+    let _ = legacy()
         .with_separable(true)
         .unwrap()
         .restore_state(&blob)
@@ -522,7 +542,7 @@ fn optuna_init_applied_after_initialization_keeps_a_restorable_v1_state() {
     let blob = reconfigured.state().unwrap().unwrap();
     assert_eq!(blob.version, 1);
     build().restore_state(&blob).unwrap();
-    build()
+    let _ = build()
         .with_optuna_init(true)
         .restore_state(&blob)
         .unwrap_err();
@@ -638,7 +658,7 @@ fn optunas_incompatible_combinations_are_typed_errors() {
 fn the_active_weights_follow_the_tutorial() {
     for (dim, lambda) in [(2_usize, 6_usize), (5, 12), (3, 7), (10, 10)] {
         let plain = Constants::new(dim, lambda);
-        let active = Constants::with_settings(
+        let active = Constants::new_with_settings(
             dim,
             lambda,
             Settings {
@@ -692,7 +712,7 @@ fn the_active_weights_follow_the_tutorial() {
         }
     }
     // c_μ = 0 (λ = 2, μ_eff = 1): no rank-μ term, so no negative weights.
-    let tiny = Constants::with_settings(
+    let tiny = Constants::new_with_settings(
         1,
         2,
         Settings {
@@ -744,7 +764,7 @@ fn the_active_covariance_term_matches_a_hand_computation() {
     assert_eq!(plain.p_sigma, active.p_sigma);
     assert_eq!(plain.p_c, active.p_c);
 
-    let k = Constants::with_settings(
+    let k = Constants::new_with_settings(
         2,
         lambda,
         Settings {
@@ -793,8 +813,8 @@ fn the_active_covariance_term_matches_a_hand_computation() {
 
 /// sep-CMA-ES keeps the full model's `c₁` and multiplies the reference
 /// `c_μ_full` by `(d + 2)/3` (Ros & Hansen 2008), as the `cmaes` library's
-/// `SepCMA` does (`_sepcma.py`); at `d = 1` the factor is `1` and every
-/// constant coincides.
+/// `SepCMA` does (`_sepcma.py`), then caps it at `1 - c₁` as pycma does
+/// at `d = 1` the factor is `1` and every constant coincides.
 #[test]
 fn separable_rates_are_scaled_by_d_plus_two_over_three() {
     let sep = Settings {
@@ -804,14 +824,14 @@ fn separable_rates_are_scaled_by_d_plus_two_over_three() {
     for dim in [2_usize, 4, 10, 40] {
         let lambda = super::default_population_size(dim);
         let full = Constants::new(dim, lambda);
-        let diag = Constants::with_settings(dim, lambda, sep);
+        let diag = Constants::new_with_settings(dim, lambda, sep);
         let factor = (as_f64(dim) + 2.0) / 3.0;
         let n = as_f64(dim);
         let cmu_full = 2.0 / full.mu_eff / (n + 2.0_f64.sqrt()).powi(2)
             + (1.0 - 1.0 / full.mu_eff)
                 * 1.0_f64.min((2.0 * full.mu_eff - 1.0) / ((n + 2.0).powi(2) + full.mu_eff));
         assert_eq!(diag.c_1, full.c_1);
-        assert!((diag.c_mu - factor * cmu_full).abs() < 1e-15);
+        assert!((diag.c_mu - (factor * cmu_full).min(1.0 - diag.c_1)).abs() < 1e-15);
         assert_eq!(diag.eigen_interval, 1);
         assert_eq!(diag.weights, full.weights);
         assert_eq!(diag.c_sigma, (full.mu_eff + 2.0) / (n + full.mu_eff + 3.0));
@@ -822,7 +842,18 @@ fn separable_rates_are_scaled_by_d_plus_two_over_three() {
         assert_eq!(diag.c_c, 4.0 / (n + 4.0));
     }
     let one = Constants::new(1, 4);
-    assert_eq!(Constants::with_settings(1, 4, sep), one);
+    assert_eq!(Constants::new_with_settings(1, 4, sep), one);
+}
+
+#[test]
+fn separable_rank_mu_rate_is_capped_after_scaling() {
+    let settings = Settings {
+        separable: true,
+        ..Settings::default()
+    };
+    let constants = Constants::new_with_settings(2, 100, settings);
+    assert!(constants.c_mu > 1.0 - constants.c_1 - 1e-12);
+    assert!(constants.c_mu <= 1.0 - constants.c_1);
 }
 
 /// The covariance stays exactly diagonal and `B = I` on a rotated problem,
@@ -835,12 +866,12 @@ fn separable_mode_keeps_the_covariance_diagonal() {
     let sep = configured(false, true, false);
     run(&full, &space, 3, 240, |a| ellipsoid(a, d, true));
     run(&sep, &space, 3, 240, |a| ellipsoid(a, d, true));
-    let full_cov = full.covariance().unwrap();
+    let full_cov = full.covariance().unwrap().unwrap();
     assert!(
         (0..d).any(|r| (0..d).any(|c| r != c && full_cov[r][c].abs() > 1e-6)),
         "the full model must learn the rotation (else this test is vacuous)"
     );
-    let cov = sep.covariance().unwrap();
+    let cov = sep.covariance().unwrap().unwrap();
     for (r, row) in cov.iter().enumerate() {
         for (c, value) in row.iter().enumerate() {
             if r != c {
@@ -848,7 +879,7 @@ fn separable_mode_keeps_the_covariance_diagonal() {
             }
         }
     }
-    assert_eq!(sep.covariance_resets(), 0);
+    assert_eq!(sep.covariance_resets().unwrap(), 0);
     let state = sep.state.lock().unwrap();
     assert_eq!(state.basis, linalg::identity(d));
 }
@@ -857,7 +888,7 @@ fn separable_mode_keeps_the_covariance_diagonal() {
 /// rank-μ formula by hand.
 #[test]
 fn separable_diagonal_update_matches_reference_formula() {
-    let constants = Constants::with_settings(
+    let constants = Constants::new_with_settings(
         2,
         4,
         Settings {
@@ -907,15 +938,15 @@ fn separable_diagonal_update_matches_reference_formula() {
 fn the_normal_helpers_are_calibrated() {
     // The erfc fit's fractional error is below 1.2e-7 (Numerical Recipes).
     let relative = |got: f64, want: f64| ((got - want) / want).abs();
-    assert!(relative(norm_cdf(0.0), 0.5) < 1.2e-7);
-    assert!(relative(norm_cdf(1.959_963_984_540_054), 0.975) < 1.2e-7);
-    assert!(relative(norm_cdf(-3.0), 0.001_349_898_031_630_094_6) < 1.2e-7);
-    assert!(relative(norm_cdf(-6.0), 9.865_876_450_376_982e-10) < 1.2e-7);
-    assert!((norm_upper_quantile(0.025) - 1.959_963_984_540_054).abs() < 1e-8);
-    assert!((norm_upper_quantile(0.5)).abs() < 1e-12);
+    assert!(relative(margin::norm_cdf(0.0), 0.5) < 1.2e-7);
+    assert!(relative(margin::norm_cdf(1.959_963_984_540_054), 0.975) < 1.2e-7);
+    assert!(relative(margin::norm_cdf(-3.0), 0.001_349_898_031_630_094_6) < 1.2e-7);
+    assert!(relative(margin::norm_cdf(-6.0), 9.865_876_450_376_982e-10) < 1.2e-7);
+    assert!((margin::norm_upper_quantile(0.025) - 1.959_963_984_540_054).abs() < 1e-8);
+    assert!((margin::norm_upper_quantile(0.5)).abs() < 1e-12);
     for p in [1e-8, 1e-4, 0.01, 0.05, 0.2, 0.45] {
-        let q = norm_upper_quantile(p);
-        let back = 1.0 - norm_cdf(q);
+        let q = margin::norm_upper_quantile(p);
+        let back = 1.0 - margin::norm_cdf(q);
         assert!(((back - p) / p).abs() < 1e-6, "p = {p}: {back}");
     }
 }
@@ -926,21 +957,21 @@ fn the_normal_helpers_are_calibrated() {
 /// an edge cell.
 #[test]
 fn margin_cell_limits_are_the_rounding_points() {
-    let int = Distribution::int(0, 10).unwrap();
-    let (low, up) = cell_limits(&int, 0.33).unwrap();
+    let int = Distribution::try_new_with_int(0, 10).unwrap();
+    let (low, up) = margin::cell_limits(&int, 0.33).unwrap();
     assert!((low - 0.25).abs() < 1e-12 && (up - 0.35).abs() < 1e-12);
-    let (low, up) = cell_limits(&int, 0.01).unwrap();
+    let (low, up) = margin::cell_limits(&int, 0.01).unwrap();
     assert!((low - 0.05).abs() < 1e-12 && low == up, "the lowest cell");
-    let (low, up) = cell_limits(&int, 1.0).unwrap();
+    let (low, up) = margin::cell_limits(&int, 1.0).unwrap();
     assert!((low - 0.95).abs() < 1e-12 && low == up, "the highest cell");
 
-    let stepped = Distribution::float_step(0.0, 1.0, 0.125).unwrap();
-    let (low, up) = cell_limits(&stepped, 0.5).unwrap();
+    let stepped = Distribution::try_new_with_stepped_float(0.0, 1.0, 0.125).unwrap();
+    let (low, up) = margin::cell_limits(&stepped, 0.5).unwrap();
     assert!((low - 0.4375).abs() < 1e-12 && (up - 0.5625).abs() < 1e-12);
 
-    let log = Distribution::int_log(8, 512).unwrap();
+    let log = Distribution::try_new_with_log_int(8, 512).unwrap();
     let u = log.to_unit(&ParamValue::I64(20)).unwrap();
-    let (low, up) = cell_limits(&log, u).unwrap();
+    let (low, up) = margin::cell_limits(&log, u).unwrap();
     let span = 512f64.ln() - 8f64.ln();
     assert!((low - (19.5f64.ln() - 8f64.ln()) / span).abs() < 1e-9);
     assert!((up - (20.5f64.ln() - 8f64.ln()) / span).abs() < 1e-9);
@@ -954,14 +985,18 @@ fn margin_cell_limits_are_the_rounding_points() {
     assert!(margin::is_discrete_axis(&stepped));
     assert!(!margin::is_discrete_axis(&log));
     assert!(margin::is_log_axis(&log));
-    assert!(!margin::is_log_axis(&Distribution::int_log(8, 8).unwrap()));
-    assert!(!margin::is_discrete_axis(&Distribution::int(3, 3).unwrap()));
-    assert!(!margin::is_discrete_axis(&Distribution::boolean()));
-    assert!(!margin::is_discrete_axis(
-        &Distribution::cat_labels(["a", "b"]).unwrap()
+    assert!(!margin::is_log_axis(
+        &Distribution::try_new_with_log_int(8, 8).unwrap()
     ));
     assert!(!margin::is_discrete_axis(
-        &Distribution::float(0.0, 1.0).unwrap()
+        &Distribution::try_new_with_int(3, 3).unwrap()
+    ));
+    assert!(!margin::is_discrete_axis(&Distribution::new_with_boolean()));
+    assert!(!margin::is_discrete_axis(
+        &Distribution::try_new_with_categorical_labels(["a", "b"]).unwrap()
+    ));
+    assert!(!margin::is_discrete_axis(
+        &Distribution::try_new_with_float(0.0, 1.0).unwrap()
     ));
 }
 
@@ -969,16 +1004,16 @@ fn margin_cell_limits_are_the_rounding_points() {
 /// `CMAwM`'s `(low + high) / 2` grid formula.
 #[test]
 fn regular_margin_cell_limits_equal_reference_midpoints() {
-    let integer = Distribution::int_step(-4, 20, 4).unwrap();
+    let integer = Distribution::try_new_with_stepped_int(-4, 20, 4).unwrap();
     let (low, high) = (-4.0, 20.0);
     let u = integer.to_unit(&ParamValue::I64(8)).unwrap();
-    let limits = cell_limits(&integer, u).unwrap();
+    let limits = margin::cell_limits(&integer, u).unwrap();
     assert!((limits.0 - ((4.0 + 8.0) / 2.0 - low) / (high - low)).abs() < 1e-15);
     assert!((limits.1 - ((8.0 + 12.0) / 2.0 - low) / (high - low)).abs() < 1e-15);
 
-    let stepped = Distribution::float_step(-1.0, 2.0, 0.5).unwrap();
+    let stepped = Distribution::try_new_with_stepped_float(-1.0, 2.0, 0.5).unwrap();
     let u = stepped.to_unit(&ParamValue::F64(0.5)).unwrap();
-    let limits = cell_limits(&stepped, u).unwrap();
+    let limits = margin::cell_limits(&stepped, u).unwrap();
     assert!((limits.0 - ((0.0 + 0.5) / 2.0 + 1.0) / 3.0).abs() < 1e-15);
     assert!((limits.1 - ((0.5 + 1.0) / 2.0 + 1.0) / 3.0).abs() < 1e-15);
 }
@@ -992,8 +1027,8 @@ fn the_margin_correction_lower_bounds_the_probability_of_leaving_the_cell() {
     // Interior cell [0.25, 0.35], collapsed spread.
     let fixed = margin::correct(0.31, 1e-3, 1.0, alpha, (0.25, 0.35));
     let sd = 1e-3 * fixed.scale;
-    let low = norm_cdf((0.25 - fixed.mean) / sd);
-    let up = 1.0 - norm_cdf((0.35 - fixed.mean) / sd);
+    let low = margin::norm_cdf((0.25 - fixed.mean) / sd);
+    let up = 1.0 - margin::norm_cdf((0.35 - fixed.mean) / sd);
     assert!(
         (low - alpha / 2.0).abs() < 1e-6 && (up - alpha / 2.0).abs() < 1e-6,
         "{low} {up}"
@@ -1002,11 +1037,11 @@ fn the_margin_correction_lower_bounds_the_probability_of_leaving_the_cell() {
 
     // Edge cell: one threshold at 0.05, mean at the bottom.
     let edge = margin::correct(0.0, 1e-3, 1.0, alpha, (0.05, 0.05));
-    let cross = 1.0 - norm_cdf((0.05 - edge.mean) / 1e-3);
+    let cross = 1.0 - margin::norm_cdf((0.05 - edge.mean) / 1e-3);
     assert!((cross - alpha).abs() < 1e-6, "{cross}");
     assert_eq!(edge.scale, 1.0, "the edge case moves only the mean");
     let edge = margin::correct(1.0, 1e-3, 1.0, alpha, (0.95, 0.95));
-    let cross = norm_cdf((0.95 - edge.mean) / 1e-3);
+    let cross = margin::norm_cdf((0.95 - edge.mean) / 1e-3);
     assert!((cross - alpha).abs() < 1e-6, "{cross}");
 
     // Nothing to correct: unchanged to the bit.
@@ -1022,8 +1057,8 @@ fn the_margin_correction_lower_bounds_the_probability_of_leaving_the_cell() {
 fn margin_correction_uses_original_middle_probability() {
     let (mean, base_sd, scale, alpha) = (0.251, 0.01, 1.0, 0.05);
     let (low_limit, up_limit) = (0.25, 0.35);
-    let low = norm_cdf((low_limit - mean) / (base_sd * scale));
-    let up = norm_cdf((mean - up_limit) / (base_sd * scale));
+    let low = margin::norm_cdf((low_limit - mean) / (base_sd * scale));
+    let up = margin::norm_cdf((mean - up_limit) / (base_sd * scale));
     let mid = 1.0 - (low + up);
     let floor = alpha / 2.0;
     let (low, up) = (low.max(floor), up.max(floor));
@@ -1033,8 +1068,8 @@ fn margin_correction_uses_original_middle_probability() {
     );
     let low = low.clamp(1e-10, 0.5 - 1e-10);
     let up = up.clamp(1e-10, 0.5 - 1e-10);
-    let chi_low = norm_upper_quantile(low);
-    let chi_up = norm_upper_quantile(up);
+    let chi_low = margin::norm_upper_quantile(low);
+    let chi_up = margin::norm_upper_quantile(up);
     let want = margin::Corrected {
         mean: (low_limit * chi_up + up_limit * chi_low) / (chi_low + chi_up),
         scale: (up_limit - low_limit) / ((chi_low + chi_up) * base_sd),
@@ -1052,8 +1087,8 @@ fn margin_correction_uses_original_middle_probability() {
 fn interior_with_satisfied_tails_is_exact_noop() {
     let (mean, base_sd, scale, alpha) = (0.3, 2.0, 1.0, 0.05);
     let limits = (0.25, 0.35);
-    let low = norm_cdf((limits.0 - mean) / (base_sd * scale));
-    let up = norm_cdf((mean - limits.1) / (base_sd * scale));
+    let low = margin::norm_cdf((limits.0 - mean) / (base_sd * scale));
+    let up = margin::norm_cdf((mean - limits.1) / (base_sd * scale));
     assert!(low >= alpha / 2.0 && up >= alpha / 2.0 && low.max(up) <= 0.5);
     assert!(
         1.0 - low - up < alpha / 2.0,
@@ -1074,15 +1109,18 @@ fn margin_drives_the_integer_and_stepped_axes() {
     let space = mixed();
     let cmaes = configured(false, false, true);
     let trace = run(&cmaes, &space, 11, 40, |a| f(a, "x0").abs());
-    assert_eq!(cmaes.driven(), ["x0", "lr", "n", "k", "width", "p"]);
+    assert_eq!(
+        cmaes.driven().unwrap(),
+        ["x0", "lr", "n", "k", "width", "p"]
+    );
     assert_in_support(&space, &trace, "margin on a mixed space");
     let state = cmaes.state.lock().unwrap();
     assert!(state.discrete.get(4).is_some_and(Option::is_none));
     assert_eq!(state.margin_scale.get(4), Some(&1.0));
 
-    let ints = SpaceSchema::new([
-        ParamSpec::new("a", Distribution::int(0, 5).unwrap()).unwrap(),
-        ParamSpec::new("b", Distribution::int(-3, 3).unwrap()).unwrap(),
+    let ints = SpaceSchema::try_new([
+        ParamSpec::try_new("a", Distribution::try_new_with_int(0, 5).unwrap()).unwrap(),
+        ParamSpec::try_new("b", Distribution::try_new_with_int(-3, 3).unwrap()).unwrap(),
     ])
     .unwrap();
     let v = view(&ints);
@@ -1096,7 +1134,7 @@ fn margin_drives_the_integer_and_stepped_axes() {
         as_f64(usize::try_from(x * x + y * y).unwrap())
     });
     assert_in_support(&ints, &trace, "margin on an integer-only space");
-    assert_eq!(margin.driven(), ["a", "b"]);
+    assert_eq!(margin.driven().unwrap(), ["a", "b"]);
 }
 
 /// The case margin exists for. One float and one integer `n ∈ [0, 10]`; the
@@ -1122,9 +1160,9 @@ fn plain_cmaes_freezes_an_integer_and_margin_does_not() {
     };
 
     // Plain: n as a float over [-0.5, 10.5], rounded by the objective.
-    let plain_space = SpaceSchema::new([
-        ParamSpec::new("x", Distribution::float(-1.0, 1.0).unwrap()).unwrap(),
-        ParamSpec::new("n", Distribution::float(-0.5, 10.5).unwrap()).unwrap(),
+    let plain_space = SpaceSchema::try_new([
+        ParamSpec::try_new("x", Distribution::try_new_with_float(-1.0, 1.0).unwrap()).unwrap(),
+        ParamSpec::try_new("n", Distribution::try_new_with_float(-0.5, 10.5).unwrap()).unwrap(),
     ])
     .unwrap();
     let rounded = |a: &Assignment| {
@@ -1138,9 +1176,9 @@ fn plain_cmaes_freezes_an_integer_and_margin_does_not() {
     });
 
     // Margin: n as a genuine integer.
-    let margin_space = SpaceSchema::new([
-        ParamSpec::new("x", Distribution::float(-1.0, 1.0).unwrap()).unwrap(),
-        ParamSpec::new("n", Distribution::int(0, 10).unwrap()).unwrap(),
+    let margin_space = SpaceSchema::try_new([
+        ParamSpec::try_new("x", Distribution::try_new_with_float(-1.0, 1.0).unwrap()).unwrap(),
+        ParamSpec::try_new("n", Distribution::try_new_with_int(0, 10).unwrap()).unwrap(),
     ])
     .unwrap();
     let margin = configured(false, false, true);
@@ -1233,7 +1271,7 @@ fn the_warm_start_distribution_is_the_formula() {
     let cmaes = legacy().with_warm_start(trials).unwrap();
     let v = view(&space);
     cmaes.sample_relative(&v, &meta(0, 9), &space).unwrap();
-    let mean = cmaes.mean().unwrap();
+    let mean = cmaes.mean().unwrap().unwrap();
     for d in 0..2 {
         assert!(
             (mean[d] - mu[d]).abs() < 1e-12,
@@ -1242,12 +1280,12 @@ fn the_warm_start_distribution_is_the_formula() {
             mu[d]
         );
     }
-    let got_sigma = cmaes.sigma().unwrap();
+    let got_sigma = cmaes.sigma().unwrap().unwrap();
     assert!(
         (got_sigma - sigma0).abs() < 1e-12,
         "{got_sigma} vs {sigma0}"
     );
-    let cov = cmaes.covariance().unwrap();
+    let cov = cmaes.covariance().unwrap().unwrap();
     for r in 0..2 {
         for c in 0..2 {
             let want = sigma[r][c] / det.sqrt();
@@ -1273,7 +1311,7 @@ fn the_warm_start_distribution_is_the_formula() {
     maximizing
         .sample_relative(&view_with(&space, Direction::Maximize), &meta(0, 9), &space)
         .unwrap();
-    let mean = maximizing.mean().unwrap();
+    let mean = maximizing.mean().unwrap().unwrap();
     for d in 0..2 {
         assert!((mean[d] - worst[d]).abs() < 1e-12);
     }
@@ -1291,11 +1329,14 @@ fn too_few_compatible_sources_is_a_typed_error() {
         few.sample_relative(&v, &meta(0, 1), &space),
         Err(Error::Sampler(_))
     ));
-    assert!(few.mean().is_none());
+    assert!(few.mean().unwrap().is_none());
 
-    let other =
-        SpaceSchema::new([ParamSpec::new("a", Distribution::float(0.0, 1.0).unwrap()).unwrap()])
-            .unwrap();
+    let other = SpaceSchema::try_new([ParamSpec::try_new(
+        "a",
+        Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+    )
+    .unwrap()])
+    .unwrap();
     let none = legacy().with_warm_start(sources(40, 0.0)).unwrap();
     assert!(matches!(
         none.sample_relative(&view(&other), &meta(0, 1), &other),
@@ -1304,7 +1345,7 @@ fn too_few_compatible_sources_is_a_typed_error() {
     // Ten sources select exactly one.
     let ten = legacy().with_warm_start(sources(10, 0.0)).unwrap();
     ten.sample_relative(&v, &meta(0, 1), &space).unwrap();
-    assert!(ten.mean().is_some());
+    assert!(ten.mean().unwrap().is_some());
 }
 
 // ---- every mode: deterministic, in bounds, restorable ---------------------
@@ -1466,7 +1507,7 @@ fn a_corrupt_opt_in_blob_is_refused() {
     ));
     state.margin_scale = vec![1.0, -2.0];
     let blob = atune_core::storage::StateBlob::encode("cmaes", 1, &state).unwrap();
-    configured(false, false, true)
+    let _ = configured(false, false, true)
         .restore_state(&blob)
         .unwrap_err();
 
@@ -1517,9 +1558,9 @@ fn assert_changes_trajectory(
     let plain = legacy();
     let changed = run(opt_in, space, seed, trials, &objective);
     let default = run(&plain, space, seed, trials, &objective);
-    let lambda = opt_in.population_size().unwrap();
+    let lambda = opt_in.population_size().unwrap().unwrap();
     assert!(
-        opt_in.generation() >= 10,
+        opt_in.generation().unwrap() >= 10,
         "{name}: the run must span many generations"
     );
     let later = changed.len() - lambda;
@@ -1583,12 +1624,15 @@ fn margin_changes_the_seeded_trajectory_on_a_mixed_space() {
     let margin = configured(false, false, true);
     let plain = legacy();
     run(&plain, &space, 11, 1, objective);
-    let default_driven = plain.driven();
+    let default_driven = plain.driven().unwrap();
     let (changed, _, _) = assert_changes_trajectory("margin", &margin, &space, 11, 400, objective);
     assert_in_support(&space, &changed, "margin");
-    assert_eq!(margin.driven(), ["x0", "lr", "n", "k", "width", "p"]);
+    assert_eq!(
+        margin.driven().unwrap(),
+        ["x0", "lr", "n", "k", "width", "p"]
+    );
     assert_ne!(
-        margin.driven(),
+        margin.driven().unwrap(),
         default_driven,
         "margin must drive the discrete axes the default leaves to independent draws"
     );
@@ -1702,7 +1746,7 @@ fn every_mode_converges_within_a_fixed_budget() {
             got < tolerance,
             "{name}: best {got:e} after {budget} trials"
         );
-        assert_eq!(cmaes.covariance_resets(), 0, "{name}");
+        assert_eq!(cmaes.covariance_resets().unwrap(), 0, "{name}");
     }
 
     // Margin on a continuous space is the default search, bit for bit.
@@ -1713,12 +1757,18 @@ fn every_mode_converges_within_a_fixed_budget() {
     assert!(best(&with_margin) < 1e-10, "margin / rotated ellipsoid");
 
     // Margin on a sphere with an integer coordinate.
-    let mixed_space = SpaceSchema::new(
+    let mixed_space = SpaceSchema::try_new(
         (0..3)
             .map(|k| {
-                ParamSpec::new(format!("x{k}"), Distribution::float(-1.0, 1.0).unwrap()).unwrap()
+                ParamSpec::try_new(
+                    format!("x{k}"),
+                    Distribution::try_new_with_float(-1.0, 1.0).unwrap(),
+                )
+                .unwrap()
             })
-            .chain([ParamSpec::new("n", Distribution::int(-10, 10).unwrap()).unwrap()]),
+            .chain([
+                ParamSpec::try_new("n", Distribution::try_new_with_int(-10, 10).unwrap()).unwrap(),
+            ]),
     )
     .unwrap();
     let margin = configured(false, false, true);
@@ -1746,9 +1796,10 @@ fn four_d_sources() -> Vec<FrozenTrial> {
             }
             let mut trial = finished(n, params, value);
             for k in 0..4 {
-                trial
-                    .distributions
-                    .insert(format!("x{k}"), Distribution::float(-1.0, 1.0).unwrap());
+                trial.distributions.insert(
+                    format!("x{k}"),
+                    Distribution::try_new_with_float(-1.0, 1.0).unwrap(),
+                );
             }
             trial
         })

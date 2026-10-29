@@ -10,7 +10,7 @@
 //! translation" would break.
 //!
 //! The conformance factory returns a `Box<dyn Storage>` with nowhere to park a
-//! guard, so each `fresh()` is a [`RemoteStorage::serve_embedded`] that owns its
+//! guard, so each `fresh()` is a [`RemoteStorage::try_new_embedded`] that owns its
 //! server and shuts it down on drop — the suite file stays untouched.
 
 #![cfg(feature = "remote")]
@@ -30,7 +30,7 @@ use atune_core::storage::{MemStorage, Storage};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 mod conformance {
@@ -43,7 +43,7 @@ mod conformance {
 
     fn fresh() -> Box<dyn Storage> {
         Box::new(
-            RemoteStorage::serve_embedded(Arc::new(MemStorage::new()))
+            RemoteStorage::try_new_embedded(Arc::new(MemStorage::new()))
                 .expect("bind an embedded loopback server"),
         ) as Box<dyn Storage>
     }
@@ -59,7 +59,7 @@ mod lifecycle_conformance {
 
     fn fresh() -> Box<dyn Storage> {
         Box::new(
-            RemoteStorage::serve_embedded(Arc::new(MemStorage::new()))
+            RemoteStorage::try_new_embedded(Arc::new(MemStorage::new()))
                 .expect("bind an embedded lifecycle server"),
         ) as Box<dyn Storage>
     }
@@ -76,7 +76,7 @@ mod outbox_conformance {
 
     fn fresh() -> Box<dyn Storage> {
         Box::new(
-            RemoteStorage::serve_embedded(Arc::new(MemStorage::new()))
+            RemoteStorage::try_new_embedded(Arc::new(MemStorage::new()))
                 .expect("bind an embedded outbox server"),
         ) as Box<dyn Storage>
     }
@@ -101,7 +101,7 @@ fn non_finite_values_round_trip_over_the_wire() {
     use atune_core::study::StudyConfig;
     use atune_core::trial::TrialState;
 
-    let storage = RemoteStorage::serve_embedded(Arc::new(MemStorage::new())).unwrap();
+    let storage = RemoteStorage::try_new_embedded(Arc::new(MemStorage::new())).unwrap();
     let study = storage
         .create_study(StudyConfig::new("wire-floats"))
         .unwrap();
@@ -141,7 +141,7 @@ fn canonical_snapshot_round_trips_deltas_state_and_consistency() {
     use atune_core::storage::{Scope, SnapshotConsistency, SnapshotRequest, StateBlob};
     use atune_core::study::StudyConfig;
 
-    let remote = RemoteStorage::serve_embedded(Arc::new(MemStorage::new())).unwrap();
+    let remote = RemoteStorage::try_new_embedded(Arc::new(MemStorage::new())).unwrap();
     let study = remote
         .create_study(StudyConfig::new("remote-snapshot"))
         .unwrap();
@@ -218,7 +218,7 @@ fn canonical_snapshot_observer_preserves_explicit_foreign_scopes_verbatim() {
     let addr = listener.local_addr().unwrap();
     let server_backend = backend;
     thread::spawn(move || atune::remote::serve(server_backend, listener));
-    let observer = RemoteStorage::connect_observer(addr).unwrap();
+    let observer = RemoteStorage::try_new_with_observer(addr).unwrap();
     let actual = observer.read_snapshot(&request).unwrap();
 
     assert_eq!(actual.deltas(), expected.deltas());
@@ -260,10 +260,10 @@ fn observer_role_reads_but_rejects_every_write() {
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || atune::remote::serve(Arc::new(MemStorage::new()), listener));
 
-    let writer = RemoteStorage::connect(addr).unwrap();
+    let writer = RemoteStorage::try_new(addr).unwrap();
     let study = writer.create_study(StudyConfig::new("observer")).unwrap();
-    let observer = RemoteStorage::connect_observer(addr).unwrap();
-    let observer_two = RemoteStorage::connect_observer(addr).unwrap();
+    let observer = RemoteStorage::try_new_with_observer(addr).unwrap();
+    let observer_two = RemoteStorage::try_new_with_observer(addr).unwrap();
     assert_eq!(observer.study_config(study).unwrap().name(), "observer");
     assert_eq!(observer_two.study_config(study).unwrap().name(), "observer");
 
@@ -390,7 +390,7 @@ fn a_non_finite_lambda_is_rejected_on_both_backends() {
         "the in-process backend must reject a non-finite λ"
     );
 
-    let remote = RemoteStorage::serve_embedded(Arc::new(MemStorage::new())).unwrap();
+    let remote = RemoteStorage::try_new_embedded(Arc::new(MemStorage::new())).unwrap();
     assert!(
         matches!(remote.create_study(cfg), Err(Error::InvalidSpace(_))),
         "the remote proxy must reject a non-finite λ with the same typed error"
@@ -410,7 +410,7 @@ fn lifecycle_non_finite_report_and_terminal_values_round_trip() {
     use atune_core::study::StudyConfig;
     use atune_core::trial::TrialState;
 
-    let storage = RemoteStorage::serve_embedded(Arc::new(MemStorage::new())).unwrap();
+    let storage = RemoteStorage::try_new_embedded(Arc::new(MemStorage::new())).unwrap();
     let study = storage
         .create_study(StudyConfig::new("lifecycle-floats"))
         .unwrap();
@@ -473,14 +473,13 @@ fn lifecycle_non_finite_report_and_terminal_values_round_trip() {
 #[test]
 fn lifecycle_constraints_preserve_atomic_scope_and_arity_rules() {
     use atune_core::id::WorkerId;
-    use atune_core::pareto::constraint_scope;
     use atune_core::storage::{
         ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest, ReservationOutcome,
         ReserveAndCreateRequest, Scope, StateBlob,
     };
     use atune_core::study::StudyConfig;
 
-    let storage = RemoteStorage::serve_embedded(Arc::new(MemStorage::new())).unwrap();
+    let storage = RemoteStorage::try_new_embedded(Arc::new(MemStorage::new())).unwrap();
     let study = storage
         .create_study(StudyConfig::new("lifecycle-constraints"))
         .unwrap();
@@ -499,7 +498,7 @@ fn lifecycle_constraints_preserve_atomic_scope_and_arity_rules() {
             10,
         ))
         .unwrap();
-    let canonical = constraint_scope(study, reservation.trial_id());
+    let canonical = atune_core::pareto::constraint::constraint_scope(study, reservation.trial_id());
     let blob = StateBlob::new("atune.constraints", 1, serde_json::json!({"values": [0.5]}));
 
     assert!(matches!(
@@ -575,7 +574,7 @@ fn pause_with_state_is_atomic_and_stale_tokens_write_nothing() {
     use atune_core::study::StudyConfig;
     use atune_core::trial::TrialState;
 
-    let storage = RemoteStorage::serve_embedded(Arc::new(MemStorage::new())).unwrap();
+    let storage = RemoteStorage::try_new_embedded(Arc::new(MemStorage::new())).unwrap();
     let study = storage
         .create_study(StudyConfig::new("pause-with-state"))
         .unwrap();
@@ -673,8 +672,8 @@ fn stale_failure_intent_is_atomic_and_race_loss_is_empty() {
     use atune_core::trial::TrialState;
 
     let backend = Arc::new(MemStorage::new());
-    let winner = RemoteStorage::serve_embedded(Arc::<MemStorage>::clone(&backend)).unwrap();
-    let loser = RemoteStorage::serve_embedded(backend).unwrap();
+    let winner = RemoteStorage::try_new_embedded(Arc::<MemStorage>::clone(&backend)).unwrap();
+    let loser = RemoteStorage::try_new_embedded(backend).unwrap();
     let study = winner
         .create_study(StudyConfig::new("stale-intent"))
         .unwrap();
@@ -850,7 +849,7 @@ impl DropProxy {
     fn correlations(&self) -> Vec<u64> {
         self.correlations
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .expect("the proxy correlation capture mutex is not poisoned")
             .clone()
     }
 }
@@ -884,7 +883,7 @@ fn proxy_connection(
         if let Some(correlation) = target_lifecycle_correlation(&request, target) {
             correlations
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+                .map_err(|_| std::io::Error::other("proxy correlation capture mutex poisoned"))?
                 .push(correlation);
         }
         backend_writer.write_all(&request)?;
@@ -895,7 +894,9 @@ fn proxy_connection(
             return Ok(());
         }
         let drop_response = {
-            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = state
+                .lock()
+                .map_err(|_| std::io::Error::other("proxy state mutex poisoned"))?;
             if !state.0 && should_drop(&request, target, &mut state.1) {
                 state.0 = true;
                 true
@@ -994,7 +995,7 @@ fn raw_crud_response_loss_is_ambiguous_without_a_duplicate() {
     use atune_core::study::StudyConfig;
 
     let (backend, proxy) = response_drop_fixture(DropTarget::RawCreateTrial);
-    let remote = RemoteStorage::connect(proxy.addr()).unwrap();
+    let remote = RemoteStorage::try_new(proxy.addr()).unwrap();
     let study = remote
         .create_study(StudyConfig::new("raw-ambiguity"))
         .unwrap();
@@ -1093,7 +1094,7 @@ fn outbox_context_response_loss_replays_without_duplicate_mutation() {
     // AdvanceOutbox: the replayed answer is the already-committed Sampler
     // phase, and only one outbox record exists.
     let (backend, proxy) = response_drop_fixture(DropTarget::AdvanceOutbox);
-    let remote = RemoteStorage::connect(proxy.addr()).unwrap();
+    let remote = RemoteStorage::try_new(proxy.addr()).unwrap();
     let (_study, key) =
         terminal_source(&remote, "drop-after-advance", 31, FinalizationIntent::new());
     let lifecycle = remote.trial_lifecycle().unwrap();
@@ -1127,7 +1128,7 @@ fn outbox_context_response_loss_replays_without_duplicate_mutation() {
     // CompleteOutboxEffect: first make a paused target for the durable resume
     // intent, then lose the completion response after the backend commits it.
     let (backend, proxy) = response_drop_fixture(DropTarget::CompleteOutboxEffect);
-    let remote = RemoteStorage::connect(proxy.addr()).unwrap();
+    let remote = RemoteStorage::try_new(proxy.addr()).unwrap();
     let study = remote
         .create_study(StudyConfig::new("drop-after-complete"))
         .unwrap();
@@ -1172,7 +1173,8 @@ fn outbox_context_response_loss_replays_without_duplicate_mutation() {
                 source_token,
                 atune_core::storage::TerminalOutcome::Failed("complete".to_owned()),
             ),
-            FinalizationIntent::new().with_effect(OutboxEffectIntent::resume(0, target.trial_id())),
+            FinalizationIntent::new()
+                .with_effect(OutboxEffectIntent::new_with_resume(0, target.trial_id())),
         )
         .unwrap();
     let effect = OutboxEffectKey::new(key, 0);
@@ -1203,12 +1205,12 @@ fn outbox_context_response_loss_replays_without_duplicate_mutation() {
     // CreateReplacement: an idempotent Created answer is cached before the
     // response is dropped; replay must not consume another trial number.
     let (backend, proxy) = response_drop_fixture(DropTarget::CreateReplacement);
-    let remote = RemoteStorage::connect(proxy.addr()).unwrap();
+    let remote = RemoteStorage::try_new(proxy.addr()).unwrap();
     let (study, key) = terminal_source(
         &remote,
         "drop-after-replacement",
         34,
-        FinalizationIntent::new().with_effect(OutboxEffectIntent::replacement(
+        FinalizationIntent::new().with_effect(OutboxEffectIntent::new_with_replacement(
             0,
             atune_core::storage::ReplacementSpec::new(TrialTemplate::default(), 0, None)
                 .with_max_trials(Some(8)),
@@ -1243,7 +1245,7 @@ fn outbox_context_response_loss_replays_without_duplicate_mutation() {
     // PutFinalizedState: the state write is committed once and its response is
     // recovered on a fresh lifecycle connection.
     let (backend, proxy) = response_drop_fixture(DropTarget::PutFinalizedState);
-    let remote = RemoteStorage::connect(proxy.addr()).unwrap();
+    let remote = RemoteStorage::try_new(proxy.addr()).unwrap();
     let (_, key) = terminal_source(
         &remote,
         "drop-after-finalized-state",
@@ -1276,7 +1278,7 @@ fn reserve_response_drop_after_commit_replays_one_reservation() {
     use atune_core::trial::TrialState;
 
     let (backend, proxy) = response_drop_fixture(DropTarget::Reserve);
-    let remote = RemoteStorage::connect(proxy.addr()).unwrap();
+    let remote = RemoteStorage::try_new(proxy.addr()).unwrap();
     let study = remote
         .create_study(StudyConfig::new("drop-after-reserve"))
         .unwrap();
@@ -1311,7 +1313,7 @@ fn claim_response_drop_after_commit_replays_one_owner_epoch() {
     use atune_core::trial::TrialState;
 
     let (backend, proxy) = response_drop_fixture(DropTarget::FirstClaim);
-    let remote = RemoteStorage::connect(proxy.addr()).unwrap();
+    let remote = RemoteStorage::try_new(proxy.addr()).unwrap();
     let study = remote
         .create_study(StudyConfig::new("drop-after-claim"))
         .unwrap();
@@ -1353,7 +1355,7 @@ fn paused_resume_claim_response_drop_after_commit_replays_one_new_epoch() {
     use atune_core::trial::TrialState;
 
     let (backend, proxy) = response_drop_fixture(DropTarget::PausedClaim);
-    let remote = RemoteStorage::connect(proxy.addr()).unwrap();
+    let remote = RemoteStorage::try_new(proxy.addr()).unwrap();
     let study = remote
         .create_study(StudyConfig::new("drop-after-paused-claim"))
         .unwrap();
@@ -1495,7 +1497,7 @@ fn observer_rejects_a_corrupt_outbox_record_before_exposing_snapshot() {
     use atune_core::storage::SnapshotRequest;
 
     let (addr, handle) = corrupt_outbox_server();
-    let observer = RemoteStorage::connect_observer(addr).unwrap();
+    let observer = RemoteStorage::try_new_with_observer(addr).unwrap();
     let error = observer
         .read_snapshot(&SnapshotRequest::new(StudyId::new(1)).with_outbox())
         .expect_err("a corrupt outbox completion must fail closed");
@@ -1513,7 +1515,7 @@ fn old_peer_without_lifecycle_capability_fails_safe() {
     let (addr, handle) = handshake_only_server(
         b"{\"atune_wire\":5,\"accepted\":true,\"server_incarnation\":1,\"page_tokens\":true}\n",
     );
-    let client = RemoteStorage::connect(addr).unwrap();
+    let client = RemoteStorage::try_new(addr).unwrap();
     assert!(client.trial_lifecycle().is_none());
     handle.join().unwrap();
 }
@@ -1581,7 +1583,7 @@ fn backend_without_lifecycle_capability_stays_none() {
         }
     }
 
-    let client = RemoteStorage::serve_embedded(Arc::new(CrudOnly(MemStorage::new()))).unwrap();
+    let client = RemoteStorage::try_new_embedded(Arc::new(CrudOnly(MemStorage::new()))).unwrap();
     assert!(client.trial_lifecycle().is_none());
     assert!(matches!(
         atune_core::storage::TrialLifecycleStorage::observe(&client, TrialId::new(1)),
@@ -1602,7 +1604,7 @@ fn newer_lifecycle_version_is_typed_incompatible() {
     let (addr, handle) = handshake_only_server(
         b"{\"atune_wire\":5,\"accepted\":true,\"server_incarnation\":1,\"page_tokens\":true,\"lifecycle\":{\"version\":99}}\n",
     );
-    let error = RemoteStorage::connect(addr).expect_err("newer lifecycle must fail closed");
+    let error = RemoteStorage::try_new(addr).expect_err("newer lifecycle must fail closed");
     assert!(matches!(
         error,
         Error::Incompatible { param, .. } if param == "remote.lifecycle"
@@ -1634,10 +1636,10 @@ fn reconnect_negotiates_lifecycle_again() {
         }
     });
 
-    let first = RemoteStorage::connect(addr).unwrap();
+    let first = RemoteStorage::try_new(addr).unwrap();
     assert!(first.trial_lifecycle().is_some());
     drop(first);
-    let second = RemoteStorage::connect(addr).unwrap();
+    let second = RemoteStorage::try_new(addr).unwrap();
     assert!(second.trial_lifecycle().is_some());
     drop(second);
     handle.join().unwrap();
@@ -1680,7 +1682,7 @@ fn a_wrong_v5_request_id_poisons_the_connection() {
         writer.flush().unwrap();
     });
 
-    let client = RemoteStorage::connect(addr).expect("the handshake is valid");
+    let client = RemoteStorage::try_new(addr).expect("the handshake is valid");
     let first = client.study_config(atune::id::StudyId::new(1));
     assert!(
         matches!(&first, Err(atune_core::Error::Storage(message)) if message.contains("identity mismatch")),
@@ -1738,7 +1740,7 @@ fn a_framing_error_poisons_the_connection_and_never_returns_misaligned_data() {
         writer.flush().unwrap();
     });
 
-    let client = RemoteStorage::connect(addr).expect("handshake with the broken server");
+    let client = RemoteStorage::try_new(addr).expect("handshake with the broken server");
 
     // The first call meets the torn frame: a clean error, not a hang or panic.
     let first = client.study_config(StudyId::new(1));

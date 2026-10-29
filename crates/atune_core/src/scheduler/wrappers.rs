@@ -61,8 +61,8 @@ pub use wilcoxon::{
 #[cfg(test)]
 #[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
-    use super::wilcoxon::normal_cdf;
-    use super::{Patient, WilcoxonPruner, wilcoxon_signed_rank, wilcoxon_worse};
+    use super::wilcoxon;
+    use super::{Patient, WilcoxonPruner};
     use crate::error::{Error, Result};
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::scheduler::{
@@ -77,7 +77,7 @@ mod tests {
     const STUDY: StudyId = StudyId::new(1);
 
     fn meta(number: u64) -> TrialMeta {
-        TrialMeta::derive(TrialId::new(number + 1), TrialNumber::new(number), 0)
+        TrialMeta::new_with_study_seed(TrialId::new(number + 1), TrialNumber::new(number), 0)
     }
 
     #[expect(
@@ -113,7 +113,7 @@ mod tests {
     fn signed_rank_matches_a_hand_computed_example() {
         // |d| sorted: 0.1(-),0.2(-),0.3(+),0.4(+),0.5(+),0.7(+),0.8(+),0.9(+).
         let d = [0.5, 0.7, -0.2, 0.9, 0.3, -0.1, 0.4, 0.8];
-        let report = wilcoxon_signed_rank(&d);
+        let report = wilcoxon::wilcoxon_signed_rank(&d);
         assert_eq!(report.pairs, 8);
         assert_eq!(report.w_minus, 3.0, "ranks 1 + 2 of the negatives");
         assert_eq!(report.w_plus, 33.0, "36 total − 3");
@@ -125,28 +125,28 @@ mod tests {
     #[test]
     fn signed_rank_averages_ties_and_drops_zeros() {
         // |d| = [1,1,2,2] -> ranks 1.5,1.5,3.5,3.5. Signs +,-,+,+.
-        let report = wilcoxon_signed_rank(&[1.0, -1.0, 2.0, 2.0]);
+        let report = wilcoxon::wilcoxon_signed_rank(&[1.0, -1.0, 2.0, 2.0]);
         assert_eq!(report.pairs, 4);
         assert_eq!(report.w_minus, 1.5);
         assert_eq!(report.w_plus, 1.5 + 3.5 + 3.5);
 
         // Zeros and non-finite are dropped.
-        let z = wilcoxon_signed_rank(&[0.0, 1.0, -2.0, f64::NAN, f64::INFINITY]);
+        let z = wilcoxon::wilcoxon_signed_rank(&[0.0, 1.0, -2.0, f64::NAN, f64::INFINITY]);
         assert_eq!(z.pairs, 2);
         assert_eq!(z.w_plus, 1.0);
         assert_eq!(z.w_minus, 2.0);
 
         // No differences at all -> no evidence, not a panic.
-        let empty = wilcoxon_signed_rank(&[0.0, 0.0]);
+        let empty = wilcoxon::wilcoxon_signed_rank(&[0.0, 0.0]);
         assert_eq!(empty.pairs, 0);
         assert_eq!(empty.one_sided_p(true), 1.0);
     }
 
     #[test]
     fn normal_cdf_is_calibrated() {
-        assert!((normal_cdf(0.0) - 0.5).abs() < 1e-9);
-        assert!((normal_cdf(1.6449) - 0.95).abs() < 1e-3);
-        assert!((normal_cdf(-1.6449) - 0.05).abs() < 1e-3);
+        assert!((wilcoxon::normal_cdf(0.0) - 0.5).abs() < 1e-9);
+        assert!((wilcoxon::normal_cdf(1.6449) - 0.95).abs() < 1e-3);
+        assert!((wilcoxon::normal_cdf(-1.6449) - 0.05).abs() < 1e-3);
     }
 
     /// The paired decision: the same data yields opposite verdicts under the two
@@ -157,13 +157,24 @@ mod tests {
         // test): worse for minimize, better for maximize.
         let incumbent = [0.0; 8];
         let candidate = [0.5, 0.7, -0.2, 0.9, 0.3, -0.1, 0.4, 0.8];
-        assert!(wilcoxon_worse(&candidate, &incumbent, Direction::Minimize, 0.05, 5).unwrap());
-        assert!(!wilcoxon_worse(&candidate, &incumbent, Direction::Maximize, 0.05, 5).unwrap());
+        assert!(
+            wilcoxon::wilcoxon_worse(&candidate, &incumbent, Direction::Minimize, 0.05, 5).unwrap()
+        );
+        assert!(
+            !wilcoxon::wilcoxon_worse(&candidate, &incumbent, Direction::Maximize, 0.05, 5)
+                .unwrap()
+        );
 
         // Identical samples: no difference, never worse.
-        assert!(!wilcoxon_worse(&candidate, &candidate, Direction::Minimize, 0.05, 5).unwrap());
+        assert!(
+            !wilcoxon::wilcoxon_worse(&candidate, &candidate, Direction::Minimize, 0.05, 5)
+                .unwrap()
+        );
         // Too few pairs: not enough evidence.
-        assert!(!wilcoxon_worse(&[1.0, 2.0], &[0.0, 0.0], Direction::Minimize, 0.05, 5).unwrap());
+        assert!(
+            !wilcoxon::wilcoxon_worse(&[1.0, 2.0], &[0.0, 0.0], Direction::Minimize, 0.05, 5)
+                .unwrap()
+        );
     }
 
     /// The free function holds the same `0 < alpha < 1` contract as the
@@ -185,14 +196,16 @@ mod tests {
         ] {
             for pairs in [&candidate[..], &candidate[..2]] {
                 let Err(Error::InvalidSpace(message)) =
-                    wilcoxon_worse(pairs, &incumbent, Direction::Minimize, alpha, 5)
+                    wilcoxon::wilcoxon_worse(pairs, &incumbent, Direction::Minimize, alpha, 5)
                 else {
                     panic!("alpha {alpha:?} must be rejected");
                 };
                 assert!(message.contains("alpha"), "{message}");
             }
         }
-        assert!(wilcoxon_worse(&candidate, &incumbent, Direction::Minimize, 0.5, 5).unwrap());
+        assert!(
+            wilcoxon::wilcoxon_worse(&candidate, &incumbent, Direction::Minimize, 0.5, 5).unwrap()
+        );
     }
 
     // ---- the WilcoxonPruner scheduler --------------------------------------
@@ -468,7 +481,7 @@ mod tests {
             "the decorator preserves the inner fan-report contract"
         );
         assert_eq!(
-            Patient::new(0, Arc::new(super::super::pbt::Pbt::new(1).unwrap()))
+            Patient::new(0, Arc::new(super::super::pbt::Pbt::try_new(1).unwrap()))
                 .population_report_mode(),
             super::super::PopulationReportMode::Batched,
             "the decorator preserves an inner population-report contract"
@@ -518,13 +531,13 @@ mod tests {
     fn patient_forwards_freeze_thaw_state_across_reload() {
         let view = StudyView::new(STUDY, vec![Direction::Maximize], None);
         let reporter = meta(9);
-        let patient = Patient::new(0, Arc::new(FreezeThaw::new(1).unwrap()));
+        let patient = Patient::new(0, Arc::new(FreezeThaw::try_new(1).unwrap()));
         for (step, value) in [(1, 0.30), (2, 0.45), (3, 0.52)] {
             patient.on_report(&view, &reporter, step, &[value]).unwrap();
         }
         let blob = patient.state().unwrap().expect("the curve store has state");
 
-        let restored = Patient::new(0, Arc::new(FreezeThaw::new(1).unwrap()));
+        let restored = Patient::new(0, Arc::new(FreezeThaw::try_new(1).unwrap()));
         restored.restore_state(&blob).unwrap();
         assert_eq!(restored.state().unwrap(), Some(blob));
 
@@ -583,7 +596,7 @@ mod tests {
     /// would otherwise fire immediately at a rung.
     #[test]
     fn patient_composes_over_asha() {
-        let asha = AshaPruner::new(1, 27, 3).unwrap();
+        let asha = AshaPruner::try_new(1, 27, 3).unwrap();
         let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
         // Populate rung 1 with strong competitors so a weak candidate is pruned.
         for (n, value) in [1.0, 1.0, 1.0, 1.0, 1.0].into_iter().enumerate() {
@@ -598,7 +611,7 @@ mod tests {
             Decision::Prune
         );
         // Wrapped in Patient(2), the same first report is suppressed.
-        let patient = Patient::new(2, Arc::new(AshaPruner::new(1, 27, 3).unwrap()));
+        let patient = Patient::new(2, Arc::new(AshaPruner::try_new(1, 27, 3).unwrap()));
         assert_eq!(
             patient.on_report(&view, &trial, 1, &[99.0]).unwrap(),
             Decision::Continue

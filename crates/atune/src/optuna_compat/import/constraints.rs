@@ -7,8 +7,9 @@ use std::collections::BTreeMap;
 use atune_core::error::{Error, Result};
 use serde_json::Value;
 
+use super::importer;
+use super::importer::IMPORT_MODEL_ENTRIES_RESOURCE;
 use super::model::{PendingStudy, PendingTrial};
-use super::{IMPORT_MODEL_ENTRIES_RESOURCE, incompatible, malformed, resource_limit, tolerant_f64};
 use crate::constraint_order;
 
 /// Validates the study-wide constraint schema before destination creation.
@@ -27,13 +28,13 @@ pub(super) fn validate_constraint_widths(
     let mut widths = vec![None; studies.len()];
     for &(study, width) in constraint_widths {
         let expected = widths.get_mut(study).ok_or_else(|| {
-            malformed(format!(
+            importer::malformed(format!(
                 "trial references unknown study {study} while validating constraints"
             ))
         })?;
         match expected {
             Some(expected) if *expected != width => {
-                return Err(incompatible(
+                return Err(importer::incompatible(
                     format!("study {study} constraints"),
                     format!("ragged constraint widths: expected {expected}, got {width}"),
                 ));
@@ -71,7 +72,7 @@ pub(super) fn validate_constraint_keys(
             let schema = &mut expected[trial.study];
             match schema {
                 Some(previous) if *previous != keys => {
-                    return Err(incompatible(
+                    return Err(importer::incompatible(
                         format!("study {} constraints", trial.study),
                         format!(
                             "inconsistent constraint key set: expected {previous:?}, got {keys:?}"
@@ -106,9 +107,9 @@ pub(super) fn effective_constraints(
         } else if !trial.system_attrs.is_empty()
             && let Some(key) = key.strip_prefix("constraints:")
         {
-            let number = tolerant_f64(value)
+            let number = importer::tolerant_f64(value)
                 .filter(|number| number.is_finite())
-                .ok_or_else(|| malformed("named constraint is not a finite number"))?;
+                .ok_or_else(|| importer::malformed("named constraint is not a finite number"))?;
             named.insert(key.to_owned(), number);
         }
     }
@@ -123,7 +124,10 @@ pub(super) fn effective_constraints(
         return Ok(None);
     }
     if merged.len() > limit {
-        return Err(resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, limit));
+        return Err(importer::resource_limit(
+            IMPORT_MODEL_ENTRIES_RESOURCE,
+            limit,
+        ));
     }
     let mut entries: Vec<_> = merged.into_iter().collect();
     entries.sort_by(|(a, _), (b, _)| constraint_order::compare_keys(a, b));
@@ -142,19 +146,21 @@ pub(super) fn parse_constraints(
 ) -> Result<Option<Vec<f64>>> {
     let values = value
         .as_array()
-        .ok_or_else(|| malformed("constraints is not an array"))?;
+        .ok_or_else(|| importer::malformed("constraints is not an array"))?;
     if values.len() > max_model_entries {
-        return Err(resource_limit(
+        return Err(importer::resource_limit(
             IMPORT_MODEL_ENTRIES_RESOURCE,
             max_model_entries,
         ));
     }
     let mut constraints = Vec::with_capacity(values.len());
     for value in values {
-        let constraint =
-            tolerant_f64(value).ok_or_else(|| malformed("constraints contains a non-number"))?;
+        let constraint = importer::tolerant_f64(value)
+            .ok_or_else(|| importer::malformed("constraints contains a non-number"))?;
         if !constraint.is_finite() {
-            return Err(malformed("constraints contains a non-finite value"));
+            return Err(importer::malformed(
+                "constraints contains a non-finite value",
+            ));
         }
         constraints.push(constraint);
     }

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
-//! An out-of-tree sampler, written the way a plugin author would write one.
+//! An out-of-tree sampler and scheduler, written the way a plugin author would
+//! write them.
 //!
 //! # Why this crate exists
 //!
@@ -42,15 +43,15 @@
 //! [`Antithetic`] is uniform random search with its draws mirrored in pairs. Trial
 //! `2k` draws a unit coordinate `u` for each parameter; trial `2k + 1` uses
 //! `1 - u`. Under a serial run, each completed pair covers both sides of the
-//! unit interval. If the predecessor has not recorded its parameter, the odd
-//! trial falls back to its own uniform draw. This is a classic variance-reduction
+//! unit interval. If the predecessor has not completed with its parameter
+//! recorded, the odd trial falls back to its own uniform draw. This is a classic variance-reduction
 //! trick that fits the seam because the framework hands a sampler the trial
 //! number and a seed derived from it.
 //!
 //! One property comes out of the trait's own contract rather than from this
 //! implementation being careful: **per-name derivation**, so a value survives
 //! an edit to the search space. The seed for a parameter is
-//! <code>[seed_for_name]\(trial seed, name)</code>, never the next number out
+//! <code>[seed_for_name](seed::seed_for_name)\(trial seed, name)</code>, never the next number out
 //! of one per-trial stream, which is what makes `x` keep its value when `y` is
 //! added beside it.
 //!
@@ -72,13 +73,31 @@
 //! contract of the test below, not an accident of it. Nothing is *persisted*
 //! either way: [`Sampler::state`] stays `None`, because everything it needs is
 //! already in the study's own history.
+//!
+//! # The scheduler
+//!
+//! [`Ceiling`] prunes a trial whose first objective is worse than a fixed bound
+//! from a given step on. It sits in the opposite corner of the seam from the
+//! sampler: a decision reads only the report in front of it, so it is
+//! stateless and order-independent, persists nothing, and accepts a multi-seed
+//! fan's aligned aggregate as just another report. Its tests run real studies in
+//! both directions and check every trial's fate against the rule.
+//!
+//! The crate stops at these two seams. A storage backend proves itself against
+//! the conformance suite, which `atune_core` exports only behind its
+//! `conformance` feature, and the release-staging check above refuses any
+//! `atune_core` feature in this manifest.
 
 use atune_core::error::Result;
 use atune_core::sampler::Sampler;
-use atune_core::seed::seed_for_name;
+use atune_core::seed;
 use atune_core::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use atune_core::study::StudyView;
 use atune_core::trial::TrialMeta;
+
+mod ceiling;
+
+pub use ceiling::Ceiling;
 
 /// 2^53, the number of representable `f64` fractions in `[0, 1)`.
 const TWO_POW_53: f64 = 9_007_199_254_740_992.0;
@@ -107,8 +126,8 @@ impl Antithetic {
 ///
 /// An even trial draws uniformly from its own seed. An odd trial mirrors what its
 /// predecessor *recorded*, and falls back to its own draw when there is nothing to
-/// mirror — a predecessor that failed, was pruned before it recorded parameters, or
-/// is still running under another worker. The fallback is a uniform draw rather
+/// mirror — a predecessor that failed or was pruned, or is still running under
+/// another worker: only a completed trial's value is mirrored. The fallback is a uniform draw rather
 /// than an error on purpose: an unpaired trial is a worse sample, not a broken
 /// study.
 ///
@@ -133,7 +152,7 @@ fn draw(
         // arithmetic reasons.
         return dist.from_unit((1.0 - unit).clamp(0.0, ONE_BELOW));
     }
-    dist.from_unit(fraction(seed_for_name(trial.sampler_seed, name)))
+    dist.from_unit(fraction(seed::seed_for_name(trial.sampler_seed, name)))
 }
 
 /// The unit coordinate a completed trial recorded for one parameter.
@@ -189,7 +208,7 @@ impl Sampler for Antithetic {
     /// this sampler answers identically through
     /// [`sample_independent`](Sampler::sample_independent).
     fn infer_relative_space(&self, study: &StudyView) -> Result<SpaceSchema> {
-        Ok(study.space().cloned().unwrap_or_else(SpaceSchema::empty))
+        Ok(study.space().cloned().unwrap_or_else(SpaceSchema::new))
     }
 
     /// Draws every parameter of the joint space.
@@ -259,9 +278,9 @@ mod tests {
 
     /// The two-parameter space both studies below search.
     fn space() -> Result<SpaceSchema> {
-        SpaceSchema::new([
-            ParamSpec::new("x", Distribution::float(LOW, HIGH)?)?,
-            ParamSpec::new("y", Distribution::float(LOW, HIGH)?)?,
+        SpaceSchema::try_new([
+            ParamSpec::try_new("x", Distribution::try_new_with_float(LOW, HIGH)?)?,
+            ParamSpec::try_new("y", Distribution::try_new_with_float(LOW, HIGH)?)?,
         ])
     }
 
@@ -274,7 +293,7 @@ mod tests {
         let space = space()?;
         let study = Study::builder()
             .sampler(sampler)
-            .budget(Budget::trials(TRIALS))
+            .budget(Budget::new_with_trials(TRIALS))
             .create(
                 StudyConfig::new("atune_plugin_example")
                     .with_seed(SEED)

@@ -25,7 +25,7 @@
     reason = "fixture sizes and report payloads are small, exact integers"
 )]
 
-use atune::remote::{ServeConfig, serve_with};
+use atune::remote::ServeConfig;
 use atune::storage::RemoteStorage;
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId};
@@ -38,10 +38,10 @@ use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialT
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // wire constants, mirrored
@@ -175,8 +175,8 @@ fn trial_page_proxy(
 ) -> (SocketAddr, Receiver<()>, Sender<()>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let (seen_tx, seen_rx) = channel();
-    let (release_tx, release_rx) = channel();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
     let handle = thread::spawn(move || {
         let (client, _) = listener.accept().unwrap();
         let backend = TcpStream::connect(backend_addr).unwrap();
@@ -226,8 +226,8 @@ fn snapshot_page_proxy(
 ) -> (SocketAddr, Receiver<()>, Sender<()>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let (seen_tx, seen_rx) = channel();
-    let (release_tx, release_rx) = channel();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
     let handle = thread::spawn(move || {
         let (client, _) = listener.accept().unwrap();
         let backend = TcpStream::connect(backend_addr).unwrap();
@@ -272,7 +272,7 @@ fn snapshot_page_proxy(
 fn serve_backend_with_config(backend: Arc<dyn Storage>, config: ServeConfig) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    thread::spawn(move || serve_with(backend, listener, config));
+    thread::spawn(move || atune::remote::serve_with(backend, listener, config));
     addr
 }
 
@@ -339,7 +339,7 @@ fn a_trial_larger_than_the_frame_cap_is_reconstructed_exactly_by_a_fresh_client(
     let build_secs = built.elapsed().as_secs_f64();
 
     // A *fresh* client: it learns the trial exists only from the wire.
-    let remote = RemoteStorage::serve_embedded(shared(&backend)).unwrap();
+    let remote = RemoteStorage::try_new_embedded(shared(&backend)).unwrap();
     let read = Instant::now();
     let reconstructed = remote.get_trial(trial).unwrap();
     let read_secs = read.elapsed().as_secs_f64();
@@ -411,7 +411,7 @@ fn a_sync_page_carrying_an_over_budget_trial_reconstructs_it_completely() {
         "the delta must exceed one page's byte budget to be evidence: {big_bytes} bytes"
     );
 
-    let remote = RemoteStorage::serve_embedded(shared(&backend)).unwrap();
+    let remote = RemoteStorage::try_new_embedded(shared(&backend)).unwrap();
     let (deltas, cursor) = remote.sync(study, Cursor::BEGIN).unwrap();
 
     let mut folded = BTreeMap::new();
@@ -465,8 +465,9 @@ fn pagination_under_concurrent_writes_keeps_one_pinned_revision() {
         .map(|index| dense_trial(&backend, study, 2, 4, 0x1000 + index as u64))
         .collect();
 
-    let (order, wait): (Sender<Option<TrialId>>, Receiver<Option<TrialId>>) = channel();
-    let (done, acked): (Sender<()>, Receiver<()>) = channel();
+    let (order, wait): (Sender<Option<TrialId>>, Receiver<Option<TrialId>>) =
+        std::sync::mpsc::channel();
+    let (done, acked): (Sender<()>, Receiver<()>) = std::sync::mpsc::channel();
     let writer_backend = Arc::clone(&backend);
     let writer: JoinHandle<()> = thread::spawn(move || {
         let mut step = 100_u64;
@@ -480,7 +481,7 @@ fn pagination_under_concurrent_writes_keeps_one_pinned_revision() {
         }
     });
 
-    let remote = RemoteStorage::serve_embedded(shared(&backend)).unwrap();
+    let remote = RemoteStorage::try_new_embedded(shared(&backend)).unwrap();
     let (initial, initial_cursor) = backend.sync(study, Cursor::BEGIN).unwrap();
     let mut initial_trials = BTreeMap::new();
     fold(&mut initial_trials, initial);
@@ -586,8 +587,8 @@ fn a_trial_mutated_after_snapshot_is_not_mixed_into_later_pages() {
     let victim = trials[0];
     let expected = inner.get_trial(victim).unwrap();
 
-    let (page_served, on_page): (Sender<()>, Receiver<()>) = channel();
-    let (resume, resumed): (Sender<()>, Receiver<()>) = channel();
+    let (page_served, on_page): (Sender<()>, Receiver<()>) = std::sync::mpsc::channel();
+    let (resume, resumed): (Sender<()>, Receiver<()>) = std::sync::mpsc::channel();
     let writer_backend = Arc::clone(&inner);
     let writer: JoinHandle<()> = thread::spawn(move || {
         // Exactly one step overwrite, immediately after exactly the first
@@ -606,7 +607,7 @@ fn a_trial_mutated_after_snapshot_is_not_mixed_into_later_pages() {
         block_sync: None,
         block_snapshot: None,
     });
-    let remote = RemoteStorage::serve_embedded(hooked).unwrap();
+    let remote = RemoteStorage::try_new_embedded(hooked).unwrap();
 
     let (deltas, _) = remote.sync(study, Cursor::BEGIN).unwrap();
     writer.join().unwrap();
@@ -657,12 +658,12 @@ fn get_trial_overwrite_between_pages_never_mixes_revisions() {
     let server = serve_backend(shared(&backend));
     let (proxy, seen_rx, release_tx, proxy_thread) = trial_page_proxy(server);
     let reader = thread::spawn(move || {
-        let remote = RemoteStorage::connect(proxy).unwrap();
+        let remote = RemoteStorage::try_new(proxy).unwrap();
         remote.get_trial(trial)
     });
 
     seen_rx
-        .recv_timeout(std::time::Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(5))
         .expect("the first incomplete GetTrial page must reach the proxy");
     backend.report(trial, 0, &[-99.0]).unwrap();
     release_tx.send(()).unwrap();
@@ -698,14 +699,14 @@ fn read_snapshot_restarts_after_page_session_eviction() {
     let server = serve_backend_with_config(shared(&backend), config);
     let (proxy, seen_rx, release_tx, proxy_thread) = snapshot_page_proxy(server);
     let reader = thread::spawn(move || {
-        let remote = RemoteStorage::connect(proxy).unwrap();
+        let remote = RemoteStorage::try_new(proxy).unwrap();
         remote.read_snapshot(&SnapshotRequest::new(study))
     });
 
     seen_rx
-        .recv_timeout(std::time::Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(5))
         .expect("the first snapshot page must reach the proxy");
-    let filler = RemoteStorage::connect(server).unwrap();
+    let filler = RemoteStorage::try_new(server).unwrap();
     let filler_page = filler
         .sync_limited(study, Cursor::BEGIN, 1)
         .expect("the filler page must create a replacement session");
@@ -798,7 +799,7 @@ impl Storage for HookedBackend {
             let sender = block
                 .entered
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+                .map_err(|_| Error::Storage("snapshot entered mutex poisoned".to_owned()))?
                 .take();
             if let Some(sender) = sender {
                 sender.send(()).unwrap();
@@ -806,7 +807,7 @@ impl Storage for HookedBackend {
             block
                 .release
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+                .map_err(|_| Error::Storage("snapshot release mutex poisoned".to_owned()))?
                 .recv()
                 .unwrap();
         }
@@ -820,7 +821,7 @@ impl Storage for HookedBackend {
             let sender = block
                 .entered
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+                .map_err(|_| Error::Storage("sync entered mutex poisoned".to_owned()))?
                 .take();
             if let Some(sender) = sender {
                 sender.send(()).unwrap();
@@ -828,7 +829,7 @@ impl Storage for HookedBackend {
             block
                 .release
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+                .map_err(|_| Error::Storage("sync release mutex poisoned".to_owned()))?
                 .recv()
                 .unwrap();
         }
@@ -836,7 +837,7 @@ impl Storage for HookedBackend {
         let hook = self
             .after_snapshot
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .map_err(|_| Error::Storage("after-snapshot mutex poisoned".to_owned()))?
             .take();
         if let Some((served, resumed)) = hook {
             served.send(()).unwrap();
@@ -893,8 +894,8 @@ fn a_pinned_snapshot_keeps_pending_outbox_before_a_between_page_refresh() {
         )
         .unwrap();
 
-    let (entered_tx, entered_rx) = channel();
-    let (release_tx, release_rx) = channel();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
     let hooked = Arc::new(HookedBackend {
         inner: Arc::clone(&inner),
         after_snapshot: Mutex::new(None),
@@ -904,14 +905,14 @@ fn a_pinned_snapshot_keeps_pending_outbox_before_a_between_page_refresh() {
             release: Mutex::new(release_rx),
         })),
     });
-    let remote = Arc::new(RemoteStorage::serve_embedded(hooked).unwrap());
+    let remote = Arc::new(RemoteStorage::try_new_embedded(hooked).unwrap());
     let reader_remote = Arc::clone(&remote);
     let reader = thread::spawn(move || {
         reader_remote.read_snapshot(&SnapshotRequest::new(study).with_outbox())
     });
 
     entered_rx
-        .recv_timeout(std::time::Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(2))
         .expect("the snapshot must materialize before the refresh");
     assert_eq!(
         lifecycle.get_outbox(outbox).unwrap().unwrap().phase,
@@ -943,7 +944,6 @@ fn a_pinned_snapshot_keeps_pending_outbox_before_a_between_page_refresh() {
 /// traffic uses a lazy second socket and must not wait behind that call.
 #[test]
 fn a_blocked_data_page_does_not_block_lifecycle_control_traffic() {
-    use std::sync::mpsc::channel;
     use std::time::Duration;
 
     let inner = Arc::new(MemStorage::new());
@@ -971,8 +971,8 @@ fn a_blocked_data_page_does_not_block_lifecycle_control_traffic() {
         ))
         .unwrap();
     let trial = reservation.trial_id();
-    let (entered_tx, entered_rx) = channel();
-    let (release_tx, release_rx) = channel();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
     let hooked = Arc::new(HookedBackend {
         inner: Arc::clone(&inner),
         after_snapshot: Mutex::new(None),
@@ -982,7 +982,7 @@ fn a_blocked_data_page_does_not_block_lifecycle_control_traffic() {
         })),
         block_snapshot: None,
     });
-    let remote = Arc::new(RemoteStorage::serve_embedded(hooked).unwrap());
+    let remote = Arc::new(RemoteStorage::try_new_embedded(hooked).unwrap());
 
     let data_remote = Arc::clone(&remote);
     let data = thread::spawn(move || data_remote.sync(study, Cursor::BEGIN));
@@ -991,7 +991,7 @@ fn a_blocked_data_page_does_not_block_lifecycle_control_traffic() {
         .expect("the data request must reach the blocked backend");
 
     let control_remote = Arc::clone(&remote);
-    let (control_tx, control_rx) = channel();
+    let (control_tx, control_rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
         let result = control_remote
             .trial_lifecycle()
@@ -1023,8 +1023,8 @@ fn same_cursor_sync_walks_do_not_alias_a_page_session() {
         inner.create_trial(study, None).unwrap();
     }
 
-    let (entered_tx, entered_rx) = channel();
-    let (release_tx, release_rx) = channel();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
     let hooked = Arc::new(HookedBackend {
         inner: Arc::clone(&inner),
         after_snapshot: Mutex::new(None),
@@ -1034,11 +1034,11 @@ fn same_cursor_sync_walks_do_not_alias_a_page_session() {
         })),
         block_snapshot: None,
     });
-    let remote = Arc::new(RemoteStorage::serve_embedded(hooked).unwrap());
+    let remote = Arc::new(RemoteStorage::try_new_embedded(hooked).unwrap());
     let first_remote = Arc::clone(&remote);
     let first = thread::spawn(move || first_remote.sync_limited(study, Cursor::BEGIN, 1));
     entered_rx
-        .recv_timeout(std::time::Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(2))
         .expect("the first walk must reach the backend barrier");
 
     let conflict = remote.sync_limited(study, Cursor::BEGIN, 1);
@@ -1071,9 +1071,9 @@ fn an_evicted_sync_limited_session_requires_a_whole_walk_restart() {
     let addr = listener.local_addr().unwrap();
     let config = ServeConfig::new().with_max_page_session_entries(1);
     let server_backend: Arc<dyn Storage> = Arc::<MemStorage>::clone(&backend);
-    thread::spawn(move || serve_with(server_backend, listener, config));
+    thread::spawn(move || atune::remote::serve_with(server_backend, listener, config));
 
-    let first = RemoteStorage::connect(addr).unwrap();
+    let first = RemoteStorage::try_new(addr).unwrap();
     let first_page = first.sync_limited(study, Cursor::BEGIN, 1).unwrap();
     assert!(first_page.more);
     let expected = first_page
@@ -1086,7 +1086,7 @@ fn an_evicted_sync_limited_session_requires_a_whole_walk_restart() {
     // materialization. Its session occupies the sole cache slot and evicts
     // `first_page`'s token.
     backend.report(victim, 0, &[-7.0]).unwrap();
-    let second = RemoteStorage::connect(addr).unwrap();
+    let second = RemoteStorage::try_new(addr).unwrap();
     let second_page = second.sync_limited(study, Cursor::BEGIN, 1).unwrap();
     assert!(second_page.more);
 
@@ -1130,7 +1130,7 @@ fn a_client_that_reconnects_mid_walk_resumes_from_its_cursor_and_folds_to_the_sa
     let mut folded: BTreeMap<TrialId, (u64, FrozenTrial)> = BTreeMap::new();
     let mut cursor = Cursor::BEGIN;
 
-    let first = RemoteStorage::connect(addr).unwrap();
+    let first = RemoteStorage::try_new(addr).unwrap();
     for _ in 0..2 {
         let page = first.sync_limited(study, cursor, PAGE).unwrap();
         assert!(
@@ -1151,7 +1151,7 @@ fn a_client_that_reconnects_mid_walk_resumes_from_its_cursor_and_folds_to_the_sa
     // Something changes while the client is away; the resumed walk must see it.
     backend.report(trials[0], 9, &[9.0]).unwrap();
 
-    let second = RemoteStorage::connect(addr).unwrap();
+    let second = RemoteStorage::try_new(addr).unwrap();
     loop {
         let page = second.sync_limited(study, cursor, PAGE).unwrap();
         assert_page_has_distinct_trials(&page);
@@ -1168,7 +1168,7 @@ fn a_client_that_reconnects_mid_walk_resumes_from_its_cursor_and_folds_to_the_sa
     );
 
     // A third, entirely fresh client reads the whole feed in one go.
-    let third = RemoteStorage::connect(addr).unwrap();
+    let third = RemoteStorage::try_new(addr).unwrap();
     let (all, all_cursor) = third.sync(study, Cursor::BEGIN).unwrap();
     let mut reference = BTreeMap::new();
     fold(&mut reference, all);
@@ -1206,7 +1206,7 @@ fn a_client_that_reconnects_mid_walk_resumes_from_its_cursor_and_folds_to_the_sa
 #[test]
 fn a_server_announcing_an_older_wire_version_is_refused_with_a_typed_error() {
     let (addr, handle) = handshake_only_server(b"{\"atune_wire\":2,\"accepted\":false}\n");
-    let error = RemoteStorage::connect(addr).expect_err("an older wire version must fail closed");
+    let error = RemoteStorage::try_new(addr).expect_err("an older wire version must fail closed");
     match error {
         Error::Storage(message) => {
             assert!(
@@ -1230,7 +1230,7 @@ fn a_server_announcing_an_older_wire_version_is_refused_with_a_typed_error() {
 fn a_server_that_accepts_at_an_older_wire_version_is_still_refused_without_downgrading() {
     let (addr, handle) = handshake_only_server(b"{\"atune_wire\":2,\"accepted\":true}\n");
     let error =
-        RemoteStorage::connect(addr).expect_err("an accepted-but-older version must fail closed");
+        RemoteStorage::try_new(addr).expect_err("an accepted-but-older version must fail closed");
     assert!(
         matches!(&error, Error::Storage(message) if message.contains("wire version mismatch")),
         "expected a loud version refusal, got {error:?}"
@@ -1248,6 +1248,9 @@ fn the_server_refuses_a_peer_announcing_an_older_wire_version_and_closes() {
     let addr = serve_backend(shared(&backend));
 
     let stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut writer = stream;
     writer.write_all(b"{\"atune_wire\":2}\n").unwrap();

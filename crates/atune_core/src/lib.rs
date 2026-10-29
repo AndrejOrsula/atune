@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-#![cfg_attr(docsrs, feature(doc_cfg))]
 //! Core model, traits and reference implementations for `atune`, a Rust-native
 //! hyperparameter optimization framework built for reinforcement learning.
 //!
@@ -75,6 +74,7 @@
 //! - **`conformance`** — exports the storage conformance suite so out-of-tree
 //!   storage backends can run it against their own implementations.
 
+pub mod attrs;
 pub mod checkpoint;
 pub mod clock;
 pub mod error;
@@ -82,7 +82,6 @@ pub mod error;
 // `//!` doc rather than here: an outer doc comment on a `pub mod` line would
 // merge with the inner doc and force every intra-doc link in it to resolve in
 // *this* (crate-root) scope, where `Subprocess` and friends are not in scope.
-pub mod attrs;
 #[cfg(feature = "system")]
 pub mod exec;
 pub mod id;
@@ -121,42 +120,3 @@ pub use storage::{
 // already the name of the objective result type every user writes, and a
 // crate-root collision between the two would be a daily papercut.
 pub use telemetry::OperationId;
-
-/// The everyday types, for `use atune_core::prelude::*;`.
-///
-/// Deliberately small: the model types a caller writing an objective or a
-/// custom sampler touches constantly, and nothing else.
-pub mod prelude {
-    #[cfg(feature = "system")]
-    pub use crate::clock::SystemClock;
-    pub use crate::clock::{Clock, ManualClock};
-    pub use crate::error::{Error, Result};
-    pub use crate::id::{StudyId, TrialId, TrialNumber, WorkerId};
-    pub use crate::objective::{Objective, Outcome, TrialCtx};
-    pub use crate::online::{Choice, Mabc, OnlineTuner, PbtLite};
-    pub use crate::sampler::{Sampler, SamplerState};
-    pub use crate::scheduler::{
-        Command, Decision, FanReportMode, PopulationDecision, PopulationReport,
-        PopulationReportMode, Scheduler, SchedulerState,
-    };
-    pub use crate::seed::{Stream, rng_for, rng_from_seed, seed_for};
-    pub use crate::seed_protocol::{
-        Aggregate, Pairing, ReplicateFan, ReplicateResult, SeedProtocol,
-    };
-    pub use crate::space::{
-        Assignment, CatChoiceValue, CatChoices, Distribution, ParamSpec, ParamValue, Scale,
-        SpaceSchema,
-    };
-    pub use crate::storage::{
-        AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FencedMutation,
-        FencedMutationRequest, LeaseObservation, ParamWrite, RenewRequest, ReservationOutcome,
-        ReserveAndCreateRequest, ReserveOutcome, Scope, StateBlob, Storage, TerminalOutcome,
-        TerminalRequest, TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
-    };
-    pub use crate::study::{
-        Budget, Direction, ResourceUnit, StudyConfig, StudyReader, StudySnapshot, StudyView,
-    };
-    pub use crate::trial::{
-        FrozenTrial, TrialDelta, TrialMeta, TrialRecord, TrialState, TrialTemplate,
-    };
-}

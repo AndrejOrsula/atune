@@ -6,7 +6,7 @@
 )]
 
 use super::SqliteStorage;
-use super::encode::to_i64;
+use super::encode;
 use atune_core::error::Error;
 use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::storage::{
@@ -69,7 +69,7 @@ fn page(storage: &SqliteStorage, request: OutboxPageRequest) -> OutboxPage {
 
 #[test]
 fn pages_follow_terminal_sequence_and_hold_a_horizon() {
-    let storage = SqliteStorage::in_memory().expect("in-memory storage");
+    let storage = SqliteStorage::try_new_in_memory().expect("in-memory storage");
     let study = study(&storage, "sqlite-outbox-page-order");
     let reservations = (0..3)
         .map(|_| reservation(&storage, study))
@@ -148,7 +148,7 @@ fn pages_follow_terminal_sequence_and_hold_a_horizon() {
 
 #[test]
 fn pages_are_study_scoped_and_cursor_errors_fail_closed() {
-    let storage = SqliteStorage::in_memory().expect("in-memory storage");
+    let storage = SqliteStorage::try_new_in_memory().expect("in-memory storage");
     let primary_study = study(&storage, "sqlite-outbox-page-primary");
     let foreign_study = study(&storage, "sqlite-outbox-page-foreign");
     let primary_key = terminal(
@@ -228,7 +228,7 @@ fn pages_are_study_scoped_and_cursor_errors_fail_closed() {
 
 #[test]
 fn exact_and_oversized_byte_limits_are_typed_and_progressing() {
-    let storage = SqliteStorage::in_memory().expect("in-memory storage");
+    let storage = SqliteStorage::try_new_in_memory().expect("in-memory storage");
     let study = study(&storage, "sqlite-outbox-page-bytes");
     let first_key = terminal(
         &storage,
@@ -271,9 +271,9 @@ fn exact_and_oversized_byte_limits_are_typed_and_progressing() {
              WHERE trial = ?2 AND worker = ?3 AND epoch = ?4",
             rusqlite::params![
                 huge_intent,
-                to_i64(second_key.trial_id().get()),
-                to_i64(second_key.worker().get()),
-                to_i64(second_key.epoch()),
+                encode::to_i64(second_key.trial_id().get()),
+                encode::to_i64(second_key.worker().get()),
+                encode::to_i64(second_key.epoch()),
             ],
         )
         .expect("enlarge second intent");
@@ -300,11 +300,11 @@ fn exact_and_oversized_byte_limits_are_typed_and_progressing() {
 
 #[test]
 fn done_phase_and_completed_effects_survive_page_reads() {
-    let storage = SqliteStorage::in_memory().expect("in-memory storage");
+    let storage = SqliteStorage::try_new_in_memory().expect("in-memory storage");
     let study = study(&storage, "sqlite-outbox-page-done");
     let source = reservation(&storage, study);
     let source_trial = source.trial_id();
-    let effect = OutboxEffectIntent::replacement(
+    let effect = OutboxEffectIntent::new_with_replacement(
         7,
         ReplacementSpec::new(TrialTemplate::default(), 1, Some(source_trial)),
     );
@@ -349,7 +349,7 @@ fn done_phase_and_completed_effects_survive_page_reads() {
 
 #[test]
 fn page_does_not_decode_rows_after_a_bounded_selection() {
-    let storage = SqliteStorage::in_memory().expect("in-memory storage");
+    let storage = SqliteStorage::try_new_in_memory().expect("in-memory storage");
     let study = study(&storage, "sqlite-outbox-page-selection");
     let first_key = terminal(
         &storage,
@@ -378,9 +378,9 @@ fn page_does_not_decode_rows_after_a_bounded_selection() {
             "UPDATE outbox SET intent = 'not-json'
              WHERE trial = ?1 AND worker = ?2 AND epoch = ?3",
             rusqlite::params![
-                to_i64(second_key.trial_id().get()),
-                to_i64(second_key.worker().get()),
-                to_i64(second_key.epoch()),
+                encode::to_i64(second_key.trial_id().get()),
+                encode::to_i64(second_key.worker().get()),
+                encode::to_i64(second_key.epoch()),
             ],
         )
         .expect("corrupt second intent");
@@ -394,7 +394,7 @@ fn pages_reopen_with_the_same_horizon_and_payload() {
     let dir = crate::test_support::TempDir::new("sqlite-outbox-page-reopen");
     let path = dir.join("study.db");
     let (study_id, first_key, second_key, horizon, cursor) = {
-        let storage = SqliteStorage::open(&path).expect("open writer");
+        let storage = SqliteStorage::try_new(&path).expect("open writer");
         let study_id = study(&storage, "sqlite-outbox-page-reopen");
         let first_key = terminal(
             &storage,
@@ -419,7 +419,7 @@ fn pages_reopen_with_the_same_horizon_and_payload() {
             result.next.expect("continuation after first record"),
         )
     };
-    let reopened = SqliteStorage::open(&path).expect("reopen writer");
+    let reopened = SqliteStorage::try_new(&path).expect("reopen writer");
     let result = page(
         &reopened,
         OutboxPageRequest::new(study_id, 1, DEFAULT_OUTBOX_PAGE_MAX_BYTES).with_after(cursor),

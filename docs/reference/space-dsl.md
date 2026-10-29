@@ -36,14 +36,14 @@ and the keywords `bool`, `log`, `step`, `open`, `limit`, `times`, `plus`,
 
 | Form | Lowers to | Notes |
 |---|---|---|
-| `uniform(low, high)` | `Distribution::float` | continuous linear float |
-| `uniform(low, high, step)` | `Distribution::float_step` | third arg is the step; `step=<v>` is also accepted |
-| `loguniform(low, high)` | `Distribution::float_log` | a log range cannot be stepped |
-| `int(low, high)` | `Distribution::int` | unit-step integer |
-| `int(low, high, log)` | `Distribution::int_log` | the bare keyword `log` |
-| `int(low, high, step=<n>)` | `Distribution::int_step` | the step keyword is required for ints |
-| `choice(a, b, c)` | `Distribution::cat_labels` | labels in order, stable indices |
-| `bool` | `Distribution::boolean` | also written `bool()` |
+| `uniform(low, high)` | `Distribution::try_new_with_float` | continuous linear float |
+| `uniform(low, high, step)` | `Distribution::try_new_with_stepped_float` | third arg is the step; `step=<v>` is also accepted |
+| `loguniform(low, high)` | `Distribution::try_new_with_log_float` | a log range cannot be stepped |
+| `int(low, high)` | `Distribution::try_new_with_int` | unit-step integer |
+| `int(low, high, log)` | `Distribution::try_new_with_log_int` | the bare keyword `log` |
+| `int(low, high, step=<n>)` | `Distribution::try_new_with_stepped_int` | the step keyword is required for ints |
+| `choice(a, b, c)` | `Distribution::try_new_with_categorical_labels` | labels in order, stable indices |
+| `bool` | `Distribution::new_with_boolean` | also written `bool()` |
 | `<number>` | a fixed value (see below) | e.g. `0.001`, `42`, `1e-5` |
 
 #### Numeric literals
@@ -75,10 +75,10 @@ A bare number is a parameter that is present but **not tuned** — it always
 takes that one value. It lowers to the degenerate range of the matching
 numeric kind:
 
-- an integer literal `n` → `Distribution::int(n, n)`,
+- an integer literal `n` → `Distribution::try_new_with_int(n, n)`,
   which is single-valued (the study loop
   assigns it without sampling);
-- a float literal `x` → `Distribution::float(x, x)`,
+- a float literal `x` → `Distribution::try_new_with_float(x, x)`,
   a degenerate *continuous* range. This is **not**
   `is_single_valued` (a continuous float
   reports no cardinality), but its transform pins every unit coordinate to
@@ -103,8 +103,8 @@ is deliberately not part of `Distribution` and `Display` cannot carry it.
 | `<form>, open=down` | an `Open` with `Sides::Down` | only the lower bound may grow |
 | `<form>, limit=..=<n>` | a high `Open::limit` | inclusive; `..<n>` (exclusive) is rejected |
 | `<form>, limit=<n>..` | a low `Open::limit` | inclusive; the two `limit=` forms combine |
-| `around(c, times=<n>)` | `Distribution::float_log` seed `[c/n, c*n]`, plus an `Open` | multiplicative "no idea" declaration |
-| `around(c, plus=<n>)` | `Distribution::float` seed `[c-n, c+n]`, plus an `Open` | additive "no idea" declaration |
+| `around(c, times=<n>)` | `Distribution::try_new_with_log_float` seed `[c/n, c*n]`, plus an `Open` | multiplicative "no idea" declaration |
+| `around(c, plus=<n>)` | `Distribution::try_new_with_float` seed `[c-n, c+n]`, plus an `Open` | additive "no idea" declaration |
 
 `open`, `open=up`, `open=down` and `limit=<range>` may follow **any** call
 form above (`uniform`, `loguniform`, `int`) or an `around(...)`, in any
@@ -116,7 +116,7 @@ no plain `Distribution` for "no idea yet"), so it is recognized only by
 `open`/`limit` keywords. `limit` is independently optional per side, exactly
 as `Open::limit` is; setting the same side twice keeps the later value.
 `around ... times` lowers to a logarithmic seed, which cannot be stepped
-(compare `Distribution::float_log`), so a `step=` keyword after `around`
+(compare `Distribution::try_new_with_log_float`), so a `step=` keyword after `around`
 is rejected outright rather than silently accepted.
 
 What reaches text is **only** the seed, the sides and the limit -- `factor`
@@ -139,9 +139,9 @@ label characters, not escape syntax. Use serialization that preserves
 payloads when those must be retained.
 
 `render_growing` extends the same guarantee to a growth policy:
-`parse_growing(&render_growing(&d, open.as_ref()))` reconstructs an equal
-`(Distribution, Option<Open>)` pair for every pair `parse_growing` can
-produce. `render_growing(&d, None)` renders identically to `d.to_string()`,
+`parse_growing(&render_growing(&d, open.as_ref()))` reconstructs equal
+`GrowingDistribution` fields for every result `parse_growing` can produce.
+`render_growing(&d, None)` renders identically to `d.to_string()`,
 since `Open` -- not `Distribution` -- is the only thing it adds.
 
 ### Whole spaces
@@ -161,7 +161,7 @@ open.
 
 ## The `#[derive(Space)]` attributes
 
-The same engine reached from a Rust struct instead of a string: one `#[space(...)]` attribute per field, checked at compile time. `atune` re-exports the derive, so `use atune::prelude::*;` is the only import it needs.
+The same engine reached from a Rust struct instead of a string: one `#[space(...)]` attribute per field, checked at compile time. Import the re-exported derive with `use atune::Space;`.
 
 Generated from the `//!` documentation of `crates/atune_derive/src/lib.rs`, which is the specification the implementation is reviewed against.
 
@@ -177,6 +177,12 @@ error. The forms:
 | `#[space(range = LOW..=HIGH)]` | `f32`/`f64`, any integer | `Float` / `Int` |
 | `#[space(log, range = LOW..=HIGH)]` | ditto | logarithmic `Float`/`Int` |
 | `#[space(range = LOW..=HIGH, step = S)]` | ditto | stepped `Float`/`Int` |
+| `#[space(range = LOW..=HIGH, open)]` | numeric | open on both sides |
+| `#[space(range = LOW..=HIGH, open = up)]` | numeric | open above the seed |
+| `#[space(range = LOW..=HIGH, open = down)]` | numeric | open below the seed |
+| `#[space(range = LOW..=HIGH, open, limit = LOW..=HIGH)]` | numeric | open with inclusive growth limits |
+| `#[space(around = CENTRE, times = FACTOR)]` | `f32`/`f64` | multiplicative open seed |
+| `#[space(around = CENTRE, plus = DELTA)]` | `f32`/`f64` | additive open seed |
 | `#[space(choices = [A, B, C])]` | any integer, an enum, … | `Cat` (value ↔ index) |
 | `#[space]` | `bool` only | `Bool` |
 | `#[space(fixed)]` | any | *excluded from the schema* |
@@ -192,7 +198,9 @@ error. The forms:
   labels stored in the schema are the source text of each choice
   (`64`, `Optimizer::Adam`, …), so an enum is expressed as
   `#[space(choices = [Enum::A, Enum::B])]`. `encode` finds a value's index
-  with `==`, so a choice field's type must be `PartialEq`. Automatic
+  with `==`, so a choice field's type must be `PartialEq`. If the field
+  contains a value outside the listed choices, `encode` uses choice index
+  `0`; `decode` rejects an index outside the list. Automatic
   enumeration of a bare enum field's variants (the companion
   `#[derive(Categorical)]`) is not implemented.
 - **`fixed`** is a field that is present on the decoded value but **not
@@ -200,6 +208,18 @@ error. The forms:
   point. On `decode` a bare `#[space(fixed)]` takes the field from the
   struct's `Default` (so the struct must implement `Default`), and
   `#[space(fixed = EXPR)]` takes the given expression.
+- **`open`** opts a numeric `range` into growth. Bare `open` grows both
+  sides; `open = up` or `open = down` grows only that side. It may accompany
+  `step`. `limit` optionally caps either growing side and accepts `low..`,
+  `..=high`, or `low..=high`; any upper bound must be inclusive. A limit on a
+  side closed by `open = up`/`down` is rejected, as is `limit` without
+  `open`.
+- **`around`** declares a floating-point seed by centre and exactly one
+  spread: `times = FACTOR` for multiplicative growth or `plus = DELTA` for
+  additive growth. Bare `open` is implied; `open = up`/`down` and `limit`
+  refine it. `times` implies a logarithmic seed, while `plus` implies a
+  linear seed. `around` cannot be combined with `range`, `log`, or `step`.
+  `times` and `plus` are only valid with `around`, and cannot both be given.
 
 ### Type mapping
 
@@ -215,6 +235,12 @@ stored `-1` for a `u32` field) is a clean `Err`, never a panic. `encode`
 is total: an integer field wider than `i64` (only `u64`/`usize`) saturates
 rather than wrapping — a value HPO ranges never reach.
 
+An `f32` field narrows the stored `f64` on `decode`. For a `range` field,
+a stored value inside `LOW..=HIGH` that would round past a bound becomes
+the adjacent `f32` inside it, so the decoded value stays inside the
+declared range; a value an `open` range reached by growing past a declared
+bound narrows unchanged.
+
 ### What is a compile error
 
 Malformed *attributes* are rejected at compile time with a spanned
@@ -227,6 +253,11 @@ Malformed *attributes* are rejected at compile time with a spanned
   `range`/`choices`/`fixed`;
 - `log` and `step` together, or `fixed` combined with any of
   `range`/`choices`/`log`/`step`;
+- `open` on a `bool`, choices, or fixed field; `limit` without `open`, or a
+  limit on a closed side; an upper `limit` bound written exclusively;
+- `around` on a non-float field, without exactly one of `times`/`plus`, or
+  combined with `range`/`log`/`step`; `times`/`plus` without `around`;
+- any option repeated, including across multiple field attributes;
 - a field with no `#[space(...)]` attribute at all;
 - a tuple struct, unit struct, enum or union (only named-field structs).
 

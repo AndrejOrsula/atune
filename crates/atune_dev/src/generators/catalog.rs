@@ -1,17 +1,17 @@
 //! The `catalog` generator: `docs/reference/catalog.md` from the facade's own
 //! module re-export lists.
 //!
-//! **Which list.** The facade exports its catalogue twice: flat at the crate root
-//! (`atune::Random`, the prelude's working set) and again inside
-//! `atune::{sampler,scheduler,storage}`. The module lists are the
+//! **Which list.** The facade exports its catalogue flat at the crate root
+//! (`atune::Random`) and again inside `atune::{sampler,scheduler,storage}`. This generator
+//! names the **module** lists as the
 //! source of truth, because those are the paths the guide links to and the only
 //! ones that carry the feature-gated entries — `atune::storage::SqliteStorage`
 //! exists, `atune::SqliteStorage` does not.
 //!
 //! **Why this generator fails rather than reconciles.** The two lists were once
-//! measured disagreeing: `FreezeThaw` was exported at the crate root and from the
-//! prelude while `atune::scheduler` omitted it, so one spelling of the same type
-//! compiled and the other did not. A generator that picked whichever list was
+//! measured disagreeing: `FreezeThaw` was exported at the crate root while
+//! `atune::scheduler` omitted it, so one spelling of the same type compiled and
+//! the other did not. A generator that picked whichever list was
 //! longer would have published a plausible page over a real bug — a generator
 //! never invents structure the code does not have.
 //! So this one checks three invariants before it renders a line, and each is a
@@ -22,11 +22,7 @@
 //!    matching facade module — the check that would have caught `FreezeThaw`;
 //! 2. every name the crate root re-exports from an `atune_core` module also
 //!    appears in that facade module, so the flat list can never again name
-//!    something the module list does not;
-//! 3. every name in the prelude is also at the crate root, and every sampler,
-//!    scheduler or storage name the crate root re-exports from `atune_core` is
-//!    also in the prelude — the two directions of the crate root's own comment
-//!    that it "carries exactly the prelude's own names".
+//!    something the module list does not.
 
 use crate::error::{Error, Result};
 use crate::generated_doc::GeneratedDoc;
@@ -115,7 +111,6 @@ impl GeneratedDoc for Catalog {
         let declarations = declarations(&facade, &core);
 
         check_flat_list_agrees(lib, &modules)?;
-        check_prelude_agrees(lib, &modules)?;
 
         let mut out = String::new();
         for section in SECTIONS {
@@ -573,140 +568,15 @@ fn check_flat_list_agrees(lib: &SourceFile, modules: &BTreeMap<String, Vec<Expor
     Ok(())
 }
 
-/// Invariant 3: the prelude and the crate root carry the same names.
-///
-/// Both directions are checked, the second only for the catalogued seams. The
-/// crate root's own comment says it "carries exactly the prelude's own names
-/// (minus `Arc`)": so a prelude name missing from the root is an error, and so is
-/// a sampler, scheduler or storage the root re-exports from `atune_core` that the
-/// prelude omits — `use atune::prelude::*;` would then miss an algorithm that
-/// `atune::Name` reaches. The reverse direction stops at those three modules
-/// because the root also lifts helpers the comment does not mean
-/// (`open_storage`, `auto_sampler`, the user-attribute names), which are not
-/// algorithms and are not on this page.
-///
-/// # Errors
-///
-/// [`Error::Unclassifiable`] naming the name and the list it is missing from.
-fn check_prelude_agrees(lib: &SourceFile, modules: &BTreeMap<String, Vec<Export>>) -> Result<()> {
-    let Some(prelude) = modules.get("prelude") else {
-        return Ok(());
-    };
-    let mut root: Vec<Export> = Vec::new();
-    for item in &lib.file.items {
-        if let Item::Use(use_item) = item {
-            collect_exports(use_item, &mut root);
-        }
-    }
-    let root_names: BTreeSet<&str> = root.iter().map(|export| export.name.as_str()).collect();
-    for export in prelude {
-        // `Arc` is `std`'s and is in the prelude on purpose (every seam is
-        // injected as `Arc<dyn _>`); the crate root deliberately omits it.
-        if export.name == "Arc" || root_names.contains(export.name.as_str()) {
-            continue;
-        }
-        return Err(Error::unclassifiable(
-            GENERATOR,
-            format!(
-                "`atune::prelude::{}` is not re-exported at the crate root, though the root's own \
-                 comment says it carries exactly the prelude's names; reconcile the two lists",
-                export.name
-            ),
-        ));
-    }
-    let prelude_names: BTreeSet<&str> = prelude.iter().map(|export| export.name.as_str()).collect();
-    for export in &root {
-        let Some(module) = export.from.strip_prefix("atune_core::") else {
-            continue;
-        };
-        if !SECTIONS.iter().any(|section| section.module == module)
-            || prelude_names.contains(export.name.as_str())
-        {
-            continue;
-        }
-        return Err(Error::unclassifiable(
-            GENERATOR,
-            format!(
-                "the crate root re-exports `atune_core::{module}::{}` but `atune::prelude` does \
-                 not, though the root's own comment says it carries exactly the prelude's names; \
-                 reconcile the two lists",
-                export.name
-            ),
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        Catalog, Declaration, Export, GENERATOR, cell, check_prelude_agrees, facade_modules,
-        implementors, scope_of, summary_for,
+        Catalog, Declaration, Export, GENERATOR, cell, facade_modules, implementors, scope_of,
+        summary_for,
     };
     use crate::generated_doc::GeneratedDoc;
-    use crate::rust_source::{self, SourceFile};
+    use crate::rust_source;
     use std::collections::BTreeMap;
-
-    /// A facade `lib.rs` stand-in, parsed from `source`.
-    fn lib_rs(source: &str) -> SourceFile {
-        SourceFile {
-            path: "crates/atune/src/lib.rs".to_owned(),
-            file: syn::parse_file(source).unwrap(),
-        }
-    }
-
-    #[test]
-    fn the_prelude_and_the_root_must_carry_the_same_algorithms() {
-        let agreeing = lib_rs(
-            "pub use atune_core::sampler::{Random, Tpe};\n\
-             pub use atune_core::validate_user_attr_key;\n\
-             pub mod prelude {\n\
-                 pub use std::sync::Arc;\n\
-                 pub use atune_core::sampler::{Random, Tpe};\n\
-             }",
-        );
-        check_prelude_agrees(&agreeing, &facade_modules(&agreeing)).unwrap();
-
-        // A prelude name the root lacks: the original direction.
-        let short_root = lib_rs(
-            "pub use atune_core::sampler::Random;\n\
-             pub mod prelude { pub use atune_core::sampler::{Random, Tpe}; }",
-        );
-        let error = check_prelude_agrees(&short_root, &facade_modules(&short_root))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("`atune::prelude::Tpe`"), "{error}");
-
-        // A root algorithm the prelude lacks, for each catalogued seam.
-        for (module, name) in [
-            ("sampler", "Nsga2"),
-            ("scheduler", "FreezeThaw"),
-            ("storage", "MemStorage"),
-        ] {
-            let short_prelude = lib_rs(&format!(
-                "pub use atune_core::sampler::Random;\n\
-                 pub use atune_core::{module}::{name};\n\
-                 pub mod prelude {{ pub use atune_core::sampler::Random; }}"
-            ));
-            let error = check_prelude_agrees(&short_prelude, &facade_modules(&short_prelude))
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains(&format!("`atune_core::{module}::{name}`")),
-                "{error}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_facade_prelude_and_root_agree() {
-        let facade = rust_source::walk(GENERATOR, "crates/atune/src").unwrap();
-        let lib = facade
-            .iter()
-            .find(|file| file.path == "crates/atune/src/lib.rs")
-            .unwrap();
-        check_prelude_agrees(lib, &facade_modules(lib)).unwrap();
-    }
 
     #[test]
     fn a_doc_comment_that_cannot_be_rewritten_is_not_reported_as_a_missing_one() {

@@ -1,6 +1,17 @@
 //! Space growth: decisions are emitted once each, outside the growth lock.
 
-use super::*;
+#[cfg(feature = "system")]
+use super::support::{HookedStorage, LeaseHooks};
+use crate::clock::ManualClock;
+#[cfg(feature = "system")]
+use crate::error::Error;
+use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
+use crate::storage::{MemStorage, OutboxPhase, Storage, TrialLifecycleStorage};
+use crate::study::{Study, StudyConfig};
+use crate::trial::TrialTemplate;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
 use crate::space::{Open, SpacePolicy};
 use crate::study::{StudyEvent, StudyObserver};
 use std::sync::{OnceLock, Weak};
@@ -10,18 +21,18 @@ const DIAGNOSTIC: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The open seed range of `x`.
 fn seed() -> Distribution {
-    Distribution::float(0.0, 100.0).unwrap()
+    Distribution::try_new_with_float(0.0, 100.0).unwrap()
 }
 
 /// A study whose open upper bound of `x` is pressed by its queued templates.
 fn growing_study(storage: Arc<dyn Storage>, observer: Arc<dyn StudyObserver>, name: &str) -> Study {
-    let schema = SpaceSchema::new([ParamSpec::new("x", seed()).unwrap()]).unwrap();
+    let schema = SpaceSchema::try_new([ParamSpec::try_new("x", seed()).unwrap()]).unwrap();
     let study = Study::builder()
         .storage(storage)
         .clock(Arc::new(ManualClock::new(0)))
         .policy(
             SpacePolicy::new()
-                .insert("x", Open::linear(0.0..=100.0).up())
+                .insert("x", Open::new_with_linear(0.0..=100.0).up())
                 .unwrap(),
         )
         .observer(observer)
@@ -35,7 +46,9 @@ fn growing_study(storage: Arc<dyn Storage>, observer: Arc<dyn StudyObserver>, na
         };
         let mut fixed = Assignment::new();
         fixed.insert("x", ParamValue::F64(x));
-        study.enqueue(TrialTemplate::fixed(fixed)).unwrap();
+        study
+            .enqueue(TrialTemplate::new_with_fixed_params(fixed))
+            .unwrap();
     }
     study
 }
@@ -55,11 +68,11 @@ struct GrowthProbe {
     owner: OnceLock<Weak<Study>>,
     decisions: AtomicUsize,
     /// The reentrant ask: whether it ran a trial, or its error.
-    reentered: Mutex<Option<std::result::Result<bool, String>>>,
+    reentered: Mutex<Option<Result<bool, String>>>,
 }
 
 /// One growth run whose observer calls `ask` from its first decision.
-fn run_reentrant_growth() -> (usize, Option<std::result::Result<bool, String>>, usize) {
+fn run_reentrant_growth() -> (usize, Option<Result<bool, String>>, usize) {
     let storage = Arc::new(MemStorage::new());
     let probe = Arc::new(GrowthProbe::default());
     let observer = {
@@ -84,7 +97,7 @@ fn run_reentrant_growth() -> (usize, Option<std::result::Result<bool, String>>, 
             *probe
                 .reentered
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
+                .expect("reentry probe mutex poisoned") = Some(outcome);
         }
     };
     let study = Arc::new(growing_study(
@@ -104,7 +117,7 @@ fn run_reentrant_growth() -> (usize, Option<std::result::Result<bool, String>>, 
     let reentered = probe
         .reentered
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .expect("reentry probe mutex poisoned")
         .clone();
     (
         probe.decisions.load(Ordering::SeqCst),

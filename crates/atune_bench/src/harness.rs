@@ -23,7 +23,7 @@
 //!
 //! [`optimize`] is a pure function of `(sampler kind, problem, seed, budget)`:
 //! the sampler's per-trial RNG is keyed on the trial number and the study seed
-//! ([`TrialMeta::derive`](atune_core::trial::TrialMeta::derive)), the problem
+//! ([`TrialMeta::new_with_study_seed`](atune_core::trial::TrialMeta::new_with_study_seed)), the problem
 //! objectives are pure, and the history is folded in trial-number order. Run it
 //! twice and the curve is byte-identical (a property the regression test
 //! asserts). That identity is per platform (`docs/concepts/determinism.md`):
@@ -61,7 +61,8 @@ pub fn suggest(
     seed: u64,
     number: u64,
 ) -> Result<Assignment> {
-    let meta = TrialMeta::derive(TrialId::new(number + 1), TrialNumber::new(number), seed);
+    let meta =
+        TrialMeta::new_with_study_seed(TrialId::new(number + 1), TrialNumber::new(number), seed);
     let space = sampler.infer_relative_space(view)?;
     sampler.sample_relative(view, &meta, &space)
 }
@@ -145,13 +146,18 @@ pub fn optimize(
 
 #[cfg(test)]
 mod tests {
-    use super::optimize;
     use crate::problem::Problem;
     use crate::sampler::SamplerKind;
 
     #[test]
     fn the_curve_is_monotone_non_increasing_and_full_length() {
-        let curve = optimize(&*SamplerKind::Tpe.build(), &Problem::sphere(2), 0, 64).unwrap();
+        let curve = super::optimize(
+            &*SamplerKind::Tpe.build(),
+            &Problem::new_with_sphere(2),
+            0,
+            64,
+        )
+        .unwrap();
         assert_eq!(curve.len(), 64);
         for window in curve.values().windows(2) {
             assert!(window[1] <= window[0], "best-so-far must never rise");
@@ -163,8 +169,8 @@ mod tests {
         // Same inputs, twice, byte-identical — the determinism promise the gate
         // relies on. Covers every sampler, including the learning one.
         for kind in SamplerKind::ALL {
-            let a = optimize(&*kind.build(), &Problem::sphere(3), 7, 48).unwrap();
-            let b = optimize(&*kind.build(), &Problem::sphere(3), 7, 48).unwrap();
+            let a = super::optimize(&*kind.build(), &Problem::new_with_sphere(3), 7, 48).unwrap();
+            let b = super::optimize(&*kind.build(), &Problem::new_with_sphere(3), 7, 48).unwrap();
             assert_eq!(a, b, "{} is not reproducible", kind.label());
         }
     }
@@ -172,12 +178,36 @@ mod tests {
     #[test]
     fn a_different_seed_moves_the_stochastic_samplers() {
         // Random and TPE depend on the seed; Sobol deliberately does not.
-        let a = optimize(&*SamplerKind::Random.build(), &Problem::sphere(3), 1, 32).unwrap();
-        let b = optimize(&*SamplerKind::Random.build(), &Problem::sphere(3), 2, 32).unwrap();
+        let a = super::optimize(
+            &*SamplerKind::Random.build(),
+            &Problem::new_with_sphere(3),
+            1,
+            32,
+        )
+        .unwrap();
+        let b = super::optimize(
+            &*SamplerKind::Random.build(),
+            &Problem::new_with_sphere(3),
+            2,
+            32,
+        )
+        .unwrap();
         assert_ne!(a, b, "the study seed must matter for Random");
 
-        let s1 = optimize(&*SamplerKind::Sobol.build(), &Problem::sphere(3), 1, 32).unwrap();
-        let s2 = optimize(&*SamplerKind::Sobol.build(), &Problem::sphere(3), 2, 32).unwrap();
+        let s1 = super::optimize(
+            &*SamplerKind::Sobol.build(),
+            &Problem::new_with_sphere(3),
+            1,
+            32,
+        )
+        .unwrap();
+        let s2 = super::optimize(
+            &*SamplerKind::Sobol.build(),
+            &Problem::new_with_sphere(3),
+            2,
+            32,
+        )
+        .unwrap();
         assert_eq!(s1, s2, "Sobol is unscrambled: the seed must not move it");
     }
 }

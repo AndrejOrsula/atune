@@ -72,7 +72,7 @@ use atune_core::storage::{
     AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FencedMutation,
     FencedMutationRequest, FinalizationIntent, FinalizedStateRequest, LeaseObservation, MemStorage,
     OutboxAdvanceRequest, OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey, OutboxKey,
-    OutboxPhase, RenewRequest, ReplacementOutcome, ReplacementSpec, ReservationOutcome,
+    OutboxPhase, ParamWrite, RenewRequest, ReplacementOutcome, ReplacementSpec, ReservationOutcome,
     ReserveAndCreateRequest, Scope, StateBlob, Storage, TerminalOutcome, TerminalRequest,
     TrialOwnerToken, TrialReservation,
 };
@@ -102,11 +102,12 @@ const PROGRESS: [TrialState; 6] = [
 
 fn backends() -> (Arc<ManualClock>, MemStorage, atune::storage::SqliteStorage) {
     let clock = Arc::new(ManualClock::new(1_000));
-    let model = MemStorage::with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    let model = MemStorage::new_with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
     let options = atune::storage::SqliteOptions::new()
         .clock(Arc::clone(&clock) as Arc<dyn Clock>)
         .worker(WorkerId::new(0));
-    let db = atune::storage::SqliteStorage::in_memory_with(options).expect("in-memory database");
+    let db = atune::storage::SqliteStorage::try_new_in_memory_with_options(options)
+        .expect("in-memory database");
     (clock, model, db)
 }
 
@@ -176,23 +177,32 @@ fn param_entry(param: u8, raw: u8) -> (String, Distribution, ParamValue) {
     let unit = f64::from(raw) / 255.0;
     let (dist, value) = match index {
         0 => (
-            Distribution::float(0.0, 1.0).unwrap(),
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
             ParamValue::F64(unit),
         ),
         1 => (
-            Distribution::float_log(1e-6, 1e-1).unwrap(),
+            Distribution::try_new_with_log_float(1e-6, 1e-1).unwrap(),
             ParamValue::F64(1e-6 * 10f64.powi(i32::from(raw % 6))),
         ),
         2 => (
-            Distribution::int(1, 128).unwrap(),
+            Distribution::try_new_with_int(1, 128).unwrap(),
             ParamValue::I64(i64::from(1 + raw % 128)),
         ),
         _ => (
-            Distribution::cat_labels(["adam", "sgd", "rmsprop"]).unwrap(),
+            Distribution::try_new_with_categorical_labels(["adam", "sgd", "rmsprop"]).unwrap(),
             ParamValue::Cat(u32::from(raw % 3)),
         ),
     };
     (PARAMS[index].to_owned(), dist, value)
+}
+
+fn lifecycle_param_write(param: u8, raw: u8) -> ParamWrite {
+    let (name, distribution, value) = param_entry(param, raw);
+    ParamWrite {
+        name,
+        distribution,
+        value,
+    }
 }
 
 fn op_strategy() -> impl Strategy<Value = Op> {
@@ -487,12 +497,8 @@ impl LifeCtx {
         let live = self.tokens[recent(self.tokens.len(), raw)];
         Some(match skew % 4 {
             0 | 1 => live,
-            2 => TrialOwnerToken::from_parts(
-                live.trial_id(),
-                live.worker(),
-                live.epoch().wrapping_add(1),
-            ),
-            _ => TrialOwnerToken::from_parts(
+            2 => TrialOwnerToken::new(live.trial_id(), live.worker(), live.epoch().wrapping_add(1)),
+            _ => TrialOwnerToken::new(
                 live.trial_id(),
                 WorkerId::new(u64::from(skew) + 900),
                 live.epoch(),
@@ -533,7 +539,7 @@ fn apply_life(storage: &dyn Storage, ctx: &mut LifeCtx, op: &LifeOp) -> Outcome 
                 return Outcome::Skipped;
             };
             rendered(life.abandon(AbandonRequest::new(
-                TrialReservation::from_parts(trial),
+                TrialReservation::new(trial),
                 "generated abandon",
             )))
         }
@@ -550,12 +556,12 @@ fn apply_life(storage: &dyn Storage, ctx: &mut LifeCtx, op: &LifeOp) -> Outcome 
             let target = if paused {
                 ClaimTarget::Paused(id)
             } else {
-                ClaimTarget::Reservation(TrialReservation::from_parts(id))
+                ClaimTarget::Reservation(TrialReservation::new(id))
             };
             let mut request =
                 ClaimRequest::new(target, WorkerId::new(u64::from(worker) % 4), 1_000);
             if params {
-                request = request.with_params(vec![param_entry(worker, trial)]);
+                request = request.with_params(vec![lifecycle_param_write(worker, trial)]);
             }
             if state {
                 request = request.with_state(Scope::Trial(id), life_blob("prop-life", worker % 3));
@@ -582,7 +588,7 @@ fn apply_life(storage: &dyn Storage, ctx: &mut LifeCtx, op: &LifeOp) -> Outcome 
                 return Outcome::Skipped;
             };
             let mutation = match mutation % 6 {
-                0 => FencedMutation::WriteParams(vec![param_entry(raw, mutation)]),
+                0 => FencedMutation::WriteParams(vec![lifecycle_param_write(raw, mutation)]),
                 1 => FencedMutation::Report {
                     step: u64::from(raw % 4),
                     values: vec![f64::from(raw) / 8.0],
@@ -623,8 +629,8 @@ fn apply_life(storage: &dyn Storage, ctx: &mut LifeCtx, op: &LifeOp) -> Outcome 
             }
             let finalization = FinalizationIntent::new()
                 .with_sampler_state(life_blob("prop-sampler", outcome % 3))
-                .with_effect(OutboxEffectIntent::resume(0, token.trial_id()))
-                .with_effect(OutboxEffectIntent::replacement(
+                .with_effect(OutboxEffectIntent::new_with_resume(0, token.trial_id()))
+                .with_effect(OutboxEffectIntent::new_with_replacement(
                     1,
                     ReplacementSpec::new(
                         TrialTemplate::default(),
@@ -647,7 +653,7 @@ fn apply_life(storage: &dyn Storage, ctx: &mut LifeCtx, op: &LifeOp) -> Outcome 
                 return Outcome::Skipped;
             };
             let observation = if forge {
-                LeaseObservation::from_parts(
+                LeaseObservation::new(
                     observation.trial_id(),
                     observation.state(),
                     observation.owner(),
@@ -678,7 +684,7 @@ fn apply_life(storage: &dyn Storage, ctx: &mut LifeCtx, op: &LifeOp) -> Outcome 
             if effects {
                 request
                     .effects
-                    .push(OutboxEffectIntent::resume(7, key.trial_id()));
+                    .push(OutboxEffectIntent::new_with_resume(7, key.trial_id()));
             }
             rendered(life.advance_outbox(request))
         }

@@ -1,8 +1,71 @@
 //! Run control: timeouts, stop, callbacks, `catch`, targets and re-entry.
 
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
+use std::sync::{Arc, Barrier};
 
-use super::run;
+use super::support;
+
+#[test]
+fn callback_error_slot_first_record_wins_under_race() {
+    crate::init_python();
+    Python::attach(|py| {
+        let slot = Arc::new(crate::objective::ErrSlot::default());
+        let start = Arc::new(Barrier::new(8));
+        let errors = (0..8)
+            .map(|index| PyRuntimeError::new_err(format!("race-{index}")))
+            .collect::<Vec<_>>();
+        std::thread::scope(|scope| {
+            for error in errors {
+                let slot = Arc::clone(&slot);
+                let start = Arc::clone(&start);
+                scope.spawn(move || {
+                    start.wait();
+                    slot.record(error);
+                });
+            }
+        });
+
+        let first = slot.read(py).expect("one racing callback must win");
+        let first_value = first.value(py);
+        let first_message = first_value.str().unwrap().to_string_lossy().into_owned();
+        assert!(
+            (0..8).any(|index| first_message == format!("race-{index}")),
+            "unexpected first callback error: {first_message:?}"
+        );
+        slot.record(PyRuntimeError::new_err("late-error"));
+        let reread = slot.read(py).expect("the winning error remains recorded");
+        assert!(
+            first_value.is(reread.value(py)),
+            "later callback errors must not replace the first error"
+        );
+    });
+}
+
+#[test]
+fn callback_error_read_preserves_python_exception_and_traceback() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"callback_error_traceback",
+            c"def fail():\n    raise RuntimeError('original callback error')\n",
+        );
+        let original = module.getattr("fail").unwrap().call0().unwrap_err();
+        let expected = original.clone_ref(py);
+        let original_traceback = original
+            .traceback(py)
+            .expect("Python raised with traceback");
+        let slot = crate::objective::ErrSlot::default();
+        slot.record(original);
+
+        let read = slot
+            .read(py)
+            .expect("the original Python error was recorded");
+        assert!(expected.value(py).is(read.value(py)));
+        assert!(original_traceback.is(read.traceback(py).expect("traceback is preserved")));
+    });
+}
 
 /// A nested optimize is rejected without resetting the outer run's stop flag;
 /// the slot is released so a later optimize starts normally.
@@ -10,7 +73,7 @@ use super::run;
 fn nested_optimize_is_rejected_without_clearing_outer_stop() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"nested_optimize_guard",
             cr#"
@@ -77,7 +140,7 @@ after_followup = len(study.trials)
 fn reevaluate_reentry_is_rejected_and_the_slot_is_released() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"reevaluate_guard",
             cr#"
@@ -131,7 +194,7 @@ report = study.reevaluate(inner_objective, top_k=1)
 fn timeout_ends_the_run_and_records_whole_trials() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"timeout_stops",
             cr#"
@@ -213,7 +276,7 @@ except atune.AtuneError as error:
 fn stop_from_an_objective_ends_the_run() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"stop_objective",
             cr#"
@@ -262,7 +325,7 @@ last_has_value = study.trials[-1].value is not None
 fn stop_from_a_callback_ends_the_run() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"stop_callback",
             cr#"
@@ -305,7 +368,7 @@ n_trials = len(study.trials)
 fn callbacks_receive_the_study_and_the_finished_trial() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"callback_args",
             cr#"
@@ -391,7 +454,7 @@ seen_len = len(study.trials)
 fn a_callback_exception_re_raises_after_the_run() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"callback_raises",
             cr#"
@@ -462,7 +525,7 @@ n_after = calls.get("after", 0)
 fn catch_swallows_only_the_types_it_names() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"catch_types",
             cr#"
@@ -546,7 +609,7 @@ uncaught_states = [t.state for t in uncaught.trials]
 fn catch_and_callbacks_validate_their_elements() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"catch_validation",
             cr#"
@@ -604,7 +667,7 @@ empty = outcome(catch=())
 fn stop_outside_a_run_is_harmless_and_callbacks_need_one_worker() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"stop_outside",
             cr#"
@@ -667,7 +730,7 @@ except atune.AtuneError as error:
 fn target_value_stops_a_python_study() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"target_value",
             cr#"
@@ -696,5 +759,582 @@ for kwargs in ({"direction": ["minimize", "maximize"]}, {}):
         let refusals: Vec<String> = module.getattr("refusals").unwrap().extract().unwrap();
         assert!(refusals[0].contains("single-objective"), "{refusals:?}");
         assert!(refusals[1].contains("finite"), "{refusals:?}");
+    });
+}
+
+/// Rebuilding an optimization handle must not erase absent-baseline poisoning
+/// while the Python wrapper retains the same sampler object.
+#[test]
+fn optimize_reuses_the_poisoned_seam_runtime() {
+    use atune_facade::sampler::Sampler;
+    use atune_facade::scheduler::{NopScheduler, Scheduler};
+    use atune_facade::space::{Assignment, Distribution, ParamValue, SpaceSchema};
+    use atune_facade::storage::{MemStorage, StateBlob, Storage};
+    use atune_facade::trial::{FrozenTrial, TrialMeta};
+    use atune_facade::{Error, Result, StudyConfig, StudyView};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FailsOnceAfterTrial(AtomicBool);
+
+    impl Sampler for FailsOnceAfterTrial {
+        fn infer_relative_space(&self, study: &StudyView) -> Result<SpaceSchema> {
+            atune_facade::Random::new().infer_relative_space(study)
+        }
+
+        fn sample_relative(
+            &self,
+            study: &StudyView,
+            trial: &TrialMeta,
+            space: &SpaceSchema,
+        ) -> Result<Assignment> {
+            atune_facade::Random::new().sample_relative(study, trial, space)
+        }
+
+        fn sample_independent(
+            &self,
+            study: &StudyView,
+            trial: &TrialMeta,
+            name: &str,
+            dist: &Distribution,
+        ) -> Result<ParamValue> {
+            atune_facade::Random::new().sample_independent(study, trial, name, dist)
+        }
+
+        fn after_trial(&self, _study: &StudyView, _trial: &FrozenTrial) -> Result<()> {
+            if !self.0.swap(true, Ordering::SeqCst) {
+                return Err(Error::Sampler("injected absent-baseline failure".into()));
+            }
+            Ok(())
+        }
+
+        fn state(&self) -> Result<Option<StateBlob>> {
+            Ok(None)
+        }
+
+        fn reseed(&self, _seed: u64) {}
+    }
+
+    crate::init_python();
+    Python::attach(|py| {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
+        let sampler: Arc<dyn Sampler> = Arc::new(FailsOnceAfterTrial(AtomicBool::new(false)));
+        let scheduler: Arc<dyn Scheduler> = Arc::new(NopScheduler::new());
+        let inner = atune_facade::Study::builder()
+            .storage(Arc::clone(&storage))
+            .sampler(Arc::clone(&sampler))
+            .scheduler(Arc::clone(&scheduler))
+            .create(StudyConfig::new("python-poisoned-seams"))
+            .unwrap();
+        let study = Bound::new(
+            py,
+            crate::study::Study::new(
+                inner,
+                storage,
+                sampler,
+                scheduler,
+                crate::study::HandleSettings::default(),
+            ),
+        )
+        .unwrap();
+        let objective = py.eval(c"lambda trial: 0.0", None, None).unwrap();
+        let first = study
+            .call_method1("optimize", (&objective, 1_usize))
+            .expect_err("the initial sampler failure must reach Python");
+        assert!(
+            first
+                .to_string()
+                .contains("injected absent-baseline failure")
+        );
+        let second = study
+            .call_method1("optimize", (&objective, 1_usize))
+            .expect_err("a rebuilt handle must not reuse a poisoned sampler");
+        assert!(second.to_string().contains("seam runtime is poisoned"));
+    });
+}
+
+/// 1. `optimize` reaches the optimum of a 1-D bowl with TPE.
+#[test]
+fn optimize_reaches_the_optimum() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"reach_optimum",
+            cr#"
+import atune
+study = atune.create_study(direction="minimize",
+                           sampler=atune.samplers.Tpe(), seed=0)
+def objective(trial):
+    x = trial.suggest_float("x", -5.0, 5.0)
+    return (x - 0.3) ** 2
+study.optimize(objective, n_trials=40)
+best = study.best_trial
+best_value = best.value
+best_x = best.params["x"]
+"#,
+        );
+        let best_value: f64 = module.getattr("best_value").unwrap().extract().unwrap();
+        let best_x: f64 = module.getattr("best_x").unwrap().extract().unwrap();
+        assert!(best_value < 0.1, "best value {best_value} is not small");
+        assert!(
+            (best_x - 0.3).abs() < 0.5,
+            "best x {best_x} is not near 0.3"
+        );
+    });
+}
+
+/// 2. Raising `atune.Pruned` records the trial `pruned` and `optimize`
+///    continues over the remaining trials.
+#[test]
+fn prune_records_pruned_and_optimize_continues() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"prune_records",
+            cr#"
+import atune
+study = atune.create_study(direction="minimize", seed=0)
+count = {"n": 0}
+def objective(trial):
+    x = trial.suggest_float("x", 0.0, 1.0)
+    count["n"] += 1
+    if count["n"] % 3 == 0:
+        raise atune.Pruned()
+    return x
+study.optimize(objective, n_trials=9)
+states = [t.state for t in study.trials]
+n_total = len(states)
+n_pruned = sum(1 for s in states if s == "pruned")
+n_complete = sum(1 for s in states if s == "complete")
+"#,
+        );
+        let n_total: usize = module.getattr("n_total").unwrap().extract().unwrap();
+        let n_pruned: usize = module.getattr("n_pruned").unwrap().extract().unwrap();
+        let n_complete: usize = module.getattr("n_complete").unwrap().extract().unwrap();
+        assert_eq!(n_total, 9, "every trial should be recorded");
+        assert_eq!(n_pruned, 3, "every third trial is pruned");
+        assert_eq!(n_complete, 6, "the rest complete — the loop continued");
+    });
+}
+
+/// 3. The same seed yields the same best trial number and params.
+#[test]
+fn same_seed_is_deterministic() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"determinism",
+            cr#"
+import atune
+def run_once():
+    study = atune.create_study(direction="minimize",
+                               sampler=atune.samplers.Tpe(), seed=7)
+    def objective(trial):
+        x = trial.suggest_float("x", -5.0, 5.0)
+        y = trial.suggest_float("y", -5.0, 5.0)
+        return x * x + y * y
+    study.optimize(objective, n_trials=25)
+    best = study.best_trial
+    return (best.number, best.params["x"], best.params["y"])
+first = run_once()
+second = run_once()
+identical = (first == second)
+"#,
+        );
+        let identical: bool = module.getattr("identical").unwrap().extract().unwrap();
+        assert!(identical, "same seed must reproduce the same best trial");
+    });
+}
+
+/// 4. An objective that raises a foreign exception makes `optimize` raise and
+///    records the trial `failed`.
+#[test]
+fn exception_propagates_and_records_failed() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"exception_prop",
+            cr#"
+import atune
+study = atune.create_study(seed=0)
+def objective(trial):
+    trial.suggest_float("x", 0.0, 1.0)
+    raise ValueError("boom")
+raised = ""
+try:
+    study.optimize(objective, n_trials=5)
+except Exception as error:
+    raised = str(error)
+states = [t.state for t in study.trials]
+n_failed = sum(1 for s in states if s == "failed")
+"#,
+        );
+        let raised: String = module.getattr("raised").unwrap().extract().unwrap();
+        let n_failed: usize = module.getattr("n_failed").unwrap().extract().unwrap();
+        assert!(raised.contains("boom"), "propagated message was {raised:?}");
+        assert!(n_failed >= 1, "the failing trial must be recorded failed");
+    });
+}
+
+#[test]
+fn process_control_exceptions_bypass_catch_and_fail_the_trial() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"process_control_exception",
+            cr#"
+import atune
+study = atune.create_study(seed=0)
+def objective(trial):
+    trial.suggest_float("x", 0.0, 1.0)
+    raise KeyboardInterrupt("stop now")
+try:
+    study.optimize(objective, n_trials=5, n_jobs=1, catch=(BaseException,))
+except KeyboardInterrupt as error:
+    raised = str(error)
+else:
+    raised = "swallowed"
+states = [trial.state for trial in study.trials]
+"#,
+        );
+        let raised: String = module.getattr("raised").unwrap().extract().unwrap();
+        let states: Vec<String> = module.getattr("states").unwrap().extract().unwrap();
+        assert_eq!(raised, "stop now");
+        assert_eq!(states, vec!["failed"]);
+    });
+}
+
+/// A callback failure preserves the original Python exception and traceback
+/// after the run finishes, then releases the study for a later optimize call.
+#[test]
+fn callback_exception_preserves_exception_and_traceback_after_run() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"callback_exception_continuation",
+            cr#"
+import atune
+study = atune.create_study(seed=0)
+objective_trials = []
+class CallbackFailure(Exception):
+    pass
+failure = CallbackFailure("callback boom")
+original_traceback = None
+def objective(trial):
+    objective_trials.append(trial.number)
+    return 1.0
+def callback(study, trial):
+    global original_traceback
+    if trial.number == 0:
+        try:
+            raise failure
+        except CallbackFailure as error:
+            original_traceback = error.__traceback__
+            raise
+try:
+    study.optimize(objective, n_trials=4, callbacks=[callback])
+except CallbackFailure as error:
+    propagated = error
+    tb = error.__traceback__
+    traceback_preserved = False
+    while tb is not None:
+        if tb is original_traceback:
+            traceback_preserved = True
+            break
+        tb = tb.tb_next
+else:
+    propagated = None
+    traceback_preserved = False
+first_run_trials = objective_trials.copy()
+study.optimize(objective, n_trials=1)
+states = [trial.state for trial in study.trials]
+"#,
+        );
+        let objective_trials: Vec<usize> = module
+            .getattr("objective_trials")
+            .unwrap()
+            .extract()
+            .unwrap();
+        let first_run_trials: Vec<usize> = module
+            .getattr("first_run_trials")
+            .unwrap()
+            .extract()
+            .unwrap();
+        let states: Vec<String> = module.getattr("states").unwrap().extract().unwrap();
+        let propagated = module.getattr("propagated").unwrap();
+        let failure = module.getattr("failure").unwrap();
+        let same_exception = propagated.is(&failure);
+        let traceback_preserved: bool = module
+            .getattr("traceback_preserved")
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert_eq!(first_run_trials, [0, 1, 2, 3]);
+        assert_eq!(objective_trials, [0, 1, 2, 3, 4]);
+        assert_eq!(states, vec!["complete".to_owned(); 5]);
+        assert!(
+            same_exception,
+            "the original exception object must be re-raised"
+        );
+        assert!(
+            traceback_preserved,
+            "the original traceback must be retained"
+        );
+    });
+}
+
+/// 6. `optimize(..., n_jobs=4)` completes and records exactly `n_trials`.
+#[test]
+fn n_jobs_completes_all_trials() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"n_jobs",
+            cr#"
+import atune
+study = atune.create_study(direction="minimize", seed=0)
+def objective(trial):
+    x = trial.suggest_float("x", 0.0, 1.0)
+    return x * x
+study.optimize(objective, n_trials=20, n_jobs=4)
+n_trials = len(study.trials)
+has_best = study.best_trial is not None
+"#,
+        );
+        let n_trials: usize = module.getattr("n_trials").unwrap().extract().unwrap();
+        let has_best: bool = module.getattr("has_best").unwrap().extract().unwrap();
+        assert_eq!(n_trials, 20, "four workers must run exactly 20 trials");
+        assert!(has_best, "a best trial must exist");
+    });
+}
+
+/// 8. The pruned-but-returned interaction bug (the must-fix): a study with a real pruning
+///    scheduler whose objective CATCHES `atune.Pruned` and returns a normal
+///    float is still recorded `pruned`, not `complete` — the loop consults the
+///    context, mirroring core's `run_trial` (`TrialCtx::is_pruned`).
+///
+/// This BITES: with the consult reverted, every caught-and-returned trial is
+/// recorded `complete` and `n_pruned` is `0` (verified by hand — see the report).
+#[test]
+fn catching_pruned_and_returning_still_records_pruned() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"catch_pruned",
+            cr#"
+import atune
+sched = atune.schedulers.Median(n_startup_trials=1, n_min_trials=1)
+study = atune.create_study(direction="minimize", scheduler=sched, seed=0)
+count = {"n": 0}
+def objective(trial):
+    trial.suggest_float("x", 0.0, 1.0)
+    n = count["n"]
+    count["n"] += 1
+    # The first three trials report a good (low) curve and complete, forming the
+    # baseline; every later trial reports a much worse curve and is pruned.
+    base = 0.0 if n < 3 else 100.0
+    for step in range(1, 6):
+        try:
+            trial.report(base + float(step), step)
+        except atune.Pruned:
+            break  # caught: the objective still returns a normal value below
+    return 0.0
+study.optimize(objective, n_trials=8)
+states = [t.state for t in study.trials]
+n_pruned = sum(1 for s in states if s == "pruned")
+n_complete = sum(1 for s in states if s == "complete")
+"#,
+        );
+        let n_pruned: usize = module.getattr("n_pruned").unwrap().extract().unwrap();
+        let n_complete: usize = module.getattr("n_complete").unwrap().extract().unwrap();
+        assert!(
+            n_pruned >= 1,
+            "a trial the scheduler pruned must be recorded pruned even though the objective \
+             caught atune.Pruned and returned a value (got {n_pruned} pruned)"
+        );
+        assert_eq!(n_complete, 3, "only the baseline trials complete");
+    });
+}
+
+/// 9. A pruning scheduler that the objective lets propagate prunes at least one
+///    trial over N (Asha, `atune.Pruned` propagates naturally).
+#[test]
+fn asha_prunes_at_least_one_trial() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"asha_prune",
+            cr#"
+import atune
+study = atune.create_study(direction="minimize",
+                           scheduler=atune.schedulers.Asha(1, 27), seed=0)
+def objective(trial):
+    x = trial.suggest_float("x", 0.0, 10.0)
+    value = x
+    for step in range(1, 28):
+        trial.report(x * float(step), step)  # bad x -> high, pruned at a rung
+        value = x * float(step)
+    return value
+study.optimize(objective, n_trials=30)
+states = [t.state for t in study.trials]
+n_pruned = sum(1 for s in states if s == "pruned")
+n_total = len(states)
+"#,
+        );
+        let n_pruned: usize = module.getattr("n_pruned").unwrap().extract().unwrap();
+        let n_total: usize = module.getattr("n_total").unwrap().extract().unwrap();
+        assert_eq!(n_total, 30);
+        assert!(n_pruned >= 1, "ASHA must prune at least one weak trial");
+    });
+}
+
+/// The load-per-`optimize` resume path accumulates trials and is deterministic
+/// with a *stateful* sampler (CMA-ES). Two `optimize` calls on one study must
+/// **continue** the evolution (16 trials total, not a restart), and two
+/// identical split schedules under the same seed must reproduce bit-for-bit —
+/// which holds only if `load` restores the persisted sampler state exactly
+/// (the contract the delegated `optimize` rests on).
+#[test]
+fn split_optimize_accumulates_and_is_deterministic() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"split_optimize",
+            cr#"
+import atune
+
+def bowl(trial):
+    x = trial.suggest_float("x", -5.0, 5.0)
+    y = trial.suggest_float("y", -5.0, 5.0)
+    return (x - 0.3) ** 2 + (y + 1.0) ** 2
+
+def split_run():
+    s = atune.create_study(direction="minimize",
+                           sampler=atune.samplers.CmaEs(), seed=7)
+    s.optimize(bowl, n_trials=8)   # first half
+    s.optimize(bowl, n_trials=8)   # resumes: continues the CMA-ES evolution
+    return s
+
+b = split_run()
+c = split_run()
+count = len(b.trials)
+best_b = (b.best_trial.params["x"], b.best_trial.params["y"], b.best_trial.value)
+best_c = (c.best_trial.params["x"], c.best_trial.params["y"], c.best_trial.value)
+identical = best_b == best_c
+"#,
+        );
+        let count: usize = module.getattr("count").unwrap().extract().unwrap();
+        let identical: bool = module.getattr("identical").unwrap().extract().unwrap();
+        assert_eq!(
+            count, 16,
+            "two optimize(8) calls must accumulate to 16 trials, not restart"
+        );
+        assert!(
+            identical,
+            "the split/resume path must be deterministic (load restores CMA-ES state exactly)"
+        );
+    });
+}
+
+/// `create_study(resource_unit=...)` persists the unit a reopen reads back and
+/// refuses a conflicting one, and `optimize(max_resource=...)` stops admitting
+/// trials once this call's charge reaches the amount, counted per call on top
+/// of what the study already spent.
+#[test]
+fn resource_unit_persists_and_max_resource_stops_each_call() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"resource_budget",
+            cr#"
+import os
+import tempfile
+import atune
+
+def objective(trial):
+    x = trial.suggest_float("x", -5.0, 5.0)
+    for step in range(1, 11):
+        trial.report(x * x, step)
+    return x * x
+
+tmp = tempfile.TemporaryDirectory()
+path = os.path.join(tmp.name, "budget.atj")
+study = atune.create_study(direction="minimize", storage=path, name="budget",
+                           seed=3, resource_unit="episodes")
+unit = study.resource_unit
+study.optimize(objective, max_resource=35)
+first = (len(study.trials), study.resource_ledger().total)
+study.optimize(objective, max_resource=20)
+second = (len(study.trials), study.resource_ledger().total)
+del study
+
+reopened = atune.create_study(direction="minimize", storage=path, name="budget",
+                              seed=3, load_if_exists=True)
+reopened_unit = (reopened.resource_unit, reopened.resource_ledger().unit)
+del reopened
+
+errors = []
+for call in (
+    lambda: atune.create_study(direction="minimize", storage=path, name="budget",
+                               seed=3, load_if_exists=True, resource_unit="steps"),
+    lambda: atune.create_study(resource_unit=""),
+    lambda: atune.create_study().optimize(objective, max_resource=0),
+):
+    try:
+        call()
+        errors.append("accepted")
+    except atune.AtuneError as error:
+        errors.append(str(error))
+
+defaults = [atune.create_study(resource_unit=name).resource_unit
+            for name in (None, "steps", "walltime", "walltime_ms", "tokens")]
+"#,
+        );
+        let unit: String = module.getattr("unit").unwrap().extract().unwrap();
+        assert_eq!(unit, "episodes");
+        let first: (usize, u64) = module.getattr("first").unwrap().extract().unwrap();
+        assert_eq!(
+            first,
+            (4, 40),
+            "admission stops once the charge reaches 35; the crossing trial finishes"
+        );
+        let second: (usize, u64) = module.getattr("second").unwrap().extract().unwrap();
+        assert_eq!(
+            second,
+            (6, 60),
+            "the second call adds its own 20 on top of the 40 already spent"
+        );
+        let reopened_unit: (String, String) =
+            module.getattr("reopened_unit").unwrap().extract().unwrap();
+        assert_eq!(
+            reopened_unit,
+            ("episodes".to_owned(), "episodes".to_owned()),
+            "a reopen without resource_unit= keeps the stored unit"
+        );
+        let errors: Vec<String> = module.getattr("errors").unwrap().extract().unwrap();
+        assert_eq!(errors.len(), 3);
+        assert!(
+            errors[0].contains("resource_unit=\"steps\"") && errors[0].contains("\"episodes\""),
+            "a conflicting unit names both, got {:?}",
+            errors[0]
+        );
+        assert!(errors[1].contains("resource_unit="), "got {:?}", errors[1]);
+        assert!(errors[2].contains("max_resource="), "got {:?}", errors[2]);
+        let defaults: Vec<String> = module.getattr("defaults").unwrap().extract().unwrap();
+        assert_eq!(
+            defaults,
+            ["steps", "steps", "walltime_ms", "walltime_ms", "tokens"]
+        );
     });
 }

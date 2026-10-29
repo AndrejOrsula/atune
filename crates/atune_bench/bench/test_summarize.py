@@ -395,6 +395,37 @@ class PublicBenchmarkTableTests(unittest.TestCase):
             )
 
 
+class AggregateTests(unittest.TestCase):
+    def test_ranks_use_only_seeds_completed_by_every_arm(self):
+        summary = {
+            "solvers": ["arm-a", "arm-b"],
+            "problems": {"hard": {"aggregate": True}},
+            "cells": {
+                "arm-a\thard": {
+                    "solver": "arm-a",
+                    "problem": "hard",
+                    "seeds": [1, 2],
+                    "finals": [100.0, 1.0],
+                    "sd_final": 49.5,
+                },
+                "arm-b\thard": {
+                    "solver": "arm-b",
+                    "problem": "hard",
+                    "seeds": [2],
+                    "finals": [2.0],
+                    "sd_final": 0.0,
+                },
+            },
+        }
+
+        aggregate, common, _, _ = SUMMARIZE.aggregate(summary)
+
+        self.assertEqual(common, ["hard"])
+        self.assertLess(
+            aggregate["arm-a"]["mean_rank"], aggregate["arm-b"]["mean_rank"]
+        )
+
+
 class BenchmarkWorkflowContractTests(unittest.TestCase):
     def test_workflow_keeps_generated_outputs_outside_checkout_and_reports_all(self):
         workflow = (HERE.parents[2] / ".github/workflows/bench.yml").read_text()

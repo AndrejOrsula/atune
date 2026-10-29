@@ -147,7 +147,7 @@ impl ArgTemplate {
 ///
 /// // `./train.sh --lr={lr} --opt {opt}` — three argv elements, two of which
 /// // carry a hole. Nothing is a shell string.
-/// let template = CommandTemplate::new("./train.sh", ["--lr={lr}", "--opt", "{opt}"])?;
+/// let template = CommandTemplate::try_new("./train.sh", ["--lr={lr}", "--opt", "{opt}"])?;
 /// assert_eq!(template.placeholder_names(), ["lr", "opt"]);
 /// # Ok::<(), atune_core::Error>(())
 /// ```
@@ -166,7 +166,7 @@ impl CommandTemplate {
     ///
     /// [`Error::InvalidSpace`] if any argument has an unterminated, empty, or
     /// unbalanced brace.
-    pub fn new<P, I, S>(program: P, args: I) -> Result<Self>
+    pub fn try_new<P, I, S>(program: P, args: I) -> Result<Self>
     where
         P: Into<OsString>,
         I: IntoIterator<Item = S>,
@@ -287,7 +287,7 @@ mod tests {
 
     #[test]
     fn a_hole_is_spliced_into_one_argument() {
-        let template = CommandTemplate::new("prog", ["--lr={lr}", "{opt}", "--flag"]).unwrap();
+        let template = CommandTemplate::try_new("prog", ["--lr={lr}", "{opt}", "--flag"]).unwrap();
         let argv = template
             .substitute(&values(&[("lr", "0.01"), ("opt", "adam")]))
             .unwrap();
@@ -305,7 +305,7 @@ mod tests {
     fn a_value_with_shell_metacharacters_stays_one_argument() {
         // The whole point of argv-level substitution: this is one literal
         // argument, not a command, a pipe, or three words.
-        let template = CommandTemplate::new("prog", ["--name={n}"]).unwrap();
+        let template = CommandTemplate::try_new("prog", ["--name={n}"]).unwrap();
         let argv = template
             .substitute(&values(&[("n", "; rm -rf / | cat $HOME")]))
             .unwrap();
@@ -314,23 +314,25 @@ mod tests {
 
     #[test]
     fn braces_are_escaped_by_doubling() {
-        let template = CommandTemplate::new("prog", ["{{literal}}={v}"]).unwrap();
+        let template = CommandTemplate::try_new("prog", ["{{literal}}={v}"]).unwrap();
         let argv = template.substitute(&values(&[("v", "7")])).unwrap();
         assert_eq!(argv, vec![OsString::from("{literal}=7")]);
     }
 
     #[test]
     fn malformed_braces_are_clean_errors() {
-        CommandTemplate::new("p", ["{unterminated"]).expect_err("unterminated brace must fail");
-        CommandTemplate::new("p", ["{}"]).expect_err("empty placeholder must fail");
-        CommandTemplate::new("p", ["dangling}"]).expect_err("unmatched brace must fail");
+        let _ = CommandTemplate::try_new("p", ["{unterminated"])
+            .expect_err("unterminated brace must fail");
+        let _ = CommandTemplate::try_new("p", ["{}"]).expect_err("empty placeholder must fail");
+        let _ =
+            CommandTemplate::try_new("p", ["dangling}"]).expect_err("unmatched brace must fail");
         // A doubled brace is fine, a single one is not.
-        CommandTemplate::new("p", ["ok}}"]).expect("escaped brace must be accepted");
+        CommandTemplate::try_new("p", ["ok}}"]).expect("escaped brace must be accepted");
     }
 
     #[test]
     fn placeholder_names_are_ordered_and_deduplicated() {
-        let template = CommandTemplate::new("p", ["{a}", "--x={b}", "{a}-{c}"]).unwrap();
+        let template = CommandTemplate::try_new("p", ["{a}", "--x={b}", "{a}-{c}"]).unwrap();
         assert_eq!(template.placeholder_names(), ["a", "b", "c"]);
     }
 
@@ -342,8 +344,8 @@ mod tests {
 
     #[test]
     fn a_missing_value_is_an_unknown_param_error() {
-        let template = CommandTemplate::new("p", ["{absent}"]).unwrap();
-        template
+        let template = CommandTemplate::try_new("p", ["{absent}"]).unwrap();
+        let _ = template
             .substitute(&values(&[("present", "1")]))
             .expect_err("missing placeholder value must fail");
     }
@@ -353,7 +355,7 @@ mod tests {
         assert_eq!(
             render_value(
                 "x",
-                &Distribution::float(0.0, 1.0).unwrap(),
+                &Distribution::try_new_with_float(0.0, 1.0).unwrap(),
                 ParamValue::F64(0.001)
             )
             .unwrap(),
@@ -362,24 +364,29 @@ mod tests {
         assert_eq!(
             render_value(
                 "x",
-                &Distribution::int(0, 100).unwrap(),
+                &Distribution::try_new_with_int(0, 100).unwrap(),
                 ParamValue::I64(64)
             )
             .unwrap(),
             "64"
         );
         assert_eq!(
-            render_value("x", &Distribution::boolean(), ParamValue::Bool(true)).unwrap(),
+            render_value(
+                "x",
+                &Distribution::new_with_boolean(),
+                ParamValue::Bool(true)
+            )
+            .unwrap(),
             "true"
         );
         // A categorical renders its label, not its index.
-        let opt = Distribution::cat_labels(["adam", "sgd"]).unwrap();
+        let opt = Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap();
         assert_eq!(
             render_value("opt", &opt, ParamValue::Cat(1)).unwrap(),
             "sgd"
         );
         // An index with no label is an error, not a panic.
-        render_value("opt", &opt, ParamValue::Cat(9))
+        let _ = render_value("opt", &opt, ParamValue::Cat(9))
             .expect_err("unknown category index must fail");
     }
 }

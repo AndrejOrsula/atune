@@ -30,7 +30,7 @@ type TraceRow = (u64, Vec<f64>, Vec<u64>, Vec<f64>, Vec<f64>);
 fn study(protocol: SeedProtocol, trials: u64) -> Study {
     Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(trials))
+        .budget(Budget::new_with_trials(trials))
         .seed_protocol(protocol)
         .create(StudyConfig::new("multi-seed").with_seed(42))
         .unwrap()
@@ -134,7 +134,7 @@ fn k1_is_byte_identical_to_a_non_multi_seed_study() {
     // Baseline: no protocol at all.
     let baseline = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(6))
+        .budget(Budget::new_with_trials(6))
         .create(StudyConfig::new("multi-seed").with_seed(42))
         .unwrap();
     let baseline_calls = Arc::new(AtomicUsize::new(0));
@@ -220,12 +220,16 @@ fn the_tune_test_split_reranks_the_overfit_configuration() {
         Ok(atune_core::objective::Outcome::from(value))
     };
 
-    let space =
-        SpaceSchema::new([ParamSpec::new("c", Distribution::int(0, 1).unwrap()).unwrap()]).unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new(
+        "c",
+        Distribution::try_new_with_int(0, 1).unwrap(),
+    )
+    .unwrap()])
+    .unwrap();
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .sampler(Arc::new(Grid::new(space.clone()).unwrap()))
-        .budget(Budget::trials(2))
+        .sampler(Arc::new(Grid::try_new(space.clone()).unwrap()))
+        .budget(Budget::new_with_trials(2))
         .seed_protocol(protocol)
         .create(
             StudyConfig::new("overfit")
@@ -274,12 +278,16 @@ fn the_tune_test_split_reranks_the_overfit_configuration() {
 #[test]
 fn reevaluation_does_not_select_an_infeasible_objective_winner() {
     let protocol = SeedProtocol::new().with_test_seeds(1);
-    let space =
-        SpaceSchema::new([ParamSpec::new("c", Distribution::int(0, 1).unwrap()).unwrap()]).unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new(
+        "c",
+        Distribution::try_new_with_int(0, 1).unwrap(),
+    )
+    .unwrap()])
+    .unwrap();
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .sampler(Arc::new(Grid::new(space.clone()).unwrap()))
-        .budget(Budget::trials(2))
+        .sampler(Arc::new(Grid::try_new(space.clone()).unwrap()))
+        .budget(Budget::new_with_trials(2))
         .seed_protocol(protocol)
         .create(
             StudyConfig::new("reevaluate-constraints")
@@ -330,12 +338,16 @@ fn heldout_eligibility_case(
         .with_pairing(Pairing::Paired)
         .with_aggregate(aggregate);
     let test_seed_values: Vec<u64> = (0..4).map(|j| protocol.test_seed(7, 0, j)).collect();
-    let space =
-        SpaceSchema::new([ParamSpec::new("c", Distribution::int(0, 1).unwrap()).unwrap()]).unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new(
+        "c",
+        Distribution::try_new_with_int(0, 1).unwrap(),
+    )
+    .unwrap()])
+    .unwrap();
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .sampler(Arc::new(Grid::new(space.clone()).unwrap()))
-        .budget(Budget::trials(2))
+        .sampler(Arc::new(Grid::try_new(space.clone()).unwrap()))
+        .budget(Budget::new_with_trials(2))
         .seed_protocol(protocol)
         .create(
             StudyConfig::new("heldout-eligibility")
@@ -588,7 +600,7 @@ fn the_stored_protocol_wins_on_a_plain_resume() {
     let created = Study::builder()
         .storage(Arc::clone(&storage))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .seed_protocol(protocol)
         .create(StudyConfig::new("resume-fan").with_seed(42))
         .unwrap();
@@ -607,7 +619,7 @@ fn the_stored_protocol_wins_on_a_plain_resume() {
     let resumed = Study::builder()
         .storage(Arc::clone(&storage))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(4))
+        .budget(Budget::new_with_trials(4))
         .load(id)
         .unwrap();
     assert_eq!(
@@ -677,7 +689,7 @@ fn a_seed_protocol_round_trips_through_journal_storage() {
         .with_aggregate(Aggregate::MeanMinusStd(0.25));
     // Write and drop the handle, so the reopen replays from disk, not a cache.
     let id = {
-        let storage = JournalStorage::open(&path).unwrap();
+        let storage = JournalStorage::try_new(&path).unwrap();
         storage
             .create_study(
                 StudyConfig::new("rt")
@@ -686,7 +698,7 @@ fn a_seed_protocol_round_trips_through_journal_storage() {
             )
             .unwrap()
     };
-    let reopened = JournalStorage::open(&path).unwrap();
+    let reopened = JournalStorage::try_new(&path).unwrap();
     assert_eq!(
         reopened.study_config(id).unwrap().seed_protocol(),
         protocol,
@@ -731,7 +743,7 @@ fn the_fidelity_budget_counts_a_whole_fan() {
         Study::builder()
             .clock(Arc::new(ManualClock::new(0)))
             // Generous trial cap; the fidelity cap must be what stops the loop.
-            .budget(Budget::trials(50).with_fidelity_units(50))
+            .budget(Budget::new_with_trials(50).with_fidelity_units(50))
             .seed_protocol(protocol)
             .create(StudyConfig::new("fidelity").with_seed(7))
             .unwrap()
@@ -767,7 +779,7 @@ fn the_fidelity_budget_counts_a_whole_fan() {
     // the loop ran the full 50-trial budget.
     let failing = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(50).with_fidelity_units(25))
+        .budget(Budget::new_with_trials(50).with_fidelity_units(25))
         .seed_protocol(SeedProtocol::new().with_tune_seeds(3))
         .create(StudyConfig::new("fidelity-fail").with_seed(7))
         .unwrap();
@@ -808,7 +820,7 @@ impl Scheduler for ForkAtParentStep {
 fn a_forked_two_replicate_fan_charges_each_replicate_from_its_parent_step() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .scheduler(Arc::new(ForkAtParentStep))
         .seed_protocol(SeedProtocol::new().with_tune_seeds(2))
         .create(StudyConfig::new("fan-fork-ledger").with_seed(7))

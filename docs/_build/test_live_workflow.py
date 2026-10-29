@@ -876,7 +876,8 @@ def test_every_setup_python_selects_the_reference_interpreter() -> None:
     pins = setup_python_pins()
     assert len(pins) >= 20, pins
     optional = [(path, job) for path, job, pin, _ in pins if pin == OPTIONAL_PYTHON]
-    assert optional == [("docs.yml", OPTIONAL_PYTHON_JOB)]
+    # The optional test leg and advisory-scan tool interpreter.
+    assert optional == [("docs.yml", OPTIONAL_PYTHON_JOB), ("rust.yml", "deny")]
     for path, job, version, platform in pins:
         if version == FINAL_BINARY_PYTHON:
             assert (platform.get("os"), platform.get("arch")) in {
@@ -905,6 +906,37 @@ def test_every_setup_python_selects_the_reference_interpreter() -> None:
                 continue
             for version in re.findall(r"\b3\.10\.\d+\b", line):
                 assert version in allowed, f"{path.name}:{number}: {line.strip()}"
+
+
+def test_the_advisory_scan_runs_off_path_and_audits_each_ci_interpreter() -> None:
+    # pip-audit runs on the optional interpreter without putting it on
+    # the job's PATH, and audits the slice of every lock each CI interpreter
+    # installs.
+    parsed = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    assert parsed["env"]["PIP_AUDIT_PYTHON"] == OPTIONAL_PYTHON
+    assert parsed["env"]["PIP_AUDIT_VIEWS"].split() == [
+        REFERENCE_PYTHON,
+        OPTIONAL_PYTHON,
+    ]
+    steps = parsed["jobs"]["deny"]["steps"]
+    [setup] = [s for s in steps if s.get("uses", "").startswith(SETUP_PYTHON)]
+    assert setup["with"] == {
+        "python-version": "${{ env.PIP_AUDIT_PYTHON }}",
+        "update-environment": False,
+    }
+    [scan] = [s for s in steps if s.get("name") == "pip-audit (committed Python locks)"]
+    assert (
+        scan["env"]["AUDIT_PYTHON"]
+        == f"${{{{ steps.{setup['id']}.outputs.python-path }}}}"
+    )
+    # Off PATH means no `LD_LIBRARY_PATH` from setup-python, and its shared
+    # CPython cannot load `libpython` without one (Rust `40782653910`).
+    assert (
+        'export LD_LIBRARY_PATH="${AUDIT_PYTHON%/bin/*}/lib${LD_LIBRARY_PATH:+:'
+        in scan["run"].splitlines()[1]
+    )
+    assert "for python in $PIP_AUDIT_VIEWS; do" in scan["run"]
+    assert ".github/release/lock_view.py" in scan["run"]
 
 
 def test_sanitizer_builds_the_reference_interpreter() -> None:
@@ -979,3 +1011,103 @@ def test_optional_python_leg_is_non_blocking_and_runs_installed_wheel_suites() -
     )
     assert refused.returncode != 0
     assert "AssertionError" in refused.stderr
+
+
+COVERAGE_TOTAL = (
+    "Filename  Regions  Missed Regions  Cover  Functions  Missed Functions  "
+    "Executed  Lines  Missed Lines  Cover  Branches  Missed Branches  Cover\n"
+    "-----\n"
+    "TOTAL  200  20  90.00%  10  1  90.00%  100  5  95.00%  0  0  -\n"
+)
+
+
+def _coverage_job() -> dict[str, Any]:
+    return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["coverage"]
+
+
+def test_coverage_is_report_only_on_every_push() -> None:
+    # Coverage has no minimum threshold: the job measures and reports
+    # and can never fail the run.
+    job = _coverage_job()
+    assert job["if"] == SAME_REPOSITORY_PR
+    assert job["continue-on-error"] is True
+    [toolchain] = [
+        step
+        for step in job["steps"]
+        if step.get("uses", "").startswith("dtolnay/rust-toolchain@")
+    ]
+    assert toolchain["with"] == {
+        "toolchain": "${{ env.GUI_RUST }}",
+        "components": "llvm-tools-preview",
+    }
+    [install] = [
+        step["run"]
+        for step in job["steps"]
+        if step.get("name") == "install cargo-llvm-cov"
+    ]
+    assert install == (
+        "cargo install cargo-llvm-cov --version ${{ env.CARGO_LLVM_COV }} --locked"
+    )
+    [report] = [
+        step
+        for step in job["steps"]
+        if step.get("name") == "workspace coverage (report only)"
+    ]
+    run = report["run"]
+    assert (
+        "cargo llvm-cov --locked --workspace --all-features --summary-only "
+        "--no-fail-fast" in run
+    )
+    assert "fail-under" not in run
+    assert run.rstrip().endswith("exit 0")
+
+
+@pytest.mark.parametrize(
+    ("replay", "status"),
+    [(COVERAGE_TOTAL, 0), (COVERAGE_TOTAL, 101), ("error: could not compile\n", 101)],
+    ids=["passed", "failed-tests", "no-report"],
+)
+def test_the_coverage_step_reports_its_totals_and_exits_zero(
+    tmp_path: Path, replay: str, status: int
+) -> None:
+    [report] = [
+        step
+        for step in _coverage_job()["steps"]
+        if step.get("name") == "workspace coverage (report only)"
+    ]
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    (tmp_path / "replay.txt").write_text(replay, encoding="utf-8")
+    cargo = stub / "cargo"
+    cargo.write_text(
+        f"#!/bin/sh\ncat '{tmp_path / 'replay.txt'}'\nexit {status}\n",
+        encoding="utf-8",
+    )
+    cargo.chmod(0o755)
+    summary = tmp_path / "summary.md"
+    environment = {
+        key: value for key, value in os.environ.items() if key != "LD_PRELOAD"
+    }
+    # GitHub's `shell: bash` is `bash --noprofile --norc -eo pipefail {0}`.
+    completed = subprocess.run(
+        ["/bin/bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", report["run"]],
+        env={
+            **environment,
+            "PATH": f"{stub}:{environment['PATH']}",
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_STEP_SUMMARY": str(summary),
+        },
+        text=True,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    text = summary.read_text(encoding="utf-8")
+    assert f"`cargo llvm-cov` exit status: {status} " in text
+    if replay == COVERAGE_TOTAL:
+        assert "| Lines | 100 | 5 | 95.00% |" in text
+        assert "| Regions | 200 | 20 | 90.00% |" in text
+        assert "| Functions | 10 | 1 | 90.00% |" in text
+    else:
+        assert "No totals" in text and "| Lines |" not in text

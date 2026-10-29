@@ -8,9 +8,9 @@ required.
 
 The commands are read-only. Pointing them at a study that four workers are
 currently writing to is safe and is the intended use of `atune top`. Two
-findings-shaped extras ride along for free: the HTML `atune report` ends with
-a *Findings* section — the same advice `atune doctor` prints, computed
-sampler-free — and on a study with an
+findings-shaped extras ride along for free: the HTML `atune report` carries
+a *Findings* section just before its trial table — the same advice
+`atune doctor` prints, computed sampler-free — and on a study with an
 [open search space](../concepts/search-spaces.md#open-search-spaces)
 `atune top` shows a bound-movement panel, one line per growth decision.
 

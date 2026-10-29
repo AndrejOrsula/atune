@@ -89,6 +89,36 @@ jobs:
           python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r .github/release/python-bootstrap-requirements.txt
           python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r .github/release/python-runtime-requirements.txt
 
+      # The embedded Rust test links LLVM 22's ASan runtime. Instrument C
+      # dependencies with the same pinned Clang family so GCC's ASan global
+      # metadata is not mixed into that binary.
+      - name: provision Clang 22
+        shell: bash
+        env:
+          LLVM_VERSION: 22.1.8
+          LLVM_SHA256: df0e1ecf16caf3489a272a5eea4eec9b0d82878f6477fa309504f918a0006384
+        run: |
+          set -euo pipefail
+          : "${RUNNER_TOOL_CACHE:?}" "${RUNNER_TEMP:?}" "${GITHUB_ENV:?}"
+          name="LLVM-${LLVM_VERSION}-Linux-X64"
+          root="${RUNNER_TOOL_CACHE}/atune-llvm/${LLVM_VERSION}"
+          if [[ ! -f "${root}/.complete" ]]; then
+            rm -rf "${root}" "${root}.partial"
+            mkdir -p "${root}.partial"
+            archive="${RUNNER_TEMP}/${name}.tar.xz"
+            curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 \
+              --connect-timeout 15 --max-time 1800 --output "${archive}" \
+              "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/${name}.tar.xz"
+            printf '%s  %s\n' "${LLVM_SHA256}" "${archive}" | sha256sum --check --strict
+            tar -xJf "${archive}" -C "${root}.partial" --strip-components=1 --wildcards \
+              "${name}/bin/clang" "${name}/bin/clang++" "${name}/bin/clang-22" "${name}/lib/clang/*"
+            rm -f "${archive}"
+            touch "${root}.partial/.complete"
+            mv "${root}.partial" "${root}"
+          fi
+          "${root}/bin/clang" --version | grep -E '^clang version 22\.'
+          printf 'ATUNE_CLANG22=%s\n' "${root}/bin" >> "${GITHUB_ENV}"
+
       - name: embedded Rust tests under AddressSanitizer
         shell: bash
         run: |
@@ -98,6 +128,11 @@ jobs:
           # scan, so a heap block referenced only from one reads as leaked.
           env -u LD_PRELOAD -u LSAN_OPTIONS \
             CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" CARGO_BUILD_JOBS=2 \
+            CC="${ATUNE_CLANG22}/clang" CXX="${ATUNE_CLANG22}/clang++" \
+            CC_x86_64-unknown-linux-gnu="${ATUNE_CLANG22}/clang" \
+            CXX_x86_64-unknown-linux-gnu="${ATUNE_CLANG22}/clang++" \
+            CC_x86_64_unknown_linux_gnu="${ATUNE_CLANG22}/clang" \
+            CXX_x86_64_unknown_linux_gnu="${ATUNE_CLANG22}/clang++" \
             PYO3_PYTHON="${PYO3_PYTHON}" RUSTFLAGS=-Zsanitizer=address \
             PYTHONMALLOC=malloc \
             ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:abort_on_error=0:fast_unwind_on_malloc=0 \
@@ -151,38 +186,6 @@ jobs:
           set -e
           test "${status}" -ne 0
           python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r["mode"] == "negative-growth-control" and not r["passed"] and any(f["kind"] == "memory_growth" for f in r["failures"]), r' "${evidence}/negative-growth-control.json"
-
-      # The ASan CPython must be built by Clang 22, the LLVM of the pinned
-      # nightly; the runners ship Clang 14 and no sudo. Fetch the upstream
-      # release once per runner into its tool cache, verified against the
-      # GitHub release digest, keeping only the compiler and its resource
-      # directory (the ASan runtime).
-      - name: provision Clang 22
-        shell: bash
-        env:
-          LLVM_VERSION: 22.1.8
-          LLVM_SHA256: df0e1ecf16caf3489a272a5eea4eec9b0d82878f6477fa309504f918a0006384
-        run: |
-          set -euo pipefail
-          : "${RUNNER_TOOL_CACHE:?}" "${RUNNER_TEMP:?}" "${GITHUB_ENV:?}"
-          name="LLVM-${LLVM_VERSION}-Linux-X64"
-          root="${RUNNER_TOOL_CACHE}/atune-llvm/${LLVM_VERSION}"
-          if [[ ! -f "${root}/.complete" ]]; then
-            rm -rf "${root}" "${root}.partial"
-            mkdir -p "${root}.partial"
-            archive="${RUNNER_TEMP}/${name}.tar.xz"
-            curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 \
-              --connect-timeout 15 --max-time 1800 --output "${archive}" \
-              "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/${name}.tar.xz"
-            printf '%s  %s\n' "${LLVM_SHA256}" "${archive}" | sha256sum --check --strict
-            tar -xJf "${archive}" -C "${root}.partial" --strip-components=1 --wildcards \
-              "${name}/bin/clang" "${name}/bin/clang++" "${name}/bin/clang-22" "${name}/lib/clang/*"
-            rm -f "${archive}"
-            touch "${root}.partial/.complete"
-            mv "${root}.partial" "${root}"
-          fi
-          "${root}/bin/clang" --version | grep -E '^clang version 22\.'
-          printf 'ATUNE_CLANG22=%s\n' "${root}/bin" >> "${GITHUB_ENV}"
 
       - name: build isolated AddressSanitizer CPython
         run: bash .github/release/build_python_safety_runtime.sh --output "${RUNNER_TEMP}/atune-python-asan" --jobs 2 --cc "${ATUNE_CLANG22}/clang" --cxx "${ATUNE_CLANG22}/clang++"

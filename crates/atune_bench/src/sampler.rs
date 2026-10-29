@@ -62,11 +62,13 @@
 //! Rules 4–7 land on [`Qmc`], [`Tpe`], [`GpEi`] or [`Cmaes`], each of which does
 //! have its own kind here.
 
-use atune::auto_sampler::{AutoSamplerSettings, DEFAULT_GP_COST_BUDGET, auto_sampler_with};
+use atune::auto_sampler::AutoSamplerSettings;
+use atune::auto_sampler::DEFAULT_GP_COST_BUDGET;
 use atune::sampler::{Cmaes, GpEi};
 use atune_core::sampler::{Qmc, Random, Sampler, Tpe};
 use atune_core::space::SpaceSchema;
 use atune_core::study::{Budget, Direction};
+use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -174,11 +176,7 @@ impl SamplerKind {
     /// the baseline.
     #[must_use]
     pub fn build(self) -> Arc<dyn Sampler> {
-        self.build_for(
-            &SpaceSchema::empty(),
-            &Budget::unbounded(),
-            SINGLE_OBJECTIVE,
-        )
+        self.build_for(&SpaceSchema::new(), &Budget::new(), SINGLE_OBJECTIVE)
     }
 
     /// Builds a fresh boxed sampler of this kind for a study of this shape.
@@ -267,7 +265,7 @@ pub enum OptIn {
     /// [`Qmc::with_scramble`], seeded by the study seed (Optuna
     /// `QMCSampler(scramble=True, seed=seed)`).
     Scramble,
-    /// [`Qmc::halton`]: the Halton sequence instead of Sobol (Optuna
+    /// [`Qmc::new_with_halton`]: the Halton sequence instead of Sobol (Optuna
     /// `QMCSampler(qmc_type="halton")`).
     Halton,
     /// [`Qmc::with_schema_order`]: assign QMC dimensions by declaration order.
@@ -405,10 +403,10 @@ pub struct SamplerConfig {
     kind: SamplerKind,
     /// The off-by-default settings switched on, each of which applies to
     /// `kind`.
-    opt_ins: std::collections::BTreeSet<OptIn>,
+    opt_ins: BTreeSet<OptIn>,
     /// The [on-by-default](OptIn::is_default) settings switched off, each of
     /// which applies to `kind`.
-    opt_outs: std::collections::BTreeSet<OptIn>,
+    opt_outs: BTreeSet<OptIn>,
     /// An explicit routing budget for [`OptIn::GpCostBudget`], or `None` for
     /// [`DEFAULT_GP_COST_BUDGET`].
     gp_cost_budget: Option<u64>,
@@ -420,8 +418,8 @@ impl SamplerConfig {
     pub const fn new(kind: SamplerKind) -> Self {
         Self {
             kind,
-            opt_ins: std::collections::BTreeSet::new(),
-            opt_outs: std::collections::BTreeSet::new(),
+            opt_ins: BTreeSet::new(),
+            opt_outs: BTreeSet::new(),
             gp_cost_budget: None,
         }
     }
@@ -590,7 +588,7 @@ impl SamplerConfig {
     #[must_use]
     pub fn qmc(&self, seed: u64) -> Qmc {
         let qmc = if self.has(OptIn::Halton) {
-            Qmc::halton()
+            Qmc::new_with_halton()
         } else {
             Qmc::new()
         }
@@ -663,7 +661,7 @@ impl SamplerConfig {
             SamplerKind::Cmaes => Arc::new(self.cmaes()?),
             // As in `SamplerKind::build_for`: the bench harness carries no
             // growth policy, so the fallible arm is unreachable.
-            SamplerKind::Auto => auto_sampler_with(
+            SamplerKind::Auto => atune::auto_sampler::auto_sampler_with(
                 space,
                 budget,
                 directions,
@@ -754,7 +752,7 @@ mod tests {
     /// configuration accepts it and builds.
     #[test]
     fn opt_in_labels_round_trip_and_build_for_their_kind() {
-        let problem = Problem::shifted_sphere(2);
+        let problem = Problem::new_with_shifted_sphere(2);
         let space = problem.schema().unwrap();
         for (index, opt_in) in OptIn::ALL.into_iter().enumerate() {
             assert_eq!(opt_in.label().parse::<OptIn>().unwrap(), opt_in);
@@ -769,7 +767,7 @@ mod tests {
                 .with_opt_in(opt_in)
                 .unwrap();
             let sampler = config
-                .build_for(&space, &Budget::trials(16), SINGLE_OBJECTIVE, 5)
+                .build_for(&space, &Budget::new_with_trials(16), SINGLE_OBJECTIVE, 5)
                 .unwrap();
             assert_eq!(suggested_points(&*sampler, &problem, 5, 16).len(), 16);
         }
@@ -790,9 +788,9 @@ mod tests {
         use atune_core::sampler::{Qmc, Sampler, Tpe};
         use std::sync::Arc;
 
-        let problem = Problem::shifted_sphere(2);
+        let problem = Problem::new_with_shifted_sphere(2);
         let space = problem.schema().unwrap();
-        let budget = Budget::trials(24);
+        let budget = Budget::new_with_trials(24);
         let earlier: [(SamplerKind, Arc<dyn Sampler>); 4] = [
             (
                 SamplerKind::Tpe,
@@ -879,9 +877,9 @@ mod tests {
     /// for every kind: the default solver path is the historical one.
     #[test]
     fn an_empty_config_draws_the_kind_default() {
-        let problem = Problem::shifted_sphere(2);
+        let problem = Problem::new_with_shifted_sphere(2);
         let space = problem.schema().unwrap();
-        let budget = Budget::trials(24);
+        let budget = Budget::new_with_trials(24);
         for kind in SamplerKind::ALL_KINDS {
             let configured = SamplerConfig::new(kind)
                 .build_for(&space, &budget, SINGLE_OBJECTIVE, 11)
@@ -901,8 +899,11 @@ mod tests {
             // Object-safe construction is all we assert here; behaviour is the
             // harness's job.
             let _sampler = kind.build();
-            let _contextual =
-                kind.build_for(&SpaceSchema::empty(), &Budget::trials(64), SINGLE_OBJECTIVE);
+            let _contextual = kind.build_for(
+                &SpaceSchema::new(),
+                &Budget::new_with_trials(64),
+                SINGLE_OBJECTIVE,
+            );
         }
     }
 
@@ -1021,13 +1022,16 @@ mod tests {
         const TRIALS: usize = 24;
 
         // Off-grid: the optimum must not sit on a Sobol node (see the test docs).
-        let problem = Problem::shifted_sphere(2);
+        let problem = Problem::new_with_shifted_sphere(2);
         let space = problem.schema().unwrap();
 
         // Rule 4: fewer than 8 trials cannot fit a history model, so a
         // space-filling QMC design wins.
-        let starved_pick =
-            SamplerKind::Auto.build_for(&space, &Budget::trials(STARVED), SINGLE_OBJECTIVE);
+        let starved_pick = SamplerKind::Auto.build_for(
+            &space,
+            &Budget::new_with_trials(STARVED),
+            SINGLE_OBJECTIVE,
+        );
         let starved = suggested_points(&*starved_pick, &problem, 0, TRIALS);
         let sobol = suggested_points(&*SamplerKind::Sobol.build(), &problem, 0, TRIALS);
         assert_eq!(starved, sobol, "a starved budget must pick Sobol/QMC");
@@ -1035,7 +1039,7 @@ mod tests {
         // Rule 6: a low-dimensional all-continuous space with a model-sized
         // budget picks GP-EI (the `gp` feature is on for this crate).
         let ample_pick =
-            SamplerKind::Auto.build_for(&space, &Budget::trials(AMPLE), SINGLE_OBJECTIVE);
+            SamplerKind::Auto.build_for(&space, &Budget::new_with_trials(AMPLE), SINGLE_OBJECTIVE);
         let ample = suggested_points(&*ample_pick, &problem, 0, TRIALS);
         let gp = suggested_points(&*SamplerKind::Gp.build(), &problem, 0, TRIALS);
         assert_eq!(ample, gp, "an ample budget on a 2-D space must pick GP-EI");

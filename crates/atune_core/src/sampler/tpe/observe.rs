@@ -7,13 +7,9 @@
 //! coordinate inline and must stay bit-identical to the general model, which
 //! `scale_tests` pins.
 
-use super::{
-    Draw, Obs, Param, ParamEstimator, Tpe, candidate_rng, coords_of, draw_to_value,
-    linear_split_point, moved, normalize_loss, recency_weights, sigma_floor, split_point,
-    value_to_draw,
-};
+use super::Tpe;
+use super::model::{self, Draw, Obs, Param, ParamEstimator};
 use crate::error::Result;
-use crate::pareto::total_violation;
 use crate::sampler::tpe::parzen::Bandwidth;
 use crate::space::{Distribution, ParamValue};
 use crate::study::{Direction, StudyView};
@@ -37,7 +33,7 @@ impl Tpe {
     ) -> Vec<Obs> {
         let mut observations = Vec::with_capacity(study.len());
         let mut worst_loss = f64::NEG_INFINITY;
-        let mut worst_violation = 0.0_f64;
+        let mut worst_violation = crate::pareto::ViolationRank::ZERO;
 
         for trial in study.visible() {
             let Some(value) = trial.single_objective_value() else {
@@ -46,23 +42,25 @@ impl Tpe {
             if !value.is_finite() {
                 continue;
             }
-            let loss = normalize_loss(value, direction);
+            let loss = model::normalize_loss(value, direction);
             worst_loss = worst_loss.max(loss);
             let violation = if self.constraints {
-                total_violation(&trial.constraints)
+                crate::pareto::ViolationRank::from_constraints(&trial.constraints)
             } else {
-                0.0
+                crate::pareto::ViolationRank::ZERO
             };
-            worst_violation = worst_violation.max(violation);
+            if violation > worst_violation {
+                worst_violation = violation.clone();
+            }
             observations.push(Obs {
                 number: trial.number.get(),
                 loss,
                 // The scalar loss is sufficient for a single-objective view.
                 losses: Vec::new(),
                 violation,
-                coords: coords_of(trial, params),
+                coords: model::coords_of(trial, params),
                 pending: false,
-                moved: moved(trial, params),
+                moved: model::moved(trial, params),
             });
         }
 
@@ -72,10 +70,10 @@ impl Tpe {
                     number: trial.number.get(),
                     loss: worst_loss,
                     losses: Vec::new(),
-                    violation: worst_violation,
-                    coords: coords_of(trial, params),
+                    violation: worst_violation.clone(),
+                    coords: model::coords_of(trial, params),
                     pending: true,
-                    moved: moved(trial, params),
+                    moved: model::moved(trial, params),
                 });
             }
         }
@@ -89,7 +87,7 @@ impl Tpe {
         let directions = study.directions();
         let mut observations = Vec::new();
         let mut worst_losses = vec![f64::NEG_INFINITY; directions.len()];
-        let mut worst_violation = 0.0_f64;
+        let mut worst_violation = crate::pareto::ViolationRank::ZERO;
 
         for trial in study.visible() {
             let Some(values) = trial.values.as_deref() else {
@@ -101,25 +99,27 @@ impl Tpe {
             let losses: Vec<f64> = values
                 .iter()
                 .zip(directions)
-                .map(|(&value, &direction)| normalize_loss(value, direction))
+                .map(|(&value, &direction)| model::normalize_loss(value, direction))
                 .collect();
             for (worst, &loss) in worst_losses.iter_mut().zip(&losses) {
                 *worst = worst.max(loss);
             }
             let violation = if self.constraints {
-                total_violation(&trial.constraints)
+                crate::pareto::ViolationRank::from_constraints(&trial.constraints)
             } else {
-                0.0
+                crate::pareto::ViolationRank::ZERO
             };
-            worst_violation = worst_violation.max(violation);
+            if violation > worst_violation {
+                worst_violation = violation.clone();
+            }
             observations.push(Obs {
                 number: trial.number.get(),
                 loss: losses.first().copied().unwrap_or(0.0),
                 losses,
                 violation,
-                coords: coords_of(trial, params),
+                coords: model::coords_of(trial, params),
                 pending: false,
-                moved: moved(trial, params),
+                moved: model::moved(trial, params),
             });
         }
 
@@ -129,10 +129,10 @@ impl Tpe {
                     number: trial.number.get(),
                     loss: worst_losses.first().copied().unwrap_or(0.0),
                     losses: worst_losses.clone(),
-                    violation: worst_violation,
-                    coords: coords_of(trial, params),
+                    violation: worst_violation.clone(),
+                    coords: model::coords_of(trial, params),
                     pending: true,
-                    moved: moved(trial, params),
+                    moved: model::moved(trial, params),
                 });
             }
         }
@@ -149,7 +149,7 @@ impl Tpe {
     ) -> (Vec<ScalarObs>, usize) {
         let mut observations = Vec::with_capacity(study.len());
         let mut worst_loss = f64::NEG_INFINITY;
-        let mut worst_violation = 0.0_f64;
+        let mut worst_violation = crate::pareto::ViolationRank::ZERO;
         if matches!(dist, Distribution::Float { .. }) {
             for (number, state, value, recorded_violation, x) in study.scalar_float_history(name) {
                 if !matches!(
@@ -161,15 +161,18 @@ impl Tpe {
                 let Some(value) = value.filter(|v| v.is_finite()) else {
                     continue;
                 };
-                let loss = normalize_loss(value, direction);
+                let loss = model::normalize_loss(value, direction);
                 let violation = if self.constraints {
                     recorded_violation
                 } else {
-                    0.0
+                    crate::pareto::ViolationRank::ZERO
                 };
                 worst_loss = worst_loss.max(loss);
-                worst_violation = worst_violation.max(violation);
-                if let Some(draw) = x.and_then(|x| value_to_draw(dist, &ParamValue::F64(x))) {
+                if violation > worst_violation {
+                    worst_violation = violation.clone();
+                }
+                if let Some(draw) = x.and_then(|x| model::value_to_draw(dist, &ParamValue::F64(x)))
+                {
                     observations.push((number, violation, loss, draw));
                 }
             }
@@ -178,17 +181,23 @@ impl Tpe {
                 let Some(value) = trial.single_objective_value().filter(|v| v.is_finite()) else {
                     continue;
                 };
-                let loss = normalize_loss(value, direction);
+                let loss = model::normalize_loss(value, direction);
                 let violation = if self.constraints {
-                    total_violation(&trial.constraints)
+                    crate::pareto::ViolationRank::from_constraints(&trial.constraints)
                 } else {
-                    0.0
+                    crate::pareto::ViolationRank::ZERO
                 };
                 // Include trials missing this parameter in the liar's maxima,
                 // exactly as gather does before group membership is filtered.
                 worst_loss = worst_loss.max(loss);
-                worst_violation = worst_violation.max(violation);
-                if let Some(draw) = trial.params.get(name).and_then(|v| value_to_draw(dist, v)) {
+                if violation > worst_violation {
+                    worst_violation = violation.clone();
+                }
+                if let Some(draw) = trial
+                    .params
+                    .get(name)
+                    .and_then(|v| model::value_to_draw(dist, v))
+                {
                     observations.push((trial.number.get(), violation, loss, draw));
                 }
             }
@@ -196,8 +205,17 @@ impl Tpe {
         let completed = observations.len();
         if self.constant_liar && worst_loss.is_finite() {
             for trial in study.running() {
-                if let Some(draw) = trial.params.get(name).and_then(|v| value_to_draw(dist, v)) {
-                    observations.push((trial.number.get(), worst_violation, worst_loss, draw));
+                if let Some(draw) = trial
+                    .params
+                    .get(name)
+                    .and_then(|v| model::value_to_draw(dist, v))
+                {
+                    observations.push((
+                        trial.number.get(),
+                        worst_violation.clone(),
+                        worst_loss,
+                        draw,
+                    ));
                 }
             }
         }
@@ -223,17 +241,17 @@ impl Tpe {
         // The split size counts completed rows only, exactly as the general
         // path's `split_good_bad` does; pending rows rank after them.
         let n_good = if self.linear_split {
-            linear_split_point(completed)
+            model::linear_split_point(completed)
         } else {
-            split_point(completed, self.gamma)
+            model::split_point(completed, self.gamma)
         };
         let (good, bad) = scalar_draws(observations, completed, n_good);
         let bandwidth = if self.optuna_bandwidth {
             Bandwidth::Optuna
         } else {
-            Bandwidth::Floor(sigma_floor(n))
+            Bandwidth::Floor(model::sigma_floor(n))
         };
-        let estimator = ParamEstimator::build_with(
+        let estimator = ParamEstimator::new_with_bandwidth_and_discrete_kernels(
             dist,
             &good,
             &bad,
@@ -241,7 +259,7 @@ impl Tpe {
             bandwidth,
             self.discrete_kernels,
         );
-        let mut rng = candidate_rng(&[(name, dist)], meta);
+        let mut rng = model::candidate_rng(&[(name, dist)], meta);
         let mut best = None;
         for _ in 0..self.ei_candidates {
             let draw = estimator.sample(&mut rng);
@@ -255,14 +273,14 @@ impl Tpe {
             }
         }
         match best {
-            Some((_, draw)) => draw_to_value(dist, draw),
+            Some((_, draw)) => model::draw_to_value(dist, draw),
             None => Self::uniform(meta, name, dist),
         }
     }
 }
 
 /// One scalar observation: trial number, violation, loss, and coordinate.
-type ScalarObs = (u64, f64, f64, Draw);
+type ScalarObs = (u64, crate::pareto::ViolationRank, f64, Draw);
 
 /// Chronologically weighted coordinates of an estimator.
 type WeightedDraws = Vec<(Draw, f64)>;
@@ -287,7 +305,7 @@ fn scalar_draws(
         order.select_nth_unstable_by(n_good, |&a, &b| {
             (a >= completed)
                 .cmp(&(b >= completed))
-                .then(observations[a].1.total_cmp(&observations[b].1))
+                .then(observations[a].1.cmp(&observations[b].1))
                 .then(observations[a].2.total_cmp(&observations[b].2))
                 .then(a.cmp(&b))
         });
@@ -309,13 +327,13 @@ fn scalar_draws(
     // number. Filtering before sorting retains these ordered runs.
     let chronological = |a: &ScalarObs, b: &ScalarObs| {
         a.0.cmp(&b.0)
-            .then_with(|| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)))
+            .then_with(|| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)))
     };
     good.sort_by(chronological);
     bad.sort_by(chronological);
-    let draws = |set: &[(u64, f64, f64, Draw)]| {
+    let draws = |set: &[(u64, crate::pareto::ViolationRank, f64, Draw)]| {
         set.iter()
-            .zip(recency_weights(set.len()))
+            .zip(model::recency_weights(set.len()))
             .map(|(obs, weight)| (obs.3, weight))
             .collect::<Vec<_>>()
     };

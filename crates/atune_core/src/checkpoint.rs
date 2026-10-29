@@ -75,6 +75,7 @@ pub fn checkpoint_scope(study: StudyId, trial: TrialId) -> Scope {
 /// step, so
 /// [`latest`](TrialCheckpoints::latest) is the most advanced checkpoint — the
 /// one a fork or resume starts from.
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrialCheckpoints {
     /// `step -> reference`, ordered by step.

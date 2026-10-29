@@ -59,8 +59,10 @@
 
 use std::sync::Arc;
 
-use atune::prelude::*;
 use atune::scheduler::AshaPruner;
+use atune::{
+    Budget, Error, FrozenTrial, ParamValue, Result, Scale, Study, StudyConfig, Tpe, TrialState,
+};
 
 /// The study's name, which is also the parity block's `study` field.
 const STUDY: &str = "pruning";
@@ -154,9 +156,9 @@ fn main() -> Result<()> {
     // --8<-- [start:study]
     let study = Study::builder()
         .parallelism(THREADS)
-        .budget(Budget::trials(TRIALS))
+        .budget(Budget::new_with_trials(TRIALS))
         // Successive halving over a 1..27 ladder: rungs at 1, 3 and 9.
-        .scheduler(Arc::new(AshaPruner::new(
+        .scheduler(Arc::new(AshaPruner::try_new(
             u64::from(MIN_RESOURCE),
             u64::from(MAX_RESOURCE),
             REDUCTION_FACTOR,

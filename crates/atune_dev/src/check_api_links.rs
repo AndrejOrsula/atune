@@ -17,9 +17,8 @@
 //!
 //! 1. **Forward, Rust.** Every `rust:` value names a file in the rustdoc tree.
 //! 2. **Reverse, Rust.** Every item page in the *facade's* subtree of that tree is
-//!    claimed by some `rust:` value, except the entries of [`UNCLAIMABLE`], each of
-//!    which carries the reason it cannot be claimed. This is the direction that
-//!    finds a symbol the guide can never link to.
+//!    claimed by some `rust:` value. This is the direction that finds a symbol the
+//!    guide can never link to.
 //! 3. **Anchors, Python and CLI.** Every `python:`/`cli:` target's anchor appears
 //!    as an `id="…"` on the page it names. `mkdocs build --strict` validates only
 //!    the anchors a page actually *names*, so two dead ones sat in the map until
@@ -48,7 +47,6 @@
 //! exists to prevent one level up.
 
 use crate::error::{Error, Result};
-use crate::generated_doc::repo_root;
 use crate::generators::api_links;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -103,20 +101,6 @@ struct CargoMetadata {
     target_directory: PathBuf,
 }
 
-/// Pages in the facade's tree that no map key can claim, and why.
-///
-/// Written as a list of `(prefix, reason)` rather than left to a comment, because
-/// the reverse check is only worth having if every exception to it is stated. A
-/// page matching a prefix here is skipped and the reason is printed in the
-/// summary, so the exceptions stay visible rather than becoming invisible once
-/// they are written down.
-const UNCLAIMABLE: [(&str, &str); 1] = [(
-    "atune/prelude/",
-    "the prelude re-exports names that are `atune::*` by construction — the `catalog` generator \
-     fails if the two lists ever disagree — and rustdoc inlines each one into a page of its own \
-     here; a page naming `atune::prelude::Study` is naming `atune::Study`, which the map does carry",
-)];
-
 /// Runs the three checks, reporting every failure rather than the first.
 ///
 /// # Errors
@@ -134,7 +118,7 @@ pub fn check(
         Ok(doc) => doc,
         Err(error) => return Err(vec![error]),
     };
-    let site = site_dir.unwrap_or_else(|| repo_root().join(SITE_DIR));
+    let site = site_dir.unwrap_or_else(|| crate::generated_doc::repo_root().join(SITE_DIR));
 
     let mut failures = Vec::new();
     if let Err(error) = require_dir(&doc, "the rustdoc tree", DOC_COMMAND) {
@@ -152,9 +136,6 @@ pub fn check(
     if failures.is_empty() {
         let pages = map.rust.len() + map.python.len() + map.cli.len();
         println!("{pages} api-link target(s) resolve to a page that exists");
-        for (prefix, reason) in UNCLAIMABLE {
-            println!("  not claimed by design: {prefix} — {reason}");
-        }
         return Ok(());
     }
     Err(failures)
@@ -169,7 +150,7 @@ pub fn check(
 fn rustdoc_tree() -> Result<PathBuf> {
     let output = std::process::Command::new(cargo())
         .args(["metadata", "--format-version", "1", "--no-deps"])
-        .current_dir(repo_root())
+        .current_dir(crate::generated_doc::repo_root())
         .output()
         .map_err(|io| Error::io("cargo metadata", io))?;
     if !output.status.success() {
@@ -296,16 +277,10 @@ fn check_rust_reverse_with(
     unclaimed
         .into_iter()
         .filter(|page| !claimed.contains(page.as_str()))
-        .filter(|page| {
-            !UNCLAIMABLE
-                .iter()
-                .any(|(prefix, _)| page.starts_with(prefix))
-        })
         .map(|page| {
             unclassifiable(format!(
                 "the rustdoc tree has `{page}` and no map key resolves to it, so no page on this \
-                 site can link to that symbol. Teach the generator to walk it, or add it to \
-                 `UNCLAIMABLE` with the reason it cannot be named"
+                 site can link to that symbol. Teach the generator to walk it"
             ))
         })
         .collect()
@@ -705,8 +680,8 @@ mod tests {
     #[cfg(unix)]
     use super::FsPageTree;
     use super::{
-        ITEM_PREFIXES, PageTree, UNCLAIMABLE, check, check_anchors, check_rust_reverse_with,
-        collect_pages, parse_cargo_metadata, read_identifiers, rustdoc_tree,
+        ITEM_PREFIXES, PageTree, check_anchors, check_rust_reverse_with, collect_pages,
+        parse_cargo_metadata, read_identifiers, rustdoc_tree,
     };
     use crate::generators::api_links;
     use std::collections::{BTreeMap, BTreeSet};
@@ -853,15 +828,6 @@ mod tests {
             let error = parse_cargo_metadata(json.as_bytes()).expect_err(json);
             let message = error.to_string();
             assert!(message.contains(expected), "{json}: {message}");
-        }
-    }
-
-    #[test]
-    fn every_unclaimable_entry_carries_a_reason() {
-        for (prefix, reason) in UNCLAIMABLE {
-            assert!(prefix.ends_with('/'), "{prefix} should name a directory");
-            // A one-word reason is how an exception becomes invisible.
-            assert!(reason.split_whitespace().count() > 8, "{prefix}: {reason}");
         }
     }
 
@@ -1126,7 +1092,7 @@ mod tests {
         let map = api_links::map().unwrap();
         write_complete_fixture(&map, &doc, &site);
 
-        check(Some(doc), Some(site)).expect("complete API link fixtures pass");
+        super::check(Some(doc), Some(site)).expect("complete API link fixtures pass");
     }
 
     #[test]
@@ -1134,7 +1100,7 @@ mod tests {
         let fixture = TempDir::new("missing");
         let absent_doc = fixture.path().join("absent-doc");
         let absent_site = fixture.path().join("absent-site");
-        let failures = check(Some(absent_doc.clone()), Some(absent_site.clone()))
+        let failures = super::check(Some(absent_doc.clone()), Some(absent_site.clone()))
             .expect_err("absent rendered artifacts must be an integration failure");
         let report = failures
             .iter()
@@ -1155,7 +1121,7 @@ mod tests {
         let partial_site = fixture.path().join("partial-site");
         std::fs::create_dir_all(partial_doc.join("atune")).unwrap();
         std::fs::create_dir_all(&partial_site).unwrap();
-        let failures = check(Some(partial_doc), Some(partial_site))
+        let failures = super::check(Some(partial_doc), Some(partial_site))
             .expect_err("partial rendered artifacts must be an integration failure");
         let report = failures
             .iter()
@@ -1242,16 +1208,28 @@ mod tests {
 
     fn probe_line(output: &Output, suffix: &str) -> String {
         let marker = format!("{PROBE_PREFIX}{suffix}");
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .find_map(|line| line.strip_prefix(&marker).map(str::to_owned))
-            .unwrap_or_else(|| {
-                panic!(
-                    "child did not print {marker}:\n{}\n{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                )
-            })
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut matches = stdout.lines().filter_map(|line| {
+            let offset = line.find(&marker)?;
+            let is_token = offset == 0
+                || line[..offset]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace);
+            is_token.then(|| line[offset + marker.len()..].to_owned())
+        });
+        let observed = matches.next();
+        assert!(
+            matches.next().is_none(),
+            "child printed {marker} more than once:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        observed.unwrap_or_else(|| {
+            panic!(
+                "child did not print {marker}:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
     }
 
     #[cfg(unix)]

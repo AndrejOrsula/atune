@@ -119,8 +119,11 @@ def test_freshness_rejects_a_stale_lock(
         assert "--upgrade" in command
         constraints = command[command.index("--constraint") + 1]
         assert constraints == "docs/requirements-constraints.txt"
+        cutoff = command[command.index("--exclude-newer") + 1]
+        assert cutoff == lock.exclude_newer()
         custom = command[command.index("--custom-compile-command") + 1]
         assert "--upgrade" in custom
+        assert custom == lock.compile_command(cutoff)
         assert "--constraint docs/requirements-constraints.txt" in custom
         Path(command[-1]).write_text(committed, encoding="utf-8")
         return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -128,3 +131,12 @@ def test_freshness_rejects_a_stale_lock(
     monkeypatch.setattr(lock.subprocess, "run", fake_compile)
     failures = lock.check_freshness()
     assert failures and "stale" in failures[0]
+
+
+def test_the_docs_lock_shares_the_release_resolution_instant() -> None:
+    # One recorded instant for every lock, read from the release tree.
+    assert lock.EXCLUDE_NEWER == lock.ROOT / ".github/release/python-lock-exclude-newer"
+    cutoff = lock.exclude_newer()
+    assert lock.LOCK.read_text(encoding="utf-8").splitlines()[1] == (
+        f"#    {lock.compile_command(cutoff)}"
+    )

@@ -5,7 +5,7 @@
 //!
 //! - **the types.** `crates/atune_core/src/storage/journal/record.rs` declares
 //!   `Header`, `OpRecord` and the `Op` enum, one variant per mutating `Storage`
-//!   method. Their serde attributes *are* the wire names — `#[serde(tag = "kind",
+//!   method plus compaction's `base`. Their serde attributes *are* the wire names — `#[serde(tag = "kind",
 //!   rename_all = "kebab-case")]` is why a report line says
 //!   `"kind":"report"` — so the generator reads the attributes rather than a table
 //!   of names somebody kept in step by hand. A `syn` parse for the same reason the
@@ -24,9 +24,10 @@
 //! not explain.
 
 use crate::error::{Error, Result};
-use crate::generated_doc::{GeneratedDoc, repo_root};
+use crate::generated_doc::GeneratedDoc;
+use crate::markdown;
 use crate::rust_source;
-use crate::{markdown, rust_source::SourceFile};
+use crate::rust_source::SourceFile;
 use std::fmt::Write as _;
 use syn::{Attribute, Expr, ExprLit, Fields, Item, ItemEnum, ItemStruct, Lit, Meta};
 
@@ -56,7 +57,7 @@ impl GeneratedDoc for JournalFormat {
     }
 
     fn render(&self) -> Result<String> {
-        let source = std::fs::read_to_string(repo_root().join(SOURCE))
+        let source = std::fs::read_to_string(crate::generated_doc::repo_root().join(SOURCE))
             .map_err(|io| Error::io(SOURCE, io))?;
         let parsed = SourceFile {
             path: SOURCE.to_owned(),
@@ -135,7 +136,7 @@ fn render_envelope(out: &mut String, items: &[&Item], version: u64) -> Result<()
     let _ = writeln!(out, "## The file\n");
     let _ = writeln!(
         out,
-        "Journal v6 publishes a header and bounded head at the canonical path. Operations retain \
+        "Since v6, a journal publishes a header and bounded head at the canonical path. Operations retain \
          [JSON Lines](https://jsonlines.org) encoding inside immutable extents in `<journal>.d/`. \
          Each writer exclusively creates its own append-only data file. The head names the tip \
          extent and totals; each extent names its predecessor. Readers walk only published \
@@ -150,12 +151,31 @@ fn render_envelope(out: &mut String, items: &[&Item], version: u64) -> Result<()
          stream. Failed or uncertain appends seal the data file; missing or short committed extents \
          are corruption. Each append writes one extent plus a bounded head, committed through the \
          generation-bound ticket rename. New-file data and both directories are synced before the \
-         first referencing head. No compaction or garbage collection is implemented.\n"
+         first referencing head.\n"
+    );
+    let _ = writeln!(
+        out,
+        "A writable v7 handle compacts online. When the next record would exceed the \
+         journal's record or byte cap, and the compacted image fits half the byte cap, the writer \
+         publishes, under its lease, a header whose `compaction` generation is one higher and one \
+         extent in a new data file: a `base` record holding the whole state as record 1, then the \
+         pending record as record 2. It then deletes the data files it listed before creating that \
+         one; the head's counted totals restart at the base. `JournalStorage::compact` does the \
+         same on demand. A reader that sees the generation rise rewinds and replays from the base. \
+         A v6 journal keeps its v6 header until its first compaction, and builds before v7 refuse \
+         a compacted or newly created v7 journal.\n"
     );
 
     let _ = writeln!(out, "### The header line\n");
     let _ = writeln!(out, "`\"record\": \"header\"`, then:\n");
     render_fields(out, &header.fields)?;
+
+    let _ = writeln!(out, "### The compaction marker\n");
+    let _ = writeln!(
+        out,
+        "The header's `compaction` value, present from the first compaction:\n"
+    );
+    render_fields(out, &named_struct(items, "Compaction")?.fields)?;
 
     let _ = writeln!(out, "### An operation line\n");
     let _ = writeln!(out, "`\"record\": \"op\"`, then:\n");
@@ -166,8 +186,8 @@ fn render_envelope(out: &mut String, items: &[&Item], version: u64) -> Result<()
 /// Document the actual bounded-head and extent field declarations.
 fn render_extent_layout(out: &mut String) -> Result<()> {
     const EXTENTS: &str = "crates/atune_core/src/storage/journal/extent.rs";
-    let source =
-        std::fs::read_to_string(repo_root().join(EXTENTS)).map_err(|io| Error::io(EXTENTS, io))?;
+    let source = std::fs::read_to_string(crate::generated_doc::repo_root().join(EXTENTS))
+        .map_err(|io| Error::io(EXTENTS, io))?;
     let file = syn::parse_file(&source)
         .map_err(|error| Error::unclassifiable(GENERATOR, error.to_string()))?;
     let items = rust_source::items(&file);
@@ -215,8 +235,9 @@ fn render_operations(out: &mut String, operations: &[Operation]) {
     let _ = writeln!(
         out,
         "There is exactly one variant per mutating `Storage` method, and the kebab-case `kind` is \
-         that method's name. A state-machine audit must follow the published head; raw data files \
-         can include unpublished operations. {} of them:\n",
+         that method's name; the one other, `base`, only compaction writes. A state-machine audit \
+         must follow the published head; raw data files can include unpublished operations. {} of \
+         them:\n",
         operations.len()
     );
     for operation in operations {
@@ -265,10 +286,10 @@ fn render_floats(out: &mut String, parsed: &SourceFile) -> Result<()> {
 /// Quotes the committed byte golden, and checks it against the types above.
 fn render_golden(out: &mut String, version: u64, operations: &[Operation]) -> Result<()> {
     let path = format!("{GOLDENS}/journal_full_study_v{version}.jsonl");
-    let golden =
-        std::fs::read_to_string(repo_root().join(&path)).map_err(|io| Error::io(&path, io))?;
+    let golden = std::fs::read_to_string(crate::generated_doc::repo_root().join(&path))
+        .map_err(|io| Error::io(&path, io))?;
     let data_path = format!("{path}.d/data-0000000000000000-00000000-0000000000000000");
-    let data = std::fs::read_to_string(repo_root().join(&data_path))
+    let data = std::fs::read_to_string(crate::generated_doc::repo_root().join(&data_path))
         .map_err(|io| Error::io(&data_path, io))?;
     let lines: Vec<&str> = golden.lines().collect();
     let operation_lines: Vec<&str> = data

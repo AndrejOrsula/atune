@@ -6,15 +6,14 @@ use atune_core::error::{Error, Result};
 use atune_core::study::Direction;
 use atune_core::trial::{FrozenTrial, TrialState};
 
-use super::super::datetime::millis_to_iso8601;
-use super::super::mapping::{direction_code, state_code};
+use super::super::{datetime, mapping};
 
 /// Optuna's `StudyDirection` **name** (the RDB stores the name, not the int).
 ///
-/// Derived from [`direction_code`] so the RDB name and the journal integer share
+/// Derived from [`mapping::direction_code`] so the RDB name and the journal integer share
 /// one source of truth and cannot drift (`MINIMIZE = 1`, `MAXIMIZE = 2`).
 pub(super) fn direction_name(direction: Direction) -> &'static str {
-    match direction_code(direction) {
+    match mapping::direction_code(direction) {
         1 => "MINIMIZE",
         _ => "MAXIMIZE",
     }
@@ -22,10 +21,10 @@ pub(super) fn direction_name(direction: Direction) -> &'static str {
 
 /// Optuna's `TrialState` **name** for the RDB `state` column.
 ///
-/// Derived from [`state_code`] so the integer identity — including the
+/// Derived from [`mapping::state_code`] so the integer identity — including the
 /// `Paused → RUNNING` decision atune makes there — is the single source of truth.
 pub(super) fn state_name(state: TrialState) -> &'static str {
-    match state_code(state) {
+    match mapping::state_code(state) {
         1 => "COMPLETE",
         2 => "PRUNED",
         3 => "FAIL",
@@ -49,8 +48,8 @@ pub(super) fn state_name(state: TrialState) -> &'static str {
 /// has no `NaN` variant, and its loader asserts a `FINITE` value is non-`NULL`
 /// (`TrialValueModel.stored_repr_to_value`) — a `(NULL, 'FINITE')` row makes the
 /// *whole* study unloadable. A `NaN` objective (a diverged atune fan) is
-/// therefore never written by this encoder: [`write_trials`](super::write_trials) detects it via
-/// [`nan_objective_degrade`] and exports the trial as `FAIL` with **no**
+/// therefore never written by this encoder: `write_trials` detects it via
+/// [`nan_objective_degrade`](super::super::nan_objective_degrade) and exports the trial as `FAIL` with **no**
 /// `trial_values` row, exactly as Optuna's own `tell` does with a `NaN`
 /// objective. This encoder only ever sees finite or `±inf` values.
 pub(super) fn value_and_type(value: f64) -> (Option<f64>, &'static str) {
@@ -97,39 +96,18 @@ pub(super) fn intermediate_value_and_type(value: f64) -> (Option<f64>, &'static 
     }
 }
 
-/// The real state label of a trial whose objective vector contains a `NaN`, or
-/// `None` when the trial exports normally.
-///
-/// A `NaN` objective cannot be represented in Optuna's `trial_values` table (see
-/// [`value_and_type`]); Optuna's own `tell` marks such a trial `FAIL` rather than
-/// writing a value. This writer does the same — [`write_trials`](super::write_trials) exports the
-/// trial as `FAIL` with no value row and records the degradation in
-/// `atune:original_state` / `atune:objective_not_finite`. Only `Complete` and
-/// `Pruned` trials have an objective vector, so the label is `"complete"` or
-/// `"pruned"`.
-pub(super) fn nan_objective_degrade(trial: &FrozenTrial) -> Option<&'static str> {
-    let values = trial.objective_value()?;
-    values
-        .iter()
-        .any(|value| value.is_nan())
-        .then_some(match trial.state {
-            TrialState::Pruned => "pruned",
-            _ => "complete",
-        })
-}
-
 /// Formats epoch millis as Optuna's RDB datetime, or `NULL` for `0`/absent.
 ///
 /// Optuna's RDB uses a **space** separator (`YYYY-MM-DD HH:MM:SS.ffffff`) where
 /// the journal uses `T`; the calendar math is reused from
-/// [`millis_to_iso8601`] with the separator
+/// [`datetime::millis_to_iso8601`] with the separator
 /// swapped, so there is one datetime implementation. A `0` millis (absent under a
 /// frozen test clock) becomes `NULL`, matching an unset Optuna datetime.
 pub(super) fn rdb_datetime(millis: u64) -> Option<String> {
     if millis == 0 {
         None
     } else {
-        Some(millis_to_iso8601(millis).replacen('T', " ", 1))
+        Some(datetime::millis_to_iso8601(millis).replacen('T', " ", 1))
     }
 }
 

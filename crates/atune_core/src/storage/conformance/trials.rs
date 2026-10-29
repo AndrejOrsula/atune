@@ -1,12 +1,7 @@
 //! Trial-record conformance checks: numbering, the state machine, parameters,
 //! intermediate values, and objectives.
 
-#[cfg(all(feature = "system", not(target_family = "wasm")))]
-use super::fail;
-use super::{
-    ALL_STATES, cat_param, expect_conflict, expect_err, expect_incompatible, expect_not_found,
-    expect_ok, expect_true, float_param, multi_objective, new_trial, single_objective, trial_in,
-};
+use super::support;
 #[cfg(doc)]
 use crate::error::Error;
 use crate::id::TrialId;
@@ -29,28 +24,28 @@ pub fn check_contiguous_trial_numbers(new_storage: &dyn Fn() -> Box<dyn Storage>
     const CHECK: &str = "check_contiguous_trial_numbers";
     const COUNT: u64 = 64;
     let storage = new_storage();
-    let study = single_objective(CHECK, storage.as_ref(), "numbering");
+    let study = support::single_objective(CHECK, storage.as_ref(), "numbering");
 
     let mut ids = Vec::new();
     for expected in 0..COUNT {
-        let record = expect_ok(
+        let record = support::expect_ok(
             CHECK,
             "create_trial must succeed",
             storage.create_trial(study, None),
         );
-        expect_true(
+        support::expect_true(
             CHECK,
             "the n-th trial of a study must have number n - 1",
             record.number.get() == expected,
             &format!("call {expected} returned number {}", record.number.get()),
         );
-        expect_true(
+        support::expect_true(
             CHECK,
             "a freshly created trial starts in TrialState::Waiting",
             record.state == TrialState::Waiting,
             &format!("{:?}", record.state),
         );
-        expect_true(
+        support::expect_true(
             CHECK,
             "create_trial must report the study it created the trial in",
             record.study == study,
@@ -58,12 +53,12 @@ pub fn check_contiguous_trial_numbers(new_storage: &dyn Fn() -> Box<dyn Storage>
         );
         ids.push(record.id);
 
-        let frozen = expect_ok(
+        let frozen = support::expect_ok(
             CHECK,
             "get_trial must find a trial that was just created",
             storage.get_trial(record.id),
         );
-        expect_true(
+        support::expect_true(
             CHECK,
             "get_trial must agree with create_trial about identity and ordinal",
             frozen.id == record.id
@@ -76,7 +71,7 @@ pub fn check_contiguous_trial_numbers(new_storage: &dyn Fn() -> Box<dyn Storage>
     let mut sorted = ids.clone();
     sorted.sort_unstable();
     sorted.dedup();
-    expect_true(
+    support::expect_true(
         CHECK,
         "trial identifiers must be unique",
         sorted.len() == ids.len(),
@@ -95,11 +90,11 @@ pub fn check_contiguous_trial_numbers(new_storage: &dyn Fn() -> Box<dyn Storage>
 pub fn check_create_trial_honours_the_template(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     const CHECK: &str = "check_create_trial_honours_the_template";
     let storage = new_storage();
-    let study = single_objective(CHECK, storage.as_ref(), "templates");
+    let study = support::single_objective(CHECK, storage.as_ref(), "templates");
 
     // A first, ordinary trial — both to be a fork parent and to pin that the
     // templated trial gets the *next* number rather than a special one.
-    let parent = new_trial(CHECK, storage.as_ref(), study);
+    let parent = support::new_trial(CHECK, storage.as_ref(), study);
 
     let mut fixed = Assignment::new();
     fixed.insert("lr", ParamValue::F64(0.125));
@@ -109,12 +104,12 @@ pub fn check_create_trial_honours_the_template(new_storage: &dyn Fn() -> Box<dyn
         parent: Some(parent),
     };
 
-    let record = expect_ok(
+    let record = support::expect_ok(
         CHECK,
         "create_trial must accept a template",
         storage.create_trial(study, Some(template)),
     );
-    expect_true(
+    support::expect_true(
         CHECK,
         "a templated trial takes the next contiguous number like any other",
         record.number.get() == 1,
@@ -123,14 +118,14 @@ pub fn check_create_trial_honours_the_template(new_storage: &dyn Fn() -> Box<dyn
             record.number.get()
         ),
     );
-    expect_true(
+    support::expect_true(
         CHECK,
         "a templated trial still starts in TrialState::Waiting",
         record.state == TrialState::Waiting,
         &format!("{:?}", record.state),
     );
 
-    let frozen = expect_ok(
+    let frozen = support::expect_ok(
         CHECK,
         "get_trial must succeed",
         storage.get_trial(record.id),
@@ -139,7 +134,7 @@ pub fn check_create_trial_honours_the_template(new_storage: &dyn Fn() -> Box<dyn
         ("lr", ParamValue::F64(0.125)),
         ("layers", ParamValue::I64(7)),
     ] {
-        expect_true(
+        support::expect_true(
             CHECK,
             "every fixed parameter of the template is present, with exactly the value written",
             frozen.params.get(name) == Some(&value),
@@ -149,19 +144,19 @@ pub fn check_create_trial_honours_the_template(new_storage: &dyn Fn() -> Box<dyn
             ),
         );
     }
-    expect_true(
+    support::expect_true(
         CHECK,
         "a template contributes no distributions — those are unknown until sampling",
         frozen.distributions.is_empty(),
         &format!("{:?}", frozen.distributions),
     );
-    expect_true(
+    support::expect_true(
         CHECK,
         "TrialTemplate::parent round-trips onto FrozenTrial::parent (PBT lineage)",
         frozen.parent == Some(parent),
         &format!("forked {parent}, storage reports {:?}", frozen.parent),
     );
-    expect_true(
+    support::expect_true(
         CHECK,
         "a templated trial is otherwise fresh: no values, no reports, no error",
         frozen.values.is_none() && frozen.intermediates.is_empty() && frozen.error.is_none(),
@@ -169,13 +164,13 @@ pub fn check_create_trial_honours_the_template(new_storage: &dyn Fn() -> Box<dyn
     );
 
     // The template is also visible to a reader that never called `get_trial`.
-    let (deltas, _) = expect_ok(
+    let (deltas, _) = support::expect_ok(
         CHECK,
         "sync must succeed",
         storage.sync(study, Cursor::BEGIN),
     );
     let synced = deltas.iter().find(|delta| delta.trial.id == record.id);
-    expect_true(
+    support::expect_true(
         CHECK,
         "the templated trial's parameters and parent are visible through sync too",
         synced
@@ -184,13 +179,13 @@ pub fn check_create_trial_honours_the_template(new_storage: &dyn Fn() -> Box<dyn
     );
 
     // An empty template and `None` are the same request.
-    let plain = expect_ok(
+    let plain = support::expect_ok(
         CHECK,
         "an empty template must be accepted",
         storage.create_trial(study, Some(TrialTemplate::default())),
     );
-    let plain = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(plain.id));
-    expect_true(
+    let plain = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(plain.id));
+    support::expect_true(
         CHECK,
         "an empty template fixes nothing and forks nothing",
         plain.params.is_empty() && plain.parent.is_none(),
@@ -202,14 +197,14 @@ pub fn check_create_trial_honours_the_template(new_storage: &dyn Fn() -> Box<dyn
 pub fn check_trial_numbers_are_per_study(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     const CHECK: &str = "check_trial_numbers_are_per_study";
     let storage = new_storage();
-    let a = single_objective(CHECK, storage.as_ref(), "a");
-    let b = single_objective(CHECK, storage.as_ref(), "b");
+    let a = support::single_objective(CHECK, storage.as_ref(), "a");
+    let b = support::single_objective(CHECK, storage.as_ref(), "b");
 
     let mut in_a = Vec::new();
     let mut in_b = Vec::new();
     for _ in 0..5 {
         in_a.push(
-            expect_ok(
+            support::expect_ok(
                 CHECK,
                 "create_trial in study a",
                 storage.create_trial(a, None),
@@ -218,7 +213,7 @@ pub fn check_trial_numbers_are_per_study(new_storage: &dyn Fn() -> Box<dyn Stora
             .get(),
         );
         in_b.push(
-            expect_ok(
+            support::expect_ok(
                 CHECK,
                 "create_trial in study b",
                 storage.create_trial(b, None),
@@ -227,15 +222,16 @@ pub fn check_trial_numbers_are_per_study(new_storage: &dyn Fn() -> Box<dyn Stora
             .get(),
         );
     }
-    expect_true(
+    support::expect_true(
         CHECK,
         "each study numbers its own trials contiguously from 0",
         in_a == [0, 1, 2, 3, 4] && in_b == [0, 1, 2, 3, 4],
         &format!("study a: {in_a:?}, study b: {in_b:?}"),
     );
 
-    let (deltas, _) = expect_ok(CHECK, "sync must succeed", storage.sync(a, Cursor::BEGIN));
-    expect_true(
+    let (deltas, _) =
+        support::expect_ok(CHECK, "sync must succeed", storage.sync(a, Cursor::BEGIN));
+    support::expect_true(
         CHECK,
         "a study's sync must not leak another study's trials",
         deltas.len() == 5 && deltas.iter().all(|delta| delta.trial.study == a),
@@ -261,7 +257,7 @@ pub fn check_race_free_trial_numbering(new_storage: &dyn Fn() -> Box<dyn Storage
         const PER_THREAD: usize = 16;
 
         let storage: Arc<dyn Storage> = Arc::from(new_storage());
-        let study = single_objective(CHECK, storage.as_ref(), "race");
+        let study = support::single_objective(CHECK, storage.as_ref(), "race");
         let barrier = Arc::new(Barrier::new(THREADS));
 
         let mut handles = Vec::new();
@@ -288,7 +284,7 @@ pub fn check_race_free_trial_numbering(new_storage: &dyn Fn() -> Box<dyn Storage
         let mut observed: Vec<u64> = Vec::new();
         for handle in handles {
             observed.extend(handle.join().unwrap_or_else(|_| {
-                fail(
+                support::fail(
                     CHECK,
                     "a worker creating trials must not panic",
                     "worker thread panicked",
@@ -298,7 +294,7 @@ pub fn check_race_free_trial_numbering(new_storage: &dyn Fn() -> Box<dyn Storage
         observed.sort_unstable();
 
         let expected: Vec<u64> = (0..(THREADS * PER_THREAD) as u64).collect();
-        expect_true(
+        support::expect_true(
             CHECK,
             "N threads creating M trials each must observe every number in 0..N*M exactly once",
             observed == expected,
@@ -332,34 +328,35 @@ pub fn check_race_free_trial_numbering(new_storage: &dyn Fn() -> Box<dyn Storage
 pub fn check_transition_matrix(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     const CHECK: &str = "check_transition_matrix";
     let storage = new_storage();
-    let study = single_objective(CHECK, storage.as_ref(), "matrix");
+    let study = support::single_objective(CHECK, storage.as_ref(), "matrix");
 
-    for from in ALL_STATES {
-        for to in ALL_STATES {
-            let trial = trial_in(CHECK, storage.as_ref(), study, from);
+    for from in support::ALL_STATES {
+        for to in support::ALL_STATES {
+            let trial = support::trial_in(CHECK, storage.as_ref(), study, from);
             let got = storage.try_transition(trial, from, to);
             if from.can_transition_to(to) {
-                let won = expect_ok(
+                let won = support::expect_ok(
                     CHECK,
                     "a legal transition from the trial's current state must succeed",
                     got,
                 );
-                expect_true(
+                support::expect_true(
                     CHECK,
                     "a legal, uncontended transition must return Ok(true)",
                     won,
                     &format!("{from:?} -> {to:?} returned Ok(false)"),
                 );
                 let now =
-                    expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial)).state;
-                expect_true(
+                    support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial))
+                        .state;
+                support::expect_true(
                     CHECK,
                     "after a won transition the trial is in the target state",
                     now == to,
                     &format!("{from:?} -> {to:?} left the trial in {now:?}"),
                 );
             } else {
-                expect_err(
+                support::expect_err(
                     CHECK,
                     &format!(
                         "the illegal transition {from:?} -> {to:?} must be rejected, not silently applied"
@@ -367,8 +364,9 @@ pub fn check_transition_matrix(new_storage: &dyn Fn() -> Box<dyn Storage>) {
                     got,
                 );
                 let now =
-                    expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial)).state;
-                expect_true(
+                    support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial))
+                        .state;
+                support::expect_true(
                     CHECK,
                     "a rejected transition must leave the trial untouched",
                     now == from,
@@ -384,33 +382,33 @@ pub fn check_transition_matrix(new_storage: &dyn Fn() -> Box<dyn Storage>) {
 pub fn check_lost_transitions_are_ok_false(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     const CHECK: &str = "check_lost_transitions_are_ok_false";
     let storage = new_storage();
-    let study = single_objective(CHECK, storage.as_ref(), "races");
+    let study = support::single_objective(CHECK, storage.as_ref(), "races");
 
-    let running = trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
-    let lost = expect_ok(
+    let running = support::trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
+    let lost = support::expect_ok(
         CHECK,
         "a stale `from` must not be an error",
         storage.try_transition(running, TrialState::Waiting, TrialState::Running),
     );
-    expect_true(
+    support::expect_true(
         CHECK,
         "try_transition returns Ok(false) when the trial is not in `from`",
         !lost,
         "a transition from a state the trial is not in returned Ok(true)",
     );
 
-    let complete = trial_in(CHECK, storage.as_ref(), study, TrialState::Complete);
+    let complete = support::trial_in(CHECK, storage.as_ref(), study, TrialState::Complete);
     for (from, to) in [
         (TrialState::Running, TrialState::Complete),
         (TrialState::Waiting, TrialState::Failed),
         (TrialState::Running, TrialState::Pruned),
     ] {
-        let lost = expect_ok(
+        let lost = support::expect_ok(
             CHECK,
             "a race lost against a worker that finished the trial must not be an error",
             storage.try_transition(complete, from, to),
         );
-        expect_true(
+        support::expect_true(
             CHECK,
             "a race lost against a finished trial is Ok(false)",
             !lost,
@@ -420,20 +418,20 @@ pub fn check_lost_transitions_are_ok_false(new_storage: &dyn Fn() -> Box<dyn Sto
 
     // The state check comes *before* the legality check: a caller whose `from`
     // is stale has lost a race, whatever it asked for.
-    let waiting = trial_in(CHECK, storage.as_ref(), study, TrialState::Waiting);
-    let lost = expect_ok(
+    let waiting = support::trial_in(CHECK, storage.as_ref(), study, TrialState::Waiting);
+    let lost = support::expect_ok(
         CHECK,
         "a stale `from` is a lost race even when the requested transition could never be legal",
         storage.try_transition(waiting, TrialState::Complete, TrialState::Running),
     );
-    expect_true(
+    support::expect_true(
         CHECK,
         "the current-state check precedes the legality check",
         !lost,
         "expected Ok(false)",
     );
-    let now = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(waiting)).state;
-    expect_true(
+    let now = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(waiting)).state;
+    support::expect_true(
         CHECK,
         "a lost race must not modify the trial",
         now == TrialState::Waiting,
@@ -455,10 +453,10 @@ pub fn check_exactly_one_thread_wins_a_transition(new_storage: &dyn Fn() -> Box<
         const ROUNDS: usize = 16;
 
         let storage: Arc<dyn Storage> = Arc::from(new_storage());
-        let study = single_objective(CHECK, storage.as_ref(), "one-winner");
+        let study = support::single_objective(CHECK, storage.as_ref(), "one-winner");
 
         for round in 0..ROUNDS {
-            let trial = new_trial(CHECK, storage.as_ref(), study);
+            let trial = support::new_trial(CHECK, storage.as_ref(), study);
             let barrier = Arc::new(Barrier::new(THREADS));
             let mut handles = Vec::new();
             for _ in 0..THREADS {
@@ -473,7 +471,7 @@ pub fn check_exactly_one_thread_wins_a_transition(new_storage: &dyn Fn() -> Box<
             let mut winners = 0_usize;
             for handle in handles {
                 let outcome = handle.join().unwrap_or_else(|_| {
-                    fail(
+                    support::fail(
                         CHECK,
                         "a contending worker must not panic",
                         "worker thread panicked",
@@ -482,21 +480,22 @@ pub fn check_exactly_one_thread_wins_a_transition(new_storage: &dyn Fn() -> Box<
                 match outcome {
                     Ok(true) => winners += 1,
                     Ok(false) => {}
-                    Err(err) => fail(
+                    Err(err) => support::fail(
                         CHECK,
                         "losing a try_transition race must never be an error",
                         &format!("round {round}: Err({err:?})"),
                     ),
                 }
             }
-            expect_true(
+            support::expect_true(
                 CHECK,
                 "exactly one concurrent try_transition may win",
                 winners == 1,
                 &format!("round {round}: {winners} of {THREADS} callers won"),
             );
-            let now = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial)).state;
-            expect_true(
+            let now =
+                support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial)).state;
+            support::expect_true(
                 CHECK,
                 "the winner's transition is the one that took effect",
                 now == TrialState::Running,
@@ -515,40 +514,40 @@ pub fn check_exactly_one_thread_wins_a_transition(new_storage: &dyn Fn() -> Box<
 pub fn check_finished_trials_are_immutable(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     const CHECK: &str = "check_finished_trials_are_immutable";
     let storage = new_storage();
-    let study = single_objective(CHECK, storage.as_ref(), "immutable");
+    let study = support::single_objective(CHECK, storage.as_ref(), "immutable");
 
     for state in [TrialState::Complete, TrialState::Pruned, TrialState::Failed] {
-        let trial = trial_in(CHECK, storage.as_ref(), study, state);
-        let before = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
+        let trial = support::trial_in(CHECK, storage.as_ref(), study, state);
+        let before = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
 
-        expect_conflict(
+        support::expect_conflict(
             CHECK,
             &format!("write_params against a {state:?} trial"),
-            storage.write_params(trial, &[float_param("lr", 0.0, 1.0, 0.5)]),
+            storage.write_params(trial, &[support::float_param("lr", 0.0, 1.0, 0.5)]),
         );
-        expect_conflict(
+        support::expect_conflict(
             CHECK,
             &format!("report against a {state:?} trial"),
             storage.report(trial, 1, &[0.5]),
         );
-        expect_conflict(
+        support::expect_conflict(
             CHECK,
             &format!("set_values against a {state:?} trial"),
             storage.set_values(trial, &[0.5]),
         );
-        expect_conflict(
+        support::expect_conflict(
             CHECK,
             &format!("heartbeat against a {state:?} trial"),
             storage.heartbeat(trial, 1_234),
         );
-        expect_conflict(
+        support::expect_conflict(
             CHECK,
             &format!("set_error against a {state:?} trial"),
             storage.set_error(trial, "after the fact"),
         );
 
-        let after = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
-        expect_true(
+        let after = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
+        support::expect_true(
             CHECK,
             "a rejected write must not alter a finished trial",
             after == before,
@@ -566,22 +565,22 @@ pub fn check_finished_trials_are_immutable(new_storage: &dyn Fn() -> Box<dyn Sto
 pub fn check_write_params_is_atomic(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     const CHECK: &str = "check_write_params_is_atomic";
     let storage = new_storage();
-    let study = single_objective(CHECK, storage.as_ref(), "atomic");
+    let study = support::single_objective(CHECK, storage.as_ref(), "atomic");
 
-    let first = trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
-    expect_ok(
+    let first = support::trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
+    support::expect_ok(
         CHECK,
         "a well-formed batch must be accepted",
         storage.write_params(
             first,
             &[
-                float_param("lr", 0.0, 1.0, 0.5),
-                cat_param("opt", &["adam", "sgd"], 0),
+                support::float_param("lr", 0.0, 1.0, 0.5),
+                support::cat_param("opt", &["adam", "sgd"], 0),
             ],
         ),
     );
-    let written = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(first));
-    expect_true(
+    let written = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(first));
+    support::expect_true(
         CHECK,
         "an accepted batch writes every entry, with its distribution",
         written.params.len() == 2
@@ -593,27 +592,27 @@ pub fn check_write_params_is_atomic(new_storage: &dyn Fn() -> Box<dyn Storage>) 
 
     // "lr" is now recorded study-wide as a float; writing it as a categorical
     // is incompatible, and the *good* entry in front of it must not survive.
-    let second = trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
-    let param = expect_incompatible(
+    let second = support::trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
+    let param = support::expect_incompatible(
         CHECK,
         "an incompatible entry rejects the whole batch",
         storage.write_params(
             second,
             &[
-                float_param("fresh", 0.0, 1.0, 0.25),
-                cat_param("lr", &["a", "b"], 1),
+                support::float_param("fresh", 0.0, 1.0, 0.25),
+                support::cat_param("lr", &["a", "b"], 1),
             ],
         ),
     );
-    expect_true(
+    support::expect_true(
         CHECK,
         "the rejection must name the offending parameter",
         param == "lr",
         &format!("Error::Incompatible named `{param}`"),
     );
 
-    let untouched = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(second));
-    expect_true(
+    let untouched = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(second));
+    support::expect_true(
         CHECK,
         "a rejected batch writes nothing at all — not even the entries before the failure",
         untouched.params.is_empty() && untouched.distributions.is_empty(),
@@ -627,53 +626,54 @@ pub fn check_write_params_is_atomic(new_storage: &dyn Fn() -> Box<dyn Storage>) 
 pub fn check_distribution_compatibility_gate(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     const CHECK: &str = "check_distribution_compatibility_gate";
     let storage = new_storage();
-    let study = single_objective(CHECK, storage.as_ref(), "gate");
-    let other = single_objective(CHECK, storage.as_ref(), "unrelated");
+    let study = support::single_objective(CHECK, storage.as_ref(), "gate");
+    let other = support::single_objective(CHECK, storage.as_ref(), "unrelated");
 
-    let first = trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
-    expect_ok(
+    let first = support::trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
+    support::expect_ok(
         CHECK,
         "the first write of a parameter records its distribution",
         storage.write_params(
             first,
             &[
-                float_param("lr", 0.0, 1.0, 0.5),
-                cat_param("opt", &["adam", "sgd"], 0),
+                support::float_param("lr", 0.0, 1.0, 0.5),
+                support::cat_param("opt", &["adam", "sgd"], 0),
             ],
         ),
     );
 
     // ---- accepted: numeric bounds may drive between trials ------------------
-    let second = trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
-    expect_ok(
+    let second = support::trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
+    support::expect_ok(
         CHECK,
         "numeric bound drift must be accepted (a define-by-run space may widen)",
-        storage.write_params(second, &[float_param("lr", -10.0, 10.0, -5.0)]),
+        storage.write_params(second, &[support::float_param("lr", -10.0, 10.0, -5.0)]),
     );
-    let drifted = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(second));
-    expect_true(
+    let drifted = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(second));
+    support::expect_true(
         CHECK,
         "the widened distribution is recorded on the trial that used it",
-        drifted.distributions.get("lr") == Some(&Distribution::float(-10.0, 10.0).unwrap()),
+        drifted.distributions.get("lr")
+            == Some(&Distribution::try_new_with_float(-10.0, 10.0).unwrap()),
         &format!("{:?}", drifted.distributions.get("lr")),
     );
 
     // ---- rejected: choice set, kind, scale ---------------------------------
-    let third = trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
+    let third = support::trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
     for (invariant, batch) in [
         (
             "a changed categorical choice set must be rejected",
-            vec![cat_param("opt", &["adam", "sgd", "rmsprop"], 2)],
+            vec![support::cat_param("opt", &["adam", "sgd", "rmsprop"], 2)],
         ),
         (
             "a reordered categorical choice set must be rejected (indices would change meaning)",
-            vec![cat_param("opt", &["sgd", "adam"], 0)],
+            vec![support::cat_param("opt", &["sgd", "adam"], 0)],
         ),
         (
             "a changed distribution kind must be rejected",
             vec![(
                 "lr".to_owned(),
-                Distribution::int(0, 10).unwrap(),
+                Distribution::try_new_with_int(0, 10).unwrap(),
                 ParamValue::I64(3),
             )],
         ),
@@ -681,15 +681,15 @@ pub fn check_distribution_compatibility_gate(new_storage: &dyn Fn() -> Box<dyn S
             "a flipped log scale must be rejected",
             vec![(
                 "lr".to_owned(),
-                Distribution::float_log(0.1, 1.0).unwrap(),
+                Distribution::try_new_with_log_float(0.1, 1.0).unwrap(),
                 ParamValue::F64(0.5),
             )],
         ),
     ] {
-        expect_incompatible(CHECK, invariant, storage.write_params(third, &batch));
+        support::expect_incompatible(CHECK, invariant, storage.write_params(third, &batch));
     }
-    let untouched = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(third));
-    expect_true(
+    let untouched = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(third));
+    support::expect_true(
         CHECK,
         "a rejected incompatible write leaves the trial empty",
         untouched.params.is_empty(),
@@ -697,11 +697,11 @@ pub fn check_distribution_compatibility_gate(new_storage: &dyn Fn() -> Box<dyn S
     );
 
     // ---- the gate is per study, not global ---------------------------------
-    let elsewhere = trial_in(CHECK, storage.as_ref(), other, TrialState::Running);
-    expect_ok(
+    let elsewhere = support::trial_in(CHECK, storage.as_ref(), other, TrialState::Running);
+    support::expect_ok(
         CHECK,
         "the compatibility gate must be scoped to one study",
-        storage.write_params(elsewhere, &[cat_param("opt", &["p", "q", "r"], 2)]),
+        storage.write_params(elsewhere, &[support::cat_param("opt", &["p", "q", "r"], 2)]),
     );
 }
 
@@ -716,18 +716,18 @@ pub fn check_intermediate_values_are_ordered_and_keyed_by_step(
 ) {
     const CHECK: &str = "check_intermediate_values_are_ordered_and_keyed_by_step";
     let storage = new_storage();
-    let study = single_objective(CHECK, storage.as_ref(), "reports");
-    let trial = trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
+    let study = support::single_objective(CHECK, storage.as_ref(), "reports");
+    let trial = support::trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
 
     for (step, value) in [(10_u64, 0.9_f64), (20, 0.8), (30, 0.7)] {
-        expect_ok(
+        support::expect_ok(
             CHECK,
             "report must be accepted on a running trial",
             storage.report(trial, step, &[value]),
         );
     }
-    let frozen = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
-    expect_true(
+    let frozen = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
+    support::expect_true(
         CHECK,
         "reports are retained in the order they were accepted",
         frozen.intermediates == vec![(10, vec![0.9]), (20, vec![0.8]), (30, vec![0.7])],
@@ -736,19 +736,19 @@ pub fn check_intermediate_values_are_ordered_and_keyed_by_step(
 
     // Re-reporting a step overwrites in place: the vector does not grow and
     // the earlier steps do not move.
-    expect_ok(
+    support::expect_ok(
         CHECK,
         "re-reporting an existing step must be accepted",
         storage.report(trial, 20, &[0.1]),
     );
-    let frozen = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
-    expect_true(
+    let frozen = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
+    support::expect_true(
         CHECK,
         "a repeated step overwrites its entry instead of duplicating it",
         frozen.intermediates == vec![(10, vec![0.9]), (20, vec![0.1]), (30, vec![0.7])],
         &format!("{:?}", frozen.intermediates),
     );
-    expect_true(
+    support::expect_true(
         CHECK,
         "the most advanced accepted report is the last one",
         frozen.last_intermediate() == Some(&(30, vec![0.7])),
@@ -757,13 +757,13 @@ pub fn check_intermediate_values_are_ordered_and_keyed_by_step(
 
     // A never-seen step still appends, even when it is numerically earlier:
     // the vector is acceptance-ordered, not step-sorted.
-    expect_ok(
+    support::expect_ok(
         CHECK,
         "a new step must be appended",
         storage.report(trial, 5, &[0.6]),
     );
-    let frozen = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
-    expect_true(
+    let frozen = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
+    support::expect_true(
         CHECK,
         "a new step is appended in acceptance order",
         frozen.intermediates.len() == 4 && frozen.intermediates.last() == Some(&(5, vec![0.6])),
@@ -771,15 +771,15 @@ pub fn check_intermediate_values_are_ordered_and_keyed_by_step(
     );
 
     // Multi-objective reports are a slice from day one.
-    let multi = multi_objective(CHECK, storage.as_ref(), "multi-reports");
-    let trial = trial_in(CHECK, storage.as_ref(), multi, TrialState::Running);
-    expect_ok(
+    let multi = support::multi_objective(CHECK, storage.as_ref(), "multi-reports");
+    let trial = support::trial_in(CHECK, storage.as_ref(), multi, TrialState::Running);
+    support::expect_ok(
         CHECK,
         "a multi-objective report must be accepted",
         storage.report(trial, 1, &[0.5, 1.5]),
     );
-    let frozen = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
-    expect_true(
+    let frozen = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
+    support::expect_true(
         CHECK,
         "reported values are stored verbatim, however many there are",
         frozen.intermediates == vec![(1, vec![0.5, 1.5])],
@@ -794,33 +794,33 @@ pub fn check_pruned_trials_adopt_their_last_intermediate(
 ) {
     const CHECK: &str = "check_pruned_trials_adopt_their_last_intermediate";
     let storage = new_storage();
-    let study = single_objective(CHECK, storage.as_ref(), "pruning");
+    let study = support::single_objective(CHECK, storage.as_ref(), "pruning");
 
-    let trial = trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
-    expect_ok(
+    let trial = support::trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
+    support::expect_ok(
         CHECK,
         "report must be accepted",
         storage.report(trial, 1, &[0.9]),
     );
-    expect_ok(
+    support::expect_ok(
         CHECK,
         "report must be accepted",
         storage.report(trial, 2, &[0.4]),
     );
-    let won = expect_ok(
+    let won = support::expect_ok(
         CHECK,
         "Running -> Pruned must be legal",
         storage.try_transition(trial, TrialState::Running, TrialState::Pruned),
     );
-    expect_true(
+    support::expect_true(
         CHECK,
         "Running -> Pruned must win",
         won,
         "returned Ok(false)",
     );
 
-    let frozen = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
-    expect_true(
+    let frozen = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
+    support::expect_true(
         CHECK,
         "a pruned trial's objective value is its last intermediate value",
         frozen.objective_value() == Some(&[0.4][..]),
@@ -832,24 +832,24 @@ pub fn check_pruned_trials_adopt_their_last_intermediate(
     );
 
     // An explicitly recorded value wins over the intermediate.
-    let trial = trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
-    expect_ok(
+    let trial = support::trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
+    support::expect_ok(
         CHECK,
         "report must be accepted",
         storage.report(trial, 1, &[0.9]),
     );
-    expect_ok(
+    support::expect_ok(
         CHECK,
         "set_values must be accepted on a running trial",
         storage.set_values(trial, &[0.25]),
     );
-    expect_ok(
+    support::expect_ok(
         CHECK,
         "Running -> Pruned must be legal",
         storage.try_transition(trial, TrialState::Running, TrialState::Pruned),
     );
-    let frozen = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
-    expect_true(
+    let frozen = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
+    support::expect_true(
         CHECK,
         "a recorded value takes precedence over the last intermediate",
         frozen.objective_value() == Some(&[0.25][..]),
@@ -858,19 +858,19 @@ pub fn check_pruned_trials_adopt_their_last_intermediate(
 
     // And a completed trial reports what was set, durably, before the state
     // moved — which is the order the trait mandates.
-    let trial = trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
-    expect_ok(
+    let trial = support::trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
+    support::expect_ok(
         CHECK,
         "set_values must be accepted",
         storage.set_values(trial, &[1.5]),
     );
-    expect_ok(
+    support::expect_ok(
         CHECK,
         "Running -> Complete must be legal",
         storage.try_transition(trial, TrialState::Running, TrialState::Complete),
     );
-    let frozen = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
-    expect_true(
+    let frozen = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
+    support::expect_true(
         CHECK,
         "a completed trial reports the values recorded before it finished",
         frozen.objective_value() == Some(&[1.5][..]),
@@ -884,43 +884,43 @@ pub fn check_set_values_matches_the_direction_count(new_storage: &dyn Fn() -> Bo
     const CHECK: &str = "check_set_values_matches_the_direction_count";
     let storage = new_storage();
 
-    let single = single_objective(CHECK, storage.as_ref(), "single");
-    let trial = trial_in(CHECK, storage.as_ref(), single, TrialState::Running);
-    expect_err(
+    let single = support::single_objective(CHECK, storage.as_ref(), "single");
+    let trial = support::trial_in(CHECK, storage.as_ref(), single, TrialState::Running);
+    support::expect_err(
         CHECK,
         "a single-objective study must reject two values",
         storage.set_values(trial, &[1.0, 2.0]),
     );
-    expect_err(
+    support::expect_err(
         CHECK,
         "a single-objective study must reject an empty value list",
         storage.set_values(trial, &[]),
     );
-    expect_ok(
+    support::expect_ok(
         CHECK,
         "a single-objective study accepts one value",
         storage.set_values(trial, &[1.0]),
     );
 
-    let multi = multi_objective(CHECK, storage.as_ref(), "multi");
-    let trial = trial_in(CHECK, storage.as_ref(), multi, TrialState::Running);
-    expect_err(
+    let multi = support::multi_objective(CHECK, storage.as_ref(), "multi");
+    let trial = support::trial_in(CHECK, storage.as_ref(), multi, TrialState::Running);
+    support::expect_err(
         CHECK,
         "a two-objective study must reject one value",
         storage.set_values(trial, &[1.0]),
     );
-    expect_err(
+    support::expect_err(
         CHECK,
         "a two-objective study must reject three values",
         storage.set_values(trial, &[1.0, 2.0, 3.0]),
     );
-    expect_ok(
+    support::expect_ok(
         CHECK,
         "a two-objective study accepts two values",
         storage.set_values(trial, &[1.0, 2.0]),
     );
-    let frozen = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
-    expect_true(
+    let frozen = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
+    support::expect_true(
         CHECK,
         "set_values stores the values verbatim",
         frozen.values == Some(vec![1.0, 2.0]),
@@ -942,29 +942,29 @@ pub fn check_error_text_survives_onto_a_failed_trial(new_storage: &dyn Fn() -> B
     const MESSAGE: &str = "panic in objective: \"x\" ✗ \n\tat step 3";
 
     let storage = new_storage();
-    let study = single_objective(CHECK, storage.as_ref(), "errors");
+    let study = support::single_objective(CHECK, storage.as_ref(), "errors");
 
-    let trial = trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
-    let fresh = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
-    expect_true(
+    let trial = support::trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
+    let fresh = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
+    support::expect_true(
         CHECK,
         "a trial has no error until one is recorded",
         fresh.error.is_none(),
         &format!("{:?}", fresh.error),
     );
 
-    let (_, before) = expect_ok(
+    let (_, before) = support::expect_ok(
         CHECK,
         "sync must succeed",
         storage.sync(study, Cursor::BEGIN),
     );
-    expect_ok(
+    support::expect_ok(
         CHECK,
         "set_error must be accepted on an unfinished trial",
         storage.set_error(trial, MESSAGE),
     );
-    let stored = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
-    expect_true(
+    let stored = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
+    support::expect_true(
         CHECK,
         "set_error stores the message verbatim",
         stored.error.as_deref() == Some(MESSAGE),
@@ -972,8 +972,8 @@ pub fn check_error_text_survives_onto_a_failed_trial(new_storage: &dyn Fn() -> B
     );
 
     // The next latest-snapshot sync includes the changed trial and its error.
-    let (deltas, _) = expect_ok(CHECK, "sync must succeed", storage.sync(study, before));
-    expect_true(
+    let (deltas, _) = support::expect_ok(CHECK, "sync must succeed", storage.sync(study, before));
+    support::expect_true(
         CHECK,
         "set_error marks the trial changed and its latest snapshot carries the message",
         deltas.len() == 1
@@ -984,13 +984,13 @@ pub fn check_error_text_survives_onto_a_failed_trial(new_storage: &dyn Fn() -> B
     );
 
     // A second call replaces rather than appends.
-    expect_ok(
+    support::expect_ok(
         CHECK,
         "set_error must be repeatable",
         storage.set_error(trial, "the second attempt also failed"),
     );
-    let replaced = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
-    expect_true(
+    let replaced = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
+    support::expect_true(
         CHECK,
         "a later set_error replaces the message rather than appending to it",
         replaced.error.as_deref() == Some("the second attempt also failed"),
@@ -998,19 +998,19 @@ pub fn check_error_text_survives_onto_a_failed_trial(new_storage: &dyn Fn() -> B
     );
 
     // …and it survives the transition into the terminal state.
-    let won = expect_ok(
+    let won = support::expect_ok(
         CHECK,
         "Running -> Failed must be legal",
         storage.try_transition(trial, TrialState::Running, TrialState::Failed),
     );
-    expect_true(
+    support::expect_true(
         CHECK,
         "Running -> Failed must win",
         won,
         "returned Ok(false)",
     );
-    let failed = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
-    expect_true(
+    let failed = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
+    support::expect_true(
         CHECK,
         "a failed trial keeps its error text",
         failed.state == TrialState::Failed
@@ -1020,14 +1020,14 @@ pub fn check_error_text_survives_onto_a_failed_trial(new_storage: &dyn Fn() -> B
 
     // Immutability applies to this write like to every other.
     for state in [TrialState::Complete, TrialState::Pruned, TrialState::Failed] {
-        let finished = trial_in(CHECK, storage.as_ref(), study, state);
-        expect_conflict(
+        let finished = support::trial_in(CHECK, storage.as_ref(), study, state);
+        support::expect_conflict(
             CHECK,
             &format!("set_error against a {state:?} trial"),
             storage.set_error(finished, "too late"),
         );
     }
-    expect_not_found(
+    support::expect_not_found(
         CHECK,
         "set_error on an unknown trial",
         storage.set_error(TrialId::new(u64::MAX), "ghost"),
@@ -1039,11 +1039,11 @@ pub fn check_error_text_survives_onto_a_failed_trial(new_storage: &dyn Fn() -> B
 pub fn check_heartbeat_records_the_supplied_timestamp(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     const CHECK: &str = "check_heartbeat_records_the_supplied_timestamp";
     let storage = new_storage();
-    let study = single_objective(CHECK, storage.as_ref(), "heartbeats");
+    let study = support::single_objective(CHECK, storage.as_ref(), "heartbeats");
 
-    let trial = new_trial(CHECK, storage.as_ref(), study);
-    let fresh = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
-    expect_true(
+    let trial = support::new_trial(CHECK, storage.as_ref(), study);
+    let fresh = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
+    support::expect_true(
         CHECK,
         "a trial has no heartbeat until one is recorded",
         fresh.heartbeat_millis.is_none(),
@@ -1051,13 +1051,13 @@ pub fn check_heartbeat_records_the_supplied_timestamp(new_storage: &dyn Fn() -> 
     );
 
     for stamp in [0_u64, 1, 1_700_000_000_000, u64::MAX] {
-        expect_ok(
+        support::expect_ok(
             CHECK,
             "heartbeat must be accepted on an unfinished trial",
             storage.heartbeat(trial, stamp),
         );
-        let frozen = expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
-        expect_true(
+        let frozen = support::expect_ok(CHECK, "get_trial must succeed", storage.get_trial(trial));
+        support::expect_true(
             CHECK,
             "heartbeat stores the caller-supplied timestamp verbatim",
             frozen.heartbeat_millis == Some(stamp),
@@ -1067,8 +1067,8 @@ pub fn check_heartbeat_records_the_supplied_timestamp(new_storage: &dyn Fn() -> 
 
     // Heartbeats are legal in every non-terminal state.
     for state in [TrialState::Running, TrialState::Paused] {
-        let trial = trial_in(CHECK, storage.as_ref(), study, state);
-        expect_ok(
+        let trial = support::trial_in(CHECK, storage.as_ref(), study, state);
+        support::expect_ok(
             CHECK,
             &format!("heartbeat must be accepted on a {state:?} trial"),
             storage.heartbeat(trial, 42),

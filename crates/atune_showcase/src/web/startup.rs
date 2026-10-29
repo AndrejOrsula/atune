@@ -1,0 +1,137 @@
+//! Page startup and renderer initialization.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
+use web_sys::{Document, HtmlCanvasElement};
+
+use super::events;
+use super::model;
+use super::query;
+use super::{Dom, Shared};
+use crate::app::{self, Pace, Session};
+use crate::controller::Controller;
+
+/// Starts the browser showcase and reports asynchronous startup errors on the page.
+pub fn start() {
+    console_error_panic_hook::set_once();
+    // An existing logger is kept; a repeated start's SetLoggerError is ignored.
+    let _ = eframe::WebLogger::init(log::LevelFilter::Warn);
+    wasm_bindgen_futures::spawn_local(async {
+        if let Err(message) = run().await {
+            super::status::report_startup_error(&message);
+        }
+    });
+}
+
+async fn run() -> Result<(), String> {
+    let window = web_sys::window().ok_or("no window")?;
+    let document = window.document().ok_or("no document")?;
+    let canvas: HtmlCanvasElement = element(&document, "atune_canvas")?;
+    let dom = Rc::new(RefCell::new(Dom::try_new(&document)?));
+
+    let request = query::requested(&window.location().search().unwrap_or_default());
+    let reduced_motion = window
+        .match_media("(prefers-reduced-motion: reduce)")
+        .ok()
+        .flatten()
+        .is_some_and(|query| query.matches());
+    // The fastest pace by default, reduced motion included: a run then
+    // fills in within a few frames rather than animating trial by trial.
+    let pace = request.pace.unwrap_or(Pace::Max);
+    let controller = Controller::try_new(request.config).map_err(|error| error.to_string())?;
+    let mut session = Session::new(controller, pace, reduced_motion);
+    session.view = request.view;
+    if let Some(message) = request.formula_problem {
+        session.refuse(message);
+    }
+    if !request.problems.is_empty() {
+        dom.borrow()
+            .notice
+            .replace(Some(request.problems.join(" ")));
+    }
+    let session = Rc::new(RefCell::new(session));
+    let egui_ctx: Shared<Option<egui::Context>> = Rc::new(RefCell::new(None));
+    if let Some(worker) = model::WorkerService::new(Rc::clone(&egui_ctx)) {
+        session.borrow_mut().set_model_service(Box::new(worker));
+    }
+
+    dom.borrow_mut().sync(&session.borrow());
+    dom.borrow_mut()
+        .set_controls_enabled(false, &session.borrow());
+
+    let app_session = Rc::clone(&session);
+    let app_dom = Rc::clone(&dom);
+    let app_ctx = Rc::clone(&egui_ctx);
+    eframe::WebRunner::new()
+        .start(
+            canvas.clone(),
+            eframe::WebOptions::default(),
+            Box::new(move |cc| {
+                // Hover readings answer at once; the canvas has no other
+                // tooltips to delay.
+                cc.egui_ctx
+                    .all_styles_mut(|style| style.interaction.tooltip_delay = 0.0);
+                // The demo kit's colors, and its scheme rather than the
+                // system's: `theme.js` also follows an embedding portfolio
+                // page and a `#light` or `#dark` fragment.
+                cc.egui_ctx
+                    .style_mut_of(egui::Theme::Dark, |style| app::apply_kit(style, true));
+                cc.egui_ctx
+                    .style_mut_of(egui::Theme::Light, |style| app::apply_kit(style, false));
+                super::frame::follow_kit_theme(&cc.egui_ctx);
+                app_ctx.replace(Some(cc.egui_ctx.clone()));
+                Ok(Box::new(super::ShowcaseApp {
+                    session: app_session,
+                    dom: app_dom,
+                }) as Box<dyn eframe::App>)
+            }),
+        )
+        .await
+        .map_err(|error| format!("the renderer failed to start: {error:?}"))?;
+
+    super::frame::release_keyboard(&window, &canvas)?;
+    let ready_dom = Rc::clone(&dom);
+    let ready_document = document.clone();
+    after_two_frames(&window, move || {
+        if !ready_dom.borrow().controls_enabled {
+            return;
+        }
+        super::frame::release_focus(&ready_document, &canvas);
+        let _ = canvas.set_attribute("data-atune-ready", "true");
+        super::status::post_to_parent(&[
+            ("type", "wasm-demo-ready"),
+            ("build", super::status::BUILD),
+        ]);
+    })?;
+
+    events::wire_controls(&document, &dom, &session, &egui_ctx)?;
+    dom.borrow_mut()
+        .set_controls_enabled(true, &session.borrow());
+    Ok(())
+}
+
+pub(super) fn element<T: JsCast>(document: &Document, id: &str) -> Result<T, String> {
+    document
+        .get_element_by_id(id)
+        .ok_or_else(|| format!("missing #{id}"))?
+        .dyn_into::<T>()
+        .map_err(|_| format!("#{id} has the wrong element type"))
+}
+
+pub(super) fn after_two_frames(
+    window: &web_sys::Window,
+    then: impl FnOnce() + 'static,
+) -> Result<(), String> {
+    let window_inner = window.clone();
+    let first = Closure::once_into_js(move || {
+        let second = Closure::once_into_js(then);
+        let _ = window_inner.request_animation_frame(second.unchecked_ref());
+    });
+    window
+        .request_animation_frame(first.unchecked_ref())
+        .map(|_| ())
+        .map_err(|_| "could not schedule the readiness frame".to_owned())
+}

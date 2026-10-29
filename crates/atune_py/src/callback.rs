@@ -4,7 +4,7 @@ use atune_facade::trial::TrialState;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::convert::state_from_str;
+use crate::convert;
 use crate::frozen::FrozenTrial;
 use crate::study::Study;
 
@@ -27,7 +27,7 @@ pub(crate) fn max_trials_callback(
         .map(|states| {
             states
                 .iter()
-                .map(|state| state_from_str(state).map(TrialState::as_str))
+                .map(|state| convert::state_from_str(state).map(TrialState::as_str))
                 .collect::<PyResult<Vec<_>>>()
         })
         .transpose()?;
@@ -55,7 +55,12 @@ fn stop_at_count(
     let py = study.py();
     let study = study.borrow();
     let states: Option<Vec<TrialState>> = states
-        .map(|states| states.iter().map(|state| state_from_str(state)).collect())
+        .map(|states| {
+            states
+                .iter()
+                .map(|state| convert::state_from_str(state))
+                .collect()
+        })
         .transpose()?;
     if study.callback_trial_count(py, states.as_deref())? >= n_trials {
         study.stop()?;

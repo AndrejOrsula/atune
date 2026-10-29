@@ -286,8 +286,8 @@ impl CollectionCounter {
     }
 }
 
-struct CollectionSeed<'a> {
-    counter: &'a mut CollectionCounter,
+struct CollectionSeed<'counter> {
+    counter: &'counter mut CollectionCounter,
 }
 
 impl<'de> DeserializeSeed<'de> for CollectionSeed<'_> {
@@ -303,8 +303,8 @@ impl<'de> DeserializeSeed<'de> for CollectionSeed<'_> {
     }
 }
 
-struct CollectionVisitor<'a> {
-    counter: &'a mut CollectionCounter,
+struct CollectionVisitor<'counter> {
+    counter: &'counter mut CollectionCounter,
 }
 
 impl<'de> Visitor<'de> for CollectionVisitor<'_> {

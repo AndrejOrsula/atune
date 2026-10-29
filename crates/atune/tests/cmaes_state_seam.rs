@@ -31,9 +31,12 @@
 
 use atune::clock::ManualClock;
 use atune::cmaes::Cmaes;
-use atune::prelude::*;
-use atune::space::{Assignment, Distribution, ParamSpec, ParamValue};
-use atune::storage::Storage;
+use atune::error::Result;
+use atune::objective::{Outcome, TrialCtx};
+use atune::sampler::Sampler;
+use atune::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
+use atune::storage::{MemStorage, Storage};
+use atune::study::{Budget, Study, StudyConfig};
 use std::sync::Arc;
 
 mod support;
@@ -45,10 +48,18 @@ const HALF: usize = 18;
 /// The tuned space: two continuous parameters plus one categorical, so the
 /// mixed-space split is exercised by the acceptance test too.
 fn space() -> SpaceSchema {
-    SpaceSchema::new([
-        ParamSpec::new("x", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
-        ParamSpec::new("y", Distribution::float_log(1e-3, 1e3).unwrap()).unwrap(),
-        ParamSpec::new("opt", Distribution::cat_labels(["adam", "sgd"]).unwrap()).unwrap(),
+    SpaceSchema::try_new([
+        ParamSpec::try_new("x", Distribution::try_new_with_float(-5.0, 5.0).unwrap()).unwrap(),
+        ParamSpec::try_new(
+            "y",
+            Distribution::try_new_with_log_float(1e-3, 1e3).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new(
+            "opt",
+            Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap(),
+        )
+        .unwrap(),
     ])
     .unwrap()
 }
@@ -56,14 +67,17 @@ fn space() -> SpaceSchema {
 /// A deterministic objective over the space above.
 fn objective(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
     let x = ctx
-        .suggest("x", &Distribution::float(-5.0, 5.0)?)?
+        .suggest("x", &Distribution::try_new_with_float(-5.0, 5.0)?)?
         .as_f64()
         .unwrap();
     let y = ctx
-        .suggest("y", &Distribution::float_log(1e-3, 1e3)?)?
+        .suggest("y", &Distribution::try_new_with_log_float(1e-3, 1e3)?)?
         .as_f64()
         .unwrap();
-    let opt = ctx.suggest("opt", &Distribution::cat_labels(["adam", "sgd"])?)?;
+    let opt = ctx.suggest(
+        "opt",
+        &Distribution::try_new_with_categorical_labels(["adam", "sgd"])?,
+    )?;
     let bonus = if matches!(opt, ParamValue::Cat(0)) {
         0.0
     } else {
@@ -85,10 +99,10 @@ fn trace(study: &Study) -> Vec<Assignment> {
 /// The sampler's distribution as a comparable tuple.
 fn distribution(cmaes: &Cmaes) -> (Vec<f64>, f64, Vec<Vec<f64>>, u64) {
     (
-        cmaes.mean().unwrap(),
-        cmaes.sigma().unwrap(),
-        cmaes.covariance().unwrap(),
-        cmaes.generation(),
+        cmaes.mean().unwrap().unwrap(),
+        cmaes.sigma().unwrap().unwrap(),
+        cmaes.covariance().unwrap().unwrap(),
+        cmaes.generation().unwrap(),
     )
 }
 
@@ -103,7 +117,7 @@ fn build(storage: Arc<dyn Storage>, trials: u64, sampler: Arc<Cmaes>) -> Study {
         .storage(storage)
         .sampler(sampler as Arc<dyn Sampler>)
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(trials))
+        .budget(Budget::new_with_trials(trials))
         .create(
             StudyConfig::new("cmaes-seam")
                 .with_seed(2026)
@@ -134,9 +148,9 @@ fn acceptance_with(fresh_storage: &dyn Fn() -> Arc<dyn Storage>, label: &str, ma
     };
     assert_eq!(reference.len(), 2 * HALF, "{label}");
     assert!(
-        reference_sampler.generation() >= 4,
+        reference_sampler.generation().unwrap() >= 4,
         "{label}: the reference must cross several generations, got {}",
-        reference_sampler.generation()
+        reference_sampler.generation().unwrap()
     );
 
     // 2. Half a run, then a resume through storage with a FRESH sampler.
@@ -151,7 +165,7 @@ fn acceptance_with(fresh_storage: &dyn Fn() -> Arc<dyn Storage>, label: &str, ma
         .storage(Arc::clone(&storage))
         .sampler(Arc::clone(&resumed_sampler) as Arc<dyn Sampler>)
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(trials(2 * HALF)))
+        .budget(Budget::new_with_trials(trials(2 * HALF)))
         .load(id)
         .unwrap();
     resumed_study.optimize(objective).unwrap();
@@ -184,7 +198,7 @@ fn acceptance_with(fresh_storage: &dyn Fn() -> Arc<dyn Storage>, label: &str, ma
         distribution(&reference_sampler),
         "{label}: the resumed search distribution must be the reference's"
     );
-    assert_eq!(resumed_sampler.covariance_resets(), 0, "{label}");
+    assert_eq!(resumed_sampler.covariance_resets().unwrap(), 0, "{label}");
 }
 
 #[test]
@@ -230,7 +244,7 @@ fn a_v1_study_reopens_only_with_optuna_init_off() {
             .storage(Arc::clone(&storage))
             .sampler(Arc::new(sampler) as Arc<dyn Sampler>)
             .clock(Arc::new(ManualClock::new(0)))
-            .budget(Budget::trials(trials(2 * HALF)))
+            .budget(Budget::new_with_trials(trials(2 * HALF)))
             .load(id)
     };
     match reopen(Cmaes::new()) {
@@ -305,7 +319,7 @@ fn a_hostile_sampler_blob_is_a_typed_error_on_reopen() {
             .storage(Arc::clone(&storage))
             .sampler(Arc::new(legacy()) as Arc<dyn Sampler>)
             .clock(Arc::new(ManualClock::new(0)))
-            .budget(Budget::trials(1))
+            .budget(Budget::new_with_trials(1))
             .load(id)
     };
 
@@ -359,7 +373,8 @@ fn a_reopened_cmaes_study_continues_identically_over_a_journal() {
                 .clock(Arc::new(ManualClock::new(0)) as Arc<dyn atune::clock::Clock>)
                 .durability(Durability::Record)
                 .snapshot_every(None);
-            Arc::new(JournalStorage::with_options(&file, options).unwrap()) as Arc<dyn Storage>
+            Arc::new(JournalStorage::try_new_with_options(&file, options).unwrap())
+                as Arc<dyn Storage>
         },
         "journal",
     );
@@ -390,22 +405,22 @@ fn the_covariance_survives_a_journal_round_trip_bit_for_bit() {
     let first = Arc::new(Cmaes::new());
     let id = {
         let storage: Arc<dyn Storage> =
-            Arc::new(JournalStorage::with_options(&path, options()).unwrap());
+            Arc::new(JournalStorage::try_new_with_options(&path, options()).unwrap());
         let study = build(storage, 24, Arc::clone(&first));
         study.optimize(objective).unwrap();
         study.id()
     };
-    assert!(first.generation() > 0);
+    assert!(first.generation().unwrap() > 0);
 
     // A second process-like handle: new storage handle, new sampler instance.
     let second = Arc::new(Cmaes::new());
     let storage: Arc<dyn Storage> =
-        Arc::new(JournalStorage::with_options(&path, options()).unwrap());
+        Arc::new(JournalStorage::try_new_with_options(&path, options()).unwrap());
     let _resumed = Study::builder()
         .storage(storage)
         .sampler(Arc::clone(&second) as Arc<dyn Sampler>)
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(24))
+        .budget(Budget::new_with_trials(24))
         .load(id)
         .unwrap();
 

@@ -1,6 +1,24 @@
 //! The checkpoint contract and pause, fork and resume execution.
 
-use super::*;
+use super::support;
+use super::support::{ForkOnce, StateFailsOncePauseScheduler, StateFailsOnceSampler};
+use crate::clock::ManualClock;
+use crate::error::{Error, Result};
+use crate::id::{TrialId, WorkerId};
+use crate::objective::{Outcome, TrialCtx};
+use crate::sampler::Random;
+use crate::scheduler::{Command, Decision, NopScheduler, Scheduler};
+use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
+use crate::storage::{
+    ClaimRequest, ClaimTarget, FinalizationAcquireRequest, FinalizationIntent, MemStorage,
+    OutboxAdvanceRequest, OutboxEffectIntent, OutboxPhase, Storage, TerminalOutcome,
+    TerminalRequest,
+};
+use crate::study::{Budget, RetryPolicy, Study, StudyConfig, StudyView};
+use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 // =========================================================================
 // The CHECKPOINT CONTRACT + Pause/Fork/Resume EXECUTION
@@ -62,7 +80,7 @@ fn a_paused_trial_is_resumed_from_its_checkpoint_and_completes() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .scheduler(Arc::new(PauseThenResume::new()))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .create(StudyConfig::new("resume").with_seed(41))
         .unwrap();
 
@@ -126,9 +144,9 @@ fn a_paused_trial_is_resumed_from_its_checkpoint_and_completes() {
 
 #[test]
 fn a_fork_creates_a_child_with_the_parent_lineage_and_mutation() {
-    let space = SpaceSchema::new([
-        ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
-        ParamSpec::new("y", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new("x", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
+        ParamSpec::try_new("y", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
     ])
     .unwrap();
     let mut mutation = Assignment::new();
@@ -140,7 +158,7 @@ fn a_fork_creates_a_child_with_the_parent_lineage_and_mutation() {
             forked: AtomicBool::new(false),
             mutation,
         }))
-        .budget(Budget::trials(3))
+        .budget(Budget::new_with_trials(3))
         .create(StudyConfig::new("fork").with_seed(5).with_space(space))
         .unwrap();
 
@@ -179,9 +197,9 @@ fn a_fork_creates_a_child_with_the_parent_lineage_and_mutation() {
 
 #[test]
 fn a_fork_mutation_of_a_shape_parameter_is_refused() {
-    let space = SpaceSchema::new([ParamSpec::new(
+    let space = SpaceSchema::try_new([ParamSpec::try_new(
         "opt",
-        Distribution::cat_labels(["adam", "sgd"]).unwrap(),
+        Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap(),
     )
     .unwrap()])
     .unwrap();
@@ -194,8 +212,8 @@ fn a_fork_mutation_of_a_shape_parameter_is_refused() {
             forked: AtomicBool::new(false),
             mutation,
         }))
-        .budget(Budget::trials(2))
-        .retry_policy(RetryPolicy::times(1))
+        .budget(Budget::new_with_trials(2))
+        .retry_policy(RetryPolicy::new_with_max_retries(1))
         .create(
             StudyConfig::new("fork-shape")
                 .with_seed(5)
@@ -242,12 +260,12 @@ fn sampler_state_failure_terminalizes_and_keeps_the_full_retry_configuration() {
     let study = Study::builder()
         .storage(storage_trait)
         .sampler(Arc::new(StateFailsOnceSampler::new()))
-        .budget(Budget::trials(2))
-        .retry_policy(RetryPolicy::times(1))
+        .budget(Budget::new_with_trials(2))
+        .retry_policy(RetryPolicy::new_with_max_retries(1))
         .create(
             StudyConfig::new("sampler-state-fallback")
                 .with_seed(7)
-                .with_space(one_param_space()),
+                .with_space(support::one_param_space()),
         )
         .unwrap();
 
@@ -310,12 +328,12 @@ fn scheduler_pause_state_failure_terminalizes_and_keeps_the_retry_intent() {
     let study = Study::builder()
         .storage(storage_trait)
         .scheduler(Arc::new(StateFailsOncePauseScheduler::new()))
-        .budget(Budget::trials(2))
-        .retry_policy(RetryPolicy::times(1))
+        .budget(Budget::new_with_trials(2))
+        .retry_policy(RetryPolicy::new_with_max_retries(1))
         .create(
             StudyConfig::new("scheduler-state-fallback")
                 .with_seed(11)
-                .with_space(one_param_space()),
+                .with_space(support::one_param_space()),
         )
         .unwrap();
 
@@ -383,7 +401,7 @@ fn durable_resume_replay_acknowledges_a_terminal_race_but_direct_resume_does_not
     let storage = Arc::new(MemStorage::new());
     let study = Study::builder()
         .storage(Arc::<MemStorage>::clone(&storage))
-        .budget(Budget::trials(3))
+        .budget(Budget::new_with_trials(3))
         .create(StudyConfig::new("resume-race"))
         .unwrap();
     let lifecycle = storage.trial_lifecycle().unwrap();
@@ -397,7 +415,8 @@ fn durable_resume_replay_acknowledges_a_terminal_race_but_direct_resume_does_not
     let key = lifecycle
         .terminal_with_intent(
             TerminalRequest::new(source_token, TerminalOutcome::Complete(vec![1.0])),
-            FinalizationIntent::new().with_effect(OutboxEffectIntent::resume(0, target_id)),
+            FinalizationIntent::new()
+                .with_effect(OutboxEffectIntent::new_with_resume(0, target_id)),
         )
         .unwrap();
 

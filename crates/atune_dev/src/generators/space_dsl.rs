@@ -66,8 +66,8 @@ const SOURCES: &[Source] = &[
         path: "crates/atune_derive/src/lib.rs",
         heading: "The `#[derive(Space)]` attributes",
         lead: "The same engine reached from a Rust struct instead of a string: one \
-               `#[space(...)]` attribute per field, checked at compile time. `atune` re-exports \
-               the derive, so `use atune::prelude::*;` is the only import it needs.",
+               `#[space(...)]` attribute per field, checked at compile time. Import the re-exported \
+               derive with `use atune::Space;`.",
         publish: &[
             "The attribute grammar",
             "Type mapping",
@@ -190,6 +190,19 @@ mod tests {
             rendered.contains("`#[space(log, range = LOW..=HIGH)]`"),
             "an attribute form"
         );
+    }
+
+    #[test]
+    fn the_page_describes_named_dsl_entries_and_try_constructors() {
+        let rendered = SpaceDsl.render().unwrap();
+        for expected in [
+            "`parse_named` parses a single `name = spec` line",
+            "`parse_schema_growing` and `parse_schema_lines_growing` are the growing",
+            "Distribution::try_new_with_stepped_int",
+            "Distribution::try_new_with_log_float",
+        ] {
+            assert!(rendered.contains(expected), "{expected} missing");
+        }
     }
 
     #[test]

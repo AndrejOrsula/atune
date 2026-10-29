@@ -6,71 +6,141 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use wasm_bindgen::JsValue;
-use web_sys::Document;
+use web_sys::{
+    Document, Element, HtmlButtonElement, HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement,
+};
 
-use super::query::share_query;
-use super::text::{canvas_label, model_note, row_cells, status_sentence, summary_sentence};
-use super::{Dom, element};
-use crate::app::{Pace, Session, compact};
+use super::{Shared, startup};
+use crate::app::{Pace, Session, View};
 use crate::controller::{
     Controller, SchedulerChoice, Status, TrialOrigin, TrialOutcome, TrialRecord,
 };
+use crate::landscape::BrushKind;
+
+/// The page's semantic controls and readable state, plus what has already
+/// been written to them.
+pub(super) struct Dom {
+    document: Document,
+    pub(super) root: Element,
+    stage: Element,
+    pub(super) toggle: HtmlButtonElement,
+    pub(super) step: HtmlButtonElement,
+    pub(super) reset: HtmlButtonElement,
+    pub(super) problem: HtmlSelectElement,
+    pub(super) sampler: HtmlSelectElement,
+    pub(super) scheduler: HtmlSelectElement,
+    pub(super) budget: HtmlInputElement,
+    pub(super) seed: HtmlInputElement,
+    pub(super) random_seed: HtmlButtonElement,
+    pub(super) pace: HtmlInputElement,
+    pace_label: Element,
+    pub(super) map: HtmlSelectElement,
+    pub(super) chart: HtmlSelectElement,
+    pub(super) contours: HtmlInputElement,
+    custom: Element,
+    pub(super) formula: HtmlTextAreaElement,
+    pub(super) apply: HtmlButtonElement,
+    pub(super) brush: HtmlSelectElement,
+    pub(super) brush_size: HtmlSelectElement,
+    formula_error: Element,
+    formula_link: Element,
+    run_error: Element,
+    pub(super) share: Element,
+    pub(super) copy: HtmlButtonElement,
+    pub(super) copy_status: Element,
+    status: Element,
+    summary: Element,
+    problem_note: Element,
+    sampler_note: Element,
+    scheduler_note: Element,
+    trial_note: Element,
+    model_note: Element,
+    stat_trials: Element,
+    stat_best: Element,
+    stat_gap_label: Element,
+    stat_gap: Element,
+    stat_events_chip: Element,
+    stat_events_label: Element,
+    stat_events: Element,
+    progress: Element,
+    canvas: Element,
+    rows: Element,
+    column_x: Element,
+    column_y: Element,
+    chart_params: Element,
+    /// A sentence about the last seed or trial count that could not be used
+    /// as given, shared with the handlers that set it.
+    pub(super) notice: Shared<Option<String>>,
+    /// Whether a control has changed anything yet; until then the address
+    /// bar keeps the URL the page was opened with.
+    pub(super) user_changed: bool,
+    written_formula: Option<String>,
+    written_attributes: HashMap<(&'static str, &'static str), String>,
+    pub(super) controls_enabled: bool,
+    synced: Option<(u64, u64, u64)>,
+    synced_generation: Option<u64>,
+    synced_view: Option<(u64, u64, Pace, View, Option<BrushKind>)>,
+    rendered: Vec<Element>,
+    rendered_generation: u64,
+    best_row: Option<usize>,
+}
 
 impl Dom {
-    pub(super) fn new(document: &Document) -> Result<Self, String> {
+    pub(super) fn try_new(document: &Document) -> Result<Self, String> {
         Ok(Self {
             document: document.clone(),
-            root: element(document, "atune-showcase")?,
-            stage: element(document, "atune-stage")?,
-            toggle: element(document, "atune-toggle")?,
-            step: element(document, "atune-step")?,
-            reset: element(document, "atune-reset")?,
-            problem: element(document, "atune-function")?,
-            sampler: element(document, "atune-sampler")?,
-            scheduler: element(document, "atune-scheduler")?,
-            budget: element(document, "atune-budget")?,
-            seed: element(document, "atune-seed")?,
-            random_seed: element(document, "atune-random-seed")?,
-            pace: element(document, "atune-pace")?,
-            pace_label: element(document, "atune-pace-label")?,
-            map: element(document, "atune-map")?,
-            chart: element(document, "atune-chart")?,
-            contours: element(document, "atune-contours")?,
-            custom: element(document, "atune-custom")?,
-            formula: element(document, "atune-formula")?,
-            apply: element(document, "atune-apply")?,
-            brush: element(document, "atune-brush")?,
-            brush_size: element(document, "atune-brush-size")?,
-            formula_error: element(document, "atune-formula-error")?,
-            formula_link: element(document, "atune-formula-link")?,
-            run_error: element(document, "atune-run-error")?,
-            share: element(document, "atune-share")?,
-            copy: element(document, "atune-copy")?,
-            copy_status: element(document, "atune-copy-status")?,
-            status: element(document, "atune-status")?,
-            summary: element(document, "atune-summary")?,
-            problem_note: element(document, "atune-function-note")?,
-            sampler_note: element(document, "atune-sampler-note")?,
-            scheduler_note: element(document, "atune-scheduler-note")?,
-            trial_note: element(document, "atune-trial-note")?,
-            model_note: element(document, "atune-model-note")?,
-            stat_trials: element(document, "atune-stat-trials")?,
-            stat_best: element(document, "atune-stat-best")?,
-            stat_gap_label: element(document, "atune-stat-gap-label")?,
-            stat_gap: element(document, "atune-stat-gap")?,
-            stat_events_chip: element(document, "atune-stat-events-chip")?,
-            stat_events_label: element(document, "atune-stat-events-label")?,
-            stat_events: element(document, "atune-stat-events")?,
-            progress: element(document, "atune-progress")?,
-            canvas: element(document, "atune_canvas")?,
-            rows: element(document, "atune-trials")?,
-            column_x: element(document, "atune-column-x")?,
-            column_y: element(document, "atune-column-y")?,
-            chart_params: element(document, "atune-chart-params")?,
+            root: startup::element(document, "atune-showcase")?,
+            stage: startup::element(document, "atune-stage")?,
+            toggle: startup::element(document, "atune-toggle")?,
+            step: startup::element(document, "atune-step")?,
+            reset: startup::element(document, "atune-reset")?,
+            problem: startup::element(document, "atune-function")?,
+            sampler: startup::element(document, "atune-sampler")?,
+            scheduler: startup::element(document, "atune-scheduler")?,
+            budget: startup::element(document, "atune-budget")?,
+            seed: startup::element(document, "atune-seed")?,
+            random_seed: startup::element(document, "atune-random-seed")?,
+            pace: startup::element(document, "atune-pace")?,
+            pace_label: startup::element(document, "atune-pace-label")?,
+            map: startup::element(document, "atune-map")?,
+            chart: startup::element(document, "atune-chart")?,
+            contours: startup::element(document, "atune-contours")?,
+            custom: startup::element(document, "atune-custom")?,
+            formula: startup::element(document, "atune-formula")?,
+            apply: startup::element(document, "atune-apply")?,
+            brush: startup::element(document, "atune-brush")?,
+            brush_size: startup::element(document, "atune-brush-size")?,
+            formula_error: startup::element(document, "atune-formula-error")?,
+            formula_link: startup::element(document, "atune-formula-link")?,
+            run_error: startup::element(document, "atune-run-error")?,
+            share: startup::element(document, "atune-share")?,
+            copy: startup::element(document, "atune-copy")?,
+            copy_status: startup::element(document, "atune-copy-status")?,
+            status: startup::element(document, "atune-status")?,
+            summary: startup::element(document, "atune-summary")?,
+            problem_note: startup::element(document, "atune-function-note")?,
+            sampler_note: startup::element(document, "atune-sampler-note")?,
+            scheduler_note: startup::element(document, "atune-scheduler-note")?,
+            trial_note: startup::element(document, "atune-trial-note")?,
+            model_note: startup::element(document, "atune-model-note")?,
+            stat_trials: startup::element(document, "atune-stat-trials")?,
+            stat_best: startup::element(document, "atune-stat-best")?,
+            stat_gap_label: startup::element(document, "atune-stat-gap-label")?,
+            stat_gap: startup::element(document, "atune-stat-gap")?,
+            stat_events_chip: startup::element(document, "atune-stat-events-chip")?,
+            stat_events_label: startup::element(document, "atune-stat-events-label")?,
+            stat_events: startup::element(document, "atune-stat-events")?,
+            progress: startup::element(document, "atune-progress")?,
+            canvas: startup::element(document, "atune_canvas")?,
+            rows: startup::element(document, "atune-trials")?,
+            column_x: startup::element(document, "atune-column-x")?,
+            column_y: startup::element(document, "atune-column-y")?,
+            chart_params: startup::element(document, "atune-chart-params")?,
             notice: Rc::new(RefCell::new(None)),
             user_changed: false,
             written_formula: None,
             written_attributes: HashMap::new(),
+            controls_enabled: false,
             synced: None,
             synced_generation: None,
             synced_view: None,
@@ -117,6 +187,29 @@ impl Dom {
         self.sync_view(session);
     }
 
+    /// Keeps page controls inert until the renderer and its event handlers
+    /// have both started. Startup failure is terminal for this page load.
+    pub(super) fn set_controls_enabled(&mut self, enabled: bool, session: &Session) {
+        self.controls_enabled = enabled;
+        let disabled = !enabled;
+        self.problem.set_disabled(disabled);
+        self.sampler.set_disabled(disabled);
+        self.scheduler.set_disabled(disabled);
+        self.budget.set_disabled(disabled);
+        self.seed.set_disabled(disabled);
+        self.random_seed.set_disabled(disabled);
+        self.pace.set_disabled(disabled);
+        self.map.set_disabled(disabled);
+        self.chart.set_disabled(disabled);
+        self.contours.set_disabled(disabled);
+        self.formula.set_disabled(disabled);
+        self.apply.set_disabled(disabled);
+        self.brush.set_disabled(disabled);
+        self.brush_size.set_disabled(disabled);
+        self.copy.set_disabled(disabled);
+        self.sync_run(session);
+    }
+
     /// Writes the run's configuration into the controls. Runs only when the
     /// run itself changes, so it never overwrites a field being typed in.
     fn sync_inputs(&self, controller: &Controller) {
@@ -159,11 +252,13 @@ impl Dom {
             Status::Failed(_) => ("Stopped", false),
         };
         self.toggle.set_text_content(Some(label));
-        self.toggle.set_disabled(!toggle_enabled);
-        self.step
-            .set_disabled(!matches!(status, Status::Ready | Status::Paused(_)));
+        self.toggle
+            .set_disabled(!self.controls_enabled || !toggle_enabled);
+        self.step.set_disabled(
+            !self.controls_enabled || !matches!(status, Status::Ready | Status::Paused(_)),
+        );
         self.reset
-            .set_disabled(status == &Status::Ready && done == 0);
+            .set_disabled(!self.controls_enabled || (status == &Status::Ready && done == 0));
         let problem = &config.problem;
         let note = if problem.landscape().is_some() || problem.is_learner() {
             problem.description().into_owned()
@@ -179,12 +274,14 @@ impl Dom {
 
         // The running sentence has no trial count, so the live region speaks
         // on state changes and manual steps, not on every trial.
-        let text = status_sentence(controller);
-        if self.status.text_content().as_deref() != Some(text.as_str()) {
-            self.status.set_text_content(Some(&text));
+        if !self.root.has_attribute("data-atune-startup-failed") {
+            let text = super::text::status_sentence(controller);
+            if self.status.text_content().as_deref() != Some(text.as_str()) {
+                self.status.set_text_content(Some(&text));
+            }
         }
         self.summary
-            .set_text_content(Some(&summary_sentence(controller)));
+            .set_text_content(Some(&super::text::summary_sentence(controller)));
         self.sync_stats(controller);
         self.sync_rows(controller);
 
@@ -224,7 +321,7 @@ impl Dom {
         let _ = self.progress.set_attribute("value", &created.to_string());
         let best = controller.best();
         self.stat_best.set_text_content(Some(
-            &best.map_or_else(|| "—".to_owned(), |best| compact(best.value)),
+            &best.map_or_else(|| "—".to_owned(), |best| crate::app::compact(best.value)),
         ));
         self.stat_gap_label
             .set_text_content(Some(if problem.is_learner() {
@@ -236,7 +333,7 @@ impl Dom {
             }));
         self.stat_gap.set_text_content(Some(&best.map_or_else(
             || "—".to_owned(),
-            |best| compact(best.value - problem.optimum()),
+            |best| crate::app::compact(best.value - problem.optimum()),
         )));
         let records = controller.records();
         let count =
@@ -295,8 +392,8 @@ impl Dom {
             self.chart.set_value(view.chart.slug());
             self.contours.set_checked(view.contours);
             self.model_note
-                .set_text_content(Some(&model_note(config, view.map)));
-            let label = canvas_label(session);
+                .set_text_content(Some(&super::text::model_note(config, view.map)));
+            let label = super::text::canvas_label(session);
             self.attribute("canvas", "aria-label", label);
             self.attribute("root", "data-pace", session.pace.slug().to_owned());
             self.attribute("root", "data-map", view.map.slug().to_owned());
@@ -304,7 +401,7 @@ impl Dom {
             self.attribute("root", "data-contours", u8::from(view.contours).to_string());
             self.attribute("stage", "data-map", view.map.slug().to_owned());
             self.attribute("stage", "data-function", config.problem.slug().to_owned());
-            let link = share_query(session);
+            let link = super::query::share_query(session);
             let _ = self.share.set_attribute("href", &link);
             let _ = self.formula_link.set_attribute("href", &link);
             self.copy_status.set_text_content(None);
@@ -406,7 +503,7 @@ impl Dom {
             let Ok(row) = self.document.create_element("tr") else {
                 return;
             };
-            for text in row_cells(record) {
+            for text in super::text::row_cells(record) {
                 if let Ok(cell) = self.document.create_element("td") {
                     cell.set_text_content(Some(&text));
                     let _ = row.append_child(&cell);

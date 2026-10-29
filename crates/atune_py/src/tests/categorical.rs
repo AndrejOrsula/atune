@@ -2,7 +2,7 @@
 
 use pyo3::prelude::*;
 
-use super::run;
+use super::support;
 
 /// 26. A categorical parameter reads back as the type it was
 ///     suggested as, through both `best_trial.params` and
@@ -19,7 +19,7 @@ use super::run;
 fn categorical_params_read_back_as_the_type_they_were_suggested_as() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"categorical_types",
             cr#"
@@ -92,7 +92,10 @@ except ImportError:
                 vec![vec!["int", "str", "float", "bool", "str"]],
                 "trials_dataframe must resolve categoricals exactly as params does"
             ),
-            None => eprintln!("skipping the dataframe half: numpy is not importable"),
+            None => assert!(
+                !support::numpy_or_skip(py, "the dataframe half"),
+                "trials_dataframe raised ImportError although numpy is importable"
+            ),
         }
     });
 }
@@ -101,7 +104,7 @@ except ImportError:
 fn mixed_categorical_choices_preserve_each_scalar_type() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"mixed_categorical_types",
             cr#"
@@ -153,7 +156,7 @@ distribution_values = sorted(
 fn unsupported_categorical_choices_fail_before_schema_write() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"invalid_categorical_types",
             cr#"

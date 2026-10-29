@@ -215,7 +215,7 @@ fn build_single(storage: Arc<dyn Storage>) -> Study {
     let _ = ctx.suggest_bool("norm").unwrap();
     study.tell_failed(ctx, "diverged: nan loss").unwrap();
 
-    // #3 complete with +inf, #4 complete with NaN.
+    // #3 complete with +inf, #4 complete with NaN (exported as failed).
     let mut ctx = study.ask().unwrap().unwrap();
     let _ = ctx.suggest_f64("lr", 1e-5..=1e-1, Scale::Log).unwrap();
     study.tell(ctx, f64::INFINITY.into()).unwrap();
@@ -251,6 +251,22 @@ fn single_objective_self_round_trips() {
     assert_eq!(originals.len(), 5);
     for original in &originals {
         let imported = dst.get_trial(TrialId::new(original.number.get())).unwrap();
+        // A NaN objective exports as Optuna's `FAIL`, as Optuna's own `tell`
+        // records it. Its `atune:` degradation attributes are
+        // reserved, so the import does not restore them as user attributes.
+        if original
+            .objective_value()
+            .is_some_and(|values| values.iter().any(|value| value.is_nan()))
+        {
+            assert_eq!(
+                imported.state,
+                TrialState::Failed,
+                "state of #{}",
+                original.number.get()
+            );
+            assert_eq!(imported.objective_value(), None);
+            continue;
+        }
         assert_eq!(
             imported.state,
             original.state,
@@ -403,7 +419,10 @@ fn categorical_choice_set_survives_the_round_trip() {
     let trial = dst.get_trial(TrialId::new(0)).unwrap();
     match trial.distributions.get("algo") {
         Some(Distribution::Cat { choices }) => {
-            assert_eq!(*choices, CatChoices::new(["ppo", "sac", "td3"]).unwrap());
+            assert_eq!(
+                *choices,
+                CatChoices::try_new(["ppo", "sac", "td3"]).unwrap()
+            );
         }
         other => panic!("expected a categorical, got {other:?}"),
     }
@@ -572,7 +591,7 @@ fn assert_constrained_fixture(
         storage.study_user_attrs(STUDY).unwrap(),
         serde_json::from_value(serde_json::json!({"origin": origin})).unwrap()
     );
-    let reader = atune::study::StudyReader::new(storage, STUDY).unwrap();
+    let reader = atune::study::StudyReader::try_new(storage, STUDY).unwrap();
     let snapshot = reader.snapshot();
     for (i, trial) in snapshot.view().all().enumerate() {
         assert_eq!(trial.number.get(), u64::try_from(i).unwrap());

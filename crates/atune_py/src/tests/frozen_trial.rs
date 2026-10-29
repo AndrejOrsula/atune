@@ -2,7 +2,7 @@
 
 use pyo3::prelude::*;
 
-use super::run;
+use super::support;
 
 #[test]
 fn categorical_labels_preserve_custom_rust_labels_and_selected_index() {
@@ -14,8 +14,8 @@ fn categorical_labels_preserve_custom_rust_labels_and_selected_index() {
     trial.params.insert("flag", ParamValue::Cat(1));
     trial.distributions.insert(
         "flag".into(),
-        Distribution::cat(
-            CatChoices::from_typed([
+        Distribution::new_with_categorical_choices(
+            CatChoices::try_new_with_typed_choices([
                 ("disabled", CatChoiceValue::Bool(false)),
                 ("off", CatChoiceValue::Bool(false)),
             ])
@@ -67,12 +67,15 @@ fn fabricated_trial() -> atune_facade::trial::FrozenTrial {
     let mut distributions = BTreeMap::new();
     distributions.insert(
         "lr".to_owned(),
-        Distribution::float_log(1e-5, 1e-1).unwrap(),
+        Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
     );
-    distributions.insert("n".to_owned(), Distribution::int_step(2, 8, 2).unwrap());
+    distributions.insert(
+        "n".to_owned(),
+        Distribution::try_new_with_stepped_int(2, 8, 2).unwrap(),
+    );
     distributions.insert(
         "opt".to_owned(),
-        Distribution::cat_labels(["adam", "sgd"]).unwrap(),
+        Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap(),
     );
     distributions.insert("amp".to_owned(), Distribution::Bool);
     core.distributions = distributions;
@@ -90,7 +93,7 @@ fn frozen_trial_constraints_are_typed_and_optional() {
         let constrained = Bound::new(py, crate::frozen::FrozenTrial::new(constrained)).unwrap();
         let undeclared =
             Bound::new(py, crate::frozen::FrozenTrial::new(fabricated_trial())).unwrap();
-        let module = run(
+        let module = support::run(
             py,
             c"frozen_constraints",
             c"
@@ -127,7 +130,7 @@ fn frozen_trial_timestamps_are_aware_utc_datetimes_and_duration_is_their_differe
     crate::init_python();
     Python::attach(|py| {
         let frozen = Bound::new(py, crate::frozen::FrozenTrial::new(fabricated_trial())).unwrap();
-        let module = run(
+        let module = support::run(
             py,
             c"frozen_times",
             cr#"
@@ -192,7 +195,7 @@ fn last_step_is_the_largest_and_intermediate_values_keeps_every_component() {
     crate::init_python();
     Python::attach(|py| {
         let frozen = Bound::new(py, crate::frozen::FrozenTrial::new(fabricated_trial())).unwrap();
-        let module = run(
+        let module = support::run(
             py,
             c"frozen_steps",
             cr#"
@@ -307,7 +310,7 @@ fn distributions_describe_each_kind_with_its_bounds_or_choices() {
 fn a_finished_trial_from_a_real_run_carries_its_times_and_reports() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"frozen_real",
             cr#"
@@ -387,7 +390,7 @@ dist_kinds = sorted((name, dist["kind"]) for name, dist in done.distributions.it
 fn an_unfinished_trial_and_a_pre_start_failure_expose_exact_times() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"frozen_none",
             cr#"
@@ -476,7 +479,7 @@ idle_duration = idle[0].duration if idle else "missing"
 fn a_frozen_trial_is_a_value_not_an_identity() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"frozen_equality",
             cr#"

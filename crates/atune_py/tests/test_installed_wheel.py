@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import textwrap
@@ -19,7 +20,12 @@ from typing import Any
 import pytest
 
 _SUBPROCESS_TIMEOUT_SECONDS = 30
+# A scenario past its deadline gets SIGABRT, on which faulthandler prints every
+# thread's Python stack, so a hang names the call it is blocked in.
+_DEADLINE_DUMP_GRACE_SECONDS = 10
 _INSTALLED_WHEEL_PREFLIGHT = """
+import faulthandler as _wheel_faulthandler
+_wheel_faulthandler.enable(all_threads=True)
 import sys as _wheel_sys
 import sysconfig as _wheel_sysconfig
 import atune as _atune_wheel
@@ -47,6 +53,24 @@ def _test_python() -> str:
     return os.environ.get("ATUNE_TEST_PYTHON", sys.executable)
 
 
+def _thread_dump_at_deadline(process: subprocess.Popen[str]) -> tuple[str, str]:
+    """Stop a scenario past its deadline and collect its output.
+
+    SIGABRT makes the preflight's faulthandler write every thread's stack to
+    stderr before the process dies; SIGKILL follows if it does not exit. A
+    descendant still holding the pipes leaves the output unavailable rather
+    than blocking the test run.
+    """
+
+    for stop in (lambda: process.send_signal(signal.SIGABRT), process.kill):
+        stop()
+        try:
+            return process.communicate(timeout=_DEADLINE_DUMP_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            continue
+    return "", "(output unavailable: a descendant kept the pipes open)"
+
+
 def _run_installed(
     script: str,
     tmp_path: Path,
@@ -61,36 +85,43 @@ def _run_installed(
         if key not in {"PYTHONHOME", "PYTHONPATH"}
     }
     env["PYTHONNOUSERSITE"] = "1"
-    try:
-        completed = subprocess.run(
-            [
-                _test_python(),
-                "-I",
-                "-c",
-                _INSTALLED_WHEEL_PREFLIGHT + textwrap.dedent(script),
-            ],
-            cwd=tmp_path,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as error:
-        pytest.fail(f"installed-wheel subprocess exceeded {timeout_seconds}s: {error}")
-
-    assert completed.returncode == 0, (
-        f"installed-wheel subprocess failed with exit {completed.returncode}\n"
-        f"stdout:\n{completed.stdout}\n"
-        f"stderr:\n{completed.stderr}"
+    process = subprocess.Popen(
+        [
+            _test_python(),
+            "-I",
+            "-c",
+            _INSTALLED_WHEEL_PREFLIGHT + textwrap.dedent(script),
+        ],
+        cwd=tmp_path,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
     )
     try:
-        result = json.loads(completed.stdout)
+        stdout, stderr = process.communicate(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        stdout, stderr = _thread_dump_at_deadline(process)
+        pytest.fail(
+            f"installed-wheel subprocess exceeded {timeout_seconds}s; "
+            "its threads at the deadline are in stderr\n"
+            f"stdout:\n{stdout}\n"
+            f"stderr:\n{stderr}"
+        )
+
+    assert process.returncode == 0, (
+        f"installed-wheel subprocess failed with exit {process.returncode}\n"
+        f"stdout:\n{stdout}\n"
+        f"stderr:\n{stderr}"
+    )
+    try:
+        result = json.loads(stdout)
     except json.JSONDecodeError as error:
         pytest.fail(
             f"installed-wheel subprocess did not emit JSON: {error}\n"
-            f"stdout:\n{completed.stdout}\n"
-            f"stderr:\n{completed.stderr}"
+            f"stdout:\n{stdout}\n"
+            f"stderr:\n{stderr}"
         )
     assert isinstance(result, dict), f"subprocess result is not an object: {result!r}"
     return result
@@ -1531,4 +1562,100 @@ print(json.dumps({
     )
     assert result["ticks_at_return"] == 20
     assert result["ticks_in_call"] == 20
+    assert result["user_attrs"] == {"probe": 1}
+
+
+def test_installed_wheel_trial_storage_waits_let_other_threads_run(
+    tmp_path: Path,
+) -> None:
+    # The `Trial` side of the probe above: `suggest_float` on a new
+    # parameter, `report` and `set_user_attr` are journal writes, so each one
+    # polls the planted legacy lock and can return only if it let the
+    # heartbeat thread run. A call that keeps the GIL stops every thread of
+    # the process; a separate process then removes the lock after 10 s, the
+    # call returns with no heartbeat tick inside it, and the assertion names
+    # it. The faulthandler watchdog stays as the last bound.
+    result = _run_installed(
+        r"""
+import faulthandler
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import atune
+
+TICKS = 20
+UNLOCK_LATER = (
+    "import pathlib, sys, time; time.sleep(10); "
+    "pathlib.Path(sys.argv[1]).unlink(missing_ok=True)"
+)
+
+faulthandler.dump_traceback_later(60, exit=True)
+journal = Path("study.atj").resolve()
+study = atune.create_study(direction="minimize", storage=str(journal), seed=0)
+trial = study.ask()
+lock = Path(str(journal) + ".lock")
+ticks_in_call = {}
+
+
+def through_the_lock(name, call):
+    os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    outside = subprocess.Popen(
+        [sys.executable, "-I", "-c", UNLOCK_LATER, str(lock)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    state = {"ticks": 0, "ticks_in_call": 0, "returned": False}
+    armed = threading.Event()
+
+    def heartbeat():
+        armed.wait()
+        while state["ticks"] < TICKS:
+            state["ticks"] += 1
+            if not state["returned"]:
+                state["ticks_in_call"] += 1
+            time.sleep(0.001)
+        lock.unlink(missing_ok=True)
+
+    sys.setswitchinterval(60.0)
+    thread = threading.Thread(target=heartbeat)
+    thread.start()
+    armed.set()
+    call()
+    state["returned"] = True
+    thread.join()
+    sys.setswitchinterval(0.005)
+    outside.kill()
+    outside.wait()
+    ticks_in_call[name] = state["ticks_in_call"]
+
+
+through_the_lock("suggest_float", lambda: trial.suggest_float("x", 0.0, 1.0))
+through_the_lock("report", lambda: trial.report(0.5, 1))
+through_the_lock("set_user_attr", lambda: trial.set_user_attr("probe", 1))
+study.tell(trial, 1.0)
+faulthandler.cancel_dump_traceback_later()
+finished = study.trials[0]
+print(json.dumps({
+    "ticks_in_call": ticks_in_call,
+    "params": sorted(finished.params),
+    "intermediate_values": {str(k): v for k, v in finished.intermediate_values.items()},
+    "user_attrs": finished.user_attrs,
+}))
+""",
+        tmp_path,
+        timeout_seconds=120,
+    )
+    assert result["ticks_in_call"] == {
+        "suggest_float": 20,
+        "report": 20,
+        "set_user_attr": 20,
+    }
+    assert result["params"] == ["x"]
+    assert result["intermediate_values"] == {"1": 0.5}
     assert result["user_attrs"] == {"probe": 1}

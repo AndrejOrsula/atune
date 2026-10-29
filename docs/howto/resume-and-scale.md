@@ -86,9 +86,13 @@ observation, with nominal 100 ms polling. This recovery grace does not use
 Journal's heartbeat setting or wall-clock timestamps. Direct finalizer
 admission remains nonblocking; a terminal call's pending-work drain can invoke
 the same recovery path. A live but stalled callback can lose its ownership
-fence after the grace; its later guarded writes are rejected. Claim-acquisition errors are
-not retried automatically. In builds without `system`, including browser
-builds, recovery leaves a held claim in place and fails closed.
+fence after the grace; its later guarded writes are rejected. Recovery does not
+retry a failed acquisition. If it returns `LeaseLost`, recovery reads the claim
+once more and reports `Backpressure` only when that read confirms a different,
+held claim. An unchanged or vacant claim, or a failed read-back, preserves
+`LeaseLost`; other acquisition errors remain unchanged. In builds without `system`,
+including browser builds, recovery leaves a held claim in place and fails
+closed.
 
 Finalization callback effects may run more than once across a crash or claim
 takeover. Give external effects stable identities and make them idempotent;

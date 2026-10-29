@@ -8,15 +8,17 @@ use super::{
     OutboxKey, OutboxPhase, OutboxRecord, ParamEntry, ParamValue, Result, Scope, StateBlob,
     StudyConfig, StudyEntry, StudyId, TerminalOutcome, TerminalOutcomeOp, TerminalRequest,
     TrialEntry, TrialId, TrialNumber, TrialOwnerToken, TrialReservation, TrialState,
-    TrialTemplateRepr, UserAttrs, WorkerId, apply_param_entries, assignment_from_repr, corrupt,
-    no_study, no_trial, overflow, plan_lifecycle, unsupported, validate_user_attr_key,
+    TrialTemplateRepr, UserAttrs, WorkerId,
 };
+use crate::attrs;
+use crate::storage::journal::record;
+use crate::storage::lifecycle;
 
 impl JournalState {
     /// Applies a `create-study` op, checking the identity replay derives.
     pub(crate) fn apply_create_study(&mut self, study: StudyId, cfg: &StudyConfig) -> Result<()> {
         if study.get() != self.next_study {
-            return Err(corrupt(&format!(
+            return Err(super::corrupt(&format!(
                 "{study} was recorded where replay derives study#{}",
                 self.next_study
             )));
@@ -24,7 +26,7 @@ impl JournalState {
         self.next_study = study
             .get()
             .checked_add(1)
-            .ok_or_else(|| overflow("study id"))?;
+            .ok_or_else(|| super::overflow("study id"))?;
         self.studies.insert(
             study,
             StudyEntry {
@@ -48,11 +50,11 @@ impl JournalState {
         key: &str,
         value: &serde_json::Value,
     ) -> Result<()> {
-        validate_user_attr_key(key)
-            .map_err(|error| corrupt(&format!("study user attribute key: {error}")))?;
+        attrs::validate_user_attr_key(key)
+            .map_err(|error| super::corrupt(&format!("study user attribute key: {error}")))?;
         self.studies
             .get_mut(&study)
-            .ok_or_else(|| corrupt(&format!("user attribute for unknown study {study}")))?
+            .ok_or_else(|| super::corrupt(&format!("user attribute for unknown study {study}")))?
             .user_attrs
             .insert(key.to_owned(), value.clone());
         Ok(())
@@ -65,19 +67,19 @@ impl JournalState {
         key: &str,
         value: &serde_json::Value,
     ) -> Result<()> {
-        validate_user_attr_key(key)
-            .map_err(|error| corrupt(&format!("trial user attribute key: {error}")))?;
+        attrs::validate_user_attr_key(key)
+            .map_err(|error| super::corrupt(&format!("trial user attribute key: {error}")))?;
         if self.lifecycle.contains_key(&trial) {
-            return Err(corrupt(&format!(
+            return Err(super::corrupt(&format!(
                 "raw user attribute was recorded for lifecycle-managed {trial}"
             )));
         }
         let entry = self
             .trials
             .get(&trial)
-            .ok_or_else(|| corrupt(&format!("user attribute for unknown {trial}")))?;
+            .ok_or_else(|| super::corrupt(&format!("user attribute for unknown {trial}")))?;
         if entry.trial.state.is_finished() {
-            return Err(corrupt(&format!(
+            return Err(super::corrupt(&format!(
                 "user attribute follows terminal state {:?} for {trial}",
                 entry.trial.state
             )));
@@ -98,10 +100,12 @@ impl JournalState {
         at: u64,
     ) -> Result<()> {
         if !managed {
-            return Err(corrupt("lifecycle reserve is missing its managed marker"));
+            return Err(super::corrupt(
+                "lifecycle reserve is missing its managed marker",
+            ));
         }
         if self.lifecycle.contains_key(&id) {
-            return Err(corrupt(&format!("lifecycle reserve repeats {id}")));
+            return Err(super::corrupt(&format!("lifecycle reserve repeats {id}")));
         }
         self.apply_create_trial(study, id, number, template, at, None)?;
         self.lifecycle.insert(
@@ -124,9 +128,12 @@ impl JournalState {
         at: u64,
     ) -> Result<()> {
         let life = self.lifecycle_entry(trial)?;
-        let current = self.trials.get(&trial).ok_or_else(|| no_trial(trial))?;
+        let current = self
+            .trials
+            .get(&trial)
+            .ok_or_else(|| super::no_trial(trial))?;
         if current.trial.state != TrialState::Waiting || life.owner.is_some() {
-            return Err(corrupt(&format!(
+            return Err(super::corrupt(&format!(
                 "abandon applied to non-reservation {trial}"
             )));
         }
@@ -156,12 +163,17 @@ impl JournalState {
         state: Option<&LifecycleStateWrite>,
     ) -> Result<()> {
         let life = self.lifecycle_entry(trial)?;
-        let current = self.trials.get(&trial).ok_or_else(|| no_trial(trial))?;
+        let current = self
+            .trials
+            .get(&trial)
+            .ok_or_else(|| super::no_trial(trial))?;
         if current.trial.state != from
             || !matches!(from, TrialState::Waiting | TrialState::Paused)
             || life.owner.is_some()
         {
-            return Err(corrupt(&format!("claim applied to non-claimable {trial}")));
+            return Err(super::corrupt(&format!(
+                "claim applied to non-claimable {trial}"
+            )));
         }
         let params_for_plan = Self::params_from_repr(params);
         let state_for_plan = state.map(|state| (state.scope.clone(), state.blob.clone()));
@@ -180,7 +192,7 @@ impl JournalState {
         }
         let plan = {
             let facts = self.lifecycle_facts(trial, &states, None, &[])?;
-            plan_lifecycle(&facts, LifecycleRequest::Claim(&claim))?
+            lifecycle::plan_lifecycle(&facts, LifecycleRequest::Claim(&claim))?
         };
         let LifecyclePlan::Claim {
             epoch: planned_epoch,
@@ -191,7 +203,7 @@ impl JournalState {
             return Err(Error::Storage("claim planner returned wrong plan".into()));
         };
         if epoch != planned_epoch || heartbeat_seq != planned_heartbeat_seq {
-            return Err(corrupt(&format!(
+            return Err(super::corrupt(&format!(
                 "claim epoch metadata for {trial} is inconsistent"
             )));
         }
@@ -199,18 +211,18 @@ impl JournalState {
         let study = self
             .studies
             .get(&study_id)
-            .ok_or_else(|| no_study(study_id))?;
+            .ok_or_else(|| super::no_study(study_id))?;
         let next_seq = self.next_seq_for(trial)?;
         let mut updated = current.trial.clone();
         let mut seen = study.seen.clone();
-        apply_param_entries(&mut updated, &mut seen, params);
+        super::apply_param_entries(&mut updated, &mut seen, params);
         updated.state = TrialState::Running;
         updated.worker = Some(worker);
         updated.heartbeat_millis = Some(heartbeat_millis);
 
         self.studies
             .get_mut(&study_id)
-            .ok_or_else(|| no_study(study_id))?
+            .ok_or_else(|| super::no_study(study_id))?
             .seen = seen;
         if let Some(state) = state {
             self.states.insert(state.scope.clone(), state.blob.clone());
@@ -218,7 +230,7 @@ impl JournalState {
         let lifecycle = self
             .lifecycle
             .get_mut(&trial)
-            .ok_or_else(|| unsupported("claim"))?;
+            .ok_or_else(|| super::unsupported("claim"))?;
         lifecycle.owner = Some(worker);
         lifecycle.epoch = epoch;
         lifecycle.heartbeat_seq = heartbeat_seq;
@@ -235,24 +247,29 @@ impl JournalState {
         heartbeat_seq: u64,
     ) -> Result<()> {
         let life = self.lifecycle_entry(trial)?;
-        let current = self.trials.get(&trial).ok_or_else(|| no_trial(trial))?;
+        let current = self
+            .trials
+            .get(&trial)
+            .ok_or_else(|| super::no_trial(trial))?;
         let expected_seq = life
             .heartbeat_seq
             .checked_add(1)
-            .ok_or_else(|| overflow("heartbeat sequence"))?;
+            .ok_or_else(|| super::overflow("heartbeat sequence"))?;
         if current.trial.state != TrialState::Running
             || life.owner != Some(worker)
             || life.epoch != epoch
             || heartbeat_seq != expected_seq
         {
-            return Err(corrupt(&format!("renew fence for {trial} is inconsistent")));
+            return Err(super::corrupt(&format!(
+                "renew fence for {trial} is inconsistent"
+            )));
         }
         let next_seq = self.next_seq_for(trial)?;
         let mut updated = current.trial.clone();
         updated.heartbeat_millis = Some(heartbeat_millis);
         self.lifecycle
             .get_mut(&trial)
-            .ok_or_else(|| unsupported("renew"))?
+            .ok_or_else(|| super::unsupported("renew"))?
             .heartbeat_seq = heartbeat_seq;
         self.commit_trial_at(trial, updated, next_seq)
     }
@@ -278,7 +295,10 @@ impl JournalState {
         at: u64,
     ) -> Result<()> {
         let effective_intent = intent.cloned().unwrap_or_default();
-        let current = self.trials.get(&trial).ok_or_else(|| no_trial(trial))?;
+        let current = self
+            .trials
+            .get(&trial)
+            .ok_or_else(|| super::no_trial(trial))?;
         let mut scopes = Vec::new();
         if effective_intent.sampler_state.is_some() {
             scopes.push(Scope::Sampler(current.study));
@@ -291,7 +311,7 @@ impl JournalState {
         let existing_outbox = owner
             .map(|owner| OutboxKey::new(trial, owner, epoch))
             .and_then(|key| self.outboxes.get(&key).cloned());
-        let observation = LeaseObservation::from_parts(
+        let observation = LeaseObservation::new(
             trial,
             observed_state,
             owner,
@@ -303,23 +323,23 @@ impl JournalState {
             .with_intent(effective_intent);
         let plan = {
             let facts = self.lifecycle_facts(trial, &states, existing_outbox.as_ref(), &targets)?;
-            plan_lifecycle(&facts, LifecycleRequest::FailStale(&stale_request))?
+            lifecycle::plan_lifecycle(&facts, LifecycleRequest::FailStale(&stale_request))?
         };
         let planned_key = match plan {
             LifecyclePlan::StaleWon { key } => key,
             LifecyclePlan::StaleRaceLost => {
-                return Err(corrupt(&format!(
+                return Err(super::corrupt(&format!(
                     "stale failure fence for {trial} is inconsistent"
                 )));
             }
-            _ => return Err(corrupt("stale replay planner returned wrong plan")),
+            _ => return Err(super::corrupt("stale replay planner returned wrong plan")),
         };
         if Some(planned_key.worker()) != owner || planned_key.epoch() != epoch {
-            return Err(corrupt(&format!(
+            return Err(super::corrupt(&format!(
                 "stale failure key for {trial} is inconsistent"
             )));
         }
-        let owner = owner.ok_or_else(|| corrupt("stale failure has no owner"))?;
+        let owner = owner.ok_or_else(|| super::corrupt("stale failure has no owner"))?;
         let next_seq = self.next_seq_for(trial)?;
         let study_id = current.study;
         let mut updated = current.trial.clone();
@@ -337,7 +357,7 @@ impl JournalState {
         }
         self.lifecycle
             .get_mut(&trial)
-            .ok_or_else(|| unsupported("fail_stale"))?
+            .ok_or_else(|| super::unsupported("fail_stale"))?
             .owner = None;
         self.commit_trial_at(trial, updated, next_seq)?;
         if let Some(intent) = intent {
@@ -369,7 +389,10 @@ impl JournalState {
         epoch: u64,
         mutation: &FencedMutationOp,
     ) -> Result<()> {
-        let current = self.trials.get(&trial).ok_or_else(|| no_trial(trial))?;
+        let current = self
+            .trials
+            .get(&trial)
+            .ok_or_else(|| super::no_trial(trial))?;
         let study_id = current.study;
         let mutation_for_plan = match mutation {
             FencedMutationOp::WriteParams { params } => {
@@ -429,7 +452,8 @@ impl JournalState {
         );
         let (pause, planned_constraint_arity) = {
             let facts = self.lifecycle_facts(trial, &states, None, &[])?;
-            let plan = plan_lifecycle(&facts, LifecycleRequest::Fenced(&fenced_request))?;
+            let plan =
+                lifecycle::plan_lifecycle(&facts, LifecycleRequest::Fenced(&fenced_request))?;
             let LifecyclePlan::Fenced {
                 pause,
                 constraint_arity,
@@ -442,7 +466,7 @@ impl JournalState {
         let study = self
             .studies
             .get(&study_id)
-            .ok_or_else(|| no_study(study_id))?;
+            .ok_or_else(|| super::no_study(study_id))?;
         let mut updated = current.trial.clone();
         let mut seen = study.seen.clone();
         let constraint_arity = planned_constraint_arity;
@@ -450,7 +474,7 @@ impl JournalState {
         let mut seam_state = None;
         let applied_pause = match mutation {
             FencedMutationOp::WriteParams { params } => {
-                apply_param_entries(&mut updated, &mut seen, params);
+                super::apply_param_entries(&mut updated, &mut seen, params);
                 false
             }
             FencedMutationOp::Report { step, values } => {
@@ -495,11 +519,11 @@ impl JournalState {
         let next_seq = self.next_seq_for(trial)?;
         self.studies
             .get_mut(&study_id)
-            .ok_or_else(|| no_study(study_id))?
+            .ok_or_else(|| super::no_study(study_id))?
             .seen = seen;
         self.studies
             .get_mut(&study_id)
-            .ok_or_else(|| no_study(study_id))?
+            .ok_or_else(|| super::no_study(study_id))?
             .constraint_arity = constraint_arity;
         if let Some(state) = state_write {
             self.states.insert(state.scope, state.blob);
@@ -516,7 +540,7 @@ impl JournalState {
         if applied_pause {
             self.lifecycle
                 .get_mut(&trial)
-                .ok_or_else(|| unsupported("pause"))?
+                .ok_or_else(|| super::unsupported("pause"))?
                 .owner = None;
         }
         self.commit_trial_at(trial, updated, next_seq)
@@ -536,11 +560,11 @@ impl JournalState {
             .outboxes
             .get(&key)
             .cloned()
-            .ok_or_else(|| corrupt(&format!("advance unknown outbox {key:?}")))?;
+            .ok_or_else(|| super::corrupt(&format!("advance unknown outbox {key:?}")))?;
         let trial = self
             .trials
             .get(&key.trial_id())
-            .ok_or_else(|| no_trial(key.trial_id()))?;
+            .ok_or_else(|| super::no_trial(key.trial_id()))?;
         let study_id = trial.study;
         let mut scopes = Vec::new();
         if sampler_state.is_some() {
@@ -560,7 +584,8 @@ impl JournalState {
         };
         let (planned_phase, changed) = {
             let facts = self.lifecycle_facts(key.trial_id(), &states, Some(&record), &targets)?;
-            let plan = plan_lifecycle(&facts, LifecycleRequest::AdvanceOutbox(&advance))?;
+            let plan =
+                lifecycle::plan_lifecycle(&facts, LifecycleRequest::AdvanceOutbox(&advance))?;
             let LifecyclePlan::AdvanceOutbox { phase, changed } = plan else {
                 return Err(Error::Storage("outbox planner returned wrong plan".into()));
             };
@@ -600,26 +625,26 @@ impl JournalState {
             .outboxes
             .get(&key.outbox())
             .cloned()
-            .ok_or_else(|| corrupt(&format!("complete unknown outbox {key:?}")))?;
+            .ok_or_else(|| super::corrupt(&format!("complete unknown outbox {key:?}")))?;
         let effect = record
             .intent
             .effects
             .iter()
             .find(|effect| effect.id == key.effect_id())
-            .ok_or_else(|| corrupt("complete unknown outbox effect"))?;
+            .ok_or_else(|| super::corrupt("complete unknown outbox effect"))?;
         if record.completed_effects.contains(&key) {
             return Ok(());
         }
         if matches!(effect.effect, OutboxEffect::CreateReplacement(_))
             && !self.replacement_effects.contains_key(&key)
         {
-            return Err(corrupt(
+            return Err(super::corrupt(
                 "replacement effect completed without a replacement result",
             ));
         }
         self.outboxes
             .get_mut(&key.outbox())
-            .ok_or_else(|| corrupt("complete outbox disappeared"))?
+            .ok_or_else(|| super::corrupt("complete outbox disappeared"))?
             .completed_effects
             .push(key);
         Ok(())
@@ -643,31 +668,31 @@ impl JournalState {
         at: u64,
     ) -> Result<()> {
         if self.replacement_effects.contains_key(&effect_key) {
-            return Err(corrupt("replacement effect is recorded twice"));
+            return Err(super::corrupt("replacement effect is recorded twice"));
         }
         let record = self
             .outboxes
             .get(&effect_key.outbox())
             .cloned()
-            .ok_or_else(|| corrupt("replacement references unknown outbox"))?;
+            .ok_or_else(|| super::corrupt("replacement references unknown outbox"))?;
         let effect = record
             .intent
             .effects
             .iter()
             .find(|effect| effect.id == effect_key.effect_id())
-            .ok_or_else(|| corrupt("replacement references unknown effect"))?;
+            .ok_or_else(|| super::corrupt("replacement references unknown effect"))?;
         let OutboxEffect::CreateReplacement(replacement) = &effect.effect else {
-            return Err(corrupt(
+            return Err(super::corrupt(
                 "replacement op references a non-replacement effect",
             ));
         };
         if record.completed_effects.contains(&effect_key) {
-            return Err(corrupt("replacement effect was already complete"));
+            return Err(super::corrupt("replacement effect was already complete"));
         }
         let source = self
             .trials
             .get(&effect_key.outbox().trial_id())
-            .ok_or_else(|| no_trial(effect_key.outbox().trial_id()))?;
+            .ok_or_else(|| super::no_trial(effect_key.outbox().trial_id()))?;
         let next_scope =
             crate::storage::replacement_scope(source.study, TrialId::new(self.next_trial));
         let states = self.lifecycle_states([next_scope]);
@@ -679,31 +704,23 @@ impl JournalState {
                 Some(&record),
                 &targets,
             )?;
-            plan_lifecycle(&facts, LifecycleRequest::CreateReplacement(effect_key))?
+            lifecycle::plan_lifecycle(&facts, LifecycleRequest::CreateReplacement(effect_key))?
         };
-        let (planned_trial, planned_number, planned_metadata) = match plan {
-            LifecyclePlan::CreateReplacement {
-                trial,
-                number,
-                metadata,
-            } => (trial, number, metadata),
-            LifecyclePlan::ReplacementExhausted => {
-                return Err(corrupt("replacement budget was exhausted during replay"));
-            }
-            _ => return Err(corrupt("replacement replay planner returned wrong plan")),
-        };
+        let (planned_trial, planned_number, planned_metadata) = replacement_plan(plan)?;
         if replacement.attempt != attempt
             || replacement.retry_of != retry_of
             || template != Some(&TrialTemplateRepr::from(&replacement.template))
         {
-            return Err(corrupt("replacement payload differs from its intent"));
+            return Err(super::corrupt(
+                "replacement payload differs from its intent",
+            ));
         }
         if source.study != study
             || replacement
                 .retry_of
                 .is_some_and(|retry_source| retry_source != effect_key.outbox().trial_id())
         {
-            return Err(corrupt(
+            return Err(super::corrupt(
                 "replacement source study or lineage is inconsistent",
             ));
         }
@@ -717,7 +734,7 @@ impl JournalState {
                     serde_json::json!({"attempt": attempt, "retry_of": retry_of}),
                 )
         {
-            return Err(corrupt(
+            return Err(super::corrupt(
                 "replacement identity is inconsistent with lifecycle state",
             ));
         }
@@ -725,7 +742,7 @@ impl JournalState {
         self.apply_lifecycle_reserve(study, trial, number, template, true, at)?;
         self.trials
             .get_mut(&trial)
-            .ok_or_else(|| corrupt("replacement trial disappeared"))?
+            .ok_or_else(|| super::corrupt("replacement trial disappeared"))?
             .trial
             .retries = attempt;
         self.states.insert(scope, state);
@@ -733,7 +750,7 @@ impl JournalState {
             .insert(effect_key, TrialReservation::new(trial));
         self.outboxes
             .get_mut(&effect_key.outbox())
-            .ok_or_else(|| corrupt("replacement outbox disappeared"))?
+            .ok_or_else(|| super::corrupt("replacement outbox disappeared"))?
             .completed_effects
             .push(effect_key);
         Ok(())
@@ -750,7 +767,7 @@ impl JournalState {
         let request =
             crate::storage::FinalizedStateRequest::new(trial, scope.clone(), blob.clone());
         let facts = self.lifecycle_facts(trial, &states, None, &[])?;
-        let plan = plan_lifecycle(&facts, LifecycleRequest::FinalizedState(&request))?;
+        let plan = lifecycle::plan_lifecycle(&facts, LifecycleRequest::FinalizedState(&request))?;
         debug_assert!(matches!(plan, LifecyclePlan::FinalizedState));
         self.states.insert(scope.clone(), blob.clone());
         Ok(())
@@ -767,7 +784,10 @@ impl JournalState {
         intent: Option<&FinalizationIntent>,
         at: u64,
     ) -> Result<()> {
-        let current = self.trials.get(&trial).ok_or_else(|| no_trial(trial))?;
+        let current = self
+            .trials
+            .get(&trial)
+            .ok_or_else(|| super::no_trial(trial))?;
         let study_id = current.study;
         let terminal_outcome = match outcome {
             TerminalOutcomeOp::Complete { values } => {
@@ -794,7 +814,7 @@ impl JournalState {
         );
         let plan = {
             let facts = self.lifecycle_facts(trial, &states, existing_outbox.as_ref(), &targets)?;
-            plan_lifecycle(
+            lifecycle::plan_lifecycle(
                 &facts,
                 LifecycleRequest::Terminal {
                     request: &terminal_request,
@@ -808,7 +828,7 @@ impl JournalState {
             ));
         };
         if key != expected_key {
-            return Err(corrupt(&format!(
+            return Err(super::corrupt(&format!(
                 "terminal key for {trial} is inconsistent"
             )));
         }
@@ -839,7 +859,7 @@ impl JournalState {
         }
         self.lifecycle
             .get_mut(&trial)
-            .ok_or_else(|| unsupported("terminal"))?
+            .ok_or_else(|| super::unsupported("terminal"))?
             .owner = None;
         self.commit_trial_at(trial, updated, next_seq)?;
         if let Some(intent) = intent {
@@ -868,12 +888,15 @@ impl JournalState {
             .trials
             .get(&trial)
             .map(|entry| entry.study)
-            .ok_or_else(|| no_trial(trial))?;
-        let entry = self.trials.get_mut(&trial).ok_or_else(|| no_trial(trial))?;
+            .ok_or_else(|| super::no_trial(trial))?;
+        let entry = self
+            .trials
+            .get_mut(&trial)
+            .ok_or_else(|| super::no_trial(trial))?;
         let study = self
             .studies
             .get_mut(&study_id)
-            .ok_or_else(|| no_study(study_id))?;
+            .ok_or_else(|| super::no_study(study_id))?;
         study.updates.remove(&(entry.seq, trial));
         study.updates.insert((seq, trial));
         entry.trial = updated;
@@ -893,7 +916,7 @@ impl JournalState {
         worker: Option<WorkerId>,
     ) -> Result<()> {
         if id.get() != self.next_trial {
-            return Err(corrupt(&format!(
+            return Err(super::corrupt(&format!(
                 "{id} was recorded where replay derives trial#{}",
                 self.next_trial
             )));
@@ -901,9 +924,9 @@ impl JournalState {
         let entry = self
             .studies
             .get_mut(&study)
-            .ok_or_else(|| corrupt(&format!("{id} belongs to unknown {study}")))?;
+            .ok_or_else(|| super::corrupt(&format!("{id} belongs to unknown {study}")))?;
         if number.get() != entry.next_number {
-            return Err(corrupt(&format!(
+            return Err(super::corrupt(&format!(
                 "{id} was recorded as {number} where replay derives trial-number#{}",
                 entry.next_number
             )));
@@ -911,15 +934,15 @@ impl JournalState {
         let next_number = number
             .get()
             .checked_add(1)
-            .ok_or_else(|| overflow("trial number"))?;
+            .ok_or_else(|| super::overflow("trial number"))?;
         let seq = entry
             .seq
             .checked_add(1)
-            .ok_or_else(|| overflow("sequence"))?;
+            .ok_or_else(|| super::overflow("sequence"))?;
         let next_trial = id
             .get()
             .checked_add(1)
-            .ok_or_else(|| overflow("trial id"))?;
+            .ok_or_else(|| super::overflow("trial id"))?;
 
         let mut trial = FrozenTrial::new(id, number, study, at);
         if let Some(template) = template {
@@ -927,7 +950,7 @@ impl JournalState {
             // before sampling; their distributions are not, so they are not
             // recorded here and do not enter the compatibility gate until a
             // `write_params` supplies them.
-            trial.params = assignment_from_repr(&template.fixed);
+            trial.params = record::assignment_from_repr(&template.fixed);
             trial.parent = template.parent;
         }
         trial.worker = worker;
@@ -946,15 +969,14 @@ impl JournalState {
         let entry = self
             .trials
             .get_mut(&trial)
-            .ok_or_else(|| corrupt(&format!("params for unknown {trial}")))?;
-        let study = self
-            .studies
-            .get_mut(&entry.study)
-            .ok_or_else(|| corrupt(&format!("{trial} belongs to unknown {}", entry.study)))?;
+            .ok_or_else(|| super::corrupt(&format!("params for unknown {trial}")))?;
+        let study = self.studies.get_mut(&entry.study).ok_or_else(|| {
+            super::corrupt(&format!("{trial} belongs to unknown {}", entry.study))
+        })?;
         let seq = study
             .seq
             .checked_add(1)
-            .ok_or_else(|| overflow("sequence"))?;
+            .ok_or_else(|| super::overflow("sequence"))?;
 
         for param in params {
             entry
@@ -986,20 +1008,35 @@ impl JournalState {
         let entry = self
             .trials
             .get_mut(&trial)
-            .ok_or_else(|| corrupt(&format!("a write against unknown {trial}")))?;
-        let study = self
-            .studies
-            .get_mut(&entry.study)
-            .ok_or_else(|| corrupt(&format!("{trial} belongs to unknown {}", entry.study)))?;
+            .ok_or_else(|| super::corrupt(&format!("a write against unknown {trial}")))?;
+        let study = self.studies.get_mut(&entry.study).ok_or_else(|| {
+            super::corrupt(&format!("{trial} belongs to unknown {}", entry.study))
+        })?;
         let seq = study
             .seq
             .checked_add(1)
-            .ok_or_else(|| overflow("sequence"))?;
+            .ok_or_else(|| super::overflow("sequence"))?;
         edit(&mut entry.trial);
         study.updates.remove(&(entry.seq, trial));
         study.updates.insert((seq, trial));
         study.seq = seq;
         entry.seq = seq;
         Ok(())
+    }
+}
+
+fn replacement_plan(plan: LifecyclePlan) -> Result<(TrialId, u64, StateBlob)> {
+    match plan {
+        LifecyclePlan::CreateReplacement {
+            trial,
+            number,
+            metadata,
+        } => Ok((trial, number, metadata)),
+        LifecyclePlan::ReplacementExhausted => Err(super::corrupt(
+            "replacement budget was exhausted during replay",
+        )),
+        _ => Err(super::corrupt(
+            "replacement replay planner returned wrong plan",
+        )),
     }
 }

@@ -18,7 +18,7 @@ reinforcement learning. Start with `create_study`; the samplers live in
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from enum import Enum
-from typing import Any, TypeAlias, TypeVar
+from typing import Any, Literal, TypeAlias, TypeVar
 
 import datetime
 import numpy.typing
@@ -357,6 +357,9 @@ class OnlineTuner:
     def suggest(self) -> dict[str, float]:
         """Returns an owned dictionary of the next round's values in cluster order."""
 
+class OutcomeUncertainError(AtuneError):
+    """Raised when a mutation was submitted but whether it committed is unknown. Do not retry it blindly, which can apply it twice: read the study's durable state first and resubmit only what is missing."""
+
 class Paused(AtuneError):
     """Raised when a scheduler pauses the running trial; the trial is resumable, not finished."""
 
@@ -424,6 +427,9 @@ class ResourceLedger:
         """The resource unit every amount is in (`"steps"`, `"episodes"`,
         `"walltime_ms"`, or a custom name).
         """
+
+class RetryableError(AtuneError):
+    """Raised when a concurrent worker won a race or the trial's lease was lost. Re-read state and retry: the error is transient, though replaying an arbitrary operation is not guaranteed safe."""
 
 class Study:
     """A Python-callable study handle."""
@@ -887,11 +893,12 @@ class Study:
         whatever it returns.
         """
 
-    def tell(self, trial: Trial, values: float | Sequence[float] | None = None, *, state: str | TrialState | None = None) -> None:
+    def tell(self, trial: Trial, values: float | Sequence[float] | None = None, *, state: Literal["complete", "pruned", "failed"] | TrialState | None = None) -> None:
         """Tells the outstanding trial its terminal state.
 
-        The default (`state=None`) **completes** the trial with `values` (a float
-        or a sequence of floats). `state="pruned"` records it
+        The default (`state=None`, or the explicit `state="complete"`)
+        **completes** the trial with `values` (a float or a sequence of floats).
+        `state="pruned"` records it
         `pruned` — no values are written,
         its last intermediate becomes its objective. `state="failed"` records it
         `failed`, with `values` (if given)
@@ -899,7 +906,8 @@ class Study:
         prune or a failure, which the `optimize` path did implicitly through raised
         sentinels.
 
-        A default (`state=None`) completion is **not** unconditionally recorded
+        A default (`state=None`) or explicit `state="complete"` completion is
+        **not** unconditionally recorded
         `Complete`: the trial's context is consulted first, and a scheduler
         decision is authoritative even on the manual path (the same rule core's
         `run_trial` follows). If a scheduler

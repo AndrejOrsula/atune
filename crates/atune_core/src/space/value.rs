@@ -5,6 +5,7 @@ use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::BTreeSet;
 
 /// One parameter's value, **typed**.
 ///
@@ -188,7 +189,7 @@ pub enum ValueKind {
 ///
 /// Labels remain the stable schema identity, while this payload preserves the
 /// scalar type a language binding must reconstruct. Floating-point values are
-/// accepted by [`CatChoices::from_typed`] only when finite.
+/// accepted by [`CatChoices::try_new_with_typed_choices`] only when finite.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum CatChoiceValue {
@@ -322,13 +323,13 @@ struct VersionedCatChoices {
 /// ```
 /// use atune_core::space::CatChoices;
 ///
-/// let choices = CatChoices::new(["adam", "sgd"]).unwrap();
+/// let choices = CatChoices::try_new(["adam", "sgd"]).unwrap();
 /// assert_eq!(choices.len(), 2);
 /// assert_eq!(choices.label(1), Some("sgd"));
 /// assert_eq!(choices.index_of("adam"), Some(0));
 ///
-/// CatChoices::new(["a", "a"]).unwrap_err();
-/// CatChoices::new(Vec::<String>::new()).unwrap_err();
+/// CatChoices::try_new(["a", "a"]).unwrap_err();
+/// CatChoices::try_new(Vec::<String>::new()).unwrap_err();
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CatChoices {
@@ -343,12 +344,12 @@ impl CatChoices {
     ///
     /// [`Error::InvalidSpace`] if the list is empty, contains duplicates, or
     /// holds more than `u32::MAX` entries.
-    pub fn new<I, S>(labels: I) -> Result<Self>
+    pub fn try_new<I, S>(labels: I) -> Result<Self>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        Self::from_typed(labels.into_iter().map(|label| {
+        Self::try_new_with_typed_choices(labels.into_iter().map(|label| {
             let label: String = label.into();
             let value = CatChoiceValue::String(label.clone());
             (label, value)
@@ -357,14 +358,14 @@ impl CatChoices {
 
     /// Builds a choice set from stable labels and exact scalar payloads.
     ///
-    /// This is the path language bindings use. [`CatChoices::new`] remains the
+    /// This is the path language bindings use. [`CatChoices::try_new`] remains the
     /// ordinary all-string path.
     ///
     /// # Errors
     ///
     /// [`Error::InvalidSpace`] if the list is empty, contains duplicate labels,
     /// contains a non-finite float, or holds more than `u32::MAX` entries.
-    pub fn from_typed<I, S>(choices: I) -> Result<Self>
+    pub fn try_new_with_typed_choices<I, S>(choices: I) -> Result<Self>
     where
         I: IntoIterator<Item = (S, CatChoiceValue)>,
         S: Into<String>,
@@ -375,7 +376,7 @@ impl CatChoices {
             .collect::<Vec<_>>();
         validate_choice_count(choices.len())?;
 
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         let mut labels = Vec::with_capacity(choices.len());
         let mut values = Vec::with_capacity(choices.len());
         for (label, value) in choices {
@@ -493,7 +494,7 @@ impl TryFrom<Vec<String>> for CatChoices {
     type Error = Error;
 
     fn try_from(labels: Vec<String>) -> Result<Self> {
-        Self::new(labels)
+        Self::try_new(labels)
     }
 }
 
@@ -548,7 +549,7 @@ impl<'de> Deserialize<'de> for CatChoices {
                 let versioned: VersionedCatChoices =
                     serde_json::from_value(serde_json::Value::Object(object))
                         .map_err(serde::de::Error::custom)?;
-                Self::from_typed(
+                Self::try_new_with_typed_choices(
                     versioned
                         .choices
                         .into_iter()
@@ -641,19 +642,19 @@ mod tests {
     #[test]
     fn choices_reject_empty_and_duplicate_sets() {
         assert!(matches!(
-            CatChoices::new(Vec::<String>::new()),
+            CatChoices::try_new(Vec::<String>::new()),
             Err(Error::InvalidSpace(_))
         ));
         assert!(matches!(
-            CatChoices::new(["adam", "sgd", "adam"]),
+            CatChoices::try_new(["adam", "sgd", "adam"]),
             Err(Error::InvalidSpace(_))
         ));
-        CatChoices::new(["adam", "sgd"]).unwrap();
+        CatChoices::try_new(["adam", "sgd"]).unwrap();
     }
 
     #[test]
     fn choices_index_both_ways() {
-        let choices = CatChoices::new(["a", "b", "c"]).unwrap();
+        let choices = CatChoices::try_new(["a", "b", "c"]).unwrap();
         assert_eq!(choices.count(), 3);
         assert_eq!(choices.label(2), Some("c"));
         assert_eq!(choices.label(3), None);
@@ -668,7 +669,7 @@ mod tests {
 
     #[test]
     fn typed_lookup_never_reinterprets_a_label() {
-        let choices = CatChoices::from_typed([
+        let choices = CatChoices::try_new_with_typed_choices([
             ("1", CatChoiceValue::String("1".to_owned())),
             ("one", CatChoiceValue::I64(1)),
         ])
@@ -684,7 +685,7 @@ mod tests {
     /// otherwise a hand-edited journal could reintroduce duplicate labels.
     #[test]
     fn choices_serde_validates() {
-        let choices = CatChoices::new(["a", "b"]).unwrap();
+        let choices = CatChoices::try_new(["a", "b"]).unwrap();
         let json = serde_json::to_string(&choices).unwrap();
         assert_eq!(
             json,
@@ -710,7 +711,7 @@ mod tests {
 
     #[test]
     fn typed_choices_round_trip_mixed_scalars_exactly() {
-        let choices = CatChoices::from_typed([
+        let choices = CatChoices::try_new_with_typed_choices([
             ("True", CatChoiceValue::Bool(true)),
             ("7", CatChoiceValue::I64(7)),
             ("0.5", CatChoiceValue::F64(0.5)),
@@ -729,7 +730,7 @@ mod tests {
     #[test]
     fn typed_choices_reject_non_finite_and_unknown_versions() {
         assert!(matches!(
-            CatChoices::from_typed([("nan", CatChoiceValue::F64(f64::NAN))]),
+            CatChoices::try_new_with_typed_choices([("nan", CatChoiceValue::F64(f64::NAN))]),
             Err(Error::InvalidSpace(_))
         ));
         let unknown =

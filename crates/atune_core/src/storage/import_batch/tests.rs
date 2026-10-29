@@ -1,0 +1,223 @@
+use crate::attrs::UserAttrs;
+use crate::error::Error;
+use crate::id::{StudyId, TrialId};
+use crate::space::{Distribution, ParamValue};
+use crate::storage::{
+    AtomicImportStorage, ImportBatch, ImportOutcome, ImportStudy, ImportTrial, ImportTrialOutcome,
+    ParamWrite, Storage,
+};
+use crate::study::StudyConfig;
+use crate::trial::TrialState;
+
+fn batch() -> ImportBatch {
+    ImportBatch {
+        studies: vec![ImportStudy {
+            config: StudyConfig::new("import"),
+            user_attrs: UserAttrs::from([(String::from("source"), serde_json::json!(true))]),
+        }],
+        trials: vec![ImportTrial {
+            study: 0,
+            params: vec![ParamWrite {
+                name: String::from("x"),
+                distribution: Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+                value: ParamValue::F64(0.5),
+            }],
+            intermediates: vec![(2, vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY])],
+            user_attrs: UserAttrs::from([(String::from("note"), serde_json::json!("ok"))]),
+            constraints: Some(vec![-1.0]),
+            outcome: ImportOutcome::Complete(vec![f64::NEG_INFINITY]),
+        }],
+    }
+}
+
+#[test]
+fn dto_json_preserves_nonfinite_values() {
+    let encoded = serde_json::to_string(&batch()).unwrap();
+    assert!(encoded.contains("NaN"));
+    assert!(encoded.contains("Infinity"));
+    let decoded: ImportBatch = serde_json::from_str(&encoded).unwrap();
+    let ImportOutcome::Complete(values) = &decoded.trials[0].outcome else {
+        panic!("wrong outcome")
+    };
+    assert!(values[0].is_infinite() && values[0].is_sign_negative());
+    assert!(decoded.trials[0].intermediates[0].1[0].is_nan());
+}
+
+#[test]
+fn param_write_keeps_the_legacy_three_element_tuple_shape() {
+    let write = ParamWrite {
+        name: String::from("x"),
+        distribution: Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+        value: ParamValue::F64(0.5),
+    };
+    let legacy = serde_json::json!([
+        "x",
+        {"Float": {"low": 0.0, "high": 1.0, "log": false, "step": null}},
+        {"F64": 0.5}
+    ]);
+
+    assert_eq!(serde_json::to_value(&write).unwrap(), legacy);
+    assert_eq!(serde_json::from_value::<ParamWrite>(legacy).unwrap(), write);
+}
+
+#[test]
+fn mem_publication_returns_ordered_ids_and_trials() {
+    let storage = crate::storage::MemStorage::new();
+    let result = storage.import_batch(&batch()).unwrap();
+    assert_eq!(result.study_ids, vec![StudyId::new(0)]);
+    assert_eq!(result.outcomes, vec![ImportTrialOutcome::Committed]);
+    let trial = storage.get_trial(TrialId::new(0)).unwrap();
+    assert_eq!(trial.number.get(), 0);
+    assert_eq!(trial.state, TrialState::Complete);
+    assert!(trial.values.unwrap()[0].is_infinite());
+    assert_eq!(
+        storage.study_user_attrs(StudyId::new(0)).unwrap()["source"],
+        serde_json::json!(true)
+    );
+    assert!(
+        storage
+            .get_state(crate::pareto::constraint_scope(
+                StudyId::new(0),
+                TrialId::new(0)
+            ))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(storage.trial_count().unwrap(), 1);
+    assert_eq!(
+        storage.get_trial(TrialId::new(0)).unwrap().id,
+        TrialId::new(0)
+    );
+}
+
+#[test]
+fn late_batch_conflict_leaves_existing_destination_unchanged() {
+    let storage = crate::storage::MemStorage::new();
+    let mut existing = batch();
+    existing.studies[0].config = StudyConfig::new("existing");
+    existing.trials[0].intermediates = vec![(1, vec![0.25])];
+    existing.trials[0].outcome = ImportOutcome::Complete(vec![0.25]);
+    storage.import_batch(&existing).unwrap();
+    let before = serde_json::to_string(&storage.get_trial(TrialId::new(0)).unwrap()).unwrap();
+    let before_constraints = storage
+        .get_state(crate::pareto::constraint_scope(
+            StudyId::new(0),
+            TrialId::new(0),
+        ))
+        .unwrap();
+    let before_attrs = storage.study_user_attrs(StudyId::new(0)).unwrap();
+
+    let mut incoming = batch();
+    incoming.trials.push(ImportTrial {
+        study: 0,
+        params: Vec::new(),
+        intermediates: Vec::new(),
+        user_attrs: UserAttrs::new(),
+        constraints: Some(vec![-1.0, 0.0]),
+        outcome: ImportOutcome::Complete(vec![2.0]),
+    });
+    let error = storage.import_batch(&incoming).unwrap_err();
+    assert!(matches!(error, Error::Conflict(_)));
+    assert_eq!(storage.study_count().unwrap(), 1);
+    assert_eq!(storage.trial_count().unwrap(), 1);
+    assert_eq!(
+        serde_json::to_string(&storage.get_trial(TrialId::new(0)).unwrap()).unwrap(),
+        before
+    );
+    assert_eq!(
+        storage.study_config(StudyId::new(0)).unwrap().name(),
+        "existing"
+    );
+    assert_eq!(
+        storage
+            .get_state(crate::pareto::constraint_scope(
+                StudyId::new(0),
+                TrialId::new(0)
+            ))
+            .unwrap(),
+        before_constraints
+    );
+    assert_eq!(
+        storage.study_user_attrs(StudyId::new(0)).unwrap(),
+        before_attrs
+    );
+    let _ = storage
+        .study_config(StudyId::new(1))
+        .expect_err("failed import leaves no destination study");
+
+    // Failed shadow work must not consume destination ids or numbering.
+    let result = storage.import_batch(&batch()).unwrap();
+    assert_eq!(result.study_ids, vec![StudyId::new(1)]);
+    let trial = storage.get_trial(TrialId::new(1)).unwrap();
+    assert_eq!(trial.study, StudyId::new(1));
+    assert_eq!(trial.number.get(), 0);
+}
+
+#[test]
+fn mem_import_preserves_raw_duplicate_name_semantics() {
+    // Raw MemStorage creation allows duplicate names; uniqueness belongs
+    // to the catalog API. Atomic import must not silently tighten that
+    // existing backend contract.
+    for duplicate_index in [0, 1] {
+        let storage = crate::storage::MemStorage::new();
+        let existing = storage.create_study(StudyConfig::new("existing")).unwrap();
+        storage
+            .set_study_user_attr(existing, "retained", serde_json::json!("original"))
+            .unwrap();
+        let mut incoming = ImportBatch {
+            studies: vec![
+                ImportStudy {
+                    config: StudyConfig::new("first"),
+                    user_attrs: UserAttrs::new(),
+                },
+                ImportStudy {
+                    config: StudyConfig::new("second"),
+                    user_attrs: UserAttrs::new(),
+                },
+            ],
+            trials: Vec::new(),
+        };
+        incoming.studies[duplicate_index].config = StudyConfig::new("existing");
+        let result = storage.import_batch(&incoming).unwrap();
+        assert_eq!(result.study_ids, vec![StudyId::new(1), StudyId::new(2)]);
+        assert_eq!(storage.study_count().unwrap(), 3);
+        assert_eq!(storage.trial_count().unwrap(), 0);
+        assert_eq!(
+            storage.study_user_attrs(existing).unwrap()["retained"],
+            serde_json::json!("original")
+        );
+        assert_eq!(
+            storage.create_study(StudyConfig::new("after")).unwrap(),
+            StudyId::new(3)
+        );
+    }
+}
+
+#[test]
+fn incompatible_trial_is_reported_as_a_safe_skip() {
+    let mut batch = batch();
+    batch.trials.push(ImportTrial {
+        study: 0,
+        params: vec![ParamWrite {
+            name: String::from("x"),
+            distribution: Distribution::try_new_with_int(0, 1).unwrap(),
+            value: ParamValue::I64(1),
+        }],
+        intermediates: Vec::new(),
+        user_attrs: UserAttrs::new(),
+        constraints: None,
+        outcome: ImportOutcome::Complete(vec![2.0]),
+    });
+    let storage = crate::storage::MemStorage::new();
+    let result = storage.import_batch(&batch).unwrap();
+    assert_eq!(result.outcomes.len(), 2);
+    assert!(matches!(
+        result.outcomes[1],
+        ImportTrialOutcome::Incompatible { .. }
+    ));
+    assert_eq!(storage.trial_count().unwrap(), 2);
+    assert_eq!(
+        storage.get_trial(TrialId::new(1)).unwrap().state,
+        TrialState::Failed
+    );
+}

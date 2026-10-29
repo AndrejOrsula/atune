@@ -56,7 +56,6 @@
 //! (`parallelism(1)`), so the whole population trajectory, the winner and its
 //! lineage replay bit-for-bit (`docs/concepts/determinism.md`).
 
-use crate::synthetic::splitmix64;
 use atune_core::clock::ManualClock;
 use atune_core::objective::{Outcome, TrialCtx};
 use atune_core::scheduler::{Pbt, Perturb};
@@ -198,9 +197,9 @@ impl ScheduleProblem {
     /// [`Error::InvalidSpace`] if the range is degenerate (it never is for a
     /// well-formed problem).
     pub fn space(&self) -> Result<SpaceSchema> {
-        SpaceSchema::new([ParamSpec::new(
+        SpaceSchema::try_new([ParamSpec::try_new(
             LR,
-            Distribution::float_log(self.lr_low, self.lr_high)?,
+            Distribution::try_new_with_log_float(self.lr_low, self.lr_high)?,
         )?])
     }
 }
@@ -305,7 +304,7 @@ pub fn run_pbt(problem: &ScheduleProblem, pbt: &Pbt, budget: u64, seed: u64) -> 
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .scheduler(Arc::new(pbt.clone()))
-        .budget(Budget::trials(budget))
+        .budget(Budget::new_with_trials(budget))
         .create(config)?;
 
     let objective_store = Arc::clone(&store);
@@ -316,7 +315,7 @@ pub fn run_pbt(problem: &ScheduleProblem, pbt: &Pbt, budget: u64, seed: u64) -> 
         // child receives the parent's reference through `parent_checkpoint`); a
         // root starts fresh.
         let carried = match ctx.parent_checkpoint() {
-            Some(reference) => resolve(&objective_store, reference),
+            Some(reference) => resolve(&objective_store, reference)?,
             None => Carried {
                 segment: 0,
                 progress: 0.0,
@@ -343,7 +342,7 @@ pub fn run_pbt(problem: &ScheduleProblem, pbt: &Pbt, budget: u64, seed: u64) -> 
                 segment: advanced,
                 progress,
             },
-        );
+        )?;
         ctx.record_checkpoint(u64::from(advanced), reference)?;
         ctx.report(u64::from(advanced), &[progress])?;
         Ok(progress.into())
@@ -463,7 +462,9 @@ pub fn random_search_best(problem: &ScheduleProblem, pbt_budget: u64, seed: u64)
     let (x_low, x_high) = (problem.lr_low.log10(), problem.lr_high.log10());
     let mut best = f64::NEG_INFINITY;
     for schedule in 0..n {
-        let mut rng = Splitmix::new(splitmix64(seed ^ splitmix64(schedule.wrapping_add(1))));
+        let mut rng = Splitmix::new(crate::synthetic::splitmix64(
+            seed ^ crate::synthetic::splitmix64(schedule.wrapping_add(1)),
+        ));
         let noise_seed = rng.next();
         let total: f64 = (0..problem.segments)
             .map(|s| {
@@ -482,22 +483,25 @@ pub fn random_search_best(problem: &ScheduleProblem, pbt_budget: u64, seed: u64)
 
 /// Reads the carried state a checkpoint reference points at; a missing reference
 /// (never happens in a well-formed run) resolves to a fresh start.
-fn resolve(store: &CheckpointStore, reference: &str) -> Carried {
-    store
+fn resolve(store: &CheckpointStore, reference: &str) -> Result<Carried> {
+    Ok(store
         .lock()
-        .ok()
-        .and_then(|map| map.get(reference).copied())
+        .map_err(|_| Error::Storage("PBT checkpoint store mutex poisoned".into()))?
+        .get(reference)
+        .copied()
         .unwrap_or(Carried {
             segment: 0,
             progress: 0.0,
-        })
+        }))
 }
 
 /// Writes the carried state a checkpoint reference points at.
-fn store_checkpoint(store: &CheckpointStore, reference: &str, carried: Carried) {
-    if let Ok(mut map) = store.lock() {
-        map.insert(reference.to_owned(), carried);
-    }
+fn store_checkpoint(store: &CheckpointStore, reference: &str, carried: Carried) -> Result<()> {
+    store
+        .lock()
+        .map_err(|_| Error::Storage("PBT checkpoint store mutex poisoned".into()))?
+        .insert(reference.to_owned(), carried);
+    Ok(())
 }
 
 // ============================================================ deterministic RNG
@@ -516,7 +520,7 @@ impl Splitmix {
     /// The next raw `u64`.
     fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        splitmix64(self.0)
+        crate::synthetic::splitmix64(self.0)
     }
 
     /// The next draw in `[0, 1)`.
@@ -535,7 +539,9 @@ impl Splitmix {
     reason = "only the top 53 bits are taken, which form an exact f64 mantissa"
 )]
 fn unit_noise(seed: u64, segment: u64) -> f64 {
-    let hashed = splitmix64(seed ^ splitmix64(segment.wrapping_add(0x9E37_79B9)));
+    let hashed = crate::synthetic::splitmix64(
+        seed ^ crate::synthetic::splitmix64(segment.wrapping_add(0x9E37_79B9)),
+    );
     let unit = (hashed >> 11) as f64 / ((1_u64 << 53) as f64);
     2.0_f64.mul_add(unit, -1.0)
 }
@@ -550,15 +556,76 @@ fn unit_noise(seed: u64, segment: u64) -> f64 {
 ///
 /// [`Error::InvalidSpace`] never (the interval is non-zero).
 pub fn tuned_pbt() -> Result<Pbt> {
-    Ok(Pbt::new(1)?
+    Ok(Pbt::try_new(1)?
         .with_bottom_fraction(0.75)
         .with_top_fraction(0.5)
-        .with_perturb(Perturb::factors(0.5, 2.0)))
+        .with_perturb(Perturb::new_with_factors(0.5, 2.0)))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ScheduleProblem, random_search_best, run_pbt, tuned_pbt};
+    use super::ScheduleProblem;
+
+    fn poisoned_store() -> super::CheckpointStore {
+        let store = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let poisoner = std::sync::Arc::clone(&store);
+        let joined = std::thread::spawn(move || {
+            let mut map = poisoner.lock().unwrap();
+            map.insert(
+                "known".to_owned(),
+                super::Carried {
+                    segment: 7,
+                    progress: 3.5,
+                },
+            );
+            panic!("poison checkpoint store");
+        })
+        .join();
+        assert!(joined.is_err());
+        assert!(store.is_poisoned());
+        store
+    }
+
+    #[test]
+    fn resolving_a_poisoned_checkpoint_store_does_not_use_a_fresh_start() {
+        let store = poisoned_store();
+        assert!(matches!(
+            super::resolve(&store, "known"),
+            Err(super::Error::Storage(message))
+                if message == "PBT checkpoint store mutex poisoned"
+        ));
+    }
+
+    #[test]
+    fn storing_a_checkpoint_in_a_poisoned_store_does_not_drop_the_write() {
+        let store = poisoned_store();
+        let carried = super::Carried {
+            segment: 8,
+            progress: 5.0,
+        };
+        assert!(matches!(
+            super::store_checkpoint(&store, "next", carried),
+            Err(super::Error::Storage(message))
+                if message == "PBT checkpoint store mutex poisoned"
+        ));
+    }
+
+    #[test]
+    fn healthy_checkpoint_store_keeps_missing_reference_behavior() {
+        let store = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let fresh = super::Carried {
+            segment: 0,
+            progress: 0.0,
+        };
+        let carried = super::Carried {
+            segment: 2,
+            progress: 6.0,
+        };
+
+        assert_eq!(super::resolve(&store, "missing").unwrap(), fresh);
+        super::store_checkpoint(&store, "known", carried).unwrap();
+        assert_eq!(super::resolve(&store, "known").unwrap(), carried);
+    }
 
     /// The problem is schedule-dependent: the ideal (tracking) schedule strictly
     /// beats the best fixed learning rate.
@@ -587,10 +654,10 @@ mod tests {
     #[test]
     fn a_pbt_run_produces_a_report() {
         let problem = ScheduleProblem::default();
-        let report = run_pbt(&problem, &tuned_pbt().unwrap(), 90, 7).unwrap();
+        let report = super::run_pbt(&problem, &super::tuned_pbt().unwrap(), 90, 7).unwrap();
         assert_eq!(report.members.len(), 90);
         assert!(report.forks > 0, "PBT must fork");
-        let random = random_search_best(&problem, 90, 7);
+        let random = super::random_search_best(&problem, 90, 7);
         // Loose smoke bound; the sharp margins are asserted in the oracle test.
         assert!(report.best_progress.is_finite());
         assert!(random.is_finite());

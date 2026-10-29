@@ -16,9 +16,9 @@
 //!
 //! # The claims, and the measured numbers behind every threshold
 //!
-//! Fixtures: [`MoProblem::zdt1`] and [`MoProblem::zdt2`] at `n = 3`,
-//! [`MoProblem::dtlz2`] at `n = 5` (three objectives) and
-//! [`MoProblem::constr_ex`]; population [`POPULATION`] = 16; budget
+//! Fixtures: [`MoProblem::try_new_with_zdt1`] and [`MoProblem::try_new_with_zdt2`] at `n = 3`,
+//! [`MoProblem::try_new_with_dtlz2`] at `n = 5` (three objectives) and
+//! [`MoProblem::try_new_with_constr_ex`]; population [`POPULATION`] = 16; budget
 //! [`BUDGET`] = 480 trials (30 generations), [`DTLZ2_BUDGET`] = 384 for the
 //! costlier three-objective fixture. Every number below was measured over
 //! **256 seeds** in `--release`; the gate runs [`SEEDS`] = `0..32`, and each
@@ -110,8 +110,7 @@
     reason = "an integration test may unwrap and casts tiny counts"
 )]
 
-use atune_bench::nsga2_bench::{MoProblem, MoReport, MoSearcher, POPULATION, run_with_population};
-use support::{mean, median};
+use atune_bench::nsga2_bench::{MoProblem, MoReport, MoSearcher, POPULATION};
 
 mod support;
 
@@ -293,7 +292,12 @@ fn seed_count() -> usize {
 /// One report per seed of [`SEEDS`].
 fn sweep(searcher: MoSearcher, problem: &MoProblem, budget: u64) -> Vec<MoReport> {
     SEEDS
-        .map(|seed| run_with_population(searcher, problem, budget, seed, POPULATION).unwrap())
+        .map(|seed| {
+            atune_bench::nsga2_bench::run_with_population(
+                searcher, problem, budget, seed, POPULATION,
+            )
+            .unwrap()
+        })
         .collect()
 }
 
@@ -358,10 +362,10 @@ fn assert_beats_random(problem: &MoProblem, evolved: &[MoReport], random: &[MoRe
         &format!("{name}: NSGA-II must cover more objective space than random search"),
     );
     assert!(
-        median(&hv_e) > median(&hv_r),
+        support::median(&hv_e) > support::median(&hv_r),
         "{name}: the median hypervolume must be the larger one ({:.4} vs {:.4})",
-        median(&hv_e),
-        median(&hv_r)
+        support::median(&hv_e),
+        support::median(&hv_r)
     );
 
     let (igd_e, igd_r) = (igds(evolved, problem), igds(random, problem));
@@ -445,7 +449,7 @@ fn assert_margin_survives_the_reference_choice(
 /// median `38×` closer; front size `64/64` (median 79 trade-offs against 11).
 #[test]
 fn nsga2_beats_random_search_on_zdt1() {
-    let problem = MoProblem::zdt1(ZDT_DIM).unwrap();
+    let problem = MoProblem::try_new_with_zdt1(ZDT_DIM).unwrap();
     let evolved = sweep(MoSearcher::Nsga2, &problem, BUDGET);
     let random = sweep(MoSearcher::Random, &problem, BUDGET);
     assert_beats_random(&problem, &evolved, &random);
@@ -466,7 +470,7 @@ fn nsga2_beats_random_search_on_zdt1() {
 /// have to skip it.
 #[test]
 fn nsga2_covers_the_concave_front_of_zdt2() {
-    let problem = MoProblem::zdt2(ZDT_DIM).unwrap();
+    let problem = MoProblem::try_new_with_zdt2(ZDT_DIM).unwrap();
 
     // The fixture really is non-convex: a weighted sum `w·f` is minimized on the
     // *lower-left* convex hull of the front, so a front point lying strictly
@@ -520,8 +524,8 @@ fn nsga2_covers_the_concave_front_of_zdt2() {
 #[test]
 fn the_reported_front_is_spread_across_the_true_front() {
     for (problem, budget) in [
-        (MoProblem::zdt1(ZDT_DIM).unwrap(), BUDGET),
-        (MoProblem::constr_ex().unwrap(), BUDGET),
+        (MoProblem::try_new_with_zdt1(ZDT_DIM).unwrap(), BUDGET),
+        (MoProblem::try_new_with_constr_ex().unwrap(), BUDGET),
     ] {
         let evolved = sweep(MoSearcher::Nsga2, &problem, budget);
         let spread = spreads(&evolved, &problem);
@@ -534,7 +538,7 @@ fn the_reported_front_is_spread_across_the_true_front() {
                 "{}: the front must span at least {MIN_SPREAD} of the true front's range \
                  (median {:.3})",
                 problem.name(),
-                median(&spread)
+                support::median(&spread)
             ),
         );
         // A front of one point cannot pass the rate above, but say it directly:
@@ -588,7 +592,7 @@ fn the_reported_front_is_spread_across_the_true_front() {
 /// ablation* rather than swept under the rug.
 #[test]
 fn the_crowding_blind_ablation_loses_the_diversity_margin() {
-    assert_ablation_loses(&MoProblem::zdt1(ZDT_DIM).unwrap(), BUDGET);
+    assert_ablation_loses(&MoProblem::try_new_with_zdt1(ZDT_DIM).unwrap(), BUDGET);
 }
 
 /// The same sentinel on the **constrained** fixture, where the margin is widest:
@@ -599,7 +603,7 @@ fn the_crowding_blind_ablation_loses_the_diversity_margin() {
 /// on two cores; the gate's wall time is the slowest single test.
 #[test]
 fn the_crowding_blind_ablation_also_loses_on_the_constrained_front() {
-    assert_ablation_loses(&MoProblem::constr_ex().unwrap(), BUDGET);
+    assert_ablation_loses(&MoProblem::try_new_with_constr_ex().unwrap(), BUDGET);
 }
 
 /// The sentinel comparison itself, over one fixture.
@@ -617,10 +621,10 @@ fn assert_ablation_loses(problem: &MoProblem, budget: u64) {
         &format!("{name}: crowding distance must buy a wider front"),
     );
     assert!(
-        median(&spread_e) > median(&spread_b),
+        support::median(&spread_e) > support::median(&spread_b),
         "{name}: the median spread must be the crowded one ({:.3} vs {:.3})",
-        median(&spread_e),
-        median(&spread_b)
+        support::median(&spread_e),
+        support::median(&spread_b)
     );
 
     let (hv_e, hv_b) = (
@@ -648,12 +652,12 @@ fn assert_ablation_loses(problem: &MoProblem, budget: u64) {
     // opposite of the truth.
     let (tail_e, tail_b) = (tails(&evolved, problem), tails(&blind, problem));
     assert!(
-        median(&tail_b) < median(&tail_e),
+        support::median(&tail_b) < support::median(&tail_e),
         "{name}: the crowding-blind ablation is expected to converge faster on the typical \
          seed (median last-quarter distance {:.4} vs {:.4}); if it no longer does, the \
          ablation is not measuring what this test claims",
-        median(&tail_b),
-        median(&tail_e)
+        support::median(&tail_b),
+        support::median(&tail_e)
     );
 }
 
@@ -680,7 +684,7 @@ fn assert_ablation_loses(problem: &MoProblem, budget: u64) {
 /// replaced with a friendlier fixture (the DEHB oracle's precedent).
 #[test]
 fn a_three_objective_front_is_a_surface_and_the_population_converges() {
-    let problem = MoProblem::dtlz2(DTLZ2_DIM).unwrap();
+    let problem = MoProblem::try_new_with_dtlz2(DTLZ2_DIM).unwrap();
     assert_eq!(problem.n_objectives(), 3);
 
     let evolved = sweep(MoSearcher::Nsga2, &problem, DTLZ2_BUDGET);
@@ -695,10 +699,10 @@ fn a_three_objective_front_is_a_surface_and_the_population_converges() {
         "dtlz2: NSGA-II's last generation must sit closer to the sphere than random search's",
     );
     assert!(
-        mean(&tail_e) < mean(&tail_r),
+        support::mean(&tail_e) < support::mean(&tail_r),
         "dtlz2: the mean last-quarter distance must be NSGA-II's ({:.4} vs {:.4})",
-        mean(&tail_e),
-        mean(&tail_r)
+        support::mean(&tail_e),
+        support::mean(&tail_r)
     );
 
     // The three-objective machinery works: a real front, a positive exact
@@ -736,7 +740,7 @@ fn a_three_objective_front_is_a_surface_and_the_population_converges() {
         DTLZ2_SPREAD_RATE,
         &format!(
             "dtlz2: the front must span at least {DTLZ2_SPREAD} of the octant (median {:.3})",
-            median(&spreads(&evolved, &problem))
+            support::median(&spreads(&evolved, &problem))
         ),
     );
 
@@ -746,12 +750,12 @@ fn a_three_objective_front_is_a_surface_and_the_population_converges() {
         hypervolumes(&random, &problem),
     );
     assert!(
-        median(&hv_e) < median(&hv_r),
+        support::median(&hv_e) < support::median(&hv_r),
         "dtlz2: random search is expected to win the archive-front hypervolume at this budget \
          ({:.4} vs {:.4}); if NSGA-II now wins it, this test's documentation is stale and the \
          claim should be strengthened",
-        median(&hv_e),
-        median(&hv_r)
+        support::median(&hv_e),
+        support::median(&hv_r)
     );
 }
 
@@ -792,7 +796,7 @@ fn a_three_objective_front_is_a_surface_and_the_population_converges() {
 /// recorded here so nobody reads `0.926` as a landslide.
 #[test]
 fn constraints_are_feasibility_first() {
-    let problem = MoProblem::constr_ex().unwrap();
+    let problem = MoProblem::try_new_with_constr_ex().unwrap();
     let evolved = sweep(MoSearcher::Nsga2, &problem, BUDGET);
     let random = sweep(MoSearcher::Random, &problem, BUDGET);
     let n = seed_count();
@@ -836,9 +840,9 @@ fn constraints_are_feasibility_first() {
     // the *median* with headroom (it is not a per-seed claim: the minimum sits
     // below it, which is exactly why it is stated on the median).
     assert!(
-        median(&feasible_e) > 0.7,
+        support::median(&feasible_e) > 0.7,
         "constr-ex: most of NSGA-II's last quarter must be feasible, got {:.3}",
-        median(&feasible_e)
+        support::median(&feasible_e)
     );
 
     // 4. and the feasible front still covers more of the objective space.
@@ -862,14 +866,35 @@ fn constraints_are_feasibility_first() {
 /// rather than a surprise.
 #[test]
 fn a_front_is_reproducible_from_its_seed() {
-    let problem = MoProblem::zdt1(ZDT_DIM).unwrap();
+    let problem = MoProblem::try_new_with_zdt1(ZDT_DIM).unwrap();
     let budget = 240;
 
-    let first = run_with_population(MoSearcher::Nsga2, &problem, budget, 7, POPULATION).unwrap();
-    let again = run_with_population(MoSearcher::Nsga2, &problem, budget, 7, POPULATION).unwrap();
+    let first = atune_bench::nsga2_bench::run_with_population(
+        MoSearcher::Nsga2,
+        &problem,
+        budget,
+        7,
+        POPULATION,
+    )
+    .unwrap();
+    let again = atune_bench::nsga2_bench::run_with_population(
+        MoSearcher::Nsga2,
+        &problem,
+        budget,
+        7,
+        POPULATION,
+    )
+    .unwrap();
     assert_eq!(first, again, "a run must be a pure function of its inputs");
 
-    let other = run_with_population(MoSearcher::Nsga2, &problem, budget, 8, POPULATION).unwrap();
+    let other = atune_bench::nsga2_bench::run_with_population(
+        MoSearcher::Nsga2,
+        &problem,
+        budget,
+        8,
+        POPULATION,
+    )
+    .unwrap();
     assert_ne!(
         first.values, other.values,
         "the study seed must move the search"
@@ -877,7 +902,14 @@ fn a_front_is_reproducible_from_its_seed() {
 
     // The trip-wire. Recorded from this fixture at this budget; a change here
     // means the sampled trajectory changed.
-    let pinned = run_with_population(MoSearcher::Nsga2, &problem, budget, 0, POPULATION).unwrap();
+    let pinned = atune_bench::nsga2_bench::run_with_population(
+        MoSearcher::Nsga2,
+        &problem,
+        budget,
+        0,
+        POPULATION,
+    )
+    .unwrap();
     let hv = pinned.hypervolume(problem.reference()).unwrap();
     assert!(
         (hv - 0.254_497_571_312_685).abs() < 1e-12,
@@ -900,9 +932,23 @@ fn a_front_is_reproducible_from_its_seed() {
 /// lands, this test is the one that notices.
 #[test]
 fn tpe_is_uniform_random_search_on_a_multi_objective_study() {
-    let problem = MoProblem::zdt1(ZDT_DIM).unwrap();
-    let tpe = run_with_population(MoSearcher::Tpe, &problem, 120, 3, POPULATION).unwrap();
-    let random = run_with_population(MoSearcher::Random, &problem, 120, 3, POPULATION).unwrap();
+    let problem = MoProblem::try_new_with_zdt1(ZDT_DIM).unwrap();
+    let tpe = atune_bench::nsga2_bench::run_with_population(
+        MoSearcher::Tpe,
+        &problem,
+        120,
+        3,
+        POPULATION,
+    )
+    .unwrap();
+    let random = atune_bench::nsga2_bench::run_with_population(
+        MoSearcher::Random,
+        &problem,
+        120,
+        3,
+        POPULATION,
+    )
+    .unwrap();
     assert_eq!(
         tpe.values, random.values,
         "TPE must degenerate to the uniform draw on a multi-objective study"

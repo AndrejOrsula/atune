@@ -11,7 +11,7 @@
 //! construction; none of their code is used. Two opt-in settings, both off by
 //! default:
 //!
-//! - [`Qmc::halton`] (or [`Qmc::with_sequence`]) selects the **Halton
+//! - [`Qmc::new_with_halton`] (or [`Qmc::with_sequence`]) selects the **Halton
 //!   sequence** instead: dimension `k` is the radical inverse of the index in
 //!   the `k`-th prime base, as in `SciPy`'s `qmc.Halton` and Optuna's
 //!   `QMCSampler(qmc_type="halton")`.
@@ -46,7 +46,7 @@
 //! the first declared parameter takes dimension 0, and so on, matching the
 //! order-sensitive mapping used by `SciPy` and Optuna; unscrambled Halton on
 //! this path also uses `SciPy`'s floating-point accumulation order. Every
-//! constructor ([`Qmc::new`], [`Qmc::halton`], [`Default`]) starts there.
+//! constructor ([`Qmc::new`], [`Qmc::new_with_halton`], [`Default`]) starts there.
 //! [`Qmc::with_schema_order(false)`](Qmc::with_schema_order) restores the
 //! earlier default, **sorted name order** (the alphabetically-first parameter
 //! takes dimension 0), which is independent of declaration order and
@@ -78,11 +78,10 @@
 
 use crate::error::{Error, Result};
 use crate::sampler::Random;
-use crate::seed::{rng_from_seed, seed_for_name};
+use crate::seed;
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use crate::study::StudyView;
 use crate::trial::TrialMeta;
-use rand::RngExt;
 
 /// Bits of resolution in a Sobol coordinate (`u32` direction numbers).
 const BITS: usize = 32;
@@ -206,7 +205,9 @@ pub const HALTON_DIMENSIONS: usize = 256;
 const HALTON_DENOMINATOR_CAP: u64 = 1 << 52;
 
 /// Which low-discrepancy sequence a [`Qmc`] sampler draws.
+/// This enum may gain variants; downstream matches must handle unknown variants.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum QmcSequence {
     /// The Sobol sequence (Joe–Kuo direction numbers, Gray-code order) — the
     /// default, and the sequence `Qmc` has always produced.
@@ -220,7 +221,7 @@ pub enum QmcSequence {
 /// A quasi-random Sobol or Halton sampler.
 ///
 /// Stateless: construct with [`Qmc::new`] (unscrambled Sobol, the default) or
-/// [`Qmc::halton`], optionally randomize it with [`Qmc::with_scramble`], and
+/// [`Qmc::new_with_halton`], optionally randomize it with [`Qmc::with_scramble`], and
 /// hand it to a study through
 /// [`StudyBuilder::sampler`](crate::study::StudyBuilder::sampler). See the
 /// module-level documentation for the sequences and their guarantees.
@@ -232,15 +233,15 @@ pub enum QmcSequence {
 /// use atune_core::study::StudyView;
 /// use atune_core::trial::TrialMeta;
 ///
-/// let space = SpaceSchema::new([
-///     ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
-///     ParamSpec::new("y", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+/// let space = SpaceSchema::try_new([
+///     ParamSpec::try_new("x", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
+///     ParamSpec::try_new("y", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
 /// ])
 /// .unwrap();
 ///
 /// let qmc = Qmc::new();
 /// let view = StudyView::new(StudyId::new(0), vec![], Some(space.clone()));
-/// let meta = TrialMeta::derive(TrialId::new(1), TrialNumber::new(0), 42);
+/// let meta = TrialMeta::new_with_study_seed(TrialId::new(1), TrialNumber::new(0), 42);
 ///
 /// // The very first Sobol point is the origin of the cube.
 /// let first = qmc.sample_relative(&view, &meta, &space).unwrap();
@@ -291,12 +292,12 @@ impl Qmc {
     /// ```
     /// use atune_core::sampler::{Qmc, QmcSequence};
     ///
-    /// assert_eq!(Qmc::halton().sequence(), QmcSequence::Halton);
-    /// assert_eq!(Qmc::halton().scramble_seed(), None);
-    /// assert!(Qmc::halton().schema_order());
+    /// assert_eq!(Qmc::new_with_halton().sequence(), QmcSequence::Halton);
+    /// assert_eq!(Qmc::new_with_halton().scramble_seed(), None);
+    /// assert!(Qmc::new_with_halton().schema_order());
     /// ```
     #[must_use]
-    pub const fn halton() -> Self {
+    pub const fn new_with_halton() -> Self {
         Self {
             sequence: QmcSequence::Halton,
             scramble: None,
@@ -393,7 +394,12 @@ impl Qmc {
         dist: &Distribution,
     ) -> Result<ParamValue> {
         match self.coordinate(index, dim) {
-            Some(coordinate) => dist.from_unit(coordinate),
+            // Discrete supports take the cell the point falls in, so a
+            // stratified sequence stays stratified over the support's values
+            // `from_unit` alone rounds, halving both endpoints.
+            Some(coordinate) => {
+                dist.from_unit(crate::sampler::random::cell_coordinate(dist, coordinate))
+            }
             None => Random::new().draw(meta.sampler_seed, name, dist),
         }
     }
@@ -583,8 +589,10 @@ fn scrambled_sobol_coordinate(index: u64, dim: usize, seed: u64) -> Option<f64> 
 /// `u32` each (most significant output digit first, masked to the strictly
 /// lower triangle), then the shift as one more `u32`.
 fn scrambled_direction_numbers(dim: usize, seed: u64) -> Option<([u32; BITS], u32)> {
+    use rand::RngExt;
+
     let directions = direction_numbers(dim)?;
-    let mut rng = rng_from_seed(seed_for_name(seed, &format!("qmc/sobol/{dim}")));
+    let mut rng = seed::rng_from_seed(seed::seed_for_name(seed, &format!("qmc/sobol/{dim}")));
     let mut rows = [0_u32; BITS];
     for (k, row) in rows.iter_mut().enumerate() {
         // `1 << (31 - k)`, k in 0..32, never overflows; it is ≥ 1, so the
@@ -721,7 +729,9 @@ fn scipy_halton_coordinate(index: u64, dim: usize) -> Option<f64> {
 /// permutation in turn (least significant digit first) by Fisher–Yates from the
 /// top, one `random_range(0..=i)` per swap.
 fn digit_permutations(dim: usize, base: u64, digits: usize, seed: u64) -> Vec<Vec<u64>> {
-    let mut rng = rng_from_seed(seed_for_name(seed, &format!("qmc/halton/{dim}")));
+    use rand::RngExt;
+
+    let mut rng = seed::rng_from_seed(seed::seed_for_name(seed, &format!("qmc/halton/{dim}")));
     (0..digits)
         .map(|_| {
             let mut permutation: Vec<u64> = (0..base).collect();
@@ -753,6 +763,7 @@ mod tests {
     use crate::space::{Distribution, ParamSpec, ParamValue, SpaceSchema};
     use crate::study::StudyView;
     use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+    use std::collections::{BTreeMap, BTreeSet};
 
     const STUDY: StudyId = StudyId::new(1);
 
@@ -761,7 +772,7 @@ mod tests {
     }
 
     fn meta(number: u64) -> TrialMeta {
-        TrialMeta::derive(TrialId::new(number + 1), TrialNumber::new(number), 42)
+        TrialMeta::new_with_study_seed(TrialId::new(number + 1), TrialNumber::new(number), 42)
     }
 
     /// Point `2^32` is point `0` again, so handing it out would present a
@@ -786,11 +797,38 @@ mod tests {
     }
 
     fn unit_square() -> SpaceSchema {
-        SpaceSchema::new([
-            ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
-            ParamSpec::new("y", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+        SpaceSchema::try_new([
+            ParamSpec::try_new("x", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
+            ParamSpec::try_new("y", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
         ])
         .unwrap()
+    }
+
+    /// A discrete support gets equal shares of a stratified sequence:
+    /// over 64 Sobol points, each four-point support (`int`, stepped `int`,
+    /// stepped `float`) draws every value 16 times. Rounding the raw
+    /// coordinate gave each endpoint 8.
+    #[test]
+    fn discrete_supports_are_stratified_over_their_values() {
+        for dist in [
+            Distribution::try_new_with_int(0, 3).unwrap(),
+            Distribution::try_new_with_stepped_int(0, 9, 3).unwrap(),
+            Distribution::try_new_with_stepped_float(0.0, 1.5, 0.5).unwrap(),
+        ] {
+            let space =
+                SpaceSchema::try_new([ParamSpec::try_new("k", dist.clone()).unwrap()]).unwrap();
+            let study = view(Some(space.clone()));
+            let qmc = Qmc::new();
+            let mut counts = BTreeMap::<String, usize>::new();
+            for number in 0..64 {
+                let point = qmc.sample_relative(&study, &meta(number), &space).unwrap();
+                let value = point.get("k").unwrap();
+                assert!(dist.contains(value), "{dist:?}: {value:?}");
+                *counts.entry(format!("{value:?}")).or_default() += 1;
+            }
+            assert_eq!(counts.len(), 4, "{dist:?}: {counts:?}");
+            assert!(counts.values().all(|&n| n == 16), "{dist:?}: {counts:?}");
+        }
     }
 
     /// Every Sobol coordinate is in `[0, 1)`, and the first point is the origin.
@@ -820,7 +858,8 @@ mod tests {
             let a = qmc.sample_relative(&view, &meta(number), &space).unwrap();
             // A different seed must not move it (unscrambled), and repeated
             // calls agree.
-            let other_seed = TrialMeta::derive(TrialId::new(1), TrialNumber::new(number), 999);
+            let other_seed =
+                TrialMeta::new_with_study_seed(TrialId::new(1), TrialNumber::new(number), 999);
             let b = qmc.sample_relative(&view, &other_seed, &space).unwrap();
             assert_eq!(a, b, "the Sobol point ignores the seed");
         }
@@ -849,7 +888,7 @@ mod tests {
 
         // The same count for the framework's uniform sampler over the same n.
         let random = Random::new();
-        let dist = Distribution::float(0.0, 1.0).unwrap();
+        let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
         let mut random_hits = [[false; CELLS]; CELLS];
         for number in 0..N {
             let seed = meta(number).sampler_seed;
@@ -872,14 +911,31 @@ mod tests {
     /// Every kind — including log and stepped — lands in support.
     #[test]
     fn every_value_is_in_support_for_every_kind() {
-        let space = SpaceSchema::new([
-            ParamSpec::new("lin", Distribution::float(-2.5, 6.0).unwrap()).unwrap(),
-            ParamSpec::new("log", Distribution::float_log(1e-5, 1e-1).unwrap()).unwrap(),
-            ParamSpec::new("step", Distribution::float_step(0.0, 11.0, 3.0).unwrap()).unwrap(),
-            ParamSpec::new("int", Distribution::int(-7, 7).unwrap()).unwrap(),
-            ParamSpec::new("intlog", Distribution::int_log(1, 1024).unwrap()).unwrap(),
-            ParamSpec::new("cat", Distribution::cat_labels(["a", "b", "c"]).unwrap()).unwrap(),
-            ParamSpec::new("flag", Distribution::boolean()).unwrap(),
+        let space = SpaceSchema::try_new([
+            ParamSpec::try_new("lin", Distribution::try_new_with_float(-2.5, 6.0).unwrap())
+                .unwrap(),
+            ParamSpec::try_new(
+                "log",
+                Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
+            )
+            .unwrap(),
+            ParamSpec::try_new(
+                "step",
+                Distribution::try_new_with_stepped_float(0.0, 11.0, 3.0).unwrap(),
+            )
+            .unwrap(),
+            ParamSpec::try_new("int", Distribution::try_new_with_int(-7, 7).unwrap()).unwrap(),
+            ParamSpec::try_new(
+                "intlog",
+                Distribution::try_new_with_log_int(1, 1024).unwrap(),
+            )
+            .unwrap(),
+            ParamSpec::try_new(
+                "cat",
+                Distribution::try_new_with_categorical_labels(["a", "b", "c"]).unwrap(),
+            )
+            .unwrap(),
+            ParamSpec::try_new("flag", Distribution::new_with_boolean()).unwrap(),
         ])
         .unwrap();
         let qmc = Qmc::new();
@@ -905,10 +961,14 @@ mod tests {
     fn dimensions_beyond_the_table_fall_back_to_random() {
         let specs: Vec<ParamSpec> = (0..SOBOL_DIMENSIONS + 5)
             .map(|k| {
-                ParamSpec::new(format!("p{k:03}"), Distribution::float(0.0, 1.0).unwrap()).unwrap()
+                ParamSpec::try_new(
+                    format!("p{k:03}"),
+                    Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+                )
+                .unwrap()
             })
             .collect();
-        let space = SpaceSchema::new(specs).unwrap();
+        let space = SpaceSchema::try_new(specs).unwrap();
         let qmc = Qmc::new();
         let view = view(Some(space.clone()));
         let params = qmc.sample_relative(&view, &meta(3), &space).unwrap();
@@ -925,7 +985,7 @@ mod tests {
     #[test]
     fn independent_sampling_is_the_uniform_draw() {
         let qmc = Qmc::new();
-        let dist = Distribution::float_log(1e-5, 1e-1).unwrap();
+        let dist = Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap();
         for number in 0..32 {
             let trial = meta(number);
             let value = qmc
@@ -982,13 +1042,13 @@ mod tests {
             }
             trial
         };
-        let early = Distribution::float(-1.0, 1.0).unwrap();
+        let early = Distribution::try_new_with_float(-1.0, 1.0).unwrap();
         study.upsert(record(
             3,
             TrialState::Complete,
             &[
-                ("x", Distribution::float(0.0, 9.0).unwrap()),
-                ("kind", Distribution::boolean()),
+                ("x", Distribution::try_new_with_float(0.0, 9.0).unwrap()),
+                ("kind", Distribution::new_with_boolean()),
             ],
         ));
         study.upsert(record(
@@ -996,7 +1056,7 @@ mod tests {
             TrialState::Pruned,
             &[
                 ("x", early.clone()),
-                ("kind", Distribution::int(0, 3).unwrap()),
+                ("kind", Distribution::try_new_with_int(0, 3).unwrap()),
             ],
         ));
         study.upsert(record(0, TrialState::Failed, &[("y", early.clone())]));
@@ -1018,7 +1078,7 @@ mod tests {
     /// projection of Sobol is a perfect stratified fill at n = 2^k.
     #[test]
     fn first_dimension_is_a_balanced_van_der_corput() {
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for index in 0..8 {
             let c = sobol_coordinate(index, 0).unwrap();
             // Eighths: 0, 1/2, 1/4, 3/4, 1/8, 5/8, 3/8, 7/8 — all distinct.
@@ -1053,7 +1113,7 @@ mod tests {
         }
         // Selecting Sobol explicitly is the same sampler.
         assert_eq!(
-            Qmc::halton().with_sequence(QmcSequence::Sobol),
+            Qmc::new_with_halton().with_sequence(QmcSequence::Sobol),
             Qmc::new(),
             "with_sequence(Sobol) on an unscrambled sampler is the default"
         );
@@ -1163,25 +1223,42 @@ mod tests {
         assert_eq!(qmc.scramble_seed(), Some(11));
         for number in 0..32 {
             let a = qmc.sample_relative(&study, &meta(number), &space).unwrap();
-            let other = TrialMeta::derive(TrialId::new(9), TrialNumber::new(number), 999);
+            let other =
+                TrialMeta::new_with_study_seed(TrialId::new(9), TrialNumber::new(number), 999);
             assert_eq!(a, qmc.sample_relative(&study, &other, &space).unwrap());
             let x = a.get("x").and_then(ParamValue::as_f64).unwrap();
             assert_eq!(x, scrambled_sobol_coordinate(number, 0, 11).unwrap());
         }
-        for sampler in [Qmc::new().with_scramble(5), Qmc::halton().with_scramble(5)] {
+        for sampler in [
+            Qmc::new().with_scramble(5),
+            Qmc::new_with_halton().with_scramble(5),
+        ] {
             assert_every_kind_in_support(sampler);
         }
-        assert_every_kind_in_support(Qmc::halton());
+        assert_every_kind_in_support(Qmc::new_with_halton());
     }
 
     fn assert_every_kind_in_support(qmc: Qmc) {
-        let space = SpaceSchema::new([
-            ParamSpec::new("lin", Distribution::float(-2.5, 6.0).unwrap()).unwrap(),
-            ParamSpec::new("log", Distribution::float_log(1e-5, 1e-1).unwrap()).unwrap(),
-            ParamSpec::new("step", Distribution::float_step(0.0, 11.0, 3.0).unwrap()).unwrap(),
-            ParamSpec::new("int", Distribution::int(-7, 7).unwrap()).unwrap(),
-            ParamSpec::new("cat", Distribution::cat_labels(["a", "b", "c"]).unwrap()).unwrap(),
-            ParamSpec::new("flag", Distribution::boolean()).unwrap(),
+        let space = SpaceSchema::try_new([
+            ParamSpec::try_new("lin", Distribution::try_new_with_float(-2.5, 6.0).unwrap())
+                .unwrap(),
+            ParamSpec::try_new(
+                "log",
+                Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
+            )
+            .unwrap(),
+            ParamSpec::try_new(
+                "step",
+                Distribution::try_new_with_stepped_float(0.0, 11.0, 3.0).unwrap(),
+            )
+            .unwrap(),
+            ParamSpec::try_new("int", Distribution::try_new_with_int(-7, 7).unwrap()).unwrap(),
+            ParamSpec::try_new(
+                "cat",
+                Distribution::try_new_with_categorical_labels(["a", "b", "c"]).unwrap(),
+            )
+            .unwrap(),
+            ParamSpec::try_new("flag", Distribution::new_with_boolean()).unwrap(),
         ])
         .unwrap();
         let study = view(Some(space.clone()));
@@ -1225,7 +1302,7 @@ mod tests {
         let space = unit_square();
         let study = view(Some(space.clone()));
         for number in 0..5_u64 {
-            let params = Qmc::halton()
+            let params = Qmc::new_with_halton()
                 .sample_relative(&study, &meta(number), &space)
                 .unwrap();
             let i = number as usize;
@@ -1244,9 +1321,13 @@ mod tests {
     )]
     fn schema_order_assigns_halton_dimensions_in_declaration_order() {
         let specs = (0..11).map(|index| {
-            ParamSpec::new(format!("p{index}"), Distribution::float(0.0, 1.0).unwrap()).unwrap()
+            ParamSpec::try_new(
+                format!("p{index}"),
+                Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+            )
+            .unwrap()
         });
-        let space = SpaceSchema::new(specs).unwrap();
+        let space = SpaceSchema::try_new(specs).unwrap();
         let study = view(Some(space.clone()));
         let expected: [[f64; 11]; 16] = [
             [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -1446,7 +1527,7 @@ mod tests {
                 0.483_870_967_741_935_5,
             ],
         ];
-        let qmc = Qmc::halton().with_schema_order(true);
+        let qmc = Qmc::new_with_halton().with_schema_order(true);
         for (index, expected_point) in expected.iter().enumerate() {
             let params = qmc
                 .sample_relative(&study, &meta(index as u64), &space)
@@ -1459,10 +1540,10 @@ mod tests {
         }
 
         // Declaration order is the default.
-        assert_eq!(Qmc::halton(), qmc);
+        assert_eq!(Qmc::new_with_halton(), qmc);
         // Schema order off is the earlier default: sorted-name order and its
         // historical arithmetic, so that output stays reachable.
-        let legacy = Qmc::halton()
+        let legacy = Qmc::new_with_halton()
             .with_schema_order(false)
             .sample_relative(&study, &meta(1), &space)
             .unwrap();
@@ -1475,9 +1556,9 @@ mod tests {
 
     #[test]
     fn schema_order_assigns_sobol_dimensions_in_declaration_order() {
-        let space = SpaceSchema::new([
-            ParamSpec::new("z", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
-            ParamSpec::new("a", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+        let space = SpaceSchema::try_new([
+            ParamSpec::try_new("z", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
+            ParamSpec::try_new("a", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
         ])
         .unwrap();
         let study = view(Some(space.clone()));
@@ -1551,17 +1632,21 @@ mod tests {
     )]
     #[test]
     fn scrambled_halton_moves_every_point_off_the_radical_inverse() {
-        let space = SpaceSchema::new([
-            ParamSpec::new("a", Distribution::float(-2.5, 6.0).unwrap()).unwrap(),
-            ParamSpec::new("b", Distribution::float_log(1e-5, 1e-1).unwrap()).unwrap(),
-            ParamSpec::new("c", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+        let space = SpaceSchema::try_new([
+            ParamSpec::try_new("a", Distribution::try_new_with_float(-2.5, 6.0).unwrap()).unwrap(),
+            ParamSpec::try_new(
+                "b",
+                Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
+            )
+            .unwrap(),
+            ParamSpec::try_new("c", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
         ])
         .unwrap();
         let study = view(Some(space.clone()));
         for seed in [0_u64, 1, 42, u64::MAX] {
-            let scrambled = Qmc::halton().with_scramble(seed);
+            let scrambled = Qmc::new_with_halton().with_scramble(seed);
             for number in 0..64 {
-                let plain = Qmc::halton()
+                let plain = Qmc::new_with_halton()
                     .sample_relative(&study, &meta(number), &space)
                     .unwrap();
                 let mixed = scrambled
@@ -1626,7 +1711,7 @@ mod tests {
     fn halton_shares_the_budget_and_falls_back_past_its_bases() {
         let space = unit_square();
         let study = view(Some(space.clone()));
-        let err = Qmc::halton()
+        let err = Qmc::new_with_halton()
             .sample_relative(&study, &meta(super::SOBOL_POINTS), &space)
             .expect_err("Halton shares the 2^32 budget");
         assert!(
@@ -1636,17 +1721,21 @@ mod tests {
 
         let specs: Vec<ParamSpec> = (0..HALTON_DIMENSIONS + 2)
             .map(|k| {
-                ParamSpec::new(format!("p{k:04}"), Distribution::float(0.0, 1.0).unwrap()).unwrap()
+                ParamSpec::try_new(
+                    format!("p{k:04}"),
+                    Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+                )
+                .unwrap()
             })
             .collect();
-        let wide = SpaceSchema::new(specs).unwrap();
+        let wide = SpaceSchema::try_new(specs).unwrap();
         let trial = meta(3);
-        let params = Qmc::halton()
+        let params = Qmc::new_with_halton()
             .sample_relative(&view(Some(wide.clone())), &trial, &wide)
             .unwrap();
         assert_eq!(params.len(), wide.len());
         let last = format!("p{:04}", HALTON_DIMENSIONS + 1);
-        let dist = Distribution::float(0.0, 1.0).unwrap();
+        let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
         assert_eq!(
             params.get(&last),
             Some(

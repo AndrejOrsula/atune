@@ -4,11 +4,14 @@ use super::admission::{self, JournalLimits};
 use super::durable_dir;
 use super::extent::{self, DataWriter, Head, Pointer};
 use super::lock::FileLock;
-use super::record::{FORMAT_VERSION, Header, Line, OpRecord, decode_limited, encode_limited};
+use super::record::{
+    self, Compaction, FIRST_EXTENT_FORMAT, FORMAT_VERSION, Header, Line, Op, OpRecord,
+};
 use super::state::JournalState;
 use crate::error::{Error, Result};
 use crate::id::WorkerId;
-use crate::telemetry::{Metric, OperationId, Outcome, record};
+use crate::telemetry::{Metric, OperationId, Outcome};
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -17,6 +20,20 @@ use std::path::{Path, PathBuf};
 /// saturating fallback exists so that no arithmetic on this path can panic.
 fn as_u64(count: usize) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Runs once between a catch-up's refresh and its walk, so a test can
+    /// compact the journal in exactly that window.
+    static AFTER_REFRESH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `hook` after the refresh of this thread's next catch-up.
+#[cfg(test)]
+pub(super) fn after_next_refresh(hook: impl FnOnce() + 'static) {
+    AFTER_REFRESH.set(Some(Box::new(hook)));
 }
 
 /// Wraps an I/O failure opening or inspecting the journal at `path`, before a
@@ -65,9 +82,47 @@ pub(super) struct Log {
     /// Finite local-input and image admission policy.
     limits: JournalLimits,
     format: u32,
+    /// The header's compaction generation; `0` until the first compaction.
+    generation: u64,
     head: Option<Head>,
     tip: Option<Pointer>,
+    /// The `(ops, applied)` totals at `tip`, where a [`chain`](Self::chain)
+    /// walk that stops there must arrive. The cursor is ahead of them only
+    /// after a catch-up applied part of a chain and then failed: the retry
+    /// walks back to the same tip and resumes at the failing record.
+    tip_totals: (u64, u64),
+    /// A snapshot-resume validation that catch-up can consume if the head is
+    /// still the same. Keeping the decoded extents avoids reading the chain a
+    /// second time during the initial replay.
+    validated_chain: Option<ValidatedChain>,
     data: Option<DataWriter>,
+}
+
+/// A validated chain: the tip it was read up to and its decoded extents.
+type ValidatedChain = (Option<Pointer>, Vec<(extent::Extent, Vec<u8>)>);
+
+/// How the header a refresh read relates to the one this handle had.
+enum Change {
+    /// It is the same header.
+    None,
+    /// A writer migrated a v1-v5 stream to extents.
+    Migration,
+    /// A writer compacted the journal.
+    Compaction,
+}
+
+/// A compacted journal not yet published: its header line and its `base`
+/// record, encoded.
+pub(super) struct CompactionImage {
+    header_line: String,
+    payload: Vec<u8>,
+}
+
+impl CompactionImage {
+    /// Its size on disk, header included.
+    pub(super) fn len(&self) -> u64 {
+        as_u64(self.header_line.len()).saturating_add(as_u64(self.payload.len()))
+    }
 }
 
 impl Log {
@@ -86,14 +141,14 @@ impl Log {
         not(test),
         allow(dead_code, reason = "a test seam; only tests call it")
     )]
-    pub(super) fn open(
+    pub(super) fn try_new(
         path: &Path,
         worker: WorkerId,
         now_millis: u64,
         lock: &FileLock,
         durability: Durability,
     ) -> Result<Self> {
-        Self::open_with_limits(
+        Self::try_new_with_limits(
             path,
             worker,
             now_millis,
@@ -104,7 +159,7 @@ impl Log {
     }
 
     /// Opens (creating if necessary) the journal with finite admission limits.
-    pub(super) fn open_with_limits(
+    pub(super) fn try_new_with_limits(
         path: &Path,
         worker: WorkerId,
         now_millis: u64,
@@ -134,15 +189,19 @@ impl Log {
             writable: true,
             limits,
             format: 0,
+            generation: 0,
             head: None,
             tip: None,
+            tip_totals: (0, 0),
+            validated_chain: None,
             data: None,
         };
         if len == 0 {
             // Brand new, or created-but-never-written by a worker that died
             // between `create` and the first `write`. Publish the header
             // through the same generation-bound ticket as ordinary records.
-            let line = encode_limited(&Line::Header(Header::current(now_millis, worker)), limits)?;
+            let line =
+                record::encode_limited(&Line::Header(Header::new(now_millis, worker)), limits)?;
             limits.check_u64_journal_bytes(as_u64(line.len()))?;
             let head = Head {
                 tip: None,
@@ -157,7 +216,7 @@ impl Log {
         }
         log.read_header()?;
         limits.check_u64_journal_bytes(log.len()?)?;
-        if log.format < FORMAT_VERSION {
+        if log.format < FIRST_EXTENT_FORMAT {
             log.migrate(lock, durability)?;
         }
         Ok(log)
@@ -165,7 +224,7 @@ impl Log {
 
     /// Opens the journal at `path` **read-only**, for a pure query.
     ///
-    /// Unlike [`open`](Self::open) this never creates the file, never writes a
+    /// Unlike [`try_new_with_limits`](Self::try_new_with_limits) this never creates the file, never writes a
     /// header, and opens without `O_APPEND`, so it works against a study in a
     /// directory the caller cannot write. Only the read paths
     /// ([`catch_up`](Self::catch_up), [`resume_at`](Self::resume_at)) may be used
@@ -178,7 +237,10 @@ impl Log {
     /// first line is not a journal header. [`Error::Incompatible`] if its
     /// header declares a format version this build does not understand.
     /// Opens a journal read-only with finite admission limits.
-    pub(super) fn open_read_only_with_limits(path: &Path, limits: JournalLimits) -> Result<Self> {
+    pub(super) fn try_new_read_only_with_limits(
+        path: &Path,
+        limits: JournalLimits,
+    ) -> Result<Self> {
         limits.validate()?;
         let file = OpenOptions::new()
             .read(true)
@@ -195,8 +257,11 @@ impl Log {
             writable: false,
             limits,
             format: 0,
+            generation: 0,
             head: None,
             tip: None,
+            tip_totals: (0, 0),
+            validated_chain: None,
             data: None,
         };
         log.read_header()?;
@@ -218,7 +283,7 @@ impl Log {
                 self.path.display()
             )));
         }
-        match decode_limited(&bytes, 0, self.limits)? {
+        match record::decode_limited(&bytes, 0, self.limits)? {
             Line::Header(header) => {
                 if header.format > FORMAT_VERSION {
                     return Err(Error::Incompatible {
@@ -239,7 +304,8 @@ impl Log {
                     });
                 }
                 self.format = header.format;
-                if self.format == FORMAT_VERSION {
+                self.generation = header.generation();
+                if self.format >= FIRST_EXTENT_FORMAT {
                     let (head, _): (Head, _) = extent::read_metadata(&mut reader)?;
                     self.validate_head(&head, as_u64(bytes.len()))?;
                     self.head = Some(head);
@@ -302,7 +368,7 @@ impl Log {
             chain.push((extent, payload));
         }
         if stop.is_some() {
-            if ops != self.ops || bytes != self.applied {
+            if (ops, bytes) != self.tip_totals {
                 return Err(extent::corrupt("applied tip totals disagree"));
             }
         } else if ops != 0 || bytes != as_u64(self.header_line.len()) {
@@ -337,7 +403,7 @@ impl Log {
                 .checked_add(as_u64(bytes.len()))
                 .ok_or_else(|| extent::corrupt("record offset overflow"))?;
             if !bytes.iter().all(u8::is_ascii_whitespace) {
-                let Line::Op(record) = decode_limited(&bytes, offset, self.limits)? else {
+                let Line::Op(record) = record::decode_limited(&bytes, offset, self.limits)? else {
                     return Err(extent::corrupt("header in committed extent"));
                 };
                 if record.seq != seq {
@@ -362,23 +428,51 @@ impl Log {
     /// The cursor moves only once `apply` has succeeded, and in the same step,
     /// so an error later in a batch leaves every earlier record applied
     /// exactly once and behind the cursor; the next catch-up resumes at the
-    /// failing record instead of re-applying them.
+    /// failing record instead of re-applying them. In v6 the tip stays where
+    /// the failed catch-up started, and [`tip_totals`](Self::tip_totals) lets
+    /// the retry's walk stop there although the cursor has moved on.
+    ///
+    /// A [`base`](Op::Base) record replaces `state` instead. Only
+    /// compaction writes one, as the first record behind a header that
+    /// records the compaction; anywhere else it is corruption.
     fn apply_and_advance(
         &mut self,
         state: &mut JournalState,
-        record: &OpRecord,
+        record: OpRecord,
         end: u64,
     ) -> Result<()> {
-        state.apply(&record.op, record.at_millis, record.worker)?;
+        match record.op {
+            Op::Base { state: base } => {
+                if record.seq != 1 || self.generation == 0 {
+                    return Err(extent::corrupt(
+                        "a base record that is not a compacted journal's first record",
+                    ));
+                }
+                *state = JournalState::from_repr_with_limits(*base, self.limits)?;
+            }
+            op => state.apply(&op, record.at_millis, record.worker)?,
+        }
         self.ops = record.seq;
         self.applied = end;
         Ok(())
     }
 
     fn catch_up_v6(&mut self, state: &mut JournalState) -> Result<u64> {
-        let chain = self.chain(self.tip.as_ref())?;
+        let (chain, validated) = match self.validated_chain.take() {
+            Some((head_tip, chain))
+                if self.head.as_ref().and_then(|head| head.tip.clone()) == head_tip =>
+            {
+                (chain, true)
+            }
+            _ => (self.chain(self.tip.as_ref())?, false),
+        };
         let mut count = 0;
         for (extent, payload) in chain {
+            // `resume_v6` already decoded every record of a cached chain, so
+            // an extent wholly behind the cursor needs no second decode.
+            if validated && extent.start + extent.payload_len <= self.applied {
+                continue;
+            }
             for (end, record) in self.extent_records(&extent, &payload)? {
                 if end <= self.applied {
                     continue;
@@ -386,7 +480,7 @@ impl Log {
                 if record.seq != self.ops + 1 {
                     return Err(extent::corrupt("reader sequence mismatch"));
                 }
-                self.apply_and_advance(state, &record, end)?;
+                self.apply_and_advance(state, record, end)?;
                 count += 1;
             }
             // A snapshot may already cover several earlier extents. Skipping
@@ -401,6 +495,7 @@ impl Log {
             return Err(extent::corrupt("reader totals mismatch"));
         }
         self.tip = head.tip.clone();
+        self.tip_totals = (head.ops, head.bytes);
         self.partial = 0;
         Ok(count)
     }
@@ -411,8 +506,8 @@ impl Log {
         }
         let chain = self.chain(None)?;
         let mut valid = ops == 0 && offset == as_u64(self.header_line.len());
-        for (extent, payload) in chain {
-            self.extent_records(&extent, &payload)?;
+        for (extent, payload) in &chain {
+            self.extent_records(extent, payload)?;
             if offset < extent.start || offset > extent.start + extent.payload_len {
                 continue;
             }
@@ -434,6 +529,8 @@ impl Log {
             // A snapshot may end inside a multi-record import extent. The
             // next catch-up validates the chain and skips this virtual prefix.
             self.tip = None;
+            self.validated_chain =
+                Some((self.head.as_ref().and_then(|head| head.tip.clone()), chain));
         }
         Ok(valid)
     }
@@ -463,13 +560,15 @@ impl Log {
         let stream = self.virtual_stream()?;
         let old_header_len = self.header_line.len();
         let last = self.ops;
-        let Line::Header(mut header) = decode_limited(self.header_line.as_bytes(), 0, self.limits)?
+        let Line::Header(mut header) =
+            record::decode_limited(self.header_line.as_bytes(), 0, self.limits)?
         else {
             return Err(extent::corrupt("missing migration header"));
         };
         header.format = FORMAT_VERSION;
-        self.header_line = String::from_utf8(encode_limited(&Line::Header(header), self.limits)?)
-            .map_err(extent::corrupt)?;
+        self.header_line =
+            String::from_utf8(record::encode_limited(&Line::Header(header), self.limits)?)
+                .map_err(extent::corrupt)?;
         self.format = FORMAT_VERSION;
         self.applied = as_u64(self.header_line.len());
         self.ops = 0;
@@ -519,9 +618,24 @@ impl Log {
     pub(super) fn resume_at(&mut self, ops: u64, byte_offset: u64) -> Result<bool> {
         self.limits.check_u64_records(ops)?;
         self.limits.check_u64_journal_bytes(byte_offset)?;
+        let generation = self.generation;
         self.refresh()?;
+        if self.generation != generation {
+            // The snapshot describes the stream a compaction has replaced.
+            return Ok(false);
+        }
         if self.head.is_some() {
-            return self.resume_v6(ops, byte_offset);
+            return match self.resume_v6(ops, byte_offset) {
+                // A compaction may have collected the extents being validated.
+                Err(error) => {
+                    if self.refresh().is_err() || self.generation == generation {
+                        Err(error)
+                    } else {
+                        Ok(false)
+                    }
+                }
+                resumed => resumed,
+            };
         }
         let len = self.len()?;
         self.limits.check_u64_journal_bytes(len)?;
@@ -577,7 +691,7 @@ impl Log {
                 continue;
             }
 
-            let Ok(line) = decode_limited(&bytes, applied, self.limits) else {
+            let Ok(line) = record::decode_limited(&bytes, applied, self.limits) else {
                 return Ok(None);
             };
             match line {
@@ -640,8 +754,25 @@ impl Log {
         // catch-up so handles created before that replacement follow the
         // canonical path rather than retaining an old file descriptor.
         self.refresh()?;
+        #[cfg(test)]
+        if let Some(hook) = AFTER_REFRESH.take() {
+            hook();
+        }
         if self.head.is_some() {
-            return self.catch_up_v6(state);
+            let generation = self.generation;
+            return match self.catch_up_v6(state) {
+                // A compaction published after the refresh above may have
+                // collected the extents this walk was reading. Its head names
+                // the ones to read instead.
+                Err(error) => {
+                    if self.refresh().is_err() || self.generation == generation {
+                        Err(error)
+                    } else {
+                        self.catch_up_v6(state)
+                    }
+                }
+                applied => applied,
+            };
         }
         let len = self.len()?;
         self.limits.check_u64_journal_bytes(len)?;
@@ -687,7 +818,7 @@ impl Log {
                 self.applied = end;
                 continue;
             }
-            match decode_limited(&bytes, applied, self.limits)? {
+            match record::decode_limited(&bytes, applied, self.limits)? {
                 Line::Op(record) => {
                     let expected = self.ops.checked_add(1).ok_or_else(|| {
                         Error::Storage("journal: record sequence overflowed".to_owned())
@@ -704,7 +835,7 @@ impl Log {
                     self.limits.check_u64_records(expected)?;
                     // Advance per record, as v6 does: a later error in this
                     // batch must not leave `state` ahead of the cursor.
-                    self.apply_and_advance(state, &record, end)?;
+                    self.apply_and_advance(state, record, end)?;
                     count = count.checked_add(1).ok_or_else(|| {
                         Error::Storage("journal: record count overflowed".to_owned())
                     })?;
@@ -736,16 +867,51 @@ impl Log {
     /// fails after `rename` is retried once as reconciliation; if both refresh
     /// attempts fail, the returned error says publication committed and the
     /// caller must reopen before retrying.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "a test seam; storage encodes once and appends the line"
+        )
+    )]
     pub(super) fn append(
         &mut self,
         record: &OpRecord,
         durability: Durability,
         lock: &FileLock,
     ) -> Result<()> {
+        self.limits.check_u64_records(record.seq)?;
+        let line = self.encode(record)?;
+        self.append_encoded(&line, record.seq, durability, lock)
+    }
+
+    /// Encodes one record as the line [`append_encoded`](Self::append_encoded)
+    /// writes, admitting it against the per-record caps.
+    pub(super) fn encode(&self, record: &OpRecord) -> Result<Vec<u8>> {
+        record::encode_limited(&Line::Op(record.clone()), self.limits)
+    }
+
+    /// Whether a `line` of `len` bytes as record `seq` stays within the record
+    /// and byte caps, which count the journal since its last compaction.
+    pub(super) fn fits(&self, seq: u64, len: usize) -> bool {
+        self.limits.check_u64_records(seq).is_ok()
+            && self
+                .applied
+                .checked_add(as_u64(len))
+                .is_some_and(|bytes| self.limits.check_u64_journal_bytes(bytes).is_ok())
+    }
+
+    /// [`append`](Self::append) for a line [`encode`](Self::encode) produced.
+    pub(super) fn append_encoded(
+        &mut self,
+        line: &[u8],
+        seq: u64,
+        durability: Durability,
+        lock: &FileLock,
+    ) -> Result<()> {
         let result = (|| {
-            self.limits.check_u64_records(record.seq)?;
-            let bytes = encode_limited(&Line::Op(record.clone()), self.limits)?;
-            let committed = self.stage_extent(&bytes, record.seq, lock)?;
+            self.limits.check_u64_records(seq)?;
+            let committed = self.stage_extent(line, seq, lock)?;
             // Takeover unlinks this generation's pre-created ticket. Only the
             // bounded head is renamed; orphan data is never reader-visible.
             lock.assert_current()?;
@@ -768,7 +934,7 @@ impl Log {
         lock: &FileLock,
     ) -> Result<()> {
         self.limits.check_u64_records(record.seq)?;
-        let bytes = encode_limited(&Line::Op(record.clone()), self.limits)?;
+        let bytes = record::encode_limited(&Line::Op(record.clone()), self.limits)?;
         let _ = durability;
         let result = self.stage_extent(&bytes, record.seq, lock).map(|_| ());
         if result.is_err() {
@@ -839,7 +1005,7 @@ impl Log {
         ticket
             .sync_all()
             .map_err(|error| self.io("syncing the head", &error))?;
-        record(
+        crate::telemetry::record(
             Metric::JournalBytesStaged,
             Outcome::Ok,
             extent_bytes.saturating_add(as_u64(bytes.len())),
@@ -849,8 +1015,23 @@ impl Log {
     }
 
     fn stage_extent(&mut self, payload: &[u8], last: u64, lock: &FileLock) -> Result<Head> {
-        let bytes = self
-            .applied
+        self.stage_extent_after(None, payload, last, lock)
+    }
+
+    /// Stages `payload` as the extent after this handle's tip or, given the
+    /// header of a compacted stream, as that stream's first extent.
+    fn stage_extent_after(
+        &mut self,
+        restart: Option<&str>,
+        payload: &[u8],
+        last: u64,
+        lock: &FileLock,
+    ) -> Result<Head> {
+        let (previous, first, start) = match restart {
+            Some(header) => (None, 1, as_u64(header.len())),
+            None => (self.tip.clone(), self.ops + 1, self.applied),
+        };
+        let bytes = start
             .checked_add(as_u64(payload.len()))
             .ok_or_else(|| extent::corrupt("logical byte overflow"))?;
         self.limits.check_u64_records(last)?;
@@ -862,29 +1043,154 @@ impl Log {
             self.data = None;
         }
         if self.data.is_none() {
-            self.data = Some(DataWriter::create(&self.path, lock)?);
+            self.data = Some(DataWriter::try_new(&self.path, lock)?);
         }
         let writer = self
             .data
             .as_mut()
             .ok_or_else(|| extent::corrupt("missing data writer"))?;
-        let tip = writer.append(
-            &self.path,
-            self.tip.clone(),
-            self.ops + 1,
-            last,
-            self.applied,
-            payload,
-        )?;
+        let tip = writer.append(&self.path, previous, first, last, start, payload)?;
         let head = Head {
             tip: Some(tip.clone()),
             ops: last,
             bytes,
         };
-        let mut publication = self.header_line.as_bytes().to_vec();
+        let mut publication = restart.unwrap_or(&self.header_line).as_bytes().to_vec();
         publication.extend(extent::json_line(&head)?);
         self.stage_head(&publication, tip.len, lock)?;
         Ok(head)
+    }
+
+    /// The compacted image of `state`, for [`compact`](Self::compact).
+    ///
+    /// `state` must be what this handle replayed up to its tip. It becomes the
+    /// one [`base`](Op::Base) record of a new stream, behind a header whose
+    /// compaction generation is one higher, stamped with `worker` and
+    /// `now_millis`. Building it writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ResourceLimit`] when the base exceeds a per-record cap.
+    pub(super) fn compaction_image(
+        &self,
+        state: &JournalState,
+        worker: WorkerId,
+        now_millis: u64,
+    ) -> Result<CompactionImage> {
+        if self.head.is_none() {
+            return Err(extent::corrupt("only an extent journal compacts"));
+        }
+        let Line::Header(mut header) =
+            record::decode_limited(self.header_line.as_bytes(), 0, self.limits)?
+        else {
+            return Err(extent::corrupt("missing compaction header"));
+        };
+        header.format = FORMAT_VERSION;
+        header.compaction = Some(Compaction {
+            generation: self
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| extent::corrupt("compaction generation overflow"))?,
+            at_millis: now_millis,
+            by: worker,
+        });
+        let header_line =
+            String::from_utf8(record::encode_limited(&Line::Header(header), self.limits)?)
+                .map_err(extent::corrupt)?;
+        let payload = self.encode(&OpRecord {
+            seq: 1,
+            worker,
+            at_millis: now_millis,
+            op: Op::Base {
+                state: Box::new(state.to_repr()),
+            },
+        })?;
+        Ok(CompactionImage {
+            header_line,
+            payload,
+        })
+    }
+
+    /// Publishes a [`compaction_image`](Self::compaction_image) under the
+    /// lease.
+    ///
+    /// The base goes into a new data file; the head names only that extent,
+    /// so the record and byte totals restart there. Once that head is
+    /// published, the data files listed before the new one existed are
+    /// deleted: nothing the new head reaches is among them, and a reader still
+    /// walking them re-reads the head.
+    ///
+    /// `then`, a record planned against the image's state, follows the base
+    /// as record 2 in the same publication: a lease publishes once, so a
+    /// mutation that had to compact first cannot append afterwards.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ResourceLimit`] when `then` exceeds a per-record cap;
+    /// otherwise as [`append`](Self::append). A failure before the rename
+    /// leaves the journal as it was; after it, the error says the publication
+    /// committed, and the next catch-up follows the compaction.
+    pub(super) fn compact(
+        &mut self,
+        image: CompactionImage,
+        then: Option<&OpRecord>,
+        lock: &FileLock,
+        durability: Durability,
+    ) -> Result<()> {
+        let CompactionImage {
+            header_line,
+            mut payload,
+        } = image;
+        if let Some(record) = then {
+            payload.extend(self.encode(&OpRecord {
+                seq: 2,
+                ..record.clone()
+            })?);
+        }
+        let last = 1 + u64::from(then.is_some());
+        let mut superseded = self.data_files()?;
+        // The base starts a data file of its own, created after the listing.
+        self.data = None;
+        let result = (|| {
+            let committed = self.stage_extent_after(Some(&header_line), &payload, last, lock)?;
+            lock.assert_current()?;
+            self.publish_staged(lock, durability)?;
+            self.adopt_committed(committed);
+            Ok(())
+        })();
+        if result.is_err() {
+            self.data = None;
+        }
+        result?;
+        if let Some(tip) = &self.tip {
+            superseded.retain(|name| name.to_str() != Some(tip.file.as_str()));
+        }
+        let directory = super::sibling(&self.path, ".d");
+        for name in superseded {
+            // Best effort: a file left behind is unreachable, and the next
+            // compaction lists it again.
+            let _ = std::fs::remove_file(directory.join(name));
+        }
+        Ok(())
+    }
+
+    /// The data files in the journal's data directory now.
+    fn data_files(&self) -> Result<Vec<OsString>> {
+        let entries = match std::fs::read_dir(super::sibling(&self.path, ".d")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(self.io("listing the data files", &error)),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let name = entry
+                .map_err(|error| self.io("listing the data files", &error))?
+                .file_name();
+            if name.to_str().is_some_and(|name| name.starts_with("data-")) {
+                names.push(name);
+            }
+        }
+        Ok(names)
     }
 
     /// The committed head belongs to our own rename. A successor may publish
@@ -903,6 +1209,7 @@ impl Log {
         self.applied = committed.bytes;
         self.ops = committed.ops;
         self.tip = committed.tip;
+        self.tip_totals = (committed.ops, committed.bytes);
         self.partial = 0;
     }
 
@@ -928,12 +1235,15 @@ impl Log {
         lock: &FileLock,
         durability: Durability,
     ) -> Result<()> {
-        let (Line::Header(source_header), Line::Header(image_header)) = (
-            decode_limited(self.header_line.as_bytes(), 0, self.limits)?,
-            decode_limited(image.header_line.as_bytes(), 0, image.limits)?,
+        let (Line::Header(source_header), Line::Header(mut image_header)) = (
+            record::decode_limited(self.header_line.as_bytes(), 0, self.limits)?,
+            record::decode_limited(image.header_line.as_bytes(), 0, image.limits)?,
         ) else {
             return Err(extent::corrupt("missing source or shadow header"));
         };
+        // The shadow migrated to this build's format, which a v6 source keeps
+        // until it compacts; the rest of the header is the identity.
+        image_header.format = source_header.format;
         if source_header != image_header {
             return Err(Error::Conflict(
                 "shadow journal header does not match the source journal".into(),
@@ -1034,7 +1344,7 @@ impl Log {
         if let Err(refresh_error) = refresh(self)
             && let Err(reconcile_error) = reconcile(self)
         {
-            record(
+            crate::telemetry::record(
                 Metric::JournalCanonicalSize,
                 Outcome::Failed,
                 0,
@@ -1049,7 +1359,7 @@ impl Log {
         let size = match size(self) {
             Ok(size) => Some(size),
             Err(_error) => {
-                record(
+                crate::telemetry::record(
                     Metric::JournalCanonicalSize,
                     Outcome::Failed,
                     0,
@@ -1062,7 +1372,7 @@ impl Log {
             }
         };
         if let Some(size) = size {
-            record(
+            crate::telemetry::record(
                 Metric::JournalCanonicalSize,
                 Outcome::Ok,
                 size,
@@ -1088,12 +1398,13 @@ impl Log {
     /// shadow import succeeds.
     pub(super) fn copy_committed_prefix_to(&self, destination: &mut File) -> Result<u64> {
         let stream = self.virtual_stream()?;
-        let Line::Header(mut header) = decode_limited(self.header_line.as_bytes(), 0, self.limits)?
+        let Line::Header(mut header) =
+            record::decode_limited(self.header_line.as_bytes(), 0, self.limits)?
         else {
             return Err(extent::corrupt("missing import header"));
         };
         header.format = 5;
-        let header = encode_limited(&Line::Header(header), self.limits)?;
+        let header = record::encode_limited(&Line::Header(header), self.limits)?;
         let payload = &stream[self.header_line.len()..];
         destination
             .write_all(&header)
@@ -1121,24 +1432,109 @@ impl Log {
         let ops = self.ops;
         let identity = self.header_line.clone();
         let format = self.format;
+        let generation = self.generation;
         let head = self.head.clone();
         let validation = self.read_header().and_then(|()| {
-            if !identity.is_empty() && self.header_line != identity {
+            if identity.is_empty() || self.header_line == identity {
+                Ok(Change::None)
+            } else if format < FIRST_EXTENT_FORMAT && self.is_migration_of(&identity)? {
+                Ok(Change::Migration)
+            } else if self.is_compaction_of(&identity)? {
+                Ok(Change::Compaction)
+            } else {
                 Err(Error::Storage(
                     "journal header changed under a reader".into(),
                 ))
-            } else {
-                Ok(())
             }
         });
         self.applied = applied;
         self.ops = ops;
+        let validation = validation.and_then(|change| match change {
+            Change::None => Ok(()),
+            Change::Migration => self.follow_migration(identity.len()),
+            Change::Compaction => {
+                self.follow_compaction();
+                Ok(())
+            }
+        });
         if validation.is_err() {
             self.header_line = identity;
             self.format = format;
+            self.generation = generation;
             self.head = head;
+            self.applied = applied;
+            self.ops = ops;
         }
         validation
+    }
+
+    /// Whether the header just read is `identity` migrated to v6: the same
+    /// journal, with only its format raised.
+    fn is_migration_of(&self, identity: &str) -> Result<bool> {
+        let (Line::Header(mut old), Line::Header(new)) = (
+            record::decode_limited(identity.as_bytes(), 0, self.limits)?,
+            record::decode_limited(self.header_line.as_bytes(), 0, self.limits)?,
+        ) else {
+            return Ok(false);
+        };
+        old.format = new.format;
+        Ok(new.format == FORMAT_VERSION && old == new)
+    }
+
+    /// Whether the header just read is `identity` compacted: the same journal,
+    /// at this build's format, with a higher compaction generation.
+    fn is_compaction_of(&self, identity: &str) -> Result<bool> {
+        let (Line::Header(mut old), Line::Header(new)) = (
+            record::decode_limited(identity.as_bytes(), 0, self.limits)?,
+            record::decode_limited(self.header_line.as_bytes(), 0, self.limits)?,
+        ) else {
+            return Ok(false);
+        };
+        if new.format != FORMAT_VERSION || new.generation() <= old.generation() {
+            return Ok(false);
+        }
+        old.format = new.format;
+        old.compaction.clone_from(&new.compaction);
+        Ok(old == new)
+    }
+
+    /// Moves this handle onto a stream a compaction started. Replay
+    /// restarts at the base, which replaces the state, so the cursor rewinds
+    /// to the header. The data file this handle appended to may have been
+    /// collected, so it is sealed.
+    fn follow_compaction(&mut self) {
+        self.applied = as_u64(self.header_line.len());
+        self.ops = 0;
+        self.partial = 0;
+        self.tip = None;
+        self.tip_totals = (0, self.applied);
+        self.validated_chain = None;
+        self.data = None;
+    }
+
+    /// Moves a legacy reader onto the v6 journal a writer migrated it to.
+    /// [`migrate`](Self::migrate) keeps every record byte for byte
+    /// behind the new header, so the cursor shifts by the header's change in
+    /// length and is then validated against the new chain like a snapshot
+    /// position.
+    fn follow_migration(&mut self, old_header_len: usize) -> Result<()> {
+        let (ops, applied) = (self.ops, self.applied);
+        let offset = applied
+            .checked_sub(as_u64(old_header_len))
+            .and_then(|records| records.checked_add(as_u64(self.header_line.len())))
+            .ok_or_else(|| extent::corrupt("legacy cursor before its header"))?;
+        self.applied = as_u64(self.header_line.len());
+        self.ops = 0;
+        self.partial = 0;
+        self.tip = None;
+        self.validated_chain = None;
+        if self.resume_v6(ops, offset)? {
+            Ok(())
+        } else {
+            Err(extent::corrupt(
+                "the migrated journal does not continue this reader's records",
+            ))
+        }
     }
 
     /// Flushes everything written so far to the storage device.

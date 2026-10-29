@@ -44,12 +44,12 @@ fn write_trial(storage: &JournalStorage, study: StudyId, value: f64, objective: 
             &[
                 (
                     CONTROL.to_owned(),
-                    Distribution::float(0.0, 100.0).expect("distribution"),
+                    Distribution::try_new_with_float(0.0, 100.0).expect("distribution"),
                     ParamValue::F64(value),
                 ),
                 (
                     "optimizer".to_owned(),
-                    Distribution::cat_labels([CONTROL, OSC_CONTROL, "safe"])
+                    Distribution::try_new_with_categorical_labels([CONTROL, OSC_CONTROL, "safe"])
                         .expect("categorical distribution"),
                     ParamValue::Cat(1),
                 ),
@@ -68,7 +68,7 @@ fn write_trial(storage: &JournalStorage, study: StudyId, value: f64, objective: 
 
 /// The top four trials press the upper bound, making `doctor` emit a finding.
 fn pressed_study(path: &Path) {
-    let storage = JournalStorage::open(path).expect("open journal");
+    let storage = JournalStorage::try_new(path).expect("open journal");
     let study = storage
         .create_study(StudyConfig::new("plain-output"))
         .expect("create study");
@@ -211,7 +211,7 @@ fn machine_outputs_and_shell_handshake_keep_their_existing_contracts() {
     assert_eq!(parsed["params"]["optimizer"], OSC_CONTROL);
     assert_no_raw_escape(&json.stdout, "json stdout");
 
-    let replayed = JournalStorage::open_read_only(&study).expect("replay committed journal");
+    let replayed = JournalStorage::try_new_read_only(&study).expect("replay committed journal");
     let (trials, _) = replayed
         .sync(StudyId::new(0), atune::storage::Cursor::BEGIN)
         .expect("read persisted parameters");

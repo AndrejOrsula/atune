@@ -14,9 +14,7 @@
 )]
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
-use super::hssp::{greedy_2d, greedy_lazy};
-use super::wfg::wfg;
-use super::{MAX_EXACT_HYPERVOLUME_DIM, hssp, hypervolume, hypervolume_wfg};
+use super::{MAX_EXACT_HYPERVOLUME_DIM, hssp, hypervolume, hypervolume_wfg, wfg};
 use crate::error::Error;
 use crate::study::Direction::{self, Maximize, Minimize};
 
@@ -298,7 +296,7 @@ fn wfg_matches_inclusion_exclusion_in_two_to_five_objectives() {
             let reference = vec![1.0; dim];
             let expected = brute_hv(&points, &reference);
             assert_close(
-                wfg(points.clone(), &reference),
+                wfg::wfg(points.clone(), &reference),
                 expected,
                 &format!("kernel dim {dim} case {case}"),
             );
@@ -542,8 +540,8 @@ fn hssp_2d_rectangle_update_agrees_with_the_lazy_greedy() {
         let reference = [1.0, 1.0];
         for k in 1..=rows.len() {
             assert_eq!(
-                greedy_2d(&rows, k, &reference),
-                greedy_lazy(rows.clone(), k, &reference),
+                hssp::greedy_2d(&rows, k, &reference),
+                hssp::greedy_lazy(rows.clone(), k, &reference),
                 "case {case} k {k}"
             );
         }

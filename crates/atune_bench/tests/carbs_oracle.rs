@@ -38,11 +38,9 @@
     reason = "an integration test compares exact constants"
 )]
 
-use atune::carbs::{expected_improvement, log_cost};
 use atune::gp::Gp;
 use atune::sampler::{Carbs, GpEi, HyperFit, Random, Sampler};
 use atune_bench::CostProblem;
-use atune_bench::harness::{record, suggest};
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::space::{Assignment, SpaceSchema};
 use atune_core::study::{Direction, StudyView};
@@ -78,35 +76,40 @@ fn close(got: f64, want: f64, tol: f64, what: &str) {
 fn expected_improvement_golden() {
     // z = (1.5 - 1.0)/0.5 = 1.0.
     close(
-        expected_improvement(1.5, 0.5, 1.0, 0.0),
+        atune::carbs::expected_improvement(1.5, 0.5, 1.0, 0.0),
         0.541_657_735_293_843_149_19,
         1e-12,
         "EI(z=1)",
     );
     // z = (2.0 - 1.0 - 0.25)/0.8 = 0.9375 — the exploration bias is not optional.
     close(
-        expected_improvement(2.0, 0.8, 1.0, 0.25),
+        atune::carbs::expected_improvement(2.0, 0.8, 1.0, 0.25),
         0.824_971_091_966_981_002_37,
         1e-12,
         "EI(bias)",
     );
     // A known point (σ = 0) has no expected improvement.
-    assert_eq!(expected_improvement(2.0, 0.0, 1.0, 0.0), 0.0);
+    assert_eq!(atune::carbs::expected_improvement(2.0, 0.0, 1.0, 0.0), 0.0);
 }
 
 /// THE LOG-COST TRANSFORM GOLDEN: CARBS models `log(cost)`, guarding the
 /// non-positive costs that have no place on the axis.
 #[test]
 fn log_cost_golden() {
-    close(log_cost(std::f64::consts::E).unwrap(), 1.0, 1e-15, "ln e");
     close(
-        log_cost(20.0).unwrap(),
+        atune::carbs::log_cost(std::f64::consts::E).unwrap(),
+        1.0,
+        1e-15,
+        "ln e",
+    );
+    close(
+        atune::carbs::log_cost(20.0).unwrap(),
         2.995_732_273_553_990_993_4,
         1e-12,
         "ln 20",
     );
-    assert_eq!(log_cost(0.0), None);
-    assert_eq!(log_cost(-1.0), None);
+    assert_eq!(atune::carbs::log_cost(0.0), None);
+    assert_eq!(atune::carbs::log_cost(-1.0), None);
 }
 
 /// THE PER-COST BASELINE-GP GOLDEN: the 1-D baseline `log-cost → oriented
@@ -114,7 +117,7 @@ fn log_cost_golden() {
 /// Cholesky solve. This surrogate's value becomes `best_mu` in the acquisition.
 #[test]
 fn baseline_gp_posterior_golden() {
-    let baseline = Gp::with_hyperparameters(
+    let baseline = Gp::try_new_with_hyperparameters(
         &[vec![0.0], vec![1.0], vec![2.0]],
         &[0.5, 1.2, 1.5],
         0.7,
@@ -132,7 +135,7 @@ fn baseline_gp_posterior_golden() {
 /// the exact acquisition computation, against the independent reference.
 #[test]
 fn baseline_lookup_feeding_ei_golden() {
-    let baseline = Gp::with_hyperparameters(
+    let baseline = Gp::try_new_with_hyperparameters(
         &[vec![0.0], vec![1.0], vec![2.0]],
         &[0.5, 1.2, 1.5],
         0.7,
@@ -142,7 +145,7 @@ fn baseline_lookup_feeding_ei_golden() {
     .unwrap();
     let best_mu = baseline.posterior(&[1.5]).0; // predicted log-cost 1.5
     close(
-        expected_improvement(1.8, 0.4, best_mu, 0.0),
+        atune::carbs::expected_improvement(1.8, 0.4, best_mu, 0.0),
         0.416_091_016_792_769_173_35,
         1e-9,
         "chained EI",
@@ -189,7 +192,7 @@ fn run_two_obj(
     let mut records = Vec::with_capacity(budget);
     for n in 0..budget {
         let number = u64::try_from(n).unwrap();
-        let params = suggest(sampler, &view, seed, number).unwrap();
+        let params = atune_bench::harness::suggest(sampler, &view, seed, number).unwrap();
         let (perf, cost) = problem.eval(&params);
         records.push((perf, cost));
         record_two_obj(&mut view, &schema, number, params, perf, cost);
@@ -212,10 +215,10 @@ fn run_perf_only(
     let mut records = Vec::with_capacity(budget);
     for n in 0..budget {
         let number = u64::try_from(n).unwrap();
-        let params = suggest(sampler, &view, seed, number).unwrap();
+        let params = atune_bench::harness::suggest(sampler, &view, seed, number).unwrap();
         let (perf, cost) = problem.eval(&params);
         records.push((perf, cost));
-        record(
+        atune_bench::harness::record(
             &mut view,
             &schema,
             number,
@@ -260,7 +263,7 @@ fn sweep(problem: &CostProblem, run: impl Fn(u64) -> Vec<(f64, f64)>) -> (f64, V
 /// asserted with headroom below the measured value.
 #[test]
 fn carbs_beats_the_cost_blind_baseline_because_of_cost_awareness() {
-    let problem = CostProblem::resource_bowl(2);
+    let problem = CostProblem::new_with_resource_bowl(2);
 
     let (aware_mean, aware_values) = sweep(&problem, |seed| {
         run_two_obj(&cost_aware(), &problem, seed, BUDGET)
@@ -360,7 +363,7 @@ fn carbs_beats_the_cost_blind_baseline_because_of_cost_awareness() {
 /// same sequence of `(perf, cost)` trials.
 #[test]
 fn carbs_is_deterministic_same_seed() {
-    let problem = CostProblem::resource_bowl(2);
+    let problem = CostProblem::new_with_resource_bowl(2);
     let first = run_two_obj(&cost_aware(), &problem, 7, BUDGET);
     let second = run_two_obj(&cost_aware(), &problem, 7, BUDGET);
     assert_eq!(first.len(), second.len());

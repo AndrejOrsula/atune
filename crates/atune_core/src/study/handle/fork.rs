@@ -1,5 +1,17 @@
-use super::{Error, ReplacementSpec, Result, Study, TrialTemplate, is_scalar_mutation};
+use super::{Error, ReplacementSpec, Result, Study, TrialTemplate};
+use crate::space::ParamValue;
 use crate::study::runtime::ForkRequest;
+
+/// `true` if `value` is a scalar (numeric) parameter a fork may perturb.
+///
+/// Continuous hyperparameters ([`F64`](ParamValue::F64), [`I64`](ParamValue::I64))
+/// are scalar. A categorical or boolean value selects a *shape* — an
+/// architecture, whether a component exists — which a fork must not change,
+/// because the parent checkpoint the child resumes from would not load
+/// into it.
+const fn is_scalar_mutation(value: &ParamValue) -> bool {
+    matches!(value, ParamValue::F64(_) | ParamValue::I64(_))
+}
 
 impl Study {
     /// Builds a fork or restart child's replacement: the parent's parameters
@@ -52,9 +64,9 @@ impl Study {
             params.insert(name.clone(), *value);
         }
         let template = if inherits_checkpoint {
-            TrialTemplate::fork(fork.parent, params)
+            TrialTemplate::new_with_parent_and_mutation(fork.parent, params)
         } else {
-            TrialTemplate::fixed(params)
+            TrialTemplate::new_with_fixed_params(params)
         };
         let replacement =
             ReplacementSpec::new(template, 0, None).with_max_trials(self.budget.max_trials);

@@ -94,7 +94,8 @@ impl Field {
     )]
     fn extreme(&self, better: impl Fn(f64, f64) -> bool) -> Option<[f64; 2]> {
         let mut found: Option<(usize, f64)> = None;
-        for (index, value) in self.values.iter().copied().enumerate() {
+        let values = self.values.iter().copied().enumerate();
+        for (index, value) in values {
             if value.is_finite() && found.is_none_or(|(_, kept)| better(value, kept)) {
                 found = Some((index, value));
             }
@@ -521,8 +522,8 @@ fn unlerp(bound: Bound, value: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        CONTOURS, Field, GRID, LEARNER_GRID, Ramp, Sampling, color, contour_levels, grid, lerp,
-        param_point, raster, shaded, unit_point,
+        CONTOURS, Field, GRID, LEARNER_GRID, Ramp, Sampling, contour_levels, lerp, param_point,
+        raster, shaded, unit_point,
     };
     use crate::problem::Problem;
 
@@ -649,7 +650,7 @@ mod tests {
                     .min_by_key(|p| brightness(*p))
                     .unwrap_or_default(),
             );
-            assert_eq!(darkest, brightness(color(0.0)), "{problem:?}");
+            assert_eq!(darkest, brightness(super::color(0.0)), "{problem:?}");
             // Every minimizer's pixel is within a few shades of the darkest.
             for minimizer in problem.minimizers() {
                 let [u, v] = unit_point(&problem, minimizer).unwrap_or_default();
@@ -675,11 +676,11 @@ mod tests {
 
     #[test]
     fn color_ramp_endpoints_and_clamping() {
-        assert_eq!(color(0.0), [68, 1, 84]);
-        assert_eq!(color(1.0), [253, 231, 37]);
-        assert_eq!(color(-3.0), color(0.0));
-        assert_eq!(color(7.0), color(1.0));
-        assert_eq!(color(f64::NAN), color(0.0));
+        assert_eq!(super::color(0.0), [68, 1, 84]);
+        assert_eq!(super::color(1.0), [253, 231, 37]);
+        assert_eq!(super::color(-3.0), super::color(0.0));
+        assert_eq!(super::color(7.0), super::color(1.0));
+        assert_eq!(super::color(f64::NAN), super::color(0.0));
     }
 
     /// The learner's landscape fills a cell at a time, top row first, each
@@ -711,8 +712,8 @@ mod tests {
 
     #[test]
     fn a_sampling_fills_cell_by_cell_and_finishes_as_shaded() {
-        assert_eq!(grid(&Problem::Cartpole), LEARNER_GRID);
-        assert_eq!(grid(&Problem::Ackley), GRID);
+        assert_eq!(super::grid(&Problem::Cartpole), LEARNER_GRID);
+        assert_eq!(super::grid(&Problem::Ackley), GRID);
         let problem = Problem::Cartpole;
         let mut sampling = Sampling::new(&problem, 3).unwrap();
         assert_eq!((sampling.done(), sampling.total()), (0, 9));

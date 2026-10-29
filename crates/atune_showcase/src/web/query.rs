@@ -35,14 +35,14 @@ pub(super) fn requested(search: &str) -> Requested {
     let problem = match first("function").as_deref() {
         Some(Problem::CUSTOM_SLUG) => {
             let landscape = match first("f").as_deref().map(Landscape::parse) {
-                None => Landscape::default_landscape(),
+                None => Landscape::new(),
                 Some(Ok(landscape)) => landscape,
                 Some(Err(message)) => {
                     formula_problem = Some(format!("The link's formula was not used: {message}"));
-                    Landscape::default_landscape()
+                    Landscape::new()
                 }
             };
-            Problem::custom(landscape)
+            Problem::new_with_custom(landscape)
         }
         slug => known(
             "function",
@@ -66,7 +66,7 @@ pub(super) fn requested(search: &str) -> Requested {
         &mut problems,
     )
     .unwrap_or(SchedulerChoice::None);
-    let mut config = RunConfig::demo(problem, sampler, scheduler);
+    let mut config = RunConfig::new_with_demo(problem, sampler, scheduler);
     if let Some(text) = first("seed") {
         match parse_seed(&text) {
             Some(seed) => config = config.with_seed(seed),

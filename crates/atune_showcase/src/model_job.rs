@@ -4,7 +4,15 @@ use crate::belief::{Belief, ModelMap};
 use crate::heatmap::Field;
 
 /// The run generation, completed trial count, and map a model describes.
-pub type ModelKey = (u64, usize, ModelMap);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ModelKey {
+    /// Run generation.
+    pub generation: u64,
+    /// Number of completed trials.
+    pub completed: usize,
+    /// Model map being sampled.
+    pub map: ModelMap,
+}
 
 /// A completed raster, before the canvas shades and uploads it.
 #[derive(Debug, Clone, PartialEq)]
@@ -35,7 +43,7 @@ pub fn fit(
     if size == 0 {
         return None;
     }
-    let belief = Belief::from_training_data(inputs, targets)?;
+    let belief = Belief::new_with_training_data(inputs, targets)?;
     let values = (0..size)
         .flat_map(|row| Field::row(size, row, |unit| belief.sample(map, unit)))
         .collect();

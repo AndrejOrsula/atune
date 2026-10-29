@@ -8,7 +8,6 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::Document;
 
-use super::query::{budget_rule, parse_seed, seed_rule};
 use super::{Dom, RANDOM_SEED_LIMIT, Shared};
 use crate::app::{Pace, Session};
 use crate::belief::ModelMap;
@@ -129,7 +128,10 @@ fn wire_run(
                     )
                 })
             }
-            Err(_) => Some(format!("{text:?} was not used: {}", budget_rule())),
+            Err(_) => Some(format!(
+                "{text:?} was not used: {}",
+                super::query::budget_rule()
+            )),
         };
         budget_input.set_value(&session.controller.config().budget.to_string());
         budget_notice.replace(message);
@@ -140,14 +142,17 @@ fn wire_run(
     let seed = act(Box::new(move |session| {
         let current = session.controller.config().clone();
         let text = seed_input.value();
-        let message = match parse_seed(&text) {
+        let message = match super::query::parse_seed(&text) {
             Some(seed) => {
                 if seed != current.seed {
                     restart(session, current.with_seed(seed));
                 }
                 None
             }
-            None => Some(format!("{text:?} was not used: {}", seed_rule())),
+            None => Some(format!(
+                "{text:?} was not used: {}",
+                super::query::seed_rule()
+            )),
         };
         seed_input.set_value(&session.controller.config().seed.to_string());
         seed_notice.replace(message);
@@ -213,11 +218,17 @@ fn wire_view(
 /// The copy button: writes the share link's absolute URL to the clipboard
 /// and says whether that worked.
 fn wire_share(dom: &Shared<Dom>) -> Result<(), String> {
-    let (link, status) = {
+    let (link, status, copy) = {
         let dom = dom.borrow();
-        (dom.share.clone(), dom.copy_status.clone())
+        (dom.share.clone(), dom.copy_status.clone(), dom.copy.clone())
     };
-    listen(&dom.borrow().copy, "click", move || {
+    let controls = Rc::clone(dom);
+    listen(&copy, "click", move || {
+        let dom_ref = controls.borrow();
+        if !dom_ref.controls_enabled || dom_ref.root.has_attribute("data-atune-startup-failed") {
+            return;
+        }
+        drop(dom_ref);
         let url = link
             .dyn_ref::<web_sys::HtmlAnchorElement>()
             .map(web_sys::HtmlAnchorElement::href)
@@ -260,6 +271,11 @@ fn handler(
     let session = Rc::clone(session);
     let egui_ctx = Rc::clone(egui_ctx);
     move || {
+        let dom_ref = dom.borrow();
+        if !dom_ref.controls_enabled || dom_ref.root.has_attribute("data-atune-startup-failed") {
+            return;
+        }
+        drop(dom_ref);
         action(&mut session.borrow_mut());
         let mut dom = dom.borrow_mut();
         dom.user_changed = true;

@@ -7,7 +7,7 @@
 //! feasibility-first relation as [`StudyView::best`]; the running count the app
 //! shows beside it is [`StudyView::running`].
 
-use super::{P, index_fraction, norm};
+use super::shared::P;
 use atune_core::study::StudyView;
 
 /// One completed trial on the history chart.
@@ -74,17 +74,27 @@ pub(crate) struct HistoryGeometry {
 /// over the observed range. The incumbent line uses the same mapping, so it sits
 /// exactly on the markers it touches.
 pub(crate) fn history_geometry(points: &[HistoryPoint]) -> HistoryGeometry {
-    let (lo, hi) = super::bounds(points.iter().map(|p| p.value));
+    let (lo, hi) = super::shared::bounds(points.iter().map(|p| p.value));
     let n = points.len();
     let markers = points
         .iter()
         .enumerate()
-        .map(|(i, p)| P::new(index_fraction(i, n), norm(p.value, lo, hi)))
+        .map(|(i, p)| {
+            P::new(
+                super::shared::index_fraction(i, n),
+                super::shared::norm(p.value, lo, hi),
+            )
+        })
         .collect();
     let best_line = points
         .iter()
         .enumerate()
-        .map(|(i, p)| P::new(index_fraction(i, n), norm(p.best, lo, hi)))
+        .map(|(i, p)| {
+            P::new(
+                super::shared::index_fraction(i, n),
+                super::shared::norm(p.best, lo, hi),
+            )
+        })
         .collect();
     HistoryGeometry {
         markers,
@@ -99,7 +109,7 @@ pub(crate) fn history_geometry(points: &[HistoryPoint]) -> HistoryGeometry {
     reason = "geometry maps exact hand-computed constants"
 )]
 mod tests {
-    use super::{history, history_geometry};
+    use super::history_geometry;
     use crate::demo;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
     use atune_core::study::{Direction, StudyView};
@@ -123,7 +133,7 @@ mod tests {
         for (n, v) in [(0, 5.0), (1, 7.0), (2, 3.0), (3, 4.0), (4, 1.0)] {
             view.upsert(completed(n, v));
         }
-        let points = history(&view);
+        let points = super::history(&view);
         let best: Vec<f64> = points.iter().map(|p| p.best).collect();
         // Minimizing: the incumbent only ever falls.
         assert_eq!(best, [5.0, 5.0, 3.0, 3.0, 1.0]);
@@ -136,7 +146,7 @@ mod tests {
         for (n, v) in [(0, 10.0), (1, 20.0), (2, 30.0)] {
             view.upsert(completed(n, v));
         }
-        let geo = history_geometry(&history(&view));
+        let geo = history_geometry(&super::history(&view));
         assert_eq!(geo.y_range, (10.0, 30.0));
         // Worst value at the bottom, best at the top of the normalized box.
         assert_eq!(geo.markers.first().map(|p| p.y), Some(0.0));
@@ -157,7 +167,7 @@ mod tests {
         t.values = Some(vec![1.0, 2.0]);
         view.upsert(t);
         assert!(
-            history(&view).is_empty(),
+            super::history(&view).is_empty(),
             "no single-objective value to plot"
         );
     }
@@ -173,7 +183,7 @@ mod tests {
         );
         view.upsert(completed(0, 1.0));
         assert!(
-            history(&view).is_empty(),
+            super::history(&view).is_empty(),
             "a multi-objective study has no history curve"
         );
     }
@@ -198,7 +208,7 @@ mod tests {
             .expect("a single-objective study has a best trial");
         assert_eq!(label, 1.0, "core ranks a pruned trial into `best`");
 
-        let points = history(&view);
+        let points = super::history(&view);
         assert_eq!(
             points.last().map(|p| p.best),
             Some(label),
@@ -225,7 +235,7 @@ mod tests {
         later_infeasible.constraints = vec![1.0];
         view.upsert(later_infeasible);
 
-        let points = history(&view);
+        let points = super::history(&view);
         assert_eq!(
             points.iter().map(|point| point.best).collect::<Vec<_>>(),
             [0.0, 10.0, 10.0, 10.0],
@@ -248,7 +258,7 @@ mod tests {
         failed.state = TrialState::Failed;
         view.upsert(failed);
 
-        let points = history(&view);
+        let points = super::history(&view);
         assert_eq!(
             points.iter().map(|p| p.number).collect::<Vec<_>>(),
             [0],
@@ -259,7 +269,7 @@ mod tests {
     #[test]
     fn the_demo_single_objective_study_has_a_convergence_curve() {
         let data = &demo::demo_studies()[0];
-        let points = history(&data.view);
+        let points = super::history(&data.view);
         assert!(points.len() >= 3, "the demo has several completed trials");
         let best: Vec<f64> = points.iter().map(|p| p.best).collect();
         assert!(

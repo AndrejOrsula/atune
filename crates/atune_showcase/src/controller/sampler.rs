@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use atune::prelude::{Random, Sampler, Tpe};
 use atune::sampler::{Carbs, Cmaes, Dehb, GpEi, Grid, HyperFit, Nsga2, Qmc};
 use atune::space::SpaceSchema;
+use atune::{Random, Sampler, Tpe};
 
 use crate::training::STEPS;
 
@@ -138,7 +138,7 @@ impl SamplerChoice {
         let mut cmaes = None;
         let sampler: Arc<dyn Sampler> = match self {
             Self::Random => Arc::new(Random::new()),
-            Self::Grid => Arc::new(Grid::new(space.clone())?),
+            Self::Grid => Arc::new(Grid::try_new(space.clone())?),
             Self::Qmc => Arc::new(Qmc::new()),
             Self::Tpe => Arc::new(Tpe::new()),
             Self::Cmaes => {
@@ -156,9 +156,9 @@ impl SamplerChoice {
                     .with_optuna_search(false)
                     .with_hyperparameter_fit(HyperFit::MedianHeuristic),
             ),
-            Self::Nsga2 => Arc::new(Nsga2::with_population_size(NSGA2_POPULATION)?),
+            Self::Nsga2 => Arc::new(Nsga2::try_new_with_population_size(NSGA2_POPULATION)?),
             Self::Dehb => {
-                let typed = Arc::new(Dehb::new(1, STEPS)?);
+                let typed = Arc::new(Dehb::try_new(1, STEPS)?);
                 dehb = Some(Arc::clone(&typed));
                 typed
             }

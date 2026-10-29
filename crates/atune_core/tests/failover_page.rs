@@ -197,7 +197,7 @@ fn failed_replacement(storage: &MemStorage, study: StudyId, worker: u64) -> (Tri
         ))
         .expect("claim source trial");
     let source = token.trial_id();
-    let intent = FinalizationIntent::new().with_effect(OutboxEffectIntent::replacement(
+    let intent = FinalizationIntent::new().with_effect(OutboxEffectIntent::new_with_replacement(
         7,
         ReplacementSpec::new(TrialTemplate::default(), 1, Some(source)),
     ));
@@ -219,7 +219,7 @@ fn first_page(storage: &MemStorage, study: StudyId) -> OutboxPage {
     storage
         .trial_lifecycle()
         .expect("memory lifecycle capability")
-        .list_outbox_page(OutboxPageRequest::defaults(study))
+        .list_outbox_page(OutboxPageRequest::new_with_defaults(study))
         .expect("first page")
 }
 

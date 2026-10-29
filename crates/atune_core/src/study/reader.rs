@@ -54,7 +54,7 @@ impl StudyReader {
     ///
     /// [`Error::NotFound`] if the study does not exist, or a storage/decoding
     /// error from the snapshot read.
-    pub fn new(storage: Arc<dyn Storage>, study: StudyId) -> Result<Self> {
+    pub fn try_new(storage: Arc<dyn Storage>, study: StudyId) -> Result<Self> {
         let config = storage.study_config(study)?;
         let snapshot = StudySnapshot::read(storage.as_ref(), study, &config)?;
         Ok(Self {
@@ -63,15 +63,6 @@ impl StudyReader {
             config,
             snapshot,
         })
-    }
-
-    /// Alias emphasizing that this constructor loads an observer snapshot.
-    ///
-    /// # Errors
-    ///
-    /// The same errors as [`new`](Self::new).
-    pub fn load(storage: Arc<dyn Storage>, study: StudyId) -> Result<Self> {
-        Self::new(storage, study)
     }
 
     /// Reads the only study in `storage` through its catalog capability.
@@ -84,7 +75,7 @@ impl StudyReader {
     /// [`Error::Unsupported`] if the storage has no catalog capability;
     /// [`Error::NotFound`] for an empty catalog; and [`Error::Conflict`] for an
     /// ambiguous catalog.
-    pub fn from_storage(storage: Arc<dyn Storage>) -> Result<Self> {
+    pub fn try_new_with_storage(storage: Arc<dyn Storage>) -> Result<Self> {
         let id = match storage
             .study_catalog()
             .ok_or_else(|| {
@@ -101,7 +92,7 @@ impl StudyReader {
                 ));
             }
         };
-        Self::new(storage, id)
+        Self::try_new(storage, id)
     }
 
     /// The observed study's storage identity.

@@ -11,9 +11,9 @@
 // Design provenance:
 // the scheduler seam and the bracket rule — `docs/extending/scheduler.md`.
 
+use super::api::{Decision, FanReportMode, Scheduler, SchedulerState};
 use super::asha::AshaPruner;
-use super::rung::{RungLadder, bracket_of};
-use super::{Decision, Scheduler, SchedulerState};
+use super::rung::{self, RungLadder};
 use crate::error::Result;
 use crate::id::TrialNumber;
 use crate::study::StudyView;
@@ -36,7 +36,7 @@ use crate::trial::TrialMeta;
 ///
 /// # Bracket assignment
 ///
-/// <code>[bracket_of]\(study, trial_number, n_brackets)</code> —
+/// <code>[`bracket_of`](crate::scheduler::bracket_of)\(study, trial_number, n_brackets)</code> —
 /// `crc32(study ‖ trial_number) mod n_brackets`. It is a pure function of
 /// identifiers every worker already has, so no bracket-assignment table is
 /// shared or persisted: two processes place the same trial in the same bracket
@@ -61,7 +61,7 @@ use crate::trial::TrialMeta;
 /// use atune_core::scheduler::HyperbandPruner;
 ///
 /// // η = 3, from 1 to 27: brackets start at 1, 3, 9, 27 -> 4 brackets.
-/// let hb = HyperbandPruner::new(1, 27, 3)?;
+/// let hb = HyperbandPruner::try_new(1, 27, 3)?;
 /// assert_eq!(hb.brackets(), 4);
 /// # Ok::<(), atune_core::Error>(())
 /// ```
@@ -84,18 +84,18 @@ impl HyperbandPruner {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`](crate::error::Error::InvalidSpace) for a nonsense
-    /// ladder — see [`RungLadder::new`].
-    pub fn new(min_resource: u64, max_resource: u64, reduction_factor: u32) -> Result<Self> {
+    /// ladder — see [`RungLadder::try_new`].
+    pub fn try_new(min_resource: u64, max_resource: u64, reduction_factor: u32) -> Result<Self> {
         // Validate the base ladder once; its error is the schedule's error.
-        RungLadder::new(min_resource, max_resource, reduction_factor)?;
+        RungLadder::try_new(min_resource, max_resource, reduction_factor)?;
 
         // Bracket `s` starts at `min * eta^s`, for every `s` whose first rung is
         // still <= max. Built by repeated multiplication so it can never wrap.
         let mut brackets = Vec::new();
         let mut start = min_resource;
         loop {
-            let ladder = RungLadder::new(start, max_resource, reduction_factor)?;
-            brackets.push(AshaPruner::from_ladder(ladder));
+            let ladder = RungLadder::try_new(start, max_resource, reduction_factor)?;
+            brackets.push(AshaPruner::new_with_ladder(ladder));
             let Some(next) = start.checked_mul(u64::from(reduction_factor)) else {
                 break;
             };
@@ -118,20 +118,20 @@ impl HyperbandPruner {
     ///
     /// # Errors
     ///
-    /// As [`new`](HyperbandPruner::new).
-    pub fn with_default_eta(min_resource: u64, max_resource: u64) -> Result<Self> {
-        Self::new(min_resource, max_resource, super::DEFAULT_REDUCTION_FACTOR)
+    /// As [`try_new`](HyperbandPruner::try_new).
+    pub fn try_new_with_default_eta(min_resource: u64, max_resource: u64) -> Result<Self> {
+        Self::try_new(min_resource, max_resource, super::DEFAULT_REDUCTION_FACTOR)
     }
 
     /// Selects which objective dimension to gate on (default `0`), propagating it
     /// to every bracket.
     #[must_use]
-    pub fn with_objective(mut self, obj: usize) -> Self {
-        self.obj = obj;
+    pub fn with_objective(mut self, objective_index: usize) -> Self {
+        self.obj = objective_index;
         self.brackets = self
             .brackets
             .into_iter()
-            .map(|bracket| bracket.with_objective(obj))
+            .map(|bracket| bracket.with_objective(objective_index))
             .collect();
         self
     }
@@ -164,13 +164,13 @@ impl HyperbandPruner {
     /// The bracket a trial is assigned to.
     #[must_use]
     pub fn bracket_for(&self, view: &StudyView, number: TrialNumber) -> u32 {
-        bracket_of(view.study(), number, self.brackets())
+        rung::bracket_of(view.study(), number, self.brackets())
     }
 }
 
 impl Scheduler for HyperbandPruner {
-    fn fan_report_mode(&self) -> super::FanReportMode {
-        super::FanReportMode::AlignedAggregate
+    fn fan_report_mode(&self) -> FanReportMode {
+        FanReportMode::AlignedAggregate
     }
 
     /// Assigns the trial to its bracket and applies that bracket's ASHA rule
@@ -193,7 +193,7 @@ impl Scheduler for HyperbandPruner {
             return Ok(Decision::Continue); // multi-objective: nothing to rank by
         };
         let n_brackets = self.brackets();
-        let bracket_id = bracket_of(study.study(), trial.number, n_brackets);
+        let bracket_id = rung::bracket_of(study.study(), trial.number, n_brackets);
         let Some(bracket) = self.brackets.get(bracket_id as usize) else {
             return Ok(Decision::Continue);
         };
@@ -206,9 +206,10 @@ impl Scheduler for HyperbandPruner {
         };
         // Only trials in the same bracket compete at the rung.
         let study_id = study.study();
-        let decision = bracket.decide_in_bracket(study, resource, value, *direction, |number| {
-            bracket_of(study_id, number, n_brackets) == bracket_id
-        });
+        let decision =
+            bracket.decide_in_bracket(study, resource, trial.number, value, *direction, |number| {
+                rung::bracket_of(study_id, number, n_brackets) == bracket_id
+            });
         Ok(decision)
     }
 
@@ -221,7 +222,7 @@ impl Scheduler for HyperbandPruner {
 
 #[cfg(test)]
 mod tests {
-    use super::super::rung::bracket_of;
+    use super::super::rung;
     use super::HyperbandPruner;
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::scheduler::{Decision, Scheduler};
@@ -233,22 +234,22 @@ mod tests {
     #[test]
     fn the_bracket_schedule_counts_correctly() {
         // 1,3,9,27 all <= 27 -> 4 brackets.
-        assert_eq!(HyperbandPruner::new(1, 27, 3).unwrap().brackets(), 4);
+        assert_eq!(HyperbandPruner::try_new(1, 27, 3).unwrap().brackets(), 4);
         // 1,3,9 <= 20, 27 > 20 -> 3 brackets.
-        assert_eq!(HyperbandPruner::new(1, 20, 3).unwrap().brackets(), 3);
+        assert_eq!(HyperbandPruner::try_new(1, 20, 3).unwrap().brackets(), 3);
         // Single fidelity -> one bracket.
-        assert_eq!(HyperbandPruner::new(5, 5, 3).unwrap().brackets(), 1);
+        assert_eq!(HyperbandPruner::try_new(5, 5, 3).unwrap().brackets(), 1);
     }
 
     #[test]
     fn brackets_partition_trials_deterministically() {
-        let hb = HyperbandPruner::new(1, 27, 3).unwrap();
+        let hb = HyperbandPruner::try_new(1, 27, 3).unwrap();
         let view = StudyView::new(STUDY, vec![Direction::Minimize], None);
         // The assignment is exactly the documented crc32 trick.
         for n in 0..100_u64 {
             let number = TrialNumber::new(n);
             let assigned = hb.bracket_for(&view, number);
-            assert_eq!(assigned, bracket_of(STUDY, number, 4));
+            assert_eq!(assigned, rung::bracket_of(STUDY, number, 4));
             assert!(assigned < 4);
         }
     }
@@ -257,32 +258,32 @@ mod tests {
     /// crc32 places in a different bracket is not gated at the same step.
     #[test]
     fn gating_happens_only_at_the_trials_own_bracket_rungs() {
-        let hb = HyperbandPruner::new(1, 27, 3).unwrap();
+        let hb = HyperbandPruner::try_new(1, 27, 3).unwrap();
         let view = StudyView::new(STUDY, vec![Direction::Minimize], None);
 
         // Find a trial number in bracket 0 and one in a non-zero bracket.
         let in_b0 = (0..1000)
             .map(TrialNumber::new)
-            .find(|&n| bracket_of(STUDY, n, 4) == 0)
+            .find(|&n| rung::bracket_of(STUDY, n, 4) == 0)
             .unwrap();
         let higher = (0..1000)
             .map(TrialNumber::new)
-            .find(|&n| bracket_of(STUDY, n, 4) >= 1)
+            .find(|&n| rung::bracket_of(STUDY, n, 4) >= 1)
             .unwrap();
 
         // Bracket 0's first rung is step 1; with an empty history the lone trial
         // is optimistically promoted (Continue) rather than erroring.
-        let meta_b0 = TrialMeta::derive(TrialId::new(1), in_b0, 0);
+        let meta_b0 = TrialMeta::new_with_study_seed(TrialId::new(1), in_b0, 0);
         assert_eq!(
             hb.on_report(&view, &meta_b0, 1, &[0.5]).unwrap(),
             Decision::Continue
         );
 
         // A trial whose bracket starts above 1 is not gated at step 1 at all.
-        let bracket = bracket_of(STUDY, higher, 4);
+        let bracket = rung::bracket_of(STUDY, higher, 4);
         let first_rung = hb_first_rung(&hb, bracket);
         if first_rung > 1 {
-            let meta_hi = TrialMeta::derive(TrialId::new(2), higher, 0);
+            let meta_hi = TrialMeta::new_with_study_seed(TrialId::new(2), higher, 0);
             assert_eq!(
                 hb.on_report(&view, &meta_hi, 1, &[0.5]).unwrap(),
                 Decision::Continue
@@ -293,13 +294,13 @@ mod tests {
     /// A prune actually fires within a populated bracket.
     #[test]
     fn a_weak_trial_is_pruned_within_its_bracket() {
-        let hb = HyperbandPruner::new(1, 27, 3).unwrap();
+        let hb = HyperbandPruner::try_new(1, 27, 3).unwrap();
         let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
         // Pick a candidate number and its bracket, then fill that bracket's first
         // rung with strong competitors.
         let candidate = TrialNumber::new(9);
         let n_brackets = 4;
-        let bracket = bracket_of(STUDY, candidate, n_brackets);
+        let bracket = rung::bracket_of(STUDY, candidate, n_brackets);
         let first_rung = hb_first_rung(&hb, bracket);
         // Populate six same-bracket occupants with good values at the first rung.
         let mut placed = 0;
@@ -307,7 +308,7 @@ mod tests {
         while placed < 6 {
             let num = TrialNumber::new(1_000 + n);
             n += 1;
-            if bracket_of(STUDY, num, n_brackets) != bracket {
+            if rung::bracket_of(STUDY, num, n_brackets) != bracket {
                 continue;
             }
             let mut t = FrozenTrial::new(TrialId::new(1_000 + n), num, STUDY, 0);
@@ -318,7 +319,7 @@ mod tests {
         }
         // The candidate, in the same bracket, reports a terrible value at the
         // first rung -> pruned.
-        let meta = TrialMeta::derive(TrialId::new(9), candidate, 0);
+        let meta = TrialMeta::new_with_study_seed(TrialId::new(9), candidate, 0);
         assert_eq!(
             hb.on_report(&view, &meta, first_rung, &[999.0]).unwrap(),
             Decision::Prune
@@ -332,9 +333,9 @@ mod tests {
 
     #[test]
     fn multi_objective_and_state_are_inert() {
-        let hb = HyperbandPruner::new(1, 27, 3).unwrap();
+        let hb = HyperbandPruner::try_new(1, 27, 3).unwrap();
         let multi = StudyView::new(STUDY, vec![Direction::Minimize, Direction::Maximize], None);
-        let meta = TrialMeta::derive(TrialId::new(1), TrialNumber::new(0), 0);
+        let meta = TrialMeta::new_with_study_seed(TrialId::new(1), TrialNumber::new(0), 0);
         assert_eq!(
             hb.on_report(&multi, &meta, 1, &[1.0, 2.0]).unwrap(),
             Decision::Continue

@@ -1,3 +1,3 @@
 # CycloneDX Python tool; its transitive closure is committed in the lock.
-pip==25.3
+pip==26.2
 cyclonedx-bom==7.3.1

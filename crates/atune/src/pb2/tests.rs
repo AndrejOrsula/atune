@@ -23,6 +23,7 @@ use atune_core::seed_protocol::SeedProtocol;
 use atune_core::space::{Distribution, ParamValue};
 use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 const STUDY: StudyId = StudyId::new(1);
@@ -39,9 +40,10 @@ fn member(number: u64, step: u64, value: f64, lr: f64, parent: Option<u64>) -> F
     trial.state = TrialState::Complete;
     trial.intermediates = vec![(step, vec![value])];
     trial.params.insert("lr", ParamValue::F64(lr));
-    trial
-        .distributions
-        .insert("lr".into(), Distribution::float(1e-4, 1.0).unwrap());
+    trial.distributions.insert(
+        "lr".into(),
+        Distribution::try_new_with_float(1e-4, 1.0).unwrap(),
+    );
     trial.parent = parent.map(|p| TrialId::new(100 + p));
     trial
 }
@@ -51,7 +53,7 @@ fn view(direction: Direction) -> StudyView {
 }
 
 fn reporter(number: u64) -> TrialMeta {
-    TrialMeta::derive(TrialId::new(9), TrialNumber::new(number), 42)
+    TrialMeta::new_with_study_seed(TrialId::new(9), TrialNumber::new(number), 42)
 }
 
 /// A two-level lineage population: three roots at step 1 and three forked children
@@ -91,7 +93,7 @@ fn lineage_population_at(direction: Direction, root_step: u64) -> StudyView {
 /// mutation whose `lr` lies within the declared bounds.
 #[test]
 fn an_underperformer_forks_with_a_scalar_mutation() {
-    let pb2 = Pb2::new(2).unwrap();
+    let pb2 = Pb2::try_new(2).unwrap();
     let v = lineage_population(Direction::Minimize); // best = small value
     // Reporter value 99 at step 2 (worst of the field): must fork.
     let decision = pb2.on_report(&v, &reporter(9), 2, &[99.0]).unwrap();
@@ -115,15 +117,15 @@ fn an_underperformer_forks_with_a_scalar_mutation() {
 #[test]
 fn a_configured_restart_replaces_the_fork_with_the_same_choice() {
     let v = lineage_population(Direction::Minimize);
-    let Decision::Fork { parent, mutation } = Pb2::new(2)
+    let Decision::Fork { parent, mutation } = Pb2::try_new(2)
         .unwrap()
         .on_report(&v, &reporter(9), 2, &[99.0])
         .unwrap()
     else {
         panic!("the default exploit is a fork");
     };
-    let mode = RestartMode::shrink_perturb(0.6, 0.02).unwrap();
-    let pb2 = Pb2::new(2).unwrap().with_restart(mode);
+    let mode = RestartMode::try_new_with_shrink_perturb(0.6, 0.02).unwrap();
+    let pb2 = Pb2::try_new(2).unwrap().with_restart(mode);
     assert_eq!(pb2.restart(), Some(mode));
     assert_eq!(
         pb2.on_report(&v, &reporter(9), 2, &[99.0]).unwrap(),
@@ -133,13 +135,13 @@ fn a_configured_restart_replaces_the_fork_with_the_same_choice() {
             mode,
         }
     );
-    let invalid = Pb2::new(2)
+    let invalid = Pb2::try_new(2)
         .unwrap()
         .with_restart(RestartMode::ShrinkPerturb {
             shrink: 2.0,
             noise: 0.0,
         });
-    invalid.on_report(&v, &reporter(9), 2, &[99.0]).unwrap_err();
+    let _ = invalid.on_report(&v, &reporter(9), 2, &[99.0]).unwrap_err();
 }
 
 /// A report at or past the declared horizon never forks; an interior
@@ -148,28 +150,28 @@ fn a_configured_restart_replaces_the_fork_with_the_same_choice() {
 fn a_terminal_report_is_recorded_but_never_forks() {
     let v = lineage_population(Direction::Minimize);
     assert!(matches!(
-        Pb2::new(2)
+        Pb2::try_new(2)
             .unwrap()
             .on_report(&v, &reporter(9), 2, &[99.0])
             .unwrap(),
         Decision::Fork { .. }
     ));
-    let terminal = Pb2::new(2).unwrap().with_horizon(2);
+    let terminal = Pb2::try_new(2).unwrap().with_horizon(2);
     assert_eq!(terminal.horizon(), Some(2));
     assert_eq!(
         terminal.on_report(&v, &reporter(9), 2, &[99.0]).unwrap(),
         Decision::Continue
     );
-    let interior = Pb2::new(2).unwrap().with_horizon(4);
+    let interior = Pb2::try_new(2).unwrap().with_horizon(4);
     assert_eq!(
         interior.on_report(&v, &reporter(9), 2, &[99.0]).unwrap(),
-        Pb2::new(2)
+        Pb2::try_new(2)
             .unwrap()
             .on_report(&v, &reporter(9), 2, &[99.0])
             .unwrap()
     );
 
-    Pb2::new(2)
+    let _ = Pb2::try_new(2)
         .unwrap()
         .with_horizon(0)
         .on_report(&v, &reporter(9), 2, &[99.0])
@@ -183,7 +185,7 @@ fn a_terminal_report_is_recorded_but_never_forks() {
 #[test]
 fn a_report_past_the_horizon_never_forks() {
     let v = lineage_population_at(Direction::Minimize, 3);
-    let unbounded = Pb2::new(2)
+    let unbounded = Pb2::try_new(2)
         .unwrap()
         .on_report(&v, &reporter(9), 4, &[99.0])
         .unwrap();
@@ -193,7 +195,7 @@ fn a_report_past_the_horizon_never_forks() {
     );
     for horizon in [1, 2, 3, 4] {
         assert_eq!(
-            Pb2::new(2)
+            Pb2::try_new(2)
                 .unwrap()
                 .with_horizon(horizon)
                 .on_report(&v, &reporter(9), 4, &[99.0])
@@ -203,7 +205,7 @@ fn a_report_past_the_horizon_never_forks() {
         );
     }
     assert_eq!(
-        Pb2::new(2)
+        Pb2::try_new(2)
             .unwrap()
             .with_horizon(6)
             .on_report(&v, &reporter(9), 4, &[99.0])
@@ -222,8 +224,8 @@ fn a_seeded_tie_break_lets_a_tied_population_exploit() {
     for n in 0..9 {
         tied.upsert(member(n, 2, 0.0, 0.1 * (n as f64 + 1.0), None));
     }
-    let strict = Pb2::new(2).unwrap();
-    let seeded = Pb2::new(2).unwrap().with_tie_break(TieBreak::Seeded);
+    let strict = Pb2::try_new(2).unwrap();
+    let seeded = Pb2::try_new(2).unwrap().with_tie_break(TieBreak::Seeded);
     assert_eq!(strict.tie_break(), TieBreak::Strict);
     assert_eq!(seeded.tie_break(), TieBreak::Seeded);
     let mut forks = 0;
@@ -260,7 +262,7 @@ fn a_seeded_tie_break_lets_a_tied_population_exploit() {
 /// A trial above the exploit quantile just continues.
 #[test]
 fn a_top_performer_continues() {
-    let pb2 = Pb2::new(2).unwrap();
+    let pb2 = Pb2::try_new(2).unwrap();
     let v = lineage_population(Direction::Minimize);
     assert_eq!(
         pb2.on_report(&v, &reporter(9), 2, &[1.0]).unwrap(),
@@ -272,7 +274,7 @@ fn a_top_performer_continues() {
 /// Between intervals nothing is a decision point.
 #[test]
 fn between_intervals_is_never_a_decision_point() {
-    let pb2 = Pb2::new(2).unwrap();
+    let pb2 = Pb2::try_new(2).unwrap();
     let v = lineage_population(Direction::Minimize);
     for step in [1, 3, 5] {
         assert_eq!(
@@ -290,7 +292,7 @@ fn between_intervals_is_never_a_decision_point() {
 /// A diverged (NaN) reporter is always an underperformer and exploits.
 #[test]
 fn a_diverged_reporter_exploits() {
-    let pb2 = Pb2::new(2).unwrap();
+    let pb2 = Pb2::try_new(2).unwrap();
     let v = lineage_population(Direction::Minimize);
     assert!(matches!(
         pb2.on_report(&v, &reporter(9), 2, &[f64::NAN]).unwrap(),
@@ -304,7 +306,7 @@ fn a_diverged_reporter_exploits() {
 /// chosen `lr` — single-worker reproducibility, GP path included.
 #[test]
 fn the_decision_is_deterministic_to_the_bit() {
-    let pb2 = Pb2::new(2).unwrap();
+    let pb2 = Pb2::try_new(2).unwrap();
     let v = lineage_population(Direction::Minimize);
     let first = pb2.on_report(&v, &reporter(9), 2, &[99.0]).unwrap();
     let second = pb2.on_report(&v, &reporter(9), 2, &[99.0]).unwrap();
@@ -370,7 +372,7 @@ fn the_minimize_frame_mirrors_maximize_to_the_bit() {
             mutation.get("lr").unwrap().as_f64().unwrap().to_bits(),
         )
     };
-    let pb2 = Pb2::new(2).unwrap();
+    let pb2 = Pb2::try_new(2).unwrap();
     // The reporter is the worst of the field in each frame — `1.0` is the smallest
     // (worst for Maximize), `−1.0` the largest (worst for Minimize) — so both frames
     // exploit, and the frames are exact mirrors.
@@ -388,7 +390,7 @@ fn the_minimize_frame_mirrors_maximize_to_the_bit() {
     );
 }
 
-/// THE DEFAULT UCB-β SCHEDULE GOLDEN. `Pb2::new(n)` without an
+/// THE DEFAULT UCB-β SCHEDULE GOLDEN. `Pb2::try_new(n)` without an
 /// explicit [`with_beta`](super::Pb2::with_beta) uses
 /// [`auto_beta`](super::auto_beta) = `√(max(BETA_FLOOR, c₁·ln(c₂·N)))`
 /// (`pb2.py`: `beta_t = c₁·ln(c₂·N); κ = √beta_t`, floored so `N < 2.5` never
@@ -430,7 +432,7 @@ fn auto_beta_matches_the_pb2_schedule() {
 /// reachable through the real decision path.
 #[test]
 fn the_gp_off_control_arm_forks_deterministically() {
-    let pb2 = Pb2::new(2).unwrap().with_gp_exploit(false);
+    let pb2 = Pb2::try_new(2).unwrap().with_gp_exploit(false);
     assert!(!pb2.gp_exploit());
     let v = lineage_population(Direction::Minimize);
     let a = pb2.on_report(&v, &reporter(9), 2, &[99.0]).unwrap();
@@ -449,7 +451,7 @@ fn the_gp_off_control_arm_forks_deterministically() {
 /// accepts it — a categorical shape parameter is never perturbed.
 #[test]
 fn the_fork_mutation_is_scalar_only() {
-    let pb2 = Pb2::new(2).unwrap();
+    let pb2 = Pb2::try_new(2).unwrap();
     let mut v = view(Direction::Minimize);
     for n in 0..3 {
         v.upsert(member(n, 1, 5.0, 0.05 * (n as f64 + 1.0), None));
@@ -490,7 +492,7 @@ fn the_fork_mutation_is_scalar_only() {
 /// parent's value verbatim.
 #[test]
 fn a_frozen_scalar_is_not_perturbed() {
-    let pb2 = Pb2::new(2).unwrap().with_frozen(["lr"]);
+    let pb2 = Pb2::try_new(2).unwrap().with_frozen(["lr"]);
     assert_eq!(pb2.frozen().collect::<Vec<_>>(), ["lr"]);
     let v = lineage_population(Direction::Minimize);
     let Decision::Fork { mutation, .. } = pb2.on_report(&v, &reporter(9), 2, &[99.0]).unwrap()
@@ -514,8 +516,8 @@ fn variance_aware_declines_a_within_noise_exploit() {
     // A field with one lucky outlier (40) over a low cluster (10, 12, 13):
     // members-only mean ≈ 18.75, std ≈ 12.3. A wide exploit fraction so a
     // near-cluster reporter still counts as an underperformer.
-    let faithful = Pb2::new(2).unwrap().with_bottom_fraction(0.75);
-    let cautious = Pb2::new(2)
+    let faithful = Pb2::try_new(2).unwrap().with_bottom_fraction(0.75);
+    let cautious = Pb2::try_new(2)
         .unwrap()
         .with_bottom_fraction(0.75)
         .with_variance_aware(true);
@@ -563,7 +565,7 @@ fn variance_aware_declines_a_within_noise_exploit() {
 /// all continue cleanly.
 #[test]
 fn degenerate_populations_continue_cleanly() {
-    let pb2 = Pb2::new(2).unwrap();
+    let pb2 = Pb2::try_new(2).unwrap();
 
     let empty = view(Direction::Minimize);
     assert_eq!(
@@ -596,7 +598,7 @@ fn degenerate_populations_continue_cleanly() {
 /// A multi-objective study is never forked.
 #[test]
 fn multi_objective_is_never_forked() {
-    let pb2 = Pb2::new(2).unwrap();
+    let pb2 = Pb2::try_new(2).unwrap();
     let mut v = StudyView::new(STUDY, vec![Direction::Minimize, Direction::Maximize], None);
     for n in 0..5 {
         let mut m = member(n, 2, 9.0, 0.1, None);
@@ -613,8 +615,8 @@ fn multi_objective_is_never_forked() {
 
 #[test]
 fn a_zero_interval_is_rejected_and_config_is_exposed() {
-    Pb2::new(0).expect_err("an interval of 0 gates before any run");
-    let pb2 = Pb2::new(5)
+    let _ = Pb2::try_new(0).expect_err("an interval of 0 gates before any run");
+    let pb2 = Pb2::try_new(5)
         .unwrap()
         .with_bottom_fraction(2.0)
         .with_top_fraction(-1.0)
@@ -642,7 +644,7 @@ fn a_zero_interval_is_rejected_and_config_is_exposed() {
 
 #[test]
 fn pb2_accepts_a_population_batch_and_returns_exploit_explore_decisions() {
-    let scheduler = Pb2::new(2).unwrap().with_gp_exploit(false);
+    let scheduler = Pb2::try_new(2).unwrap().with_gp_exploit(false);
     let mut study = view(Direction::Minimize);
     let values = [10.0, 20.0, 30.0, 40.0, 99.0];
     let reports: Vec<_> = values
@@ -678,18 +680,19 @@ fn invalid_pb2_configuration_is_rejected_at_report() {
     let view = view(Direction::Minimize);
     let trial = reporter(0);
     for pb2 in [
-        Pb2::new(5).unwrap().with_bottom_fraction(f64::NAN),
-        Pb2::new(5).unwrap().with_top_fraction(f64::INFINITY),
-        Pb2::new(5).unwrap().with_beta(f64::NAN),
-        Pb2::new(5).unwrap().with_beta(f64::INFINITY),
-        Pb2::new(5).unwrap().with_beta(-1.0),
-        Pb2::new(5).unwrap().with_objective(1),
+        Pb2::try_new(5).unwrap().with_bottom_fraction(f64::NAN),
+        Pb2::try_new(5).unwrap().with_top_fraction(f64::INFINITY),
+        Pb2::try_new(5).unwrap().with_beta(f64::NAN),
+        Pb2::try_new(5).unwrap().with_beta(f64::INFINITY),
+        Pb2::try_new(5).unwrap().with_beta(-1.0),
+        Pb2::try_new(5).unwrap().with_objective(1),
     ] {
-        pb2.on_report(&view, &trial, 5, &[0.5])
+        let _ = pb2
+            .on_report(&view, &trial, 5, &[0.5])
             .expect_err("invalid PB2 configuration must fail before scheduling");
     }
 
-    let intentional = Pb2::new(5)
+    let intentional = Pb2::try_new(5)
         .unwrap()
         .with_candidates(0)
         .with_refinement_rounds(usize::MAX);
@@ -702,8 +705,8 @@ fn invalid_pb2_configuration_is_rejected_at_report() {
 fn pb2_executes_the_real_aligned_two_seed_report_path() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .scheduler(Arc::new(Pb2::new(100).unwrap()))
-        .budget(Budget::trials(1))
+        .scheduler(Arc::new(Pb2::try_new(100).unwrap()))
+        .budget(Budget::new_with_trials(1))
         .seed_protocol(SeedProtocol::new().with_tune_seeds(2))
         .create(StudyConfig::new("pb2-fan"))
         .unwrap();
@@ -727,7 +730,7 @@ fn pb2_executes_the_real_aligned_two_seed_report_path() {
 fn a_field_with_no_improvements_falls_back_and_forks() {
     // All members report at the SAME step, so there is no cross-step improvement
     // to model — the GP has zero observations and PB2 falls back.
-    let pb2 = Pb2::new(2).unwrap();
+    let pb2 = Pb2::try_new(2).unwrap();
     let mut v = view(Direction::Minimize);
     for (n, (value, lr)) in [(10.0, 0.1), (20.0, 0.2), (30.0, 0.3), (40.0, 0.4)]
         .into_iter()
@@ -764,11 +767,11 @@ fn extreme_finite_improvements_use_the_gp_fit_fallback() {
         v.upsert(member(3 + n as u64, 2, value, lr, Some(parent)));
     }
 
-    let fitted_path = Pb2::new(2)
+    let fitted_path = Pb2::try_new(2)
         .unwrap()
         .on_report(&v, &reporter(9), 2, &[f64::MAX])
         .unwrap();
-    let random_path = Pb2::new(2)
+    let random_path = Pb2::try_new(2)
         .unwrap()
         .with_gp_exploit(false)
         .on_report(&v, &reporter(9), 2, &[f64::MAX])
@@ -814,8 +817,8 @@ fn segment_population() -> StudyView {
 #[test]
 fn d104_settings_off_match_the_default_decision() {
     let v = lineage_population(Direction::Minimize);
-    let default = Pb2::new(2).unwrap();
-    let explicit_off = Pb2::new(2)
+    let default = Pb2::try_new(2).unwrap();
+    let explicit_off = Pb2::try_new(2)
         .unwrap()
         .with_estimated_noise(false)
         .with_round_time(false)
@@ -837,7 +840,7 @@ fn d104_settings_off_match_the_default_decision() {
 
 #[test]
 fn d104_settings_are_exposed_and_validated() {
-    let pb2 = Pb2::new(2).unwrap();
+    let pb2 = Pb2::try_new(2).unwrap();
     assert!(!pb2.estimated_noise() && !pb2.round_time() && !pb2.segments());
     assert!(!pb2.start_fitness() && !pb2.sibling_diversity());
     assert_eq!(pb2.trust_region(), None);
@@ -861,7 +864,8 @@ fn d104_settings_are_exposed_and_validated() {
         .unwrap_err();
     assert!(error.to_string().contains("with_segments"), "{error}");
     for radius in [0.0, -0.1, 1.5, f64::NAN, f64::INFINITY] {
-        pb2.clone()
+        let _ = pb2
+            .clone()
             .with_trust_region(radius)
             .on_report(&v, &reporter(9), 6, &[-1.0])
             .expect_err(&format!("trust region {radius} must be rejected"));
@@ -882,10 +886,7 @@ fn segments_read_every_interval_including_roots_and_fork_anchors() {
         None,
     ));
     v.upsert(trajectory(1, &[(6, 5.0), (8, 9.0)], 0.2, Some(0)));
-    let axes = super::tunable_axes(
-        v.all().next().unwrap(),
-        &std::collections::BTreeSet::default(),
-    );
+    let axes = super::tunable_axes(v.all().next().unwrap(), &BTreeSet::default());
     let rows = super::collect_segments(&v, &axes, 0, Direction::Maximize, 2, false);
     let got: Vec<(f64, f64, f64)> = rows.iter().map(|o| (o.time, o.y, o.start)).collect();
     // Root: 2→4 and 4→6 (the step-3 report is off the interval grid). Child:
@@ -936,10 +937,7 @@ fn lineage_observation_uses_parent_value_at_fork_when_parent_keeps_running() {
     v.upsert(trajectory(3, &[(4, 8.0)], 0.4, Some(2)));
     // Child 4 reports past its parent's last report.
     v.upsert(trajectory(4, &[(4, 3.0), (8, 7.0)], 0.5, Some(0)));
-    let axes = super::tunable_axes(
-        v.all().next().unwrap(),
-        &std::collections::BTreeSet::default(),
-    );
+    let axes = super::tunable_axes(v.all().next().unwrap(), &BTreeSet::default());
     let rows = super::collect_observations(&v, &axes, 0, Direction::Maximize);
     let got: Vec<(f64, f64, f64)> = rows.iter().map(|o| (o.time, o.y, o.start)).collect();
     // Child 1: (5 - 1) / (4 - 2) from the parent's step-2 value. Child 3:
@@ -967,10 +965,7 @@ fn lineage_observations_keep_the_newest_window() {
         let step = 1 + n.div_ceil(2);
         v.upsert(trajectory(n, &[(step, n as f64)], 0.2, Some(0)));
     }
-    let axes = super::tunable_axes(
-        v.all().next().unwrap(),
-        &std::collections::BTreeSet::default(),
-    );
+    let axes = super::tunable_axes(v.all().next().unwrap(), &BTreeSet::default());
     let rows = super::collect_observations(&v, &axes, 0, Direction::Maximize);
     assert_eq!(rows.len(), window, "{} rows fitted", rows.len());
     assert_eq!(rows[0].time, 302.0, "the newest row is kept first");
@@ -983,7 +978,7 @@ fn lineage_observations_keep_the_newest_window() {
 #[test]
 fn each_d104_setting_forks_deterministically_inside_the_space() {
     let v = segment_population();
-    let base = Pb2::new(2).unwrap();
+    let base = Pb2::try_new(2).unwrap();
     let variants = [
         base.clone().with_estimated_noise(true),
         base.clone().with_round_time(true),
@@ -1013,9 +1008,9 @@ fn each_d104_setting_forks_deterministically_inside_the_space() {
 #[test]
 fn a_trust_region_bounds_the_explore_step() {
     let v = segment_population();
-    let lr_dist = Distribution::float(1e-4, 1.0).unwrap();
+    let lr_dist = Distribution::try_new_with_float(1e-4, 1.0).unwrap();
     for gp in [true, false] {
-        let pb2 = Pb2::new(2)
+        let pb2 = Pb2::try_new(2)
             .unwrap()
             .with_gp_exploit(gp)
             .with_trust_region(0.05);
@@ -1047,6 +1042,11 @@ fn a_trust_region_bounds_the_explore_step() {
 /// A population on an integer axis where the donor's two perturbation targets
 /// are 40 (already held by a member) and 60.
 fn integer_batch() -> (StudyView, Vec<PopulationReport>) {
+    integer_batch_seeded(42)
+}
+
+/// [`integer_batch`] with the members' seeds counted from `seed`.
+fn integer_batch_seeded(seed: u64) -> (StudyView, Vec<PopulationReport>) {
     let mut study = view(Direction::Minimize);
     let reports = [(1.0, 50_i64), (2.0, 40), (3.0, 70), (8.0, 10), (9.0, 20)]
         .iter()
@@ -1063,8 +1063,8 @@ fn integer_batch() -> (StudyView, Vec<PopulationReport>) {
             trial.params.insert("k", ParamValue::I64(k));
             trial
                 .distributions
-                .insert("k".into(), Distribution::int(0, 100).unwrap());
-            let meta = trial.meta(42 + number as u64);
+                .insert("k".into(), Distribution::try_new_with_int(0, 100).unwrap());
+            let meta = trial.meta(seed + number as u64);
             study.upsert(trial);
             PopulationReport::new(meta, 2, vec![value])
         })
@@ -1075,7 +1075,7 @@ fn integer_batch() -> (StudyView, Vec<PopulationReport>) {
 #[test]
 fn sibling_diversity_steers_away_from_held_configurations() {
     let (study, reports) = integer_batch();
-    let pb2 = Pb2::new(2)
+    let pb2 = Pb2::try_new(2)
         .unwrap()
         .with_gp_exploit(false)
         .with_top_fraction(0.2)
@@ -1100,8 +1100,78 @@ fn sibling_diversity_steers_away_from_held_configurations() {
         .unwrap();
     assert_eq!(k_of(&single), 60);
 
-    for decision in &pb2.on_population_report(&study, &reports).unwrap()[3..] {
+    let plain = pb2.on_population_report(&study, &reports).unwrap();
+    let first = k_of(&plain[3].decision);
+    let second = k_of(&plain[4].decision);
+    assert_ne!(
+        second, first,
+        "default batch proposals account for earlier proposals"
+    );
+    for decision in &plain[3..] {
         let k = k_of(&decision.decision);
         assert!(k == 40 || k == 60, "plain perturbation moves ±10, got {k}");
     }
+}
+
+/// Without sibling diversity a later proposal in a population batch still
+/// avoids the members' configurations and the batch's earlier proposals while
+/// a free target remains. The donor (k = 50) perturbs to 40, which a
+/// member holds, or 60; whenever the first underperformer took 40, the second
+/// must take 60. Proposals are seeded, so 32 seeds are tried, and the case
+/// must come up in some of them.
+#[test]
+fn a_later_batch_proposal_takes_the_target_an_earlier_one_left() {
+    let pb2 = Pb2::try_new(2)
+        .unwrap()
+        .with_gp_exploit(false)
+        .with_top_fraction(0.2)
+        .with_bottom_fraction(0.4);
+    let k_of = |decision: &Decision| match decision {
+        Decision::Fork { mutation, .. } => mutation.get("k").unwrap().as_i64().unwrap(),
+        other => panic!("expected a fork, got {other:?}"),
+    };
+    let mut exercised = 0;
+    for seed in 0..32 {
+        let (study, reports) = integer_batch_seeded(seed);
+        let batch = pb2.on_population_report(&study, &reports).unwrap();
+        if k_of(&batch[3].decision) == 40 {
+            exercised += 1;
+            assert_eq!(
+                k_of(&batch[4].decision),
+                60,
+                "seed {seed}: the second proposal repeated 40 while 60 was free"
+            );
+        }
+    }
+    assert!(exercised > 0, "no seed had the first proposal take 40");
+}
+
+/// A population batch fits the GP once for all its underperformers rather than
+/// once each, because every decision of the batch reads the same observations
+#[test]
+fn a_population_batch_fits_the_gp_once() {
+    let mut study = lineage_population(Direction::Minimize);
+    let reports: Vec<_> = [90.0, 95.0, 99.0]
+        .iter()
+        .enumerate()
+        .map(|(n, &value)| {
+            let mut trial = member(20 + n as u64, 2, value, 0.5 + 0.1 * n as f64, None);
+            trial.state = TrialState::Running;
+            let meta = trial.meta(42 + n as u64);
+            study.upsert(trial);
+            PopulationReport::new(meta, 2, vec![value])
+        })
+        .collect();
+    let pb2 = Pb2::try_new(2).unwrap().with_bottom_fraction(0.5);
+
+    super::FITS.with(|fits| fits.set(0));
+    let decisions = pb2.on_population_report(&study, &reports).unwrap();
+
+    assert!(
+        decisions
+            .iter()
+            .all(|decision| matches!(decision.decision, Decision::Fork { .. })),
+        "{decisions:?}"
+    );
+    assert_eq!(super::FITS.with(std::cell::Cell::get), 1);
 }

@@ -540,7 +540,7 @@ def aggregate(summary):
             for c in summary["cells"].values()
             if c["problem"] == problem
         }
-        seeds = sorted(set().union(*(set(v) for v in by_solver.values())))
+        seeds = sorted(set.intersection(*(set(v) for v in by_solver.values())))
 
         for seed in seeds:
             cell = {s: v[seed] for s, v in by_solver.items() if seed in v}
@@ -569,7 +569,14 @@ def aggregate(summary):
         # Average ranks, so an exact tie cannot be broken by solver name — two
         # arms that are bit-identical on a problem (two unscrambled Sobol
         # sequences are) must share a rank, not be ordered alphabetically.
-        means = {s: statistics.fmean(v.values()) for s, v in by_solver.items() if v}
+        means = (
+            {
+                solver: statistics.fmean(values[seed] for seed in seeds)
+                for solver, values in by_solver.items()
+            }
+            if seeds
+            else {}
+        )
         order = sorted(means.items(), key=lambda kv: kv[1])
         index = 0
         while index < len(order):

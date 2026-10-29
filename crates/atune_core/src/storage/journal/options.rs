@@ -1,20 +1,31 @@
 //! The tuning knobs a [`JournalStorage`] is opened with: [`JournalOptions`],
 //! its builder methods, and the validation of its finite admission limits.
 
+use super::Durability;
 #[cfg(doc)]
 use super::JournalStorage;
 use super::admission::{
     DEFAULT_MAX_JOURNAL_BYTES, DEFAULT_MAX_RECORD_BYTES, DEFAULT_MAX_RECORD_ENTRIES,
     DEFAULT_MAX_RECORDS, DEFAULT_MAX_SNAPSHOT_BYTES, JournalLimits,
 };
-use super::{
-    DEFAULT_HEARTBEAT_INTERVAL_MILLIS, DEFAULT_LOCK_GRACE_MILLIS, DEFAULT_LOCK_TIMEOUT_MILLIS,
-    DEFAULT_SNAPSHOT_EVERY, Durability,
-};
 use crate::clock::{Clock, SystemClock};
 use crate::error::Result;
 use crate::id::WorkerId;
 use std::sync::Arc;
+
+/// How many ops between automatic snapshots, unless configured otherwise.
+pub(super) const DEFAULT_SNAPSHOT_EVERY: u64 = 1_024;
+
+/// How long a worker waits for the append lock before giving up. This exceeds
+/// the default lease grace so one acquire call can reach reclaim proof.
+pub(super) const DEFAULT_LOCK_TIMEOUT_MILLIS: u64 = 120_000;
+
+/// How long an unchanged owner identity/epoch must be observed before a new
+/// lease may be broken.
+pub(super) const DEFAULT_LOCK_GRACE_MILLIS: u64 = 60_000;
+
+/// The interval a worker is assumed to heartbeat at.
+pub(super) const DEFAULT_HEARTBEAT_INTERVAL_MILLIS: u64 = 30_000;
 
 /// Everything a [`JournalStorage`] can be tuned with.
 ///
@@ -44,6 +55,8 @@ pub struct JournalOptions {
     pub(super) durability: Durability,
     /// Ops between automatic snapshots; `None` disables them.
     pub(super) snapshot_every: Option<u64>,
+    /// Whether a record that would exceed a count or byte cap compacts first.
+    pub(super) compaction: bool,
     /// How long to wait for the append lock.
     pub(super) lock_timeout_millis: u64,
     /// How long an unchanged new-lease owner identity/epoch must be observed
@@ -76,9 +89,9 @@ impl Default for JournalOptions {
 impl JournalOptions {
     /// The defaults: worker `0`, the system clock, a synced staged image per
     /// record,
-    /// a snapshot every 1024 ops, a 120 s lock wait, a 60 s local lease
-    /// observation grace, a 30 s heartbeat interval and no re-enqueue on
-    /// fail-over.
+    /// a snapshot every 1024 ops, compaction at the record and byte caps, a
+    /// 120 s lock wait, a 60 s local lease observation grace, a 30 s heartbeat
+    /// interval and no re-enqueue on fail-over.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -86,6 +99,7 @@ impl JournalOptions {
             clock: Arc::new(SystemClock::new()),
             durability: Durability::default(),
             snapshot_every: Some(DEFAULT_SNAPSHOT_EVERY),
+            compaction: true,
             lock_timeout_millis: DEFAULT_LOCK_TIMEOUT_MILLIS,
             lock_grace_millis: DEFAULT_LOCK_GRACE_MILLIS,
             heartbeat_interval_millis: DEFAULT_HEARTBEAT_INTERVAL_MILLIS,
@@ -134,6 +148,23 @@ impl JournalOptions {
     #[must_use]
     pub const fn snapshot_every(mut self, n: Option<u64>) -> Self {
         self.snapshot_every = n;
+        self
+    }
+
+    /// Whether a mutation whose record would exceed
+    /// [`max_records`](Self::max_records) or
+    /// [`max_journal_bytes`](Self::max_journal_bytes) first compacts the
+    /// journal (on by default).
+    ///
+    /// Compaction replaces the journal's records with one record holding the
+    /// state they built, so both caps bound the live journal rather than its
+    /// lifetime. It runs only when the compacted journal fits in half the byte
+    /// cap; otherwise, and with this off, the mutation fails with
+    /// [`ResourceLimit`](crate::error::Error::ResourceLimit).
+    /// [`JournalStorage::compact`] compacts on demand either way.
+    #[must_use]
+    pub const fn compaction(mut self, compact: bool) -> Self {
+        self.compaction = compact;
         self
     }
 

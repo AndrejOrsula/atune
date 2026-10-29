@@ -27,8 +27,8 @@
 //! (`ChaCha8` and Box–Muller) rather than scrambled Sobol.
 // Design provenance: the determinism contract — `docs/concepts/determinism.md`.
 
-use super::linalg::count_as_f64;
-use atune_core::seed::{rng_from_seed, seed_for_name};
+use super::linalg;
+use atune_core::seed;
 use rand::RngExt;
 
 /// Optuna's `_EPS` floor on each box side, which keeps `ln` finite.
@@ -196,7 +196,7 @@ impl NonDominatedBoxes {
             return max;
         }
         let sum: f64 = terms.iter().map(|t| (t - max).exp()).sum();
-        let count = count_as_f64(samples.len().max(1));
+        let count = linalg::count_as_f64(samples.len().max(1));
         max + sum.ln() - count.ln()
     }
 }
@@ -223,7 +223,7 @@ pub(crate) fn reference_point(points: &[Vec<f64>], n_objectives: usize) -> Vec<f
 
 /// `S × M` fixed standard-normal base samples, seeded on the trial seed.
 pub(crate) fn base_samples(seed: u64, n_objectives: usize) -> Vec<Vec<f64>> {
-    let mut rng = rng_from_seed(seed_for_name(seed, EHVI_STREAM));
+    let mut rng = seed::rng_from_seed(seed::seed_for_name(seed, EHVI_STREAM));
     (0..EHVI_SAMPLES)
         .map(|_| {
             (0..n_objectives)
@@ -242,7 +242,7 @@ pub(crate) fn base_samples(seed: u64, n_objectives: usize) -> Vec<Vec<f64>> {
 #[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::{NonDominatedBoxes, base_samples, reference_point};
-    use atune_core::pareto::hypervolume;
+    use atune_core::pareto;
     use atune_core::study::Direction;
 
     /// The 2-D staircase worked by hand: front `(1,3), (2,2), (3,1)` above the
@@ -288,7 +288,7 @@ mod tests {
             let m = reference.len();
             let directions = vec![Direction::Maximize; m];
             let boxes = NonDominatedBoxes::new(&front, &reference).unwrap();
-            let base = hypervolume(&front, &reference, &directions).unwrap();
+            let base = pareto::hypervolume(&front, &reference, &directions).unwrap();
             for probe in 0..40u32 {
                 let t = f64::from(probe);
                 let y: Vec<f64> = (0..m)
@@ -299,7 +299,7 @@ mod tests {
                     .collect();
                 let mut extended = front.clone();
                 extended.push(y.clone());
-                let want = hypervolume(&extended, &reference, &directions).unwrap() - base;
+                let want = pareto::hypervolume(&extended, &reference, &directions).unwrap() - base;
                 let got = boxes.improvement(&y);
                 assert!(
                     (got - want).abs() < 1e-12,

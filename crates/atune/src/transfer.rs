@@ -81,11 +81,12 @@ use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, WorkerId};
 use atune_core::storage::{
     ClaimRequest, ClaimTarget, Cursor, FencedMutation, FencedMutationRequest, FinalizationIntent,
-    ReservationOutcome, ReserveAndCreateRequest, Storage, TerminalOutcome, TerminalRequest,
-    TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
+    ParamWrite, ReservationOutcome, ReserveAndCreateRequest, Storage, TerminalOutcome,
+    TerminalRequest, TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
 };
 use atune_core::study::StudyView;
 use atune_core::trial::FrozenTrial;
+use std::collections::BTreeSet;
 
 /// The outcome counters for one warm-start transfer.
 //
@@ -95,6 +96,7 @@ use atune_core::trial::FrozenTrial;
 // `incompatible` is the only non-error skip class. `failed` counts a
 // reconstruction that hit a non-incompatible error before the transfer
 // aborted.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TransferReport {
     /// Complete source trials parsed from the source view.
@@ -146,7 +148,9 @@ pub type SeedReport = TransferReport;
 /// returns: a failure before any source trial was inspected and
 /// [`Error::LostRace`] stay as they are, and any other error becomes an
 /// [`Error::Storage`] message that spells out the counters.
+#[non_exhaustive]
 #[derive(Debug)]
+#[must_use]
 pub struct TransferError {
     /// The error that stopped the transfer, unchanged.
     pub error: Error,
@@ -220,11 +224,7 @@ const TRANSFER_HEARTBEAT_MILLIS: u64 = 0;
 
 #[derive(Debug)]
 struct StagedTrial {
-    params: Vec<(
-        String,
-        atune_core::space::Distribution,
-        atune_core::space::ParamValue,
-    )>,
+    params: Vec<ParamWrite>,
     intermediates: Vec<(u64, Vec<f64>)>,
     values: Vec<f64>,
 }
@@ -485,12 +485,16 @@ fn stage_trial(trial: &FrozenTrial, into_arity: usize) -> Result<StagedTrial> {
                 "source value is outside its recorded distribution",
             ));
         }
-        params.push((name.clone(), distribution.clone(), *value));
+        params.push(ParamWrite {
+            name: name.clone(),
+            distribution: distribution.clone(),
+            value: *value,
+        });
     }
 
     // Storage reports are keyed by step. Reject malformed duplicate source
     // entries before reserve; accepting them would silently change the curve.
-    let mut seen_steps = std::collections::BTreeSet::new();
+    let mut seen_steps = BTreeSet::new();
     for (step, _) in &trial.intermediates {
         if !seen_steps.insert(*step) {
             return Err(incompatible(
@@ -635,7 +639,13 @@ mod tests {
         let study = storage
             .create_study(StudyConfig::new(name).with_seed(7))
             .unwrap();
-        let dist = Distribution::new_float(0.0, 1.0, false, None).unwrap();
+        let dist = Distribution::try_new_with_float_options(
+            0.0,
+            1.0,
+            atune_core::space::Scale::Linear,
+            None,
+        )
+        .unwrap();
         for (x, y) in points {
             let id = storage.create_trial(study, None).unwrap().id;
             storage
@@ -660,7 +670,13 @@ mod tests {
         let study = storage
             .create_study(StudyConfig::new("prior-curve").with_seed(7))
             .unwrap();
-        let dist = Distribution::new_float(0.0, 1.0, false, None).unwrap();
+        let dist = Distribution::try_new_with_float_options(
+            0.0,
+            1.0,
+            atune_core::space::Scale::Linear,
+            None,
+        )
+        .unwrap();
         let id = storage.create_trial(study, None).unwrap().id;
         storage
             .write_params(id, &[("x".to_owned(), dist, ParamValue::F64(0.4))])
@@ -739,7 +755,7 @@ mod tests {
             }
         }
 
-        fn with_abandon_race(fault: u8) -> Self {
+        fn new_with_abandon_race(fault: u8) -> Self {
             Self {
                 abandon_race: true,
                 ..Self::new(fault)
@@ -748,10 +764,10 @@ mod tests {
 
         /// Loses the reservation cleanup race at the claim after `claims`
         /// successful ones, so earlier trials commit first.
-        fn with_abandon_race_after(claims: usize) -> Self {
+        fn new_with_abandon_race_after(claims: usize) -> Self {
             Self {
                 claims_before_fault: AtomicUsize::new(claims),
-                ..Self::with_abandon_race(FAULT_CLAIM)
+                ..Self::new_with_abandon_race(FAULT_CLAIM)
             }
         }
 
@@ -1095,7 +1111,7 @@ mod tests {
         let (dest_storage, dest) = fresh_dest();
         // Nothing was ever created in the prior storage.
         let result = seed_study(&prior_storage, StudyId::new(0), &dest_storage, dest);
-        result.expect_err("a missing prior study is a typed error");
+        let _ = result.expect_err("a missing prior study is a typed error");
     }
 
     /// A prior whose distributions clash with a parameter already seeded into the
@@ -1118,7 +1134,7 @@ mod tests {
         let clash = clash_storage
             .create_study(StudyConfig::new("clash"))
             .unwrap();
-        let int_dist = Distribution::int(0, 10).unwrap();
+        let int_dist = Distribution::try_new_with_int(0, 10).unwrap();
         let clash_trial = clash_storage.create_trial(clash, None).unwrap().id;
         clash_storage
             .write_params(
@@ -1163,7 +1179,13 @@ mod tests {
         let prior = prior_storage
             .create_study(StudyConfig::new("prior"))
             .unwrap();
-        let float_dist = Distribution::new_float(0.0, 1.0, false, None).unwrap();
+        let float_dist = Distribution::try_new_with_float_options(
+            0.0,
+            1.0,
+            atune_core::space::Scale::Linear,
+            None,
+        )
+        .unwrap();
         let id = prior_storage.create_trial(prior, None).unwrap().id;
         prior_storage
             .write_params(id, &[("x".to_owned(), float_dist, ParamValue::F64(0.4))])
@@ -1262,7 +1284,7 @@ mod tests {
     fn a_losing_reservation_cleanup_race_is_an_error_and_remains_retryable() {
         let prior_storage = MemStorage::new();
         let prior = prior_with(&prior_storage, "prior", &[(0.4, 0.3)]);
-        let destination = FaultStorage::with_abandon_race(FAULT_CLAIM);
+        let destination = FaultStorage::new_with_abandon_race(FAULT_CLAIM);
         let study = destination
             .create_study(StudyConfig::new("race-destination"))
             .unwrap();
@@ -1289,7 +1311,7 @@ mod tests {
         let prior = prior_with(&prior_storage, "prior", &[(0.4, 0.3), (0.6, 0.5)]);
         // The first trial commits; the second loses its cleanup race after
         // `parsed` and `attempted` were already incremented for it.
-        let destination = FaultStorage::with_abandon_race_after(1);
+        let destination = FaultStorage::new_with_abandon_race_after(1);
         let study = destination
             .create_study(StudyConfig::new("race-destination"))
             .unwrap();

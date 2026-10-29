@@ -3,10 +3,10 @@
 //! The controller owns all mutable optimizer state. A frame calls
 //! [`Controller::tick`], which runs at most one `ask`/evaluate/`tell`
 //! transaction and returns; the page then refreshes its read-only views from
-//! the controller's accessors and latest [`StudySnapshot`]. Pausing therefore
-//! always lands between transactions, and nothing here needs a window, a
-//! clock, or a browser, so host tests drive the exact sequence the browser
-//! build replays.
+//! the controller's accessors and latest
+//! [`atune_core::study::StudySnapshot`]. Pausing therefore always lands
+//! between transactions, and nothing here needs a window, a clock, or a
+//! browser, so host tests drive the exact sequence the browser build replays.
 //!
 //! Every sampler and scheduler the facade ships is offered. Without a
 //! scheduler a trial is one exact evaluation of the problem; for cart-pole that
@@ -18,837 +18,46 @@
 //! `tell_paused`, a fork materializes at `tell`, and `ask` hands back paused
 //! trials, so one transaction may also be a fork child or a resumed trial.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-
-use atune::prelude::{Error, Outcome, ParamValue, Study, TrialCtx};
-use atune::sampler::{Cmaes, Dehb};
-use atune::space::SpaceSchema;
-use atune_core::study::StudySnapshot;
-
-use crate::cartpole::{self, Learner};
-
 mod config;
 mod sampler;
 mod scheduler;
+mod status;
+mod trial_record;
 
 pub use config::{
     DEFAULT_BUDGET, DEFAULT_SEED, MAX_GRID_SIDE, MIN_BUDGET, RunConfig, clamp_budget,
 };
 pub use sampler::{NSGA2_POPULATION, SamplerChoice};
 pub use scheduler::{POPULATION_INTERVAL, REDUCTION_FACTOR, SchedulerChoice};
+pub use status::{PauseReason, Status};
+pub use trial_record::{TrialOrigin, TrialOutcome, TrialRecord};
 
-use crate::problem::Problem;
-use crate::training::{self, STEPS};
+mod engine;
 
-/// Why a run is paused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PauseReason {
-    /// The user pressed Pause (or stepped manually).
-    User,
-    /// The page was hidden; the run waits for an explicit Resume.
-    Hidden,
-}
-
-/// Where a run is in its lifecycle.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Status {
-    /// Created, no trial run yet.
-    Ready,
-    /// Advancing one trial per tick.
-    Running,
-    /// Stopped between transactions.
-    Paused(PauseReason),
-    /// The trial budget is spent.
-    Done,
-    /// A suggestion, evaluation, or study write failed; the run stopped.
-    Failed(String),
-}
-
-impl Status {
-    /// A short, stable identifier (`ready`, `running`, `paused`, `done`,
-    /// `failed`).
-    #[must_use]
-    pub const fn slug(&self) -> &'static str {
-        match self {
-            Self::Ready => "ready",
-            Self::Running => "running",
-            Self::Paused(_) => "paused",
-            Self::Done => "done",
-            Self::Failed(_) => "failed",
-        }
-    }
-}
-
-/// How one transaction ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrialOutcome {
-    /// Told complete with its value.
-    Complete,
-    /// Pruned by the scheduler after reporting `step`.
-    Pruned {
-        /// The last step reported.
-        step: u64,
-    },
-    /// Paused by the scheduler after reporting `step`; `ask` may resume it.
-    Paused {
-        /// The last step reported.
-        step: u64,
-    },
-}
-
-/// Where one transaction's trial came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrialOrigin {
-    /// A new trial the sampler proposed.
-    Fresh,
-    /// A PBT or PB2 child of trial `parent`, continuing from its checkpoint.
-    Fork {
-        /// The parent's trial number.
-        parent: u64,
-    },
-    /// A paused trial woken from its own checkpoint.
-    Resume,
-}
-
-/// One transaction as the demo shows it: a trial run, or a paused trial's
-/// resumed remainder.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TrialRecord {
-    /// The per-study trial number (from 0).
-    pub number: u64,
-    /// The per-trial sampler seed derived from the study seed and number.
-    pub sampler_seed: u64,
-    /// Parameter values, in [`Problem::bounds`] order.
-    pub params: Vec<f64>,
-    /// The objective value: the told value of a completed trial, else its last
-    /// report.
-    pub value: f64,
-    /// CARBS's declared cost, the second objective.
-    pub cost: Option<f64>,
-    /// The lowest completed value up to and including this transaction.
-    pub best_so_far: Option<f64>,
-    /// How the transaction ended.
-    pub outcome: TrialOutcome,
-    /// Where its trial came from.
-    pub origin: TrialOrigin,
-    /// For cart-pole, the trained policy's weights when the transaction
-    /// ended.
-    pub policy: Option<[f64; cartpole::WEIGHTS]>,
-}
-
-impl TrialRecord {
-    /// The outcome as the trial table words it.
-    #[must_use]
-    pub fn outcome_text(&self) -> String {
-        let ended = match self.outcome {
-            TrialOutcome::Complete => "complete".to_owned(),
-            TrialOutcome::Pruned { step } => format!("pruned at step {step}"),
-            TrialOutcome::Paused { step } => format!("paused at step {step}"),
-        };
-        match self.origin {
-            TrialOrigin::Fresh => ended,
-            TrialOrigin::Fork { parent } => format!("fork of {parent}, {ended}"),
-            TrialOrigin::Resume => format!("resumed, {ended}"),
-        }
-    }
-}
-
-/// The training segment a paused trial resumes into.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Segment {
-    /// The step its loss converges at.
-    horizon: u64,
-    /// The step it stops at (a DEHB fidelity may stop short of the horizon).
-    end: u64,
-}
-
-/// CMA-ES's search distribution in unit-square coordinates (`(0, 0)` is the
-/// box's bottom-left corner): its next samples are drawn from
-/// `N(mean, covariance)`, where `covariance` is `σ²·C`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SearchDistribution {
-    /// The distribution mean.
-    pub mean: [f64; 2],
-    /// `σ²·C`, symmetric.
-    pub covariance: [[f64; 2]; 2],
-    /// Completed CMA-ES generations.
-    pub generation: u64,
-}
-
-/// Drives one seeded study a transaction at a time.
-#[derive(Debug)]
-pub struct Controller {
-    config: RunConfig,
-    evaluate: fn(&Problem, &[f64]) -> f64,
-    study: Study,
-    space: SpaceSchema,
-    dehb: Option<Arc<Dehb>>,
-    cmaes: Option<Arc<Cmaes>>,
-    snapshot: Option<StudySnapshot>,
-    status: Status,
-    records: Vec<TrialRecord>,
-    best: Option<usize>,
-    created: BTreeSet<u64>,
-    paused: BTreeMap<u64, Segment>,
-    generation: u64,
-    revision: u64,
-}
-
-impl Controller {
-    /// Creates a ready run.
-    ///
-    /// # Errors
-    ///
-    /// The study could not be created (an invalid space or budget).
-    pub fn new(config: RunConfig) -> atune::Result<Self> {
-        let built = config::new_study(&config)?;
-        Ok(Self {
-            config,
-            evaluate: Problem::evaluate,
-            study: built.study,
-            space: built.space,
-            dehb: built.dehb,
-            cmaes: built.cmaes,
-            snapshot: None,
-            status: Status::Ready,
-            records: Vec::new(),
-            best: None,
-            created: BTreeSet::new(),
-            paused: BTreeMap::new(),
-            generation: 0,
-            revision: 0,
-        })
-    }
-
-    /// The run configuration.
-    #[must_use]
-    pub const fn config(&self) -> &RunConfig {
-        &self.config
-    }
-
-    /// The lifecycle state.
-    #[must_use]
-    pub const fn status(&self) -> &Status {
-        &self.status
-    }
-
-    /// Completed transactions, in the order they ran.
-    #[must_use]
-    pub fn records(&self) -> &[TrialRecord] {
-        &self.records
-    }
-
-    /// The completed trial with the lowest value so far (the first one on a
-    /// tie).
-    #[must_use]
-    pub fn best(&self) -> Option<&TrialRecord> {
-        let index = self.best?;
-        self.records.get(index)
-    }
-
-    /// How many distinct trials the run has created (forks included, resumes
-    /// not): the count the budget limits.
-    #[must_use]
-    pub fn trials_created(&self) -> u64 {
-        self.created.len() as u64
-    }
-
-    /// The study's latest snapshot, refreshed after every transaction.
-    #[must_use]
-    pub const fn snapshot(&self) -> Option<&StudySnapshot> {
-        self.snapshot.as_ref()
-    }
-
-    /// The declared search space, in [`Problem::bounds`] order.
-    #[must_use]
-    pub const fn space(&self) -> &SpaceSchema {
-        &self.space
-    }
-
-    /// CMA-ES's current search distribution, when CMA-ES is the sampler and
-    /// has drawn its first sample.
-    #[must_use]
-    pub fn cmaes_distribution(&self) -> Option<SearchDistribution> {
-        let cmaes = self.cmaes.as_ref()?;
-        let sigma = cmaes.sigma()?;
-        match (cmaes.mean()?.as_slice(), cmaes.covariance()?.as_slice()) {
-            ([mx, my], [row_x, row_y]) => match (row_x.as_slice(), row_y.as_slice()) {
-                ([xx, xy], [_, yy]) => Some(SearchDistribution {
-                    mean: [*mx, *my],
-                    covariance: [
-                        [xx * sigma * sigma, xy * sigma * sigma],
-                        [xy * sigma * sigma, yy * sigma * sigma],
-                    ],
-                    generation: cmaes.generation(),
-                }),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    /// Increments on every reset or configuration change. Callbacks scheduled
-    /// for an older generation are stale and must not act.
-    #[must_use]
-    pub const fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    /// Increments on every observable change, so views refresh only when
-    /// something changed.
-    #[must_use]
-    pub const fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    /// Whether the run can still complete trials.
-    #[must_use]
-    pub const fn is_finished(&self) -> bool {
-        matches!(self.status, Status::Done | Status::Failed(_))
-    }
-
-    /// Starts a ready run, or resumes a paused one. Returns whether the state
-    /// changed.
-    pub fn start(&mut self) -> bool {
-        match self.status {
-            Status::Ready | Status::Paused(_) => self.set_status(Status::Running),
-            _ => false,
-        }
-    }
-
-    /// Pauses a running run. A [`PauseReason::Hidden`] pause still needs an
-    /// explicit [`Self::start`] to continue. Returns whether the state changed.
-    pub fn pause(&mut self, reason: PauseReason) -> bool {
-        match self.status {
-            Status::Running => self.set_status(Status::Paused(reason)),
-            _ => false,
-        }
-    }
-
-    /// Runs one transaction if the run is [`Status::Running`]. Returns whether
-    /// a trial ran.
-    pub fn tick(&mut self) -> bool {
-        self.status == Status::Running && self.transact()
-    }
-
-    /// Runs exactly one transaction from a ready or paused run and leaves it
-    /// paused. Returns whether a trial ran.
-    pub fn step(&mut self) -> bool {
-        if !matches!(self.status, Status::Ready | Status::Paused(_)) {
-            return false;
-        }
-        self.set_status(Status::Paused(PauseReason::User));
-        self.transact()
-    }
-
-    /// Discards the run and creates a fresh study with the same configuration.
-    ///
-    /// # Errors
-    ///
-    /// The study could not be created.
-    pub fn reset(&mut self) -> atune::Result<()> {
-        self.apply(self.config.clone())
-    }
-
-    /// Replaces the whole configuration and resets.
-    ///
-    /// # Errors
-    ///
-    /// The study could not be created; the controller keeps its previous
-    /// configuration and run.
-    pub fn apply(&mut self, config: RunConfig) -> atune::Result<()> {
-        let built = config::new_study(&config)?;
-        self.config = config;
-        self.study = built.study;
-        self.space = built.space;
-        self.dehb = built.dehb;
-        self.cmaes = built.cmaes;
-        self.snapshot = None;
-        self.records.clear();
-        self.best = None;
-        self.created.clear();
-        self.paused.clear();
-        self.status = Status::Ready;
-        self.generation += 1;
-        self.revision += 1;
-        Ok(())
-    }
-
-    /// Switches the function, sampler and scheduler, and resets.
-    ///
-    /// # Errors
-    ///
-    /// The study could not be created.
-    pub fn reconfigure(
-        &mut self,
-        problem: Problem,
-        sampler: SamplerChoice,
-        scheduler: SchedulerChoice,
-    ) -> atune::Result<()> {
-        self.apply(RunConfig {
-            problem,
-            sampler,
-            scheduler,
-            ..self.config.clone()
-        })
-    }
-
-    /// Switches sampler and resets.
-    ///
-    /// # Errors
-    ///
-    /// The study could not be created.
-    pub fn select_sampler(&mut self, sampler: SamplerChoice) -> atune::Result<()> {
-        self.reconfigure(self.config.problem.clone(), sampler, self.config.scheduler)
-    }
-
-    /// FNV-1a over every transaction's number, sampler seed, parameter bits,
-    /// and value bits — a compact fingerprint of the exact sequence, so a
-    /// browser build can be compared against a host run. A CARBS trial also
-    /// feeds its cost, and a transaction that is not a fresh, completed trial
-    /// its outcome and origin, so an unscheduled single-objective run keeps the
-    /// same digest as before.
-    #[must_use]
-    pub fn sequence_digest(&self) -> u64 {
-        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        let mut feed = |word: u64| {
-            for byte in word.to_le_bytes() {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        };
-        for record in &self.records {
-            feed(record.number);
-            feed(record.sampler_seed);
-            for param in &record.params {
-                feed(param.to_bits());
-            }
-            feed(record.value.to_bits());
-            if let Some(cost) = record.cost {
-                feed(cost.to_bits());
-            }
-            match record.outcome {
-                TrialOutcome::Complete => {}
-                TrialOutcome::Pruned { step } => {
-                    feed(1);
-                    feed(step);
-                }
-                TrialOutcome::Paused { step } => {
-                    feed(2);
-                    feed(step);
-                }
-            }
-            match record.origin {
-                TrialOrigin::Fresh => {}
-                TrialOrigin::Fork { parent } => {
-                    feed(3);
-                    feed(parent);
-                }
-                TrialOrigin::Resume => feed(4),
-            }
-        }
-        hash
-    }
-
-    fn set_status(&mut self, status: Status) -> bool {
-        if self.status == status {
-            return false;
-        }
-        self.status = status;
-        self.revision += 1;
-        true
-    }
-
-    fn fail(&mut self, message: String) -> bool {
-        self.set_status(Status::Failed(message));
-        false
-    }
-
-    /// Whether no further `ask` can produce work: the budget is spent and no
-    /// paused trial is left to resume.
-    fn exhausted(&self) -> bool {
-        self.trials_created() >= self.config.budget && self.paused.is_empty()
-    }
-
-    fn transact(&mut self) -> bool {
-        if self.exhausted() {
-            self.set_status(Status::Done);
-            return false;
-        }
-        let ctx = match self.study.ask() {
-            Ok(Some(ctx)) => ctx,
-            // An exhaustive sampler that has handed out every point ends the
-            // run as normally as a spent budget.
-            Ok(None) | Err(Error::SpaceExhausted) => {
-                self.set_status(Status::Done);
-                return false;
-            }
-            Err(error) => return self.fail(format!("asking for a trial failed: {error}")),
-        };
-        let trial = Self::run_trial(
-            &self.study,
-            &self.config,
-            self.evaluate,
-            self.dehb.as_deref(),
-            &mut self.paused,
-            ctx,
-        );
-        let mut record = match trial {
-            Ok(record) => record,
-            Err(message) => return self.fail(message),
-        };
-        let snapshot = match self.study.snapshot() {
-            Ok(snapshot) => snapshot,
-            Err(error) => return self.fail(format!("reading the study failed: {error}")),
-        };
-        if let Some(parent) = fork_parent(&snapshot, record.number) {
-            record.origin = TrialOrigin::Fork { parent };
-        }
-        let complete = record.outcome == TrialOutcome::Complete;
-        if complete && self.best().is_none_or(|best| record.value < best.value) {
-            record.best_so_far = Some(record.value);
-            self.best = Some(self.records.len());
-        } else {
-            record.best_so_far = self.best().map(|best| best.value);
-        }
-        self.created.insert(record.number);
-        self.records.push(record);
-        self.snapshot = Some(snapshot);
-        self.revision += 1;
-        if self.exhausted() {
-            self.set_status(Status::Done);
-        }
-        true
-    }
-
-    /// Suggests, evaluates, trains if the run schedules, and tells. A failure
-    /// after `ask` is told as a failed trial before it is reported, so the
-    /// study records why the run stopped.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one transaction, read top to bottom; each exit tells the study"
-    )]
-    fn run_trial(
-        study: &Study,
-        config: &RunConfig,
-        evaluate: fn(&Problem, &[f64]) -> f64,
-        dehb: Option<&Dehb>,
-        paused: &mut BTreeMap<u64, Segment>,
-        mut ctx: TrialCtx<'_>,
-    ) -> Result<TrialRecord, String> {
-        let problem = &config.problem;
-        let meta = *ctx.meta();
-        let number = meta.number.get();
-        let params = match suggest_point(&mut ctx, problem) {
-            Ok(params) => params,
-            Err(message) => {
-                let _ = study.tell_failed(ctx, &message);
-                return Err(message);
-            }
-        };
-        let resumed = paused.remove(&number);
-        let origin = if resumed.is_some() {
-            TrialOrigin::Resume
-        } else {
-            TrialOrigin::Fresh
-        };
-        // A test function is evaluated once up front: its value is the
-        // simulated curve's target. Cart-pole's value comes from training.
-        let mut trainer = if problem.is_learner() {
-            let [x, y] = params[..] else {
-                let message = format!("CartPole needs two parameters, got {params:?}");
-                let _ = study.tell_failed(ctx, &message);
-                return Err(message);
-            };
-            Trainer::Policy {
-                learner: Learner::new(),
-                hyper: cartpole::Hyper::at(x, y),
-            }
-        } else {
-            let value = evaluate(problem, &params);
-            if !value.is_finite() {
-                let message = format!("the objective returned a non-finite value ({value})");
-                let _ = study.tell_failed(ctx, &message);
-                return Err(message);
-            }
-            Trainer::Simulated {
-                value,
-                start_loss: fresh_loss(problem, value),
-                start: 0,
-            }
-        };
-        let cost = config.sampler.has_cost().then(|| cost_at(problem, &params));
-        let objective_count = 1 + usize::from(cost.is_some());
-        let mut objective_values = [0.0; 2];
-        if let Some(cost) = cost {
-            objective_values[1] = cost;
-        }
-        let mut record = TrialRecord {
-            number,
-            sampler_seed: meta.sampler_seed,
-            params,
-            value: f64::NAN,
-            cost,
-            best_so_far: None,
-            outcome: TrialOutcome::Complete,
-            origin,
-            policy: None,
-        };
-        if !config.trains() {
-            let value = match &mut trainer {
-                Trainer::Simulated { value, .. } => *value,
-                Trainer::Policy { learner, hyper } => {
-                    for _ in 0..STEPS {
-                        let _ = learner.train_epoch(*hyper);
-                    }
-                    record.policy = Some(learner.weights);
-                    learner.value()
-                }
-            };
-            record.value = value;
-            objective_values[0] = value;
-            study
-                .tell(
-                    ctx,
-                    Outcome::from(objective_values[..objective_count].to_vec()),
-                )
-                .map_err(|error| format!("recording the trial failed: {error}"))?;
-            return Ok(record);
-        }
-
-        let fidelity = dehb
-            .and_then(|dehb| dehb.target_fidelity(number))
-            .unwrap_or(STEPS);
-        let restored =
-            if let (Some(text), Some(step)) = (ctx.parent_checkpoint(), ctx.parent_step()) {
-                if trainer.restore(text, step).is_none() {
-                    let message = format!("trial {number} has an unreadable checkpoint");
-                    let _ = study.tell_failed(ctx, &message);
-                    return Err(message);
-                }
-                Some(step)
-            } else {
-                None
-            };
-        let (start, segment) = plan_segment(restored, resumed, fidelity);
-        let mut reported = None;
-        for step in start + 1..=segment.end {
-            let (value, checkpoint) = trainer.train(segment.horizon, meta.sampler_seed, step);
-            reported = Some(value);
-            record.value = value;
-            record.policy = trainer.policy();
-            if let Err(error) = ctx.record_checkpoint(step, checkpoint) {
-                let message = format!("recording a checkpoint failed: {error}");
-                let _ = study.tell_failed(ctx, &message);
-                return Err(message);
-            }
-            objective_values[0] = value;
-            match ctx.report(step, &objective_values[..objective_count]) {
-                Ok(()) => {}
-                Err(Error::TrialPruned) => {
-                    record.outcome = TrialOutcome::Pruned { step };
-                    study
-                        .tell_pruned(ctx)
-                        .map_err(|error| format!("recording a prune failed: {error}"))?;
-                    return Ok(record);
-                }
-                Err(Error::TrialPaused) => {
-                    record.outcome = TrialOutcome::Paused { step };
-                    study
-                        .tell_paused(ctx)
-                        .map_err(|error| format!("recording a pause failed: {error}"))?;
-                    paused.insert(number, segment);
-                    return Ok(record);
-                }
-                Err(error) => {
-                    let message = format!("reporting step {step} failed: {error}");
-                    let _ = study.tell_failed(ctx, &message);
-                    return Err(message);
-                }
-            }
-        }
-        let value = reported.unwrap_or_else(|| trainer.current());
-        record.value = value;
-        record.policy = trainer.policy();
-        objective_values[0] = value;
-        study
-            .tell(
-                ctx,
-                Outcome::from(objective_values[..objective_count].to_vec()),
-            )
-            .map_err(|error| format!("recording the trial failed: {error}"))?;
-        Ok(record)
-    }
-
-    #[cfg(test)]
-    fn with_evaluate(mut self, evaluate: fn(&Problem, &[f64]) -> f64) -> Self {
-        self.evaluate = evaluate;
-        self
-    }
-}
-
-/// Suggests every declared parameter of `problem`, in order.
-fn suggest_point(ctx: &mut TrialCtx<'_>, problem: &Problem) -> Result<Vec<f64>, String> {
-    problem
-        .bounds()
-        .iter()
-        .map(|bound| match ctx.suggest_declared(bound.name) {
-            Ok(ParamValue::F64(value)) => Ok(value),
-            Ok(value) => Err(format!("{} came back as {value:?}", bound.name)),
-            Err(error) => Err(format!("suggesting {} failed: {error}", bound.name)),
-        })
-        .collect()
-}
-
-/// What a scheduled trial trains: a test function's simulated curve toward
-/// its value, or a cart-pole policy.
-enum Trainer {
-    /// [`crate::training`]'s curve from `start_loss` at step `start` to
-    /// `value`.
-    Simulated {
-        value: f64,
-        start_loss: f64,
-        start: u64,
-    },
-    /// A real ARS run at fixed hyperparameters.
-    Policy {
-        learner: Learner,
-        hyper: cartpole::Hyper,
-    },
-}
-
-impl Trainer {
-    /// Continues from a checkpoint written at `step`: a simulated loss, or a
-    /// learner's state. `None` when the text is not one.
-    fn restore(&mut self, text: &str, step: u64) -> Option<()> {
-        match self {
-            Self::Simulated {
-                start_loss, start, ..
-            } => {
-                let loss = text.parse::<f64>().ok().filter(|loss| loss.is_finite())?;
-                *start_loss = loss;
-                *start = step;
-            }
-            Self::Policy { learner, .. } => *learner = Learner::from_checkpoint(text)?,
-        }
-        Some(())
-    }
-
-    /// Trains through `step` of a segment that converges at `horizon`:
-    /// returns the value to report and the checkpoint to record.
-    fn train(&mut self, horizon: u64, trial_seed: u64, step: u64) -> (f64, String) {
-        match self {
-            Self::Simulated {
-                value,
-                start_loss,
-                start,
-            } => {
-                let loss = training::loss(*value, *start_loss, *start, horizon, step);
-                (
-                    training::reported(*value, loss, trial_seed, step),
-                    format!("{loss:?}"),
-                )
-            }
-            Self::Policy { learner, hyper } => {
-                let value = learner.train_epoch(*hyper);
-                (value, learner.checkpoint())
-            }
-        }
-    }
-
-    /// The value before any step of this segment trains.
-    fn current(&self) -> f64 {
-        match self {
-            Self::Simulated { start_loss, .. } => *start_loss,
-            Self::Policy { learner, .. } => learner.value(),
-        }
-    }
-
-    /// The policy's weights, for cart-pole.
-    const fn policy(&self) -> Option<[f64; cartpole::WEIGHTS]> {
-        match self {
-            Self::Simulated { .. } => None,
-            Self::Policy { learner, .. } => Some(learner.weights),
-        }
-    }
-}
-
-/// The loss a fresh simulated trial starts from: the ceiling, never below its
-/// own `value` (which only a custom function can exceed it with).
-fn fresh_loss(problem: &Problem, value: f64) -> f64 {
-    problem.ceiling().max(value)
-}
-
-/// Where a scheduled trial's training starts and the segment it trains,
-/// given the step its checkpoint was `restored` from: a fresh trial from step
-/// 0 to its `fidelity`; a fork for nine more steps from its parent's
-/// checkpoint; a resumed trial to its old segment's end.
-const fn plan_segment(
-    restored: Option<u64>,
-    resumed: Option<Segment>,
-    fidelity: u64,
-) -> (u64, Segment) {
-    match (restored, resumed) {
-        (Some(step), Some(segment)) => (step, segment),
-        (Some(step), None) => (
-            step,
-            Segment {
-                horizon: step + STEPS,
-                end: step + STEPS,
-            },
-        ),
-        (None, _) => (
-            0,
-            Segment {
-                horizon: STEPS,
-                end: fidelity,
-            },
-        ),
-    }
-}
-
-/// CARBS's declared cost: 1 at the box's left edge, rising linearly to 2 at
-/// its right edge.
-#[must_use]
-pub fn cost_at(problem: &Problem, params: &[f64]) -> f64 {
-    match (problem.bounds().first(), params.first()) {
-        (Some(bound), Some(x)) => 1.0 + (x - bound.low) / (bound.high - bound.low),
-        _ => 1.0,
-    }
-}
-
-/// The number of `number`'s fork parent, if the trial is a fork child.
-fn fork_parent(snapshot: &StudySnapshot, number: u64) -> Option<u64> {
-    let view = snapshot.view();
-    let parent = view
-        .all()
-        .find(|trial| trial.number.get() == number)?
-        .parent?;
-    view.all()
-        .find(|trial| trial.id == parent)
-        .map(|trial| trial.number.get())
-}
+pub use engine::{Controller, SearchDistribution, cost_at};
+#[cfg(test)]
+use engine::{fresh_loss, plan_segment};
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
-    use atune::prelude::TrialState;
+    use atune::trial::TrialState;
 
     use crate::landscape::Landscape;
+    use crate::problem::Problem;
 
     use super::{
-        Controller, DEFAULT_BUDGET, MAX_GRID_SIDE, MIN_BUDGET, PauseReason, Problem, RunConfig,
-        SamplerChoice, SchedulerChoice, Status, TrialOrigin, TrialOutcome, clamp_budget, cost_at,
+        Controller, DEFAULT_BUDGET, MAX_GRID_SIDE, MIN_BUDGET, PauseReason, RunConfig,
+        SamplerChoice, SchedulerChoice, Status, TrialOrigin, TrialOutcome,
     };
 
     fn controller(config: RunConfig) -> Controller {
-        Controller::new(config).expect("demo study is valid")
+        Controller::try_new(config).expect("demo study is valid")
     }
 
     fn rastrigin(sampler: SamplerChoice) -> RunConfig {
-        RunConfig::demo(Problem::Rastrigin, sampler, SchedulerChoice::None)
+        RunConfig::new_with_demo(Problem::Rastrigin, sampler, SchedulerChoice::None)
     }
 
     fn run_to_end(controller: &mut Controller) {
@@ -945,7 +154,7 @@ mod tests {
             if let Some(cost) = record.cost {
                 assert_eq!(
                     cost.to_bits(),
-                    cost_at(&config.problem, &record.params).to_bits()
+                    super::cost_at(&config.problem, &record.params).to_bits()
                 );
             }
             if record.outcome == TrialOutcome::Complete {
@@ -1013,7 +222,7 @@ mod tests {
             assert_eq!(
                 snapshot
                     .best_trial()
-                    .and_then(atune::prelude::FrozenTrial::single_objective_value)
+                    .and_then(atune::trial::FrozenTrial::single_objective_value)
                     .map(f64::to_bits),
                 best.map(f64::to_bits),
                 "{key}"
@@ -1076,10 +285,10 @@ mod tests {
             for scheduler in SchedulerChoice::ALL {
                 let config = RunConfig {
                     budget: 24,
-                    ..RunConfig::demo(problem.clone(), sampler, scheduler)
+                    ..RunConfig::new_with_demo(problem.clone(), sampler, scheduler)
                 };
                 assert_eq!(
-                    RunConfig::demo(problem.clone(), sampler, scheduler).budget,
+                    RunConfig::new_with_demo(problem.clone(), sampler, scheduler).budget,
                     DEFAULT_BUDGET
                 );
                 let first = check_run(&config);
@@ -1094,7 +303,7 @@ mod tests {
     fn every_function_sampler_and_scheduler_completes_and_repeats() {
         let problems = Problem::SHOWN
             .into_iter()
-            .chain([Problem::custom(Landscape::default_landscape())]);
+            .chain([Problem::new_with_custom(Landscape::new())]);
         for problem in problems {
             check_matrix(&problem);
         }
@@ -1155,10 +364,10 @@ mod tests {
     #[test]
     fn budgets_have_no_upper_limit_and_grid_stops_at_the_atune_bound() {
         assert_eq!(MAX_GRID_SIDE, 1024);
-        assert_eq!(clamp_budget(0), MIN_BUDGET);
-        assert_eq!(clamp_budget(3), MIN_BUDGET);
-        assert_eq!(clamp_budget(257), 257);
-        assert_eq!(clamp_budget(u64::MAX), u64::MAX);
+        assert_eq!(super::clamp_budget(0), MIN_BUDGET);
+        assert_eq!(super::clamp_budget(3), MIN_BUDGET);
+        assert_eq!(super::clamp_budget(257), 257);
+        assert_eq!(super::clamp_budget(u64::MAX), u64::MAX);
         for (budget, side) in [
             (4, 2),
             (8, 2),
@@ -1224,7 +433,7 @@ mod tests {
     #[test]
     fn each_scheduler_acts_on_a_tpe_run() {
         let outcomes = |scheduler| {
-            let run = check_run(&RunConfig::demo(
+            let run = check_run(&RunConfig::new_with_demo(
                 Problem::Rastrigin,
                 SamplerChoice::Tpe,
                 scheduler,
@@ -1264,7 +473,7 @@ mod tests {
         assert!(paused > 0, "freeze-thaw paused nothing");
         // Some freeze-thaw run resumes a paused trial.
         let resumed = SamplerChoice::ALL.into_iter().any(|sampler| {
-            check_run(&RunConfig::demo(
+            check_run(&RunConfig::new_with_demo(
                 Problem::Rastrigin,
                 sampler,
                 SchedulerChoice::FreezeThaw,
@@ -1281,7 +490,8 @@ mod tests {
     #[test]
     fn schedulers_leave_the_two_objective_carbs_study_alone() {
         for scheduler in SchedulerChoice::ALL {
-            let config = RunConfig::demo(Problem::Rastrigin, SamplerChoice::Carbs, scheduler);
+            let config =
+                RunConfig::new_with_demo(Problem::Rastrigin, SamplerChoice::Carbs, scheduler);
             let run = check_run(&config);
             assert!(
                 run.records()
@@ -1300,7 +510,7 @@ mod tests {
         }
         let exact = rastrigin(SamplerChoice::Random).trial_note();
         assert!(exact.contains("once"), "{exact}");
-        let trained = RunConfig::demo(
+        let trained = RunConfig::new_with_demo(
             Problem::Rosenbrock,
             SamplerChoice::Tpe,
             SchedulerChoice::Asha,
@@ -1311,7 +521,7 @@ mod tests {
 
     #[test]
     fn two_objective_carbs_with_asha_reports_every_training_step() {
-        let config = RunConfig::demo(
+        let config = RunConfig::new_with_demo(
             Problem::Rastrigin,
             SamplerChoice::Carbs,
             SchedulerChoice::Asha,
@@ -1342,7 +552,7 @@ mod tests {
 
     #[test]
     fn a_fork_continues_for_a_full_segment_and_names_its_parent() {
-        let run = check_run(&RunConfig::demo(
+        let run = check_run(&RunConfig::new_with_demo(
             Problem::Rastrigin,
             SamplerChoice::Random,
             SchedulerChoice::Pbt,
@@ -1377,7 +587,7 @@ mod tests {
             (SamplerChoice::Tpe, SchedulerChoice::FreezeThaw),
             (SamplerChoice::Random, SchedulerChoice::Pb2),
         ] {
-            let config = RunConfig::demo(Problem::Rastrigin, sampler, scheduler);
+            let config = RunConfig::new_with_demo(Problem::Rastrigin, sampler, scheduler);
             let reference = check_run(&config);
 
             let mut run = controller(config.clone());
@@ -1455,7 +665,7 @@ mod tests {
             sequence(&run),
             sequence(&check_run(&rastrigin(SamplerChoice::Cmaes)))
         );
-        let target = RunConfig::demo(
+        let target = RunConfig::new_with_demo(
             Problem::Himmelblau,
             SamplerChoice::Carbs,
             SchedulerChoice::Hyperband,
@@ -1479,7 +689,7 @@ mod tests {
             }
         }
         for scheduler in [SchedulerChoice::None, SchedulerChoice::Median] {
-            let mut run = controller(RunConfig::demo(
+            let mut run = controller(RunConfig::new_with_demo(
                 Problem::Rastrigin,
                 SamplerChoice::Random,
                 scheduler,
@@ -1518,7 +728,7 @@ mod tests {
         assert_eq!(SamplerChoice::from_slug("bogus"), None);
         assert_eq!(SchedulerChoice::from_slug("bogus"), None);
         assert_eq!(
-            RunConfig::demo(
+            RunConfig::new_with_demo(
                 Problem::Ackley,
                 SamplerChoice::GpEi,
                 SchedulerChoice::FreezeThaw
@@ -1543,13 +753,13 @@ mod tests {
         let mut texts: Vec<String> = Vec::new();
         let problems = Problem::BUILT_IN
             .into_iter()
-            .chain([Problem::custom(Landscape::default_landscape())]);
+            .chain([Problem::new_with_custom(Landscape::new())]);
         for problem in problems {
             texts.push(problem.description().into_owned());
             for sampler in SamplerChoice::ALL {
                 texts.push(sampler.description().to_owned());
                 for scheduler in SchedulerChoice::ALL {
-                    let config = RunConfig::demo(problem.clone(), sampler, scheduler);
+                    let config = RunConfig::new_with_demo(problem.clone(), sampler, scheduler);
                     texts.push(config.scheduler_note());
                     texts.push(config.sampler_note());
                     texts.push(config.trial_note());
@@ -1566,8 +776,9 @@ mod tests {
 
     #[test]
     fn a_custom_function_runs_and_trains_from_above_its_values() {
-        let problem = Problem::custom(Landscape::parse("x^2 - y").unwrap());
-        let config = RunConfig::demo(problem.clone(), SamplerChoice::Cmaes, SchedulerChoice::Pbt);
+        let problem = Problem::new_with_custom(Landscape::parse("x^2 - y").unwrap());
+        let config =
+            RunConfig::new_with_demo(problem.clone(), SamplerChoice::Cmaes, SchedulerChoice::Pbt);
         assert_eq!(config.key(), "custom/cmaes/pbt");
         let run = check_run(&config);
         assert_eq!(run.records().len(), 100);
@@ -1589,7 +800,7 @@ mod tests {
     }
 
     fn cartpole(sampler: SamplerChoice, scheduler: SchedulerChoice) -> RunConfig {
-        RunConfig::demo(Problem::Cartpole, sampler, scheduler)
+        RunConfig::new_with_demo(Problem::Cartpole, sampler, scheduler)
     }
 
     /// An unscheduled cart-pole trial is the heatmap's fixed-seed training run,
@@ -1693,11 +904,11 @@ mod tests {
                 continue;
             }
             let mut learner = crate::cartpole::Learner::new();
-            let before = crate::cartpole::Hyper::at(parent.params[0], parent.params[1]);
+            let before = crate::cartpole::Hyper::new(parent.params[0], parent.params[1]);
             for _ in 1..first {
                 let _ = learner.train_epoch(before);
             }
-            let after = crate::cartpole::Hyper::at(record.params[0], record.params[1]);
+            let after = crate::cartpole::Hyper::new(record.params[0], record.params[1]);
             let mut value = f64::NAN;
             for _ in first..=last {
                 value = learner.train_epoch(after);
@@ -1716,11 +927,11 @@ mod tests {
                 panic!("two-dimensional")
             };
             assert_eq!(
-                cost_at(&problem, &[bx.low, 0.0]).to_bits(),
+                super::cost_at(&problem, &[bx.low, 0.0]).to_bits(),
                 1.0_f64.to_bits()
             );
             assert_eq!(
-                cost_at(&problem, &[bx.high, 0.0]).to_bits(),
+                super::cost_at(&problem, &[bx.high, 0.0]).to_bits(),
                 2.0_f64.to_bits()
             );
         }

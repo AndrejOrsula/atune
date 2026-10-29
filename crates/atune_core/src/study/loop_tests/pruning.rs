@@ -1,6 +1,15 @@
 //! Pruning and pausing: scheduler decisions and what a cut-short trial records.
 
-use super::*;
+use super::support::{BrokenScheduler, CommandingScheduler, FixedDecision, PruneAtStep};
+use crate::clock::ManualClock;
+use crate::error::{Error, Result};
+use crate::objective::{Outcome, TrialCtx};
+use crate::scheduler::Decision;
+use crate::space::Scale;
+use crate::study::{Budget, Study, StudyConfig};
+use crate::trial::TrialState;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // -------------------------------------------------------------- pruning
 
@@ -13,7 +22,7 @@ fn pruning_leaves_the_last_intermediate_as_the_objective_value() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .scheduler(Arc::new(PruneAtStep { step: 3 }))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new("pruned").with_seed(17))
         .unwrap();
 
@@ -72,7 +81,7 @@ fn a_pruned_trial_is_pruned_whether_or_not_the_objective_propagates_it() {
         let study = Study::builder()
             .clock(Arc::new(ManualClock::new(0)))
             .scheduler(Arc::new(PruneAtStep { step: 0 }))
-            .budget(Budget::trials(1))
+            .budget(Budget::new_with_trials(1))
             .create(StudyConfig::new("ignored-prune").with_seed(83))
             .unwrap();
 
@@ -141,7 +150,7 @@ fn a_pause_decision_suspends_the_trial_and_keeps_its_checkpoint() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .scheduler(Arc::new(FixedDecision(Decision::Pause)))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new("pause").with_seed(23))
         .unwrap();
 
@@ -176,7 +185,7 @@ fn resuming_a_non_paused_trial_is_refused() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .scheduler(Arc::new(CommandingScheduler))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new("commands").with_seed(29))
         .unwrap();
 
@@ -204,7 +213,7 @@ fn a_failing_scheduler_does_not_fail_the_trial() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .scheduler(Arc::new(BrokenScheduler))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new("broken-scheduler").with_seed(31))
         .unwrap();
 

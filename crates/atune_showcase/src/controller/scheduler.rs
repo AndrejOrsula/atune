@@ -123,17 +123,17 @@ impl SchedulerChoice {
     }
 
     pub(super) fn build(self) -> atune::Result<Option<Arc<dyn Scheduler>>> {
-        let ladder = || AshaPruner::new(1, STEPS, REDUCTION_FACTOR);
+        let ladder = || AshaPruner::try_new(1, STEPS, REDUCTION_FACTOR);
         Ok(Some(match self {
             Self::None => return Ok(None),
             Self::Median => Arc::new(MedianPruner::new()),
             Self::Asha => Arc::new(ladder()?),
-            Self::Hyperband => Arc::new(HyperbandPruner::new(1, STEPS, REDUCTION_FACTOR)?),
+            Self::Hyperband => Arc::new(HyperbandPruner::try_new(1, STEPS, REDUCTION_FACTOR)?),
             Self::Wilcoxon => Arc::new(WilcoxonPruner::new()),
             Self::Patient => Arc::new(Patient::new(1, Arc::new(MedianPruner::new()))),
-            Self::Pbt => Arc::new(Pbt::new(POPULATION_INTERVAL)?),
-            Self::Pb2 => Arc::new(Pb2::new(POPULATION_INTERVAL)?),
-            Self::FreezeThaw => Arc::new(FreezeThaw::new(POPULATION_INTERVAL)?),
+            Self::Pbt => Arc::new(Pbt::try_new(POPULATION_INTERVAL)?),
+            Self::Pb2 => Arc::new(Pb2::try_new(POPULATION_INTERVAL)?),
+            Self::FreezeThaw => Arc::new(FreezeThaw::try_new(POPULATION_INTERVAL)?),
         }))
     }
 }

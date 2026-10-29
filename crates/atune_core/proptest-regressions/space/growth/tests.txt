@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f7fe55b10f2a75e57b7a34cc75a274ebbdd3eb50d16b4df5f5fa886afc454a35 # shrinks to case = Case { seed: Float { low: 0.0, high: 0.125, log: false, step: Some(0.125) }, low: 0.0, high: 0.125, log: false, points: [F64(0.0), F64(0.125)] }, moves = [(false, 1.1)], beyond_low = Some(0.7509454164689832), beyond_high = None

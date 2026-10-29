@@ -89,7 +89,7 @@ fn policy_only_visual_fixture() -> Option<StudyData> {
     let study = StudyId::new(8);
     let view = StudyView::new(study, vec![Direction::Minimize], None);
     let policies = SpacePolicy::new()
-        .insert("policy_only", Open::linear(0.0..=1.0))
+        .insert("policy_only", Open::new_with_linear(0.0..=1.0))
         .ok()?;
     let findings = crate::findings::finding_lines(&view);
     Some(StudyData {

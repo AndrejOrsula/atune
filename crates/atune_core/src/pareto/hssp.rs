@@ -8,8 +8,7 @@
 use core::cmp::Ordering;
 
 use super::arithmetic::{Scaled, Volume};
-use super::hypervolume::minimise_indexed;
-use super::wfg::{hv_minimised, inclusive_hv, lex_cmp, limit};
+use super::{hypervolume, wfg};
 use crate::error::{Error, Result};
 use crate::study::Direction;
 
@@ -114,7 +113,8 @@ pub fn hssp(
         return Ok((0..points.len()).collect());
     }
 
-    let (reference, mut contributing) = minimise_indexed(points, reference, directions);
+    let (reference, mut contributing) =
+        hypervolume::minimise_indexed(points, reference, directions);
     let rows = contributing.iter().map(|(_, row)| row.as_slice());
     let scaled_arithmetic = super::arithmetic::needs_scaling(&rows, &reference);
     let mut is_contributing = vec![false; points.len()];
@@ -125,7 +125,7 @@ pub fn hssp(
     }
 
     // Unique rows, lexicographically sorted, each carrying its first index.
-    contributing.sort_by(|(ia, a), (ib, b)| lex_cmp(a, b).then(ia.cmp(ib)));
+    contributing.sort_by(|(ia, a), (ib, b)| wfg::lex_cmp(a, b).then(ia.cmp(ib)));
     let mut unique: Vec<(usize, Vec<f64>)> = Vec::with_capacity(contributing.len());
     let mut duplicates: Vec<usize> = Vec::new();
     for (index, row) in contributing {
@@ -260,7 +260,7 @@ fn greedy_lazy_with<V: Volume>(
 ) -> Vec<usize> {
     let mut contributions: Vec<V> = rows
         .iter()
-        .map(|row| inclusive_hv::<V>(row, reference))
+        .map(|row| wfg::inclusive_hv::<V>(row, reference))
         .collect();
     let mut positions: Vec<usize> = (0..rows.len()).collect();
     let mut remaining = rows;
@@ -313,10 +313,11 @@ fn lazy_update<V: Volume>(
     };
     let inclusive: Vec<V> = candidates
         .iter()
-        .map(|row| inclusive_hv::<V>(row, reference))
+        .map(|row| wfg::inclusive_hv::<V>(row, reference))
         .collect();
-    for ((bound, row), boxed) in contributions.iter_mut().zip(candidates).zip(&inclusive) {
-        let pairwise = *boxed - inclusive_hv::<V>(&limit(row, latest), reference);
+    let contribution_bounds = contributions.iter_mut().zip(candidates).zip(&inclusive);
+    for ((bound, row), boxed) in contribution_bounds {
+        let pairwise = *boxed - wfg::inclusive_hv::<V>(&wfg::limit(row, latest), reference);
         if (*bound).compare(pairwise) == Ordering::Greater {
             *bound = pairwise;
         }
@@ -353,13 +354,13 @@ fn lazy_update<V: Volume>(
         *slot = if incremental {
             // H(T ∪ {j}) − H(T): cheap when the hypervolume is a sweep.
             with_candidate.push(row.clone());
-            let hv_plus = hv_minimised::<V>(&with_candidate, reference);
+            let hv_plus = wfg::hv_minimised::<V>(&with_candidate, reference);
             with_candidate.pop();
             hv_plus - hv_selected
         } else {
             // H({j}) − H(T ∩ {j}): the intersection is T limited to j.
-            let limited: Vec<Vec<f64>> = selected.iter().map(|s| limit(row, s)).collect();
-            boxed - hv_minimised::<V>(&limited, reference)
+            let limited: Vec<Vec<f64>> = selected.iter().map(|s| wfg::limit(row, s)).collect();
+            boxed - wfg::hv_minimised::<V>(&limited, reference)
         };
         if (*slot).compare(max_contribution) == Ordering::Greater {
             max_contribution = *slot;

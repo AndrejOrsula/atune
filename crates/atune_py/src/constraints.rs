@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::errors::{AtuneError, err_to_py};
+use crate::errors::{self, AtuneError};
 
 /// Binding-owned metadata, portable through the existing user-attribute seam.
 pub(crate) const KEYS_ATTR: &str = "atune_py.constraint_keys";
@@ -59,7 +59,7 @@ pub(crate) fn validate_keys(study: &atune_facade::Study, keys: &[String]) -> PyR
     if keys.is_empty() {
         return Ok(());
     }
-    let mut attrs = study.user_attrs().map_err(err_to_py)?;
+    let mut attrs = study.user_attrs().map_err(errors::err_to_py)?;
     let expected = if let Some(value) = attrs.remove(KEYS_ATTR) {
         Some(
             serde_json::from_value::<Vec<String>>(value)
@@ -68,7 +68,7 @@ pub(crate) fn validate_keys(study: &atune_facade::Study, keys: &[String]) -> PyR
     } else {
         study
             .snapshot()
-            .map_err(err_to_py)?
+            .map_err(errors::err_to_py)?
             .view()
             .all()
             .find_map(|trial| {
@@ -92,12 +92,12 @@ pub(crate) fn remember_keys(study: &atune_facade::Study, keys: &[String]) -> PyR
     if !keys.is_empty()
         && !study
             .user_attrs()
-            .map_err(err_to_py)?
+            .map_err(errors::err_to_py)?
             .contains_key(KEYS_ATTR)
     {
         study
             .set_user_attr(KEYS_ATTR, serde_json::json!(keys))
-            .map_err(err_to_py)?;
+            .map_err(errors::err_to_py)?;
     }
     Ok(())
 }

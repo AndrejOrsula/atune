@@ -209,7 +209,7 @@
 //!   therefore only re-evaluate ground already covered: `Best` is settled, and
 //!   only a rate metric like kurobako's `AUC` sees the tail at all.
 
-use crate::harness::{record, suggest};
+use crate::harness;
 use crate::sampler::{OptIn, SamplerConfig, SamplerKind};
 use atune_core::sampler::Random;
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
@@ -367,7 +367,8 @@ impl SolverArgs {
     /// The adapter these flags describe.
     #[must_use]
     pub fn adapter(&self) -> Adapter {
-        Adapter::with_config(self.config.clone()).with_budget(Budget::trials(self.budget))
+        Adapter::new_with_config(self.config.clone())
+            .with_budget(Budget::new_with_trials(self.budget))
     }
 }
 
@@ -660,16 +661,16 @@ impl Adapter {
     /// create, assuming [`DEFAULT_BUDGET_TRIALS`].
     #[must_use]
     pub const fn new(kind: SamplerKind) -> Self {
-        Self::with_config(SamplerConfig::new(kind))
+        Self::new_with_config(SamplerConfig::new(kind))
     }
 
     /// A fresh adapter that will run `config` (a kind plus its opt-in and opt-out
     /// settings) for every session, assuming [`DEFAULT_BUDGET_TRIALS`].
     #[must_use]
-    pub const fn with_config(config: SamplerConfig) -> Self {
+    pub const fn new_with_config(config: SamplerConfig) -> Self {
         Self {
             config,
-            budget: Budget::trials(DEFAULT_BUDGET_TRIALS),
+            budget: Budget::new_with_trials(DEFAULT_BUDGET_TRIALS),
             sessions: BTreeMap::new(),
         }
     }
@@ -735,7 +736,7 @@ impl Adapter {
                 random_seed,
                 problem,
             } => {
-                match Session::new(&self.config, &self.budget, random_seed, &problem) {
+                match Session::try_new(&self.config, &self.budget, random_seed, &problem) {
                     Ok(session) => {
                         self.sessions.insert(solver_id, session);
                     }
@@ -885,7 +886,7 @@ impl Session {
     /// A human-readable message if any variable's range/distribution cannot be
     /// represented (an unbounded continuous range, or a name collision), or if
     /// the sampler refuses its configuration.
-    fn new(
+    fn try_new(
         config: &SamplerConfig,
         budget: &Budget,
         seed: u64,
@@ -914,7 +915,7 @@ impl Session {
 
         // A `Running` trial with its params is visible to the sampler's
         // pending-trial repulsion (TPE's constant liar) on the next ask.
-        record(
+        harness::record(
             &mut self.view,
             &self.schema,
             number,
@@ -946,7 +947,7 @@ impl Session {
     /// exhausted *and* a `Random` that somehow failed produce an error, never a
     /// loop.
     fn suggest_or_substitute(&mut self, number: u64) -> Result<Assignment, String> {
-        match suggest(&*self.sampler, &self.view, self.seed, number) {
+        match harness::suggest(&*self.sampler, &self.view, self.seed, number) {
             Err(atune_core::Error::SpaceExhausted) if !self.substituted => {
                 self.substituted = true;
                 self.sampler = Arc::new(Random::new());
@@ -956,7 +957,8 @@ impl Session {
                      (kurobako's protocol cannot express `no points left`, and an ERROR_REPLY \
                      would abort the whole run)"
                 );
-                suggest(&*self.sampler, &self.view, self.seed, number).map_err(|e| e.to_string())
+                harness::suggest(&*self.sampler, &self.view, self.seed, number)
+                    .map_err(|e| e.to_string())
             }
             other => other.map_err(|e| e.to_string()),
         }
@@ -999,7 +1001,7 @@ impl Session {
         } else {
             TrialState::Failed
         };
-        record(&mut self.view, &self.schema, number, params, state, value);
+        harness::record(&mut self.view, &self.schema, number, params, state, value);
 
         // `record` upserted the finished trial, so this cannot miss — but a
         // `get` that returned `None` would silently drop the callback, which is
@@ -1058,13 +1060,13 @@ fn translate(domain: &Domain) -> Result<(SpaceSchema, Vec<(String, Encoding)>), 
         }
         let (distribution, encoding) = translate_variable(variable)?;
         specs.push(
-            ParamSpec::new(variable.name.clone(), distribution)
+            ParamSpec::try_new(variable.name.clone(), distribution)
                 .map_err(|e| format!("variable `{}`: {e}", variable.name))?,
         );
         encodings.push((variable.name.clone(), encoding));
     }
 
-    let schema = SpaceSchema::new(specs).map_err(|e| e.to_string())?;
+    let schema = SpaceSchema::try_new(specs).map_err(|e| e.to_string())?;
     Ok((schema, encodings))
 }
 
@@ -1098,23 +1100,24 @@ fn translate_variable(variable: &Variable) -> Result<(Distribution, Encoding), S
     let name = &variable.name;
     let dist = match (&variable.range, variable.distribution) {
         (Range::Continuous { low, high }, Uniform) => {
-            Distribution::float(*low, *high).map(|d| (d, Encoding::Float))
+            Distribution::try_new_with_float(*low, *high).map(|d| (d, Encoding::Float))
         }
         (Range::Continuous { low, high }, LogUniform) => {
-            Distribution::float_log(*low, *high).map(|d| (d, Encoding::Float))
+            Distribution::try_new_with_log_float(*low, *high).map(|d| (d, Encoding::Float))
         }
         // kurobako's discrete range is half-open `[low, high)`; see
         // `exact_int_bounds` for the inclusive bounds and the ±2^53 limit.
         (Range::Discrete { low, high }, Uniform) => {
             let (low, high) = exact_int_bounds(name, *low, *high)?;
-            Distribution::int(low, high).map(|d| (d, Encoding::Int))
+            Distribution::try_new_with_int(low, high).map(|d| (d, Encoding::Int))
         }
         (Range::Discrete { low, high }, LogUniform) => {
             let (low, high) = exact_int_bounds(name, *low, *high)?;
-            Distribution::int_log(low, high).map(|d| (d, Encoding::Int))
+            Distribution::try_new_with_log_int(low, high).map(|d| (d, Encoding::Int))
         }
         (Range::Categorical { choices }, _) => {
-            Distribution::cat_labels(choices.clone()).map(|d| (d, Encoding::Cat))
+            Distribution::try_new_with_categorical_labels(choices.clone())
+                .map(|d| (d, Encoding::Cat))
         }
     };
     dist.map_err(|e| format!("variable `{name}`: {e}"))
@@ -1129,7 +1132,7 @@ mod tests {
         Variable, translate,
     };
     use crate::sampler::{OptIn, SamplerConfig, SamplerKind};
-    use atune::auto_sampler::{DEFAULT_GP_COST_BUDGET, gp_ask_cost};
+    use atune::auto_sampler::DEFAULT_GP_COST_BUDGET;
     use atune_core::sampler::QmcSequence;
     use atune_core::study::Budget;
 
@@ -1273,7 +1276,7 @@ mod tests {
         // The half-open discrete range [0, 8) maps to the inclusive int(0, 7).
         assert_eq!(
             schema.distribution("disc"),
-            Some(&atune_core::space::Distribution::int(0, 7).unwrap())
+            Some(&atune_core::space::Distribution::try_new_with_int(0, 7).unwrap())
         );
         // Order is preserved for the positional encoding.
         assert_eq!(
@@ -1303,7 +1306,7 @@ mod tests {
         let (schema, _) = translate(&discrete(-EDGE, EDGE + 1, Uniform)).unwrap();
         assert_eq!(
             schema.distribution("n"),
-            Some(&Distribution::int(-EDGE, EDGE).unwrap())
+            Some(&Distribution::try_new_with_int(-EDGE, EDGE).unwrap())
         );
         translate(&discrete(1, EDGE + 1, LogUniform)).unwrap();
 
@@ -1323,9 +1326,9 @@ mod tests {
             params_domain: discrete(-EDGE, EDGE + 1, Uniform),
             steps: Steps::Max(1),
         };
-        let session = Session::new(
+        let session = Session::try_new(
             &SamplerConfig::new(SamplerKind::Tpe),
-            &Budget::trials(DEFAULT_BUDGET_TRIALS),
+            &Budget::new_with_trials(DEFAULT_BUDGET_TRIALS),
             0,
             &problem,
         )
@@ -2093,11 +2096,12 @@ mod tests {
             .collect();
         let auto = |words: &[&str]| {
             let parsed = args(words).unwrap();
-            let adapter = Adapter::with_config(parsed.config).with_budget(Budget::trials(24));
+            let adapter =
+                Adapter::new_with_config(parsed.config).with_budget(Budget::new_with_trials(24));
             solve(adapter, &continuous3, 3, 20)
         };
         let default = auto(&["--sampler", "auto"]);
-        let cap = gp_ask_cost(8, 3).to_string();
+        let cap = atune::auto_sampler::gp_ask_cost(8, 3).to_string();
         let routed = auto(&["--sampler", "auto", "--gp-cost-budget", &cap]);
         assert_eq!(routed[..9], default[..9], "GP-EI serves trials 0..=8");
         assert_ne!(routed, default, "TPE must serve the tail");

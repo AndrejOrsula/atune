@@ -9,6 +9,8 @@
 
 #[path = "support/journal.rs"]
 mod journal_support;
+#[path = "support/mod.rs"]
+mod support;
 
 use atune_core::error::Error;
 use atune_core::id::{StudyId, WorkerId};
@@ -25,60 +27,32 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-#[derive(Debug)]
-struct TempDir {
-    path: std::path::PathBuf,
-}
-
-impl TempDir {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "atune-observation-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system clock")
-                .as_nanos()
-        ));
-        fs::create_dir_all(&path).expect("create temporary directory");
-        Self { path }
-    }
-
-    fn path(&self) -> std::path::PathBuf {
-        self.path.join("study.atj")
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use support::TempDir;
 
 fn writer(path: &Path) -> JournalStorage {
-    JournalStorage::with_options(path, JournalOptions::new().snapshot_every(None))
+    JournalStorage::try_new_with_options(path, JournalOptions::new().snapshot_every(None))
         .expect("open journal")
 }
 
 #[test]
 fn observer_retains_absolute_source_and_fixed_sidecar_provenance() {
-    let dir = TempDir::new();
-    let path = dir.path();
+    let dir = TempDir::new("observation");
+    let path = dir.join("study.atj");
     let storage = Arc::new(writer(&path));
     let id = storage
         .create_study(StudyConfig::new("provenance"))
         .unwrap();
-    let reader = StudyReader::new(storage, id).unwrap();
+    let reader = StudyReader::try_new(storage, id).unwrap();
     let paths = reader
         .backing_paths()
         .expect("Journal has known provenance");
     assert!(paths.iter().all(|path| path.is_absolute()));
     assert!(paths.contains(&path));
-    assert!(paths.contains(&dir.path.join("study.atj.lock")));
-    assert!(paths.contains(&dir.path.join("study.atj.snapshot")));
-    assert!(paths.contains(&dir.path.join("study.atj.d")));
-    assert!(!dir.path.join("study.atj.lock").exists());
-    assert!(!dir.path.join("study.atj.snapshot").exists());
+    assert!(paths.contains(&dir.join("study.atj.lock")));
+    assert!(paths.contains(&dir.join("study.atj.snapshot")));
+    assert!(paths.contains(&dir.join("study.atj.d")));
+    assert!(!dir.join("study.atj.lock").exists());
+    assert!(!dir.join("study.atj.snapshot").exists());
 }
 
 fn terminal_with_intent(
@@ -169,16 +143,16 @@ fn append_malformed_outbox_phase_record(path: &Path) {
 
 #[test]
 fn reader_exposes_pending_finalization_without_recovery_or_file_mutation() {
-    let dir = TempDir::new();
-    let path = dir.path();
+    let dir = TempDir::new("observation");
+    let path = dir.join("study.atj");
     let (writer, study, token, key) = terminal_with_intent(&path, FinalizationIntent::default());
     drop(writer);
 
     let before = fs::read(&path).expect("read journal before observer");
     let before_entries = directory_entries(&path);
 
-    let read_only = Arc::new(JournalStorage::open_read_only(&path).expect("open read-only"));
-    let reader = StudyReader::new(read_only, study).expect("load observer");
+    let read_only = Arc::new(JournalStorage::try_new_read_only(&path).expect("open read-only"));
+    let reader = StudyReader::try_new(read_only, study).expect("load observer");
     assert_eq!(reader.id(), study);
     assert_eq!(reader.config().name(), "observer");
     assert_eq!(reader.view().len(), 1);
@@ -208,12 +182,16 @@ fn reader_exposes_pending_finalization_without_recovery_or_file_mutation() {
 
 #[test]
 fn reader_exposes_partially_advanced_finalization_and_completed_effects() {
-    let dir = TempDir::new();
-    let path = dir.path();
-    let first =
-        OutboxEffectIntent::replacement(7, ReplacementSpec::new(TrialTemplate::default(), 1, None));
-    let second =
-        OutboxEffectIntent::replacement(8, ReplacementSpec::new(TrialTemplate::default(), 1, None));
+    let dir = TempDir::new("observation");
+    let path = dir.join("study.atj");
+    let first = OutboxEffectIntent::new_with_replacement(
+        7,
+        ReplacementSpec::new(TrialTemplate::default(), 1, None),
+    );
+    let second = OutboxEffectIntent::new_with_replacement(
+        8,
+        ReplacementSpec::new(TrialTemplate::default(), 1, None),
+    );
     let (writer, study, _token, key) = terminal_with_intent(
         &path,
         FinalizationIntent::new()
@@ -240,8 +218,8 @@ fn reader_exposes_partially_advanced_finalization_and_completed_effects() {
 
     let before = fs::read(&path).expect("read journal before observer");
     let before_entries = directory_entries(&path);
-    let read_only = Arc::new(JournalStorage::open_read_only(&path).expect("open read-only"));
-    let reader = StudyReader::new(read_only, study).expect("load observer");
+    let read_only = Arc::new(JournalStorage::try_new_read_only(&path).expect("open read-only"));
+    let reader = StudyReader::try_new(read_only, study).expect("load observer");
     assert_eq!(reader.view().len(), 2);
     assert_eq!(reader.pending_finalizations().len(), 1);
     let pending = &reader.pending_finalizations()[0];
@@ -267,8 +245,8 @@ fn reader_exposes_partially_advanced_finalization_and_completed_effects() {
 
 #[test]
 fn reader_has_no_pending_finalizations_after_done_phase() {
-    let dir = TempDir::new();
-    let path = dir.path();
+    let dir = TempDir::new("observation");
+    let path = dir.join("study.atj");
     let (writer, study, _token, key) = terminal_with_intent(&path, FinalizationIntent::default());
     let lifecycle = writer.trial_lifecycle().expect("lifecycle capability");
     for phase in [
@@ -287,15 +265,15 @@ fn reader_has_no_pending_finalizations_after_done_phase() {
     }
     drop(writer);
 
-    let read_only = Arc::new(JournalStorage::open_read_only(&path).expect("open read-only"));
-    let reader = StudyReader::new(read_only, study).expect("load observer");
+    let read_only = Arc::new(JournalStorage::try_new_read_only(&path).expect("open read-only"));
+    let reader = StudyReader::try_new(read_only, study).expect("load observer");
     assert_eq!(reader.pending_finalizations(), []);
 }
 
 #[test]
 fn reader_observes_torn_tail_without_repairing_bytes() {
-    let dir = TempDir::new();
-    let path = dir.path();
+    let dir = TempDir::new("observation");
+    let path = dir.join("study.atj");
     let (writer, study, _token, _key) = terminal_with_intent(&path, FinalizationIntent::default());
     drop(writer);
 
@@ -304,8 +282,8 @@ fn reader_observes_torn_tail_without_repairing_bytes() {
     let before = fs::read(&data_path).expect("read data file with torn tail");
     assert!(!before.ends_with(b"\n"));
     let before_entries = directory_entries(&path);
-    let read_only = Arc::new(JournalStorage::open_read_only(&path).expect("open read-only"));
-    let mut reader = StudyReader::new(read_only, study).expect("load observer");
+    let read_only = Arc::new(JournalStorage::try_new_read_only(&path).expect("open read-only"));
+    let mut reader = StudyReader::try_new(read_only, study).expect("load observer");
     assert_eq!(reader.view().len(), 1);
     assert_eq!(reader.pending_finalizations().len(), 1);
     reader.refresh().expect("refresh torn-tail observation");
@@ -319,13 +297,13 @@ fn reader_observes_torn_tail_without_repairing_bytes() {
 
 #[test]
 fn reader_reports_semantic_corruption_without_rewriting_bytes() {
-    let dir = TempDir::new();
-    let path = dir.path();
+    let dir = TempDir::new("observation");
+    let path = dir.join("study.atj");
     let (writer, study, _token, _key) = terminal_with_intent(&path, FinalizationIntent::default());
     drop(writer);
 
-    let read_only = Arc::new(JournalStorage::open_read_only(&path).expect("open read-only"));
-    let mut reader = StudyReader::new(read_only, study).expect("load baseline observer");
+    let read_only = Arc::new(JournalStorage::try_new_read_only(&path).expect("open read-only"));
+    let mut reader = StudyReader::try_new(read_only, study).expect("load baseline observer");
     duplicate_final_record(&path);
     let before = fs::read(&path).expect("read semantically corrupt journal");
     let before_entries = directory_entries(&path);
@@ -346,8 +324,8 @@ fn reader_reports_semantic_corruption_without_rewriting_bytes() {
 
 #[test]
 fn reader_rejects_malformed_outbox_phase_without_rewriting_bytes() {
-    let dir = TempDir::new();
-    let path = dir.path();
+    let dir = TempDir::new("observation");
+    let path = dir.join("study.atj");
     let (writer, study, _token, key) = terminal_with_intent(&path, FinalizationIntent::default());
     let lifecycle = writer.trial_lifecycle().expect("lifecycle capability");
     assert_eq!(
@@ -358,8 +336,8 @@ fn reader_rejects_malformed_outbox_phase_without_rewriting_bytes() {
     );
     drop(writer);
 
-    let read_only = Arc::new(JournalStorage::open_read_only(&path).expect("open read-only"));
-    let mut reader = StudyReader::new(read_only, study).expect("load baseline observer");
+    let read_only = Arc::new(JournalStorage::try_new_read_only(&path).expect("open read-only"));
+    let mut reader = StudyReader::try_new(read_only, study).expect("load baseline observer");
     append_malformed_outbox_phase_record(&path);
     let before = fs::read(&path).expect("read journal with malformed outbox phase");
     let before_entries = directory_entries(&path);
@@ -385,14 +363,14 @@ fn reader_rejects_malformed_outbox_phase_without_rewriting_bytes() {
 
 #[test]
 fn reader_refreshes_after_active_writer_publishes_a_trial() {
-    let dir = TempDir::new();
-    let path = dir.path();
+    let dir = TempDir::new("observation");
+    let path = dir.join("study.atj");
     let writer = writer(&path);
     let study = writer
         .create_study(StudyConfig::new("active-writer"))
         .expect("create study");
-    let read_only = Arc::new(JournalStorage::open_read_only(&path).expect("open read-only"));
-    let mut reader = StudyReader::new(read_only, study).expect("load observer");
+    let read_only = Arc::new(JournalStorage::try_new_read_only(&path).expect("open read-only"));
+    let mut reader = StudyReader::try_new(read_only, study).expect("load observer");
     assert!(reader.view().all().next().is_none());
     let before_entries = directory_entries(&path);
 

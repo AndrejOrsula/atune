@@ -103,9 +103,9 @@ Callers should re-read state and retry rather than fail the study.
 
 **Message:** `backpressure: {0}`
 
-A bounded internal buffer is full, so the operation was refused.
+Capacity is occupied or another active owner must finish first.
 
-This is deliberately *not* silence: the alternative — dropping the oldest entry to make room — loses the record that lets a finished trial be matched back to the work that produced it, and a search that has quietly stopped learning looks exactly like one that is working. Retrying after outstanding work drains is the intended response.
+This is deliberately *not* silence: the alternative — dropping the oldest entry to make room — loses the record that lets a finished trial be matched back to the work that produced it, and a search that has quietly stopped learning looks exactly like one that is working. Recovery also reports this when a read-back confirms that a different held finalization claim won an acquisition race. Retrying after the outstanding work drains or the active owner finishes is the intended response; recovery itself does not retry a failed acquisition.
 
 ### `Error::ResourceLimit`
 

@@ -241,8 +241,9 @@ mod tests {
     #[test]
     fn newer_categorical_schema_is_incompatible_at_sqlite_json_decode() {
         let choices =
-            CatChoices::from_typed([("a", CatChoiceValue::String("a".to_owned()))]).unwrap();
-        let distribution = Distribution::cat(choices);
+            CatChoices::try_new_with_typed_choices([("a", CatChoiceValue::String("a".to_owned()))])
+                .unwrap();
+        let distribution = Distribution::new_with_categorical_choices(choices);
         let cases = [
             (r#""version":1"#, r#""version":99"#),
             (r#""type":"string""#, r#""type":"future_scalar""#),

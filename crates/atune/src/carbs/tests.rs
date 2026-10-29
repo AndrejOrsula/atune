@@ -9,8 +9,8 @@
 )]
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
-use super::{Carbs, collect_training, expected_improvement, log_cost};
-use crate::gp::{Gp, log_ei};
+use super::{Carbs, subsample_frontier_origins};
+use crate::gp::Gp;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::sampler::{Qmc, Sampler};
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
@@ -30,9 +30,9 @@ fn close(got: f64, want: f64, tol: f64, what: &str) {
 
 /// A two-float space over `x0 ∈ [-5, 5]` and `r ∈ [0, 1]`.
 fn two_float_space() -> SpaceSchema {
-    SpaceSchema::new([
-        ParamSpec::new("x0", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
-        ParamSpec::new("r", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+    SpaceSchema::try_new([
+        ParamSpec::try_new("x0", Distribution::try_new_with_float(-5.0, 5.0).unwrap()).unwrap(),
+        ParamSpec::try_new("r", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
     ])
     .unwrap()
 }
@@ -67,7 +67,7 @@ fn view_with_history(space: &SpaceSchema, directions: Vec<Direction>, n: u64) ->
 }
 
 fn meta(number: u64) -> TrialMeta {
-    TrialMeta::derive(TrialId::new(number + 1), TrialNumber::new(number), SEED)
+    TrialMeta::new_with_study_seed(TrialId::new(number + 1), TrialNumber::new(number), SEED)
 }
 
 // =========================================================== exact goldens
@@ -80,21 +80,24 @@ fn expected_improvement_matches_the_reference() {
     // (μ, σ, best, bias, EI) from mpmath at 60 dps.
     // z = 1.0.
     close(
-        expected_improvement(1.5, 0.5, 1.0, 0.0),
+        super::super::expected_improvement(1.5, 0.5, 1.0, 0.0),
         0.541_657_735_293_843_149_19,
         1e-12,
         "EI(z=1)",
     );
     // z = (2 - 1 - 0.25)/0.8 = 0.9375, the bias term is not optional.
     close(
-        expected_improvement(2.0, 0.8, 1.0, 0.25),
+        super::super::expected_improvement(2.0, 0.8, 1.0, 0.25),
         0.824_971_091_966_981_002_37,
         1e-12,
         "EI(bias)",
     );
     // A point the model knows exactly (σ = 0) has no expected improvement.
-    assert_eq!(expected_improvement(2.0, 0.0, 1.0, 0.0), 0.0);
-    assert_eq!(expected_improvement(2.0, f64::NAN, 1.0, 0.0), 0.0);
+    assert_eq!(super::super::expected_improvement(2.0, 0.0, 1.0, 0.0), 0.0);
+    assert_eq!(
+        super::super::expected_improvement(2.0, f64::NAN, 1.0, 0.0),
+        0.0
+    );
 }
 
 /// The analytic EI agrees with `exp(logEI)` in the safe regime, so the argmax
@@ -103,8 +106,8 @@ fn expected_improvement_matches_the_reference() {
 #[test]
 fn analytic_ei_agrees_with_stable_logei() {
     for &(mu, sigma, best) in &[(1.5, 0.5, 1.0), (0.7, 1.2, 0.3), (2.0, 0.4, 1.9)] {
-        let direct = expected_improvement(mu, sigma, best, 0.0);
-        let stable = log_ei(mu, sigma, best, Direction::Maximize).exp();
+        let direct = super::super::expected_improvement(mu, sigma, best, 0.0);
+        let stable = crate::gp::log_ei(mu, sigma, best, Direction::Maximize).exp();
         close(stable, direct, 1e-9, "EI vs exp(logEI)");
     }
 }
@@ -113,17 +116,26 @@ fn analytic_ei_agrees_with_stable_logei() {
 /// guarding the non-positive costs that have no place on a log axis.
 #[test]
 fn log_cost_transform_is_exact_and_guarded() {
-    close(log_cost(1.0).unwrap(), 0.0, 1e-15, "ln 1");
-    close(log_cost(std::f64::consts::E).unwrap(), 1.0, 1e-15, "ln e");
+    close(super::log_cost(1.0).unwrap(), 0.0, 1e-15, "ln 1");
     close(
-        log_cost(20.0).unwrap(),
+        super::log_cost(std::f64::consts::E).unwrap(),
+        1.0,
+        1e-15,
+        "ln e",
+    );
+    close(
+        super::log_cost(20.0).unwrap(),
         2.995_732_273_553_990_993_4,
         1e-12,
         "ln 20",
     );
-    assert_eq!(log_cost(0.0), None, "zero cost is dropped");
-    assert_eq!(log_cost(-3.0), None, "negative cost is dropped");
-    assert_eq!(log_cost(f64::INFINITY), None, "non-finite cost is dropped");
+    assert_eq!(super::log_cost(0.0), None, "zero cost is dropped");
+    assert_eq!(super::log_cost(-3.0), None, "negative cost is dropped");
+    assert_eq!(
+        super::log_cost(f64::INFINITY),
+        None,
+        "non-finite cost is dropped"
+    );
 }
 
 /// THE BASELINE-GP POSTERIOR GOLDEN: the per-cost baseline surrogate — a
@@ -135,7 +147,7 @@ fn log_cost_transform_is_exact_and_guarded() {
 fn baseline_gp_posterior_matches_the_reference() {
     // log-cost inputs [0, 1, 2], oriented perf on the frontier [0.5, 1.2, 1.5];
     // ℓ = 0.7, σ_f² = 1, σ_n² = 1e-6.
-    let baseline = Gp::with_hyperparameters(
+    let baseline = Gp::try_new_with_hyperparameters(
         &[vec![0.0], vec![1.0], vec![2.0]],
         &[0.5, 1.2, 1.5],
         0.7,
@@ -156,7 +168,7 @@ fn baseline_gp_posterior_matches_the_reference() {
 /// log-cost rather than running the cost GP.
 #[test]
 fn baseline_lookup_feeding_ei_matches_the_reference() {
-    let baseline = Gp::with_hyperparameters(
+    let baseline = Gp::try_new_with_hyperparameters(
         &[vec![0.0], vec![1.0], vec![2.0]],
         &[0.5, 1.2, 1.5],
         0.7,
@@ -167,7 +179,7 @@ fn baseline_lookup_feeding_ei_matches_the_reference() {
     // A candidate predicted to cost log-cost 1.5 → best_mu = baseline μ@1.5.
     let best_mu = baseline.posterior(&[1.5]).0;
     // Its performance posterior is N(1.8, 0.4²).
-    let ei = expected_improvement(1.8, 0.4, best_mu, 0.0);
+    let ei = super::super::expected_improvement(1.8, 0.4, best_mu, 0.0);
     close(ei, 0.416_091_016_792_769_173_35, 1e-9, "chained EI");
 }
 
@@ -184,7 +196,7 @@ fn the_cost_convention_is_validated() {
     // A single-objective study is refused.
     let single = StudyView::new(STUDY, vec![Direction::Minimize], Some(space.clone()));
 
-    carbs
+    let _ = carbs
         .infer_relative_space(&single)
         .expect_err("a 1-objective study must be refused");
 
@@ -199,7 +211,7 @@ fn the_cost_convention_is_validated() {
         Some(space.clone()),
     );
 
-    carbs
+    let _ = carbs
         .infer_relative_space(&triple)
         .expect_err("3 objectives refused");
 
@@ -210,7 +222,7 @@ fn the_cost_convention_is_validated() {
         Some(space.clone()),
     );
 
-    carbs
+    let _ = carbs
         .infer_relative_space(&cost_max)
         .expect_err("a Maximize cost objective must be refused");
 
@@ -261,10 +273,25 @@ fn the_cost_index_is_configurable() {
         vec![Direction::Maximize, Direction::Minimize],
         Some(space),
     );
-    carbs.infer_relative_space(&bad).unwrap_err();
+    let _ = carbs.infer_relative_space(&bad).unwrap_err();
 }
 
 // ============================================================ behaviour
+
+/// Frontier iteration is in trial order, so the origin cap must rank by cost
+/// before taking empirical quantiles.
+#[test]
+fn frontier_origins_are_subsampled_by_cost_quantiles() {
+    let frontier = [0, 1, 2, 3, 4, 5];
+    let log_cost = [100.0, 0.0, 50.0, 1.0, 99.0, 2.0];
+    let inputs: Vec<Vec<f64>> = (0..6).map(|i| vec![f64::from(i)]).collect();
+
+    let got = subsample_frontier_origins(&frontier, &log_cost, &inputs, 3);
+
+    // Sorted costs are 0(i=1), 1(i=3), 2(i=5), 50(i=2), 99(i=4),
+    // 100(i=0): the three empirical quantiles are ranks 0, 2 and 5.
+    assert_eq!(got, vec![vec![1.0], vec![5.0], vec![0.0]]);
+}
 
 /// The trained path: above the warmup floor the suggestion comes from the
 /// model, not the space-filling fallback, and it searches where the history's
@@ -324,7 +351,7 @@ fn a_cost_blind_search_never_fits_the_cost_model() {
     for cost_aware in [true, false] {
         let carbs = Carbs::new().with_cost_aware(cost_aware);
         let layout = carbs.layout(&view).unwrap();
-        let training = collect_training(&view, &driven, &layout);
+        let training = super::collect_training(&view, &driven, &layout);
         let fitted = carbs.fit_models(&training, &layout, SEED).unwrap();
         assert_eq!(
             fitted.cost_model.is_some(),
@@ -465,10 +492,14 @@ fn a_suggestion_binds_every_parameter_in_support() {
 /// valid, and the whole suggestion is still deterministic.
 #[test]
 fn a_categorical_axis_is_drawn_independently() {
-    let space = SpaceSchema::new([
-        ParamSpec::new("x0", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
-        ParamSpec::new("r", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
-        ParamSpec::new("kind", Distribution::cat_labels(["a", "b", "c"]).unwrap()).unwrap(),
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new("x0", Distribution::try_new_with_float(-5.0, 5.0).unwrap()).unwrap(),
+        ParamSpec::try_new("r", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
+        ParamSpec::try_new(
+            "kind",
+            Distribution::try_new_with_categorical_labels(["a", "b", "c"]).unwrap(),
+        )
+        .unwrap(),
     ])
     .unwrap();
     let directions = vec![Direction::Minimize, Direction::Minimize];
@@ -495,7 +526,7 @@ fn a_categorical_axis_is_drawn_independently() {
         .unwrap();
     let kind = a.get("kind").expect("categorical bound");
     assert!(
-        Distribution::cat_labels(["a", "b", "c"])
+        Distribution::try_new_with_categorical_labels(["a", "b", "c"])
             .unwrap()
             .contains(kind),
         "categorical out of support"
@@ -510,15 +541,16 @@ fn a_categorical_axis_is_drawn_independently() {
 /// a clear error rather than degenerating into random search under CARBS's name.
 #[test]
 fn a_purely_categorical_space_is_refused() {
-    let space =
-        SpaceSchema::new([
-            ParamSpec::new("kind", Distribution::cat_labels(["a", "b"]).unwrap()).unwrap(),
-        ])
-        .unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new(
+        "kind",
+        Distribution::try_new_with_categorical_labels(["a", "b"]).unwrap(),
+    )
+    .unwrap()])
+    .unwrap();
     let directions = vec![Direction::Minimize, Direction::Minimize];
     let view = StudyView::new(STUDY, directions, Some(space.clone()));
 
-    Carbs::new()
+    let _ = Carbs::new()
         .sample_relative(&view, &meta(0), &space)
         .expect_err("a categorical-only space must be refused");
 }

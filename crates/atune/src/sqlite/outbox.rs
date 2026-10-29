@@ -2,14 +2,10 @@
 //! the bounded page reader that never decodes more payload than a page can
 //! return.
 
-use super::encode::{
-    from_json, no_trial, seq_bound, sql, state_from_text, to_i64, to_json, to_u64,
-};
-use super::lifecycle::lifecycle_row;
-use super::study_row;
+use super::{capability, encode, lifecycle};
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, WorkerId};
-use atune_core::storage::lifecycle::validate_outbox_terminal;
+use atune_core::storage::lifecycle as core_lifecycle;
 use atune_core::storage::{
     OutboxCursor, OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPage, OutboxPageItem,
     OutboxPageRequest, OutboxPhase, OutboxRecord,
@@ -53,14 +49,14 @@ pub(super) fn outbox_record<C: Deref<Target = Connection>>(
              FROM outbox
              WHERE trial = ?1 AND worker = ?2 AND epoch = ?3",
             rusqlite::params![
-                to_i64(key.trial_id().get()),
-                to_i64(key.worker().get()),
-                to_i64(key.epoch()),
+                encode::to_i64(key.trial_id().get()),
+                encode::to_i64(key.worker().get()),
+                encode::to_i64(key.epoch()),
             ],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
-        .map_err(|err| sql("reading a finalization outbox", &err))?;
+        .map_err(|err| encode::sql("reading a finalization outbox", &err))?;
     let Some((phase, terminal, intent, completed_effects)) = row else {
         return Ok(None);
     };
@@ -83,9 +79,9 @@ pub(super) fn decode_outbox_record(
     Ok(OutboxRecord {
         key,
         phase: outbox_phase_from_text(phase)?,
-        terminal: from_json("a finalization terminal outcome", terminal)?,
-        intent: from_json("a finalization intent", intent)?,
-        completed_effects: from_json("completed finalization effects", completed_effects)?,
+        terminal: encode::from_json("a finalization terminal outcome", terminal)?,
+        intent: encode::from_json("a finalization intent", intent)?,
+        completed_effects: encode::from_json("completed finalization effects", completed_effects)?,
     })
 }
 
@@ -127,7 +123,7 @@ pub(super) fn next_outbox_page_candidate<C: Deref<Target = Connection>>(
     horizon: u64,
     after: Option<(u64, OutboxKey)>,
 ) -> Result<Option<OutboxPageCandidate>> {
-    let after_position = after.map(|(position, _)| seq_bound(position));
+    let after_position = after.map(|(position, _)| encode::seq_bound(position));
     let after_key = after.map(|(_, key)| key);
     let row: Option<OutboxPageRow> = tx
         .query_row(
@@ -153,12 +149,12 @@ pub(super) fn next_outbox_page_candidate<C: Deref<Target = Connection>>(
              ORDER BY t.seq ASC, o.trial ASC, o.worker ASC, o.epoch ASC
              LIMIT 1",
             rusqlite::params![
-                to_i64(study.get()),
-                seq_bound(horizon),
+                encode::to_i64(study.get()),
+                encode::seq_bound(horizon),
                 after_position,
-                after_key.map_or(0, |key| to_i64(key.trial_id().get())),
-                after_key.map_or(0, |key| to_i64(key.worker().get())),
-                after_key.map_or(0, |key| to_i64(key.epoch())),
+                after_key.map_or(0, |key| encode::to_i64(key.trial_id().get())),
+                after_key.map_or(0, |key| encode::to_i64(key.worker().get())),
+                after_key.map_or(0, |key| encode::to_i64(key.epoch())),
             ],
             |row| {
                 Ok((
@@ -175,7 +171,7 @@ pub(super) fn next_outbox_page_candidate<C: Deref<Target = Connection>>(
             },
         )
         .optional()
-        .map_err(|err| sql("reading a bounded finalization outbox candidate", &err))?;
+        .map_err(|err| encode::sql("reading a bounded finalization outbox candidate", &err))?;
     let Some((
         trial,
         worker,
@@ -193,12 +189,12 @@ pub(super) fn next_outbox_page_candidate<C: Deref<Target = Connection>>(
 
     Ok(Some(OutboxPageCandidate {
         key: OutboxKey::new(
-            TrialId::new(to_u64(trial)),
-            WorkerId::new(to_u64(worker)),
-            to_u64(epoch),
+            TrialId::new(encode::to_u64(trial)),
+            WorkerId::new(encode::to_u64(worker)),
+            encode::to_u64(epoch),
         ),
-        terminal_seq: to_u64(terminal_seq),
-        state: state_from_text(&state)?,
+        terminal_seq: encode::to_u64(terminal_seq),
+        state: encode::state_from_text(&state)?,
         phase,
         terminal_bytes: outbox_payload_len(terminal_bytes, "terminal")?,
         intent_bytes: outbox_payload_len(intent_bytes, "intent")?,
@@ -243,7 +239,7 @@ pub(super) fn outbox_page_horizon<C: Deref<Target = Connection>>(
     tx: &C,
     request: &OutboxPageRequest,
 ) -> Result<u64> {
-    let study = study_row(tx, request.study())?;
+    let study = capability::study_row(tx, request.study())?;
     let Some(cursor) = request.after() else {
         return Ok(study.seq);
     };
@@ -263,24 +259,24 @@ pub(super) fn outbox_page_horizon<C: Deref<Target = Connection>>(
     let anchor: Option<(i64, i64, String)> = tx
         .query_row(
             "SELECT study, seq, state FROM trial WHERE id = ?1",
-            [to_i64(cursor.key().trial_id().get())],
+            [encode::to_i64(cursor.key().trial_id().get())],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
-        .map_err(|err| sql("reading an outbox page cursor anchor", &err))?;
+        .map_err(|err| encode::sql("reading an outbox page cursor anchor", &err))?;
     let Some((anchor_study, anchor_seq, anchor_state)) = anchor else {
         return Err(Error::Conflict(
             "sqlite outbox page cursor anchor trial is no longer present".into(),
         ));
     };
-    let anchor_study = StudyId::new(to_u64(anchor_study));
+    let anchor_study = StudyId::new(encode::to_u64(anchor_study));
     if anchor_study != request.study() {
         return Err(Error::Conflict(
             "sqlite outbox page cursor anchor belongs to another study".into(),
         ));
     }
-    let anchor_seq = to_u64(anchor_seq);
-    let anchor_state = state_from_text(&anchor_state)?;
+    let anchor_seq = encode::to_u64(anchor_seq);
+    let anchor_state = encode::state_from_text(&anchor_state)?;
     if anchor_seq != cursor.position() || anchor_seq > cursor.horizon() {
         return Err(Error::Conflict(
             "sqlite outbox page cursor anchor has an incompatible terminal sequence".into(),
@@ -291,7 +287,7 @@ pub(super) fn outbox_page_horizon<C: Deref<Target = Connection>>(
             "sqlite outbox page cursor anchor trial is not terminal".into(),
         ));
     }
-    validate_outbox_terminal("sqlite outbox", cursor.key(), &record, anchor_state)?;
+    core_lifecycle::validate_outbox_terminal("sqlite outbox", cursor.key(), &record, anchor_state)?;
     Ok(cursor.horizon())
 }
 
@@ -380,7 +376,12 @@ pub(super) fn list_outbox_page_tx<C: Deref<Target = Connection>>(
                 candidate.key
             ))
         })?;
-        validate_outbox_terminal("sqlite outbox", candidate.key, &record, candidate.state)?;
+        core_lifecycle::validate_outbox_terminal(
+            "sqlite outbox",
+            candidate.key,
+            &record,
+            candidate.state,
+        )?;
         encoded_bytes = encoded_bytes
             .checked_add(encoded)
             .ok_or_else(|| Error::ResourceLimit {
@@ -400,9 +401,9 @@ pub(super) fn list_outbox_page_tx<C: Deref<Target = Connection>>(
 
 pub(super) fn outbox_payload(record: &OutboxRecord) -> Result<(String, String, String)> {
     Ok((
-        to_json("a finalization terminal outcome", &record.terminal)?,
-        to_json("a finalization intent", &record.intent)?,
-        to_json("completed finalization effects", &record.completed_effects)?,
+        encode::to_json("a finalization terminal outcome", &record.terminal)?,
+        encode::to_json("a finalization intent", &record.intent)?,
+        encode::to_json("completed finalization effects", &record.completed_effects)?,
     ))
 }
 
@@ -416,16 +417,16 @@ pub(super) fn insert_outbox<C: Deref<Target = Connection>>(
             (trial, worker, epoch, phase, terminal, intent, completed_effects)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         rusqlite::params![
-            to_i64(record.key.trial_id().get()),
-            to_i64(record.key.worker().get()),
-            to_i64(record.key.epoch()),
+            encode::to_i64(record.key.trial_id().get()),
+            encode::to_i64(record.key.worker().get()),
+            encode::to_i64(record.key.epoch()),
             outbox_phase_text(record.phase),
             terminal,
             intent,
             completed_effects,
         ],
     )
-    .map_err(|err| sql("creating a finalization outbox", &err))?;
+    .map_err(|err| encode::sql("creating a finalization outbox", &err))?;
     Ok(())
 }
 
@@ -444,12 +445,12 @@ pub(super) fn update_outbox<C: Deref<Target = Connection>>(
                 terminal,
                 intent,
                 completed_effects,
-                to_i64(record.key.trial_id().get()),
-                to_i64(record.key.worker().get()),
-                to_i64(record.key.epoch()),
+                encode::to_i64(record.key.trial_id().get()),
+                encode::to_i64(record.key.worker().get()),
+                encode::to_i64(record.key.epoch()),
             ],
         )
-        .map_err(|err| sql("updating a finalization outbox", &err))?;
+        .map_err(|err| encode::sql("updating a finalization outbox", &err))?;
     if changed == 0 {
         return Err(Error::NotFound(format!(
             "outbox {}:{}:{}",
@@ -465,17 +466,17 @@ pub(super) fn missing_outbox<C: Deref<Target = Connection>>(
     tx: &C,
     key: OutboxKey,
 ) -> Result<Error> {
-    if lifecycle_row(tx, key.trial_id())?.is_some_and(|row| row.epoch > key.epoch()) {
+    if lifecycle::lifecycle_row(tx, key.trial_id())?.is_some_and(|row| row.epoch > key.epoch()) {
         return Ok(Error::LeaseLost);
     }
     let known: Option<i64> = tx
         .query_row(
             "SELECT id FROM trial WHERE id = ?1",
-            [to_i64(key.trial_id().get())],
+            [encode::to_i64(key.trial_id().get())],
             |row| row.get(0),
         )
         .optional()
-        .map_err(|err| sql("checking a missing finalization outbox", &err))?;
+        .map_err(|err| encode::sql("checking a missing finalization outbox", &err))?;
     Ok(if known.is_some() {
         Error::NotFound(format!(
             "outbox {}:{}:{}",
@@ -484,7 +485,7 @@ pub(super) fn missing_outbox<C: Deref<Target = Connection>>(
             key.epoch()
         ))
     } else {
-        no_trial(key.trial_id())
+        encode::no_trial(key.trial_id())
     })
 }
 

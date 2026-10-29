@@ -2,6 +2,7 @@
 #![cfg(feature = "overhead")]
 
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::process::Command;
 
 #[test]
@@ -41,7 +42,7 @@ fn tiny_storage_arm_reaches_counts_and_removes_files() {
     assert!(report["identity"]["os"].is_string());
     let rows = report["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 12);
-    let mut combinations = std::collections::BTreeSet::new();
+    let mut combinations = BTreeSet::new();
     for row in rows {
         assert_eq!(row["arm"], "atune");
         assert_eq!(row["tool_version"], env!("CARGO_PKG_VERSION"));

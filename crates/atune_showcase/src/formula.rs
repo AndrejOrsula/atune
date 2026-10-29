@@ -679,7 +679,7 @@ impl core::str::FromStr for Formula {
 mod tests {
     use core::f64::consts::{E, PI};
 
-    use super::{FUNCTIONS, Formula, MAX_LEN, MAX_NESTING, function, pow_int};
+    use super::{FUNCTIONS, Formula, MAX_LEN, MAX_NESTING, pow_int};
 
     fn eval(source: &str, x: f64, y: f64) -> f64 {
         Formula::parse(source)
@@ -739,7 +739,7 @@ mod tests {
     fn every_function_evaluates() {
         let (first, second) = (0.3_f64, -0.7_f64);
         for (name, arity) in FUNCTIONS {
-            assert!(function(name).is_some(), "{name}");
+            assert!(super::function(name).is_some(), "{name}");
             let source = if arity == 1 {
                 format!("{name}(x)")
             } else {
@@ -832,20 +832,32 @@ mod tests {
                 .message
                 .contains("longer")
         );
-        let nested = "(".repeat(MAX_NESTING + 1) + "x" + &")".repeat(MAX_NESTING + 1);
+        let nested = format!(
+            "{}x{}",
+            "(".repeat(MAX_NESTING + 1),
+            ")".repeat(MAX_NESTING + 1)
+        );
         assert!(
             Formula::parse(&nested)
                 .unwrap_err()
                 .message
                 .contains("nesting")
         );
-        let signs = "-".repeat(MAX_NESTING + 2) + "x";
+        let signs = format!("{}x", "-".repeat(MAX_NESTING + 2));
         Formula::parse(&signs).expect_err("excessive unary nesting must fail");
         // Pending operands at every level stay within the stack.
-        let deep = "x+x*(".repeat(MAX_NESTING - 1) + "x" + &")".repeat(MAX_NESTING - 1);
+        let deep = format!(
+            "{}x{}",
+            "x+x*(".repeat(MAX_NESTING - 1),
+            ")".repeat(MAX_NESTING - 1)
+        );
         // 1 + 1·(1 + 1·(… x)) with 31 levels is 32 at x = 1.
         assert!(close(eval(&deep, 1.0, 0.0), 32.0));
-        let ok = "(".repeat(MAX_NESTING - 1) + "x" + &")".repeat(MAX_NESTING - 1);
+        let ok = format!(
+            "{}x{}",
+            "(".repeat(MAX_NESTING - 1),
+            ")".repeat(MAX_NESTING - 1)
+        );
         assert!(close(eval(&ok, 4.0, 0.0), 4.0));
         // A long flat sum keeps a shallow stack.
         let flat = vec!["x"; 500].join(" + ");

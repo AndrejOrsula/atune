@@ -1,14 +1,38 @@
 //! The Rust half: the facade's re-export lists, each name followed to its
 //! declaration for the rustdoc page it lives on.
 
-use super::{
-    CORE, CRATES_DIR, DERIVE, FACADE, FACADE_CRATE, FACADE_LIB, GENERATOR, MAX_HOPS, PRELUDE,
-    crates_with_own_tree, unclassifiable,
-};
 use crate::error::Result;
 use crate::rust_source::{self, SourceFile};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::{Attribute, Item, ItemUse, Meta, UseTree};
+
+/// The facade, whose re-export lists are the Rust half of the map.
+const FACADE: &str = "crates/atune/src";
+
+/// The facade's crate root, which holds every re-export list.
+const FACADE_LIB: &str = "crates/atune/src/lib.rs";
+
+/// The model crate the facade re-exports from.
+const CORE: &str = "crates/atune_core/src";
+
+/// The derive crate, whose one proc macro the facade re-exports.
+const DERIVE: &str = "crates/atune_derive/src";
+
+/// The workspace's crate directory, one manifest per subdirectory.
+const CRATES_DIR: &str = "crates";
+
+/// The facade's name, and the first path segment of every symbol it exports.
+const FACADE_CRATE: &str = "atune";
+
+/// How many re-exports of a re-export this generator will follow.
+///
+/// `atune::study::Cursor` is two hops — the facade re-exports
+/// `atune_core::study::Cursor`, which re-exports `crate::storage::Cursor`. The
+/// bound exists so a cyclic `pub use` is an error rather than a hang.
+const MAX_HOPS: usize = 8;
+
+/// This generator's name, for fail-closed error messages.
+const GENERATOR: &str = "api-links";
 
 /// What rustdoc calls an item, which is what its file is named after.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -125,6 +149,8 @@ pub(super) struct Sources {
     /// Every `pub use` leaf, as `(file, name) → source path`, for following a
     /// re-export of a re-export.
     reexported: BTreeMap<(String, String), BTreeSet<Reexport>>,
+    /// Visible `#[macro_export]` declarations, keyed by their defining source file.
+    exported_macros: BTreeSet<(String, String)>,
     /// Every workspace crate name, so a path's first segment can be classified as
     /// a crate rather than a module.
     crates: BTreeSet<String>,
@@ -164,11 +190,11 @@ struct Pending {
 }
 
 /// The Rust walk's running state.
-struct Walk<'a> {
+struct Walk<'source> {
     /// Every indexed declaration and re-export, plus the public-scope set.
-    sources: &'a Sources,
+    sources: &'source Sources,
     /// Every parsed file, by repository-relative path, for walking a module body.
-    files: BTreeMap<&'a str, &'a SourceFile>,
+    files: BTreeMap<&'source str, &'source SourceFile>,
     /// A symbol can be two items at once — `atune::Space` is the `Space` trait and
     /// the `Space` derive macro, and rustdoc writes both `trait.Space.html` and
     /// `derive.Space.html`. Collected as a multimap so the collision is visible,
@@ -196,7 +222,7 @@ pub(super) fn rust_symbols(crates: &BTreeMap<String, bool>) -> Result<BTreeMap<S
         .iter()
         .find(|file| file.path == FACADE_LIB)
         .ok_or_else(|| {
-            unclassifiable(format!(
+            super::unclassifiable(format!(
                 "{FACADE_LIB} is missing, so the facade has no re-export lists"
             ))
         })?;
@@ -220,7 +246,7 @@ pub(super) fn rust_symbols(crates: &BTreeMap<String, bool>) -> Result<BTreeMap<S
     // so `atune_gui`'s root is as linkable as the facade's — and until these
     // existed, `docs/api/rust.md` had to spell four `https://docs.rs/<crate>` URLs
     // by hand, which breaks the crate-linking rule on the one page about the Rust reference.
-    for name in crates_with_own_tree(crates)? {
+    for name in super::registry::crates_with_own_tree(crates)? {
         insert(
             &mut walk.collected,
             name.clone(),
@@ -233,9 +259,10 @@ pub(super) fn rust_symbols(crates: &BTreeMap<String, bool>) -> Result<BTreeMap<S
     while let Some(pending) = walk.queue.pop() {
         walk.pending(&pending);
     }
+    walk.exported_macros();
 
     if !walk.unresolved.is_empty() {
-        return Err(unclassifiable(format!(
+        return Err(super::unclassifiable(format!(
             "{} facade export(s) could not be resolved to a rustdoc page, and a guessed page is a \
              dead link:\n  {}",
             walk.unresolved.len(),
@@ -288,8 +315,9 @@ impl Walk<'_> {
     ///
     /// Almost always the enclosing module's — except for a **macro**, which Rust
     /// exports from the crate *root* however deeply it is written:
-    /// `#[macro_export] macro_rules! storage_conformance_tests` sits in
-    /// `atune_core::storage::conformance` and its only valid path is
+    /// `#[macro_export] macro_rules! storage_conformance_tests` is defined in
+    /// the private `atune_core::storage::conformance::macros` module; its only
+    /// valid path is
     /// `atune_core::storage_conformance_tests`, with its page at
     /// `atune_core/macro.storage_conformance_tests.html`. The same holds for a proc
     /// macro, whose crate exports every macro at its root. Found by
@@ -333,11 +361,6 @@ impl Walk<'_> {
         // The directory the page lives in, without the `/index.html` the map holds.
         let child_dir = join(doc_dir, &name);
         if let Some((_, inner)) = &module.content {
-            // The prelude's members are `atune::*` by construction, so its own
-            // names are reached under their crate-root keys (see the module docs).
-            if child_key == format!("{FACADE_CRATE}::{PRELUDE}") {
-                return;
-            }
             let inner = inner.clone();
             self.module(reference, &child_key, &child_dir, &inner);
             return;
@@ -422,6 +445,21 @@ impl Walk<'_> {
         let items = file.file.items.clone();
         let path = file.path.clone();
         self.module(&path, &pending.key, &pending.doc_dir, &items);
+    }
+
+    /// Records `#[macro_export]` declarations from every indexed source file.
+    ///
+    /// Rust exports these macros from the crate root even when they are defined
+    /// under a private module. Walking only public modules would miss that root
+    /// export after a definition moves into a private leaf such as
+    /// `storage/conformance/macros.rs`. `Sources` indexes only `Kind::Macro` for
+    /// `#[macro_export]` items, so this does not expose ordinary private items.
+    fn exported_macros(&mut self) {
+        let exported: Vec<(String, String)> =
+            self.sources.exported_macros.iter().cloned().collect();
+        for (reference, name) in exported {
+            self.declaration(&reference, "", "", &name, Kind::Macro);
+        }
     }
 
     /// Where a re-exported leaf's rustdoc page lives, what kind of item it is,
@@ -559,7 +597,7 @@ fn public_module_names(items: &[Item], scope: &str) -> Vec<String> {
 ///
 /// `crates/atune/src/gp` → `atune/gp`, `crates/atune/src` → `atune`. The crate's
 /// own name is the first path segment of every page in its tree, which is what
-/// [`check_crates_cover_rust`](super::check_crates_cover_rust) reads to validate Rustdoc coverage.
+/// [`check_crates_cover_rust`](super::registry::check_crates_cover_rust) reads to validate Rustdoc coverage.
 fn doc_dir_of(scope: &str) -> String {
     let trimmed = scope.trim_start_matches(&format!("{CRATES_DIR}/"));
     match trimmed.split_once("/src") {
@@ -588,7 +626,7 @@ fn module_dir_of(path: &str) -> String {
 /// `atune_core/index.html`, the root of that crate's own tree — and the separator
 /// has to be dropped rather than emitted, because the leading `/` of an
 /// absolute-looking path would make the crate segment empty and
-/// [`check_crates_cover_rust`](super::check_crates_cover_rust) unable to classify it.
+/// [`check_crates_cover_rust`](super::registry::check_crates_cover_rust) unable to classify it.
 fn join(directory: &str, page: &str) -> String {
     if directory.is_empty() {
         page.to_owned()
@@ -686,7 +724,9 @@ impl Sources {
         let mut declared: BTreeMap<(String, String), BTreeSet<Kind>> = BTreeMap::new();
         let mut hidden_declarations: BTreeSet<(String, String)> = BTreeSet::new();
         let mut reexported: BTreeMap<(String, String), BTreeSet<Reexport>> = BTreeMap::new();
-        for file in groups.iter().copied().flatten() {
+        let mut exported_macros = BTreeSet::new();
+        let source_files = groups.iter().copied().flatten();
+        for file in source_files {
             let items = rust_source::items(&file.file);
             for item in &items {
                 let hidden = is_doc_hidden_item(item);
@@ -695,9 +735,12 @@ impl Sources {
                         hidden_declarations.insert((file.path.clone(), name.clone()));
                     }
                     declared
-                        .entry((file.path.clone(), name))
+                        .entry((file.path.clone(), name.clone()))
                         .or_default()
                         .insert(kind);
+                    if kind == Kind::Macro && !hidden {
+                        exported_macros.insert((file.path.clone(), name));
+                    }
                 }
                 if let Item::Use(use_item) = item {
                     let mut flat = Vec::new();
@@ -736,6 +779,7 @@ impl Sources {
             declared,
             hidden_declarations,
             reexported,
+            exported_macros,
             crates,
             public_scopes,
             files,
@@ -1283,7 +1327,7 @@ mod tests {
         CORE, DERIVE, FACADE, Kind, MAX_HOPS, Sources, Walk, crate_root_of, disambiguate,
         module_dir_of, rust_symbols,
     };
-    use crate::generators::api_links::workspace_crates;
+    use crate::generators::api_links::registry::workspace_crates;
     use crate::rust_source::{self, SourceFile};
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -1333,8 +1377,51 @@ mod tests {
         while let Some(pending) = walk.queue.pop() {
             walk.pending(&pending);
         }
+        walk.exported_macros();
         assert!(walk.unresolved.is_empty(), "{:#?}", walk.unresolved);
         disambiguate(walk.collected)
+    }
+
+    #[test]
+    fn macro_exports_in_private_modules_resolve_at_the_crate_root_only() {
+        let rust = synthetic_rust(
+            "mod private;",
+            &[
+                (
+                    "crates/fake/src/private.rs",
+                    "mod macros; pub struct PrivateItem;",
+                ),
+                (
+                    "crates/fake/src/private/macros.rs",
+                    "#[macro_export] macro_rules! exported { () => {}; }\n\
+                     #[doc(hidden)] #[macro_export] macro_rules! hidden_export { () => {}; }\n\
+                     macro_rules! local { () => {}; }",
+                ),
+            ],
+        );
+
+        assert_eq!(
+            rust.get("fake::exported").map(String::as_str),
+            Some("fake/macro.exported.html")
+        );
+        assert!(!rust.contains_key("fake::private"));
+        assert!(!rust.contains_key("fake::PrivateItem"));
+        assert!(!rust.contains_key("fake::hidden_export"));
+        assert!(!rust.contains_key("fake::local"));
+    }
+
+    #[test]
+    fn a_module_named_prelude_is_walked_like_any_other_module() {
+        let rust = synthetic_rust("pub mod prelude { pub struct Example; }", &[]);
+
+        assert_eq!(
+            rust.get("fake::prelude").map(String::as_str),
+            Some("fake/prelude/index.html")
+        );
+        assert_eq!(
+            rust.get("fake::prelude::Example").map(String::as_str),
+            Some("fake/prelude/struct.Example.html")
+        );
     }
 
     #[test]
@@ -1622,6 +1709,23 @@ mod tests {
     }
 
     #[test]
+    fn conformance_macros_moved_to_private_leaves_keep_their_root_paths() {
+        let rust = rust();
+        for name in [
+            "storage_conformance_tests",
+            "lifecycle_conformance_tests",
+            "outbox_conformance_tests",
+            "lifecycle_state_conformance_tests",
+        ] {
+            assert_eq!(
+                rust.get(&format!("atune_core::{name}")).map(String::as_str),
+                Some(format!("atune_core/macro.{name}.html").as_str()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn one_name_that_is_two_items_gets_two_disambiguated_keys() {
         let rust = rust();
         // `atune::Space` is the trait and the derive macro, and rustdoc writes
@@ -1646,15 +1750,10 @@ mod tests {
     }
 
     #[test]
-    fn the_prelude_is_a_module_entry_without_members() {
+    fn removed_facade_prelude_is_not_in_the_api_map() {
         let rust = rust();
-        assert_eq!(
-            rust.get("atune::prelude").map(String::as_str),
-            Some("atune/prelude/index.html")
-        );
-        assert!(!rust.contains_key("atune::prelude::Study"));
-        // `Arc` is `std`'s, and nothing in the workspace declares it.
-        assert!(!rust.contains_key("atune::prelude::Arc"));
+        assert!(!rust.contains_key("atune::prelude"));
+        assert!(!rust.keys().any(|key| key.starts_with("atune::prelude::")));
     }
 
     #[test]

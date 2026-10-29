@@ -173,7 +173,7 @@ impl Block {
 
     /// How many fields the block carries, for the progress line.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub fn field_count(&self) -> usize {
         self.fields.len()
     }
 
@@ -471,7 +471,7 @@ fn tail(source: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Block, Compare, Side, compare};
+    use super::{Block, Compare, Side};
     use crate::error::Error;
 
     /// A well-formed block, with `noise` printed above it.
@@ -499,7 +499,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(block.render(), printed("", "1.5", "0.25"));
-        assert_eq!(block.len(), 8);
+        assert_eq!(block.field_count(), 8);
     }
 
     #[test]
@@ -612,14 +612,14 @@ mod tests {
         // of these; a bit comparison passes, which is the claim being made.
         let left = side("the Rust arm", &printed("", "1.0", "0.25"));
         let right = side("the Python arm", &printed("", "1e0", "2.5e-1"));
-        compare("rastrigin", &left, &right, Compare::ParityBlock).unwrap();
+        super::compare("rastrigin", &left, &right, Compare::ParityBlock).unwrap();
     }
 
     #[test]
     fn a_float_mismatch_prints_both_values_and_their_bits() {
         let left = side("the Rust arm", &printed("", "1.8650553405295156", "0.25"));
         let right = side("the Python arm", &printed("", "1.8650553405295158", "0.25"));
-        let error = compare("rastrigin", &left, &right, Compare::ParityBlock).unwrap_err();
+        let error = super::compare("rastrigin", &left, &right, Compare::ParityBlock).unwrap_err();
         let Error::Parity(mismatch) = &error else {
             panic!("expected a parity error, got {error:?}");
         };
@@ -653,7 +653,7 @@ mod tests {
             "the Python arm",
             &printed("", "1.5", "0.25").replace("sampler: Random", "sampler: Tpe"),
         );
-        let error = compare("rastrigin", &left, &right, Compare::ParityBlock).unwrap_err();
+        let error = super::compare("rastrigin", &left, &right, Compare::ParityBlock).unwrap_err();
         let Error::Parity(mismatch) = &error else {
             panic!("expected a parity error, got {error:?}");
         };
@@ -669,7 +669,7 @@ mod tests {
             &format!("{}best.param.z: 0.5\n", printed("", "1.5", "0.25")),
         );
         let right = side("the Python arm", &printed("", "1.5", "0.25"));
-        let error = compare("rastrigin", &left, &right, Compare::ParityBlock).unwrap_err();
+        let error = super::compare("rastrigin", &left, &right, Compare::ParityBlock).unwrap_err();
         let rendered = error.to_string();
         assert!(rendered.contains("`best.param.z`"), "{rendered}");
         assert!(rendered.contains("<the block ends here>"), "{rendered}");
@@ -680,12 +680,12 @@ mod tests {
         let left = side("the Rust arm", &printed("", "1.0", "0.25"));
         let right = side("the Python arm", &printed("", "1.0000000000001", "0.25"));
         let mode = Compare::ParamsOnly { tolerance: 1e-12 };
-        compare("numpy_objective", &left, &right, mode).unwrap();
+        super::compare("numpy_objective", &left, &right, mode).unwrap();
 
         // The parameters are not covered by the tolerance: they are atune's half
         // of the claim, and they stay bit-equal.
         let drifted = side("the Python arm", &printed("", "1.0", "0.2500000000001"));
-        let error = compare("numpy_objective", &left, &drifted, mode).unwrap_err();
+        let error = super::compare("numpy_objective", &left, &drifted, mode).unwrap_err();
         let Error::Parity(mismatch) = &error else {
             panic!("expected a parity error, got {error:?}");
         };
@@ -693,7 +693,7 @@ mod tests {
 
         // And a value outside the tolerance still fails, with the tolerance named.
         let far = side("the Python arm", &printed("", "1.001", "0.25"));
-        let error = compare("numpy_objective", &left, &far, mode).unwrap_err();
+        let error = super::compare("numpy_objective", &left, &far, mode).unwrap_err();
         assert!(error.to_string().contains("params-only"), "{error}");
     }
 }

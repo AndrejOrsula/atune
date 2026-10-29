@@ -1,5 +1,5 @@
 //! Optuna import tests.
-use super::input::{JSON_MAX_FRAMES, JsonEntryScanner, JsonScanError, sanitize_non_finite};
+use super::input::{self, JSON_MAX_FRAMES, JsonEntryScanner, JsonScanError};
 use super::{
     DEFAULT_IMPORT_MAX_LINE_BYTES, DEFAULT_IMPORT_MAX_MODEL_ENTRIES, DEFAULT_IMPORT_MAX_OPERATIONS,
     DEFAULT_IMPORT_MAX_SOURCE_BYTES, ImportOptions, import_journal, import_journal_with_options,
@@ -9,13 +9,14 @@ use atune_core::id::{StudyId, TrialId};
 use atune_core::objective::{Outcome, TrialCtx};
 use atune_core::seed_protocol::{Aggregate, Pairing, SeedProtocol};
 use atune_core::space::{Distribution, ParamValue};
+use atune_core::storage as import_batch;
 use atune_core::storage::{
     AbandonRequest, AtomicImportStorage, ClaimRequest, Cursor as StorageCursor, FailStaleRequest,
     FencedMutation, FencedMutationRequest, ImportBatch, ImportBatchResult,
     ImportOutcome as BatchOutcome, ImportStudy, ImportTrial, ImportTrialOutcome, LeaseObservation,
     MemStorage, OutboxAdvanceRequest, OutboxKey, OutboxPhase, ParamWrite, RenewRequest,
     ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage, TerminalRequest,
-    TrialLifecycleStorage, TrialOwnerToken, apply_import_batch,
+    TrialLifecycleStorage, TrialOwnerToken,
 };
 use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyReader};
 use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
@@ -84,11 +85,11 @@ fn import_defaults_are_finite_and_documented() {
     options
         .validate()
         .expect("default import options must be valid");
-    ImportOptions::new()
+    let _ = ImportOptions::new()
         .max_source_bytes(0)
         .validate()
         .expect_err("zero source byte limit must be rejected");
-    ImportOptions::new()
+    let _ = ImportOptions::new()
         .max_line_bytes(usize::MAX)
         .validate()
         .expect_err("unbounded line byte limit must be rejected");
@@ -422,7 +423,7 @@ fn exported_constraints_import_as_typed_trial_state() {
     assert_eq!(report.committed, 1);
     assert_eq!(report.incompatible, 0);
 
-    let reader = StudyReader::new(storage, StudyId::new(0)).unwrap();
+    let reader = StudyReader::try_new(storage, StudyId::new(0)).unwrap();
     let trial = reader
         .snapshot()
         .view()
@@ -436,7 +437,7 @@ fn public_export_import_snapshot_preserves_constraints_best_and_front() {
     let source_storage = Arc::new(MemStorage::new());
     let source = Study::builder()
         .storage(Arc::clone(&source_storage) as Arc<dyn Storage>)
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .create(StudyConfig::new("snapshot-round-trip"))
         .unwrap();
     source
@@ -468,7 +469,7 @@ fn public_export_import_snapshot_preserves_constraints_best_and_front() {
     let destination_storage = Arc::new(MemStorage::new());
     let report = import_journal(Cursor::new(journal), destination_storage.as_ref()).unwrap();
     assert_eq!(report.committed, 2);
-    let destination = StudyReader::new(destination_storage, StudyId::new(0)).unwrap();
+    let destination = StudyReader::try_new(destination_storage, StudyId::new(0)).unwrap();
     let imported_snapshot = destination.snapshot();
     let imported_constraints: Vec<Vec<f64>> = imported_snapshot
         .view()
@@ -763,7 +764,7 @@ fn deleted_study_skips_constraint_metadata_and_width_validation() {
             .values,
         vec![-1.0]
     );
-    storage
+    let _ = storage
         .get_trial(TrialId::new(1))
         .expect_err("trial 1 must not exist");
 }
@@ -801,10 +802,10 @@ struct FaultLifecycle {
 
 impl FaultStorage {
     fn new(point: FaultPoint) -> Self {
-        Self::with_atomic(point, false)
+        Self::new_with_atomic(point, false)
     }
 
-    fn with_atomic(point: FaultPoint, atomic: bool) -> Self {
+    fn new_with_atomic(point: FaultPoint, atomic: bool) -> Self {
         let inner = Arc::new(MemStorage::new());
         let state = Arc::new(Mutex::new(FaultState {
             point,
@@ -822,14 +823,14 @@ impl FaultStorage {
         }
     }
 
-    fn with_late_failure(point: FaultPoint) -> Self {
-        let mut storage = Self::with_atomic(point, true);
+    fn new_with_late_failure(point: FaultPoint) -> Self {
+        let mut storage = Self::new_with_atomic(point, true);
         storage.late_failure = true;
         storage
     }
 
-    fn with_study_failure(fail_at: usize) -> Self {
-        let mut storage = Self::with_atomic(FaultPoint::Terminal, true);
+    fn new_with_study_failure(fail_at: usize) -> Self {
+        let mut storage = Self::new_with_atomic(FaultPoint::Terminal, true);
         storage.study_failure = Some(fail_at);
         storage
     }
@@ -892,7 +893,11 @@ impl Storage for FaultStorage {
         self.inner.try_transition(trial, from, to)
     }
 
-    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
+    fn write_params(
+        &self,
+        trial: TrialId,
+        batch: &[(String, Distribution, ParamValue)],
+    ) -> Result<()> {
         self.mark_raw_trial_call();
         self.inner.write_params(trial, batch)
     }
@@ -1020,9 +1025,9 @@ impl AtomicImportStorage for FaultStorage {
         if let Some(fail_at) = self.study_failure {
             // Forward a failure from an isolated faulting shadow. This
             // wrapper probe does not prove a real backend rollback.
-            let mut shadow = Self::with_atomic(FaultPoint::Terminal, false);
+            let mut shadow = Self::new_with_atomic(FaultPoint::Terminal, false);
             shadow.study_failure = Some(fail_at);
-            return apply_import_batch(&shadow, batch);
+            return import_batch::apply_import_batch(&shadow, batch);
         }
         if !self.late_failure {
             return self.inner.import_batch(batch);
@@ -1080,15 +1085,18 @@ fn a_non_boolean_log_attribute_is_malformed() {
             .unwrap()
         };
         for log in [r#""log":"true""#, r#""log":1"#, r#""log":null"#] {
-            let error = super::map_distribution(&doc(log), 10.0, "x").unwrap_err();
+            let error = super::importer::map_distribution(&doc(log), 10.0, "x").unwrap_err();
             assert!(
                 matches!(&error, Error::Storage(message) if message.contains("log is not a boolean")),
                 "{name} {log}: {error}"
             );
         }
-        let (logged, _) = super::map_distribution(&doc(r#""log":true"#), 10.0, "x").unwrap();
-        let (absent, _) = super::map_distribution(&doc(r#""unused":0"#), 10.0, "x").unwrap();
-        let (linear, _) = super::map_distribution(&doc(r#""log":false"#), 10.0, "x").unwrap();
+        let (logged, _) =
+            super::importer::map_distribution(&doc(r#""log":true"#), 10.0, "x").unwrap();
+        let (absent, _) =
+            super::importer::map_distribution(&doc(r#""unused":0"#), 10.0, "x").unwrap();
+        let (linear, _) =
+            super::importer::map_distribution(&doc(r#""log":false"#), 10.0, "x").unwrap();
         assert_ne!(logged, linear, "{name}");
         assert_eq!(absent, linear, "{name}");
     }

@@ -70,7 +70,10 @@ pub(crate) struct ReevalReport {
 impl ReevalReport {
     /// Builds the report from a core
     /// [`FinalReport`](atune_facade::study::FinalReport).
-    pub(crate) fn new(py: Python<'_>, report: &atune_facade::study::FinalReport) -> PyResult<Self> {
+    pub(crate) fn try_new(
+        py: Python<'_>,
+        report: &atune_facade::study::FinalReport,
+    ) -> PyResult<Self> {
         let direction = report.direction.as_str();
         let entries = pyo3::types::PyList::empty(py);
         for entry in &report.entries {
@@ -232,7 +235,7 @@ pub(crate) struct ResourceLedger {
 impl ResourceLedger {
     /// Builds the ledger from a core
     /// [`ResourceLedger`](atune_facade::study::ResourceLedger).
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         py: Python<'_>,
         ledger: &atune_facade::study::ResourceLedger,
     ) -> PyResult<Self> {

@@ -10,7 +10,7 @@ use atune_core::OperationId;
 use atune_core::error::Error;
 use atune_core::id::{StudyId, WorkerId};
 use atune_core::storage::finalization::{
-    FinalizationAcquireRequest, FinalizationObservation, FinalizationToken, finalization_scope,
+    FinalizationAcquireRequest, FinalizationObservation, FinalizationToken,
 };
 use atune_core::storage::{
     ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest, FinalizationIntent,
@@ -63,7 +63,7 @@ fn observation_is_read_only_and_claim_lifecycle_is_fenced() {
     );
     assert!(
         storage
-            .get_state(finalization_scope(study))
+            .get_state(atune_core::storage::finalization::finalization_scope(study))
             .expect("claim read")
             .is_none(),
         "observation must not activate the claim"
@@ -117,7 +117,7 @@ fn reserved_claim_and_legacy_canonical_writes_fail_after_activation() {
 
     assert!(matches!(
         storage.put_state(
-            finalization_scope(study),
+            atune_core::storage::finalization::finalization_scope(study),
             StateBlob::new("forged", 1, serde_json::json!({}))
         ),
         Err(Error::Unsupported(_))

@@ -24,9 +24,9 @@ use crate::storage::{
     TrialLifecycleStorage,
 };
 use std::ops::Deref;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 
 #[cfg(feature = "system")]
 use super::renewer::{Renewal, Renewer};
@@ -103,9 +103,21 @@ fn acquire_for_observation(
     study: StudyId,
     observed: FinalizationObservation,
 ) -> Result<FinalizationToken> {
-    lifecycle.acquire_finalization(
+    match lifecycle.acquire_finalization(
         FinalizationAcquireRequest::new(study).with_stale_observation(observed),
-    )
+    ) {
+        // LeaseLost is shared with backend lock/ticket failures. Convert it
+        // only when a read confirms that finalization ownership changed to a
+        // held claim after our exact observation. This read is diagnostic;
+        // never retry an acquisition whose result may be uncertain.
+        Err(Error::LeaseLost) => match lifecycle.observe_finalization(study) {
+            Ok(current) if current.held() && current != observed => Err(Error::Backpressure(
+                "study finalization ownership changed during recovery acquisition".into(),
+            )),
+            _ => Err(Error::LeaseLost),
+        },
+        result => result,
+    }
 }
 
 #[cfg(feature = "system")]
@@ -133,9 +145,6 @@ struct State {
     callback_threads: Vec<thread::ThreadId>,
     /// A terminal call arrived while the active drainer was running.
     rescan_requested: bool,
-    /// A callback mutated a seam whose durable baseline was absent and then
-    /// failed.  The generic seam trait cannot restore that object to absence.
-    poisoned: bool,
 }
 
 impl State {
@@ -162,6 +171,13 @@ impl State {
 #[derive(Debug, Default)]
 pub(crate) struct FinalizationRuntime {
     state: Mutex<State>,
+    /// Signalled after every `state` change a waiting seam admission must
+    /// observe: finalization release, callback entry and exit, and seam-call
+    /// exit (replaces the `yield_now` spin).
+    changed: Condvar,
+    /// Independent of `state`: callback unwinding can poison that mutex, but
+    /// absent-baseline callbacks must still block future local work.
+    poisoned: AtomicBool,
 }
 
 impl FinalizationRuntime {
@@ -175,8 +191,9 @@ impl FinalizationRuntime {
                 finalization_generation: 0,
                 callback_threads: Vec::new(),
                 rescan_requested: false,
-                poisoned: false,
             }),
+            changed: Condvar::new(),
+            poisoned: AtomicBool::new(false),
         }
     }
 
@@ -187,7 +204,7 @@ impl FinalizationRuntime {
     }
 
     fn check_healthy(&self) -> Result<()> {
-        if self.lock()?.poisoned {
+        if self.poisoned.load(Ordering::SeqCst) {
             return Err(Error::Conflict(
                 "study seam runtime is poisoned; reopen with fresh sampler and scheduler seams"
                     .into(),
@@ -201,13 +218,17 @@ impl FinalizationRuntime {
     /// Admission is deliberately nonblocking.  A finalizer cannot wait for a
     /// callback which might synchronously re-enter the same handle, and a
     /// worker cannot enter a seam while finalization is restoring shared state.
+    /// Production admission goes through
+    /// [`enter_seam_wait`](Self::enter_seam_wait); focused coordinator tests
+    /// keep this nonblocking form.
+    #[cfg(test)]
     pub(crate) fn enter_seam(&self) -> Result<SeamCall<'_>> {
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(Self::poisoned_error());
+        }
         let mut state = self.lock()?;
-        if state.poisoned {
-            return Err(Error::Conflict(
-                "study seam runtime is poisoned; reopen with fresh sampler and scheduler seams"
-                    .into(),
-            ));
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(Self::poisoned_error());
         }
         if state.finalization {
             return Err(Error::Backpressure(
@@ -227,42 +248,64 @@ impl FinalizationRuntime {
     /// returns typed backpressure instead: waiting there would deadlock a
     /// callback that must release finalization or is joining its worker. An
     /// observer running on some *other* thread does not stop the wait — the
-    /// finalizer does not depend on it.
+    /// finalizer does not depend on it. The wait blocks on the coordinator's
+    /// condition variable, which every release and callback entry signals.
     pub(crate) fn enter_seam_wait(&self) -> Result<SeamCall<'_>> {
         let current = thread::current().id();
+        let mut state = self.lock()?;
         loop {
-            match self.enter_seam() {
-                Ok(call) => return Ok(call),
-                Err(error @ Error::Backpressure(_)) => {
-                    let (active, must_yield) = {
-                        let state = self.lock()?;
-                        (state.finalization, state.seam_wait_must_yield(current))
-                    };
-                    if !active {
-                        // The finalizer released the coordinator between the
-                        // failed admission and this observation. Retry the
-                        // admission instead of leaking a transient
-                        // Backpressure error to an ordinary worker.
-                        continue;
-                    }
-                    if must_yield {
-                        return Err(error);
-                    }
-                    thread::yield_now();
-                }
-                Err(error) => return Err(error),
+            self.check_healthy()?;
+            if !state.finalization {
+                state.seam_calls = state
+                    .seam_calls
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Storage("study seam-call counter overflowed".into()))?;
+                return Ok(SeamCall { runtime: self });
             }
+            if state.seam_wait_must_yield(current) {
+                return Err(Error::Backpressure(
+                    "study finalization is active; retry the seam call after it releases".into(),
+                ));
+            }
+            state = self.changed.wait(state).map_err(|_| {
+                Error::Storage("study finalization coordinator lock poisoned".into())
+            })?;
         }
+    }
+
+    /// Blocks until the active finalizer leaves user callback code, releases,
+    /// or `deadline` passes, whichever comes first.
+    ///
+    /// For a seam call that met backpressure while the finalizer ran a
+    /// callback: the caller retries admission afterwards instead of spinning.
+    #[cfg(feature = "system")]
+    pub(crate) fn wait_while_finalizer_in_callback(&self, deadline: Instant) -> Result<()> {
+        let mut state = self.lock()?;
+        while state.finalization && state.finalizer_in_callback() {
+            self.check_healthy()?;
+            let Some(remaining) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+            else {
+                return Ok(());
+            };
+            state = self
+                .changed
+                .wait_timeout(state, remaining)
+                .map_err(|_| Error::Storage("study finalization coordinator lock poisoned".into()))?
+                .0;
+        }
+        Ok(())
     }
 
     /// Admits the exclusive local finalization pipeline.
     pub(crate) fn enter_finalization(&self) -> Result<Finalization<'_>> {
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(Self::poisoned_error());
+        }
         let mut state = self.lock()?;
-        if state.poisoned {
-            return Err(Error::Conflict(
-                "study seam runtime is poisoned; reopen with fresh sampler and scheduler seams"
-                    .into(),
-            ));
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(Self::poisoned_error());
         }
         if state.finalization {
             return Err(Error::Backpressure(
@@ -339,10 +382,15 @@ impl FinalizationRuntime {
 
     /// Poisons this local seam runtime after an unrecoverable absent-baseline
     /// callback failure.
-    pub(crate) fn poison(&self) -> Result<()> {
-        let mut state = self.lock()?;
-        state.poisoned = true;
-        Ok(())
+    #[cfg(test)]
+    pub(crate) fn poison(&self) {
+        self.poisoned.store(true, Ordering::SeqCst);
+    }
+
+    fn poisoned_error() -> Error {
+        Error::Conflict(
+            "study seam runtime is poisoned; reopen with fresh sampler and scheduler seams".into(),
+        )
     }
 
     /// Marks the interval in which a finalizer invokes user callback code.
@@ -354,6 +402,9 @@ impl FinalizationRuntime {
         let mut state = self.lock()?;
         let thread = thread::current().id();
         state.callback_threads.push(thread);
+        drop(state);
+        // A waiting worker must observe the callback interval and yield.
+        self.changed.notify_all();
         Ok(Callback {
             runtime: self,
             thread,
@@ -373,44 +424,58 @@ impl FinalizationRuntime {
     }
 }
 
+struct PoisonOnUnwind<'runtime> {
+    runtime: &'runtime FinalizationRuntime,
+    armed: bool,
+}
+
+impl Drop for PoisonOnUnwind<'_> {
+    fn drop(&mut self) {
+        if self.armed && thread::panicking() {
+            self.runtime.poisoned.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 /// A non-finalization seam call admitted by [`FinalizationRuntime`].
-pub(crate) struct SeamCall<'a> {
-    runtime: &'a FinalizationRuntime,
+pub(crate) struct SeamCall<'runtime> {
+    runtime: &'runtime FinalizationRuntime,
 }
 
 impl Drop for SeamCall<'_> {
     fn drop(&mut self) {
-        let Ok(mut state) = self.runtime.state.lock() else {
-            return;
-        };
-        state.seam_calls = state.seam_calls.saturating_sub(1);
+        if let Ok(mut state) = self.runtime.state.lock() {
+            state.seam_calls = state.seam_calls.saturating_sub(1);
+        }
+        // Signalled even when the lock is poisoned: a waiter then observes
+        // the poison as a typed error instead of blocking forever.
+        self.runtime.changed.notify_all();
     }
 }
 
 /// Marker for the user-callback portion of finalization.
-struct Callback<'a> {
-    runtime: &'a FinalizationRuntime,
+struct Callback<'runtime> {
+    runtime: &'runtime FinalizationRuntime,
     thread: thread::ThreadId,
 }
 
 impl Drop for Callback<'_> {
     fn drop(&mut self) {
-        let Ok(mut state) = self.runtime.state.lock() else {
-            return;
-        };
-        if let Some(index) = state
-            .callback_threads
-            .iter()
-            .rposition(|thread| *thread == self.thread)
+        if let Ok(mut state) = self.runtime.state.lock()
+            && let Some(index) = state
+                .callback_threads
+                .iter()
+                .rposition(|thread| *thread == self.thread)
         {
             state.callback_threads.remove(index);
         }
+        self.runtime.changed.notify_all();
     }
 }
 
 /// Exclusive local finalization admission.
-pub(crate) struct Finalization<'a> {
-    runtime: &'a FinalizationRuntime,
+pub(crate) struct Finalization<'runtime> {
+    runtime: &'runtime FinalizationRuntime,
     generation: u64,
     active: bool,
 }
@@ -430,39 +495,30 @@ impl Finalization<'_> {
         callback()
     }
 
-    /// Runs a callback and converts a panic into a typed failure.
+    /// Runs a callback and lets its panic unwind normally.
     ///
-    /// When no durable baseline existed, a callback may have mutated an
-    /// object before panicking.  The generic seam has no operation that can
-    /// restore that object to an absent value, so the local runtime is poisoned
-    /// and callers must reopen with fresh seam instances.
+    /// When no durable baseline existed, an error or panic may follow a
+    /// mutation that the generic seam cannot restore. The independent poison
+    /// flag blocks future work until the caller reopens with fresh seams.
     pub(crate) fn call_with_baseline<T>(
         &self,
         baseline_present: bool,
         callback: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         self.runtime.check_healthy()?;
+        let poison_guard = PoisonOnUnwind {
+            runtime: self.runtime,
+            armed: !baseline_present,
+        };
         let result = {
             let _callback = self.runtime.enter_callback()?;
-            catch_unwind(AssertUnwindSafe(callback))
+            callback()
         };
-        match result {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(error)) => {
-                if !baseline_present {
-                    self.poison()?;
-                }
-                Err(error)
-            }
-            Err(_) => {
-                if !baseline_present {
-                    self.poison()?;
-                }
-                Err(Error::Storage(
-                    "study finalization callback panicked".into(),
-                ))
-            }
+        if result.is_err() && !baseline_present {
+            self.runtime.poisoned.store(true, Ordering::SeqCst);
         }
+        drop(poison_guard);
+        result
     }
 
     /// Requests a rescan for work committed by a concurrent terminal call.
@@ -475,8 +531,9 @@ impl Finalization<'_> {
     }
 
     /// Poisons the local seam runtime.
-    pub(crate) fn poison(&self) -> Result<()> {
-        self.runtime.poison()
+    #[cfg(test)]
+    pub(crate) fn poison(&self) {
+        self.runtime.poison();
     }
 
     /// Returns and clears the rescan request under the admission mutex.
@@ -500,6 +557,8 @@ impl Drop for Finalization<'_> {
             return;
         }
         let Ok(mut state) = self.runtime.state.lock() else {
+            // Wake waiters so they observe the poisoned lock as an error.
+            self.runtime.changed.notify_all();
             return;
         };
         if state.finalization_generation != self.generation {
@@ -509,6 +568,8 @@ impl Drop for Finalization<'_> {
         state.finalization_thread = None;
         state.callback_threads.clear();
         state.rescan_requested = false;
+        drop(state);
+        self.runtime.changed.notify_all();
     }
 }
 
@@ -518,8 +579,8 @@ impl Drop for Finalization<'_> {
 /// fences canonical state and outbox writes across handles and processes. The
 /// optional system renewer keeps a callback that runs longer than the normal
 /// lease cadence from becoming an apparently abandoned owner.
-pub(crate) struct FinalizationLease<'a> {
-    local: Finalization<'a>,
+pub(crate) struct FinalizationLease<'runtime> {
+    local: Finalization<'runtime>,
     storage: Arc<dyn Storage>,
     token: FinalizationToken,
     durable_released: bool,
@@ -530,22 +591,22 @@ pub(crate) struct FinalizationLease<'a> {
 /// Runs one durable finalization-claim renewal.
 ///
 /// Only [`Error::LeaseLost`] (a fence mismatch: another handle reclaimed the
-/// study) or a panicking renewal is [`Renewal::Lost`]; any other error is
-/// retried under the [loss rule](super::renewer#the-loss-rule), whose window
+/// study) is [`Renewal::Lost`]; any other error is retried under the
+/// [loss rule](super::renewer#the-loss-rule), whose window
 /// for this claim is the recovery grace another handle must wait out before it
 /// may reclaim.
 #[cfg(feature = "system")]
 fn renew_finalization_once(storage: &dyn Storage, token: FinalizationToken) -> Renewal {
-    let renewed = catch_unwind(AssertUnwindSafe(|| {
-        let lifecycle = storage.trial_lifecycle().ok_or_else(|| {
-            Error::Unsupported("finalization renewal requires TrialLifecycleStorage".into())
-        })?;
-        lifecycle.renew_finalization(token).map(|_| ())
-    }));
+    let renewed = match storage.trial_lifecycle() {
+        Some(lifecycle) => lifecycle.renew_finalization(token).map(|_| ()),
+        None => Err(Error::Unsupported(
+            "finalization renewal requires TrialLifecycleStorage".into(),
+        )),
+    };
     match renewed {
-        Ok(Ok(())) => Renewal::Renewed,
-        Ok(Err(Error::LeaseLost)) | Err(_) => Renewal::Lost,
-        Ok(Err(error)) => {
+        Ok(()) => Renewal::Renewed,
+        Err(Error::LeaseLost) => Renewal::Lost,
+        Err(error) => {
             tracing::warn!(
                 target: "atune_core::study",
                 study_id = token.study().get(),
@@ -559,7 +620,7 @@ fn renew_finalization_once(storage: &dyn Storage, token: FinalizationToken) -> R
     }
 }
 
-impl<'a> FinalizationLease<'a> {
+impl<'runtime> FinalizationLease<'runtime> {
     /// Starts the durable claim's heartbeat owner.
     #[cfg_attr(
         not(feature = "system"),
@@ -569,7 +630,7 @@ impl<'a> FinalizationLease<'a> {
         )
     )]
     pub(crate) fn start(
-        local: Finalization<'a>,
+        local: Finalization<'runtime>,
         storage: Arc<dyn Storage>,
         token: FinalizationToken,
     ) -> Result<Self> {
@@ -690,12 +751,14 @@ impl<'a> FinalizationLease<'a> {
         state.callback_threads.clear();
         state.rescan_requested = false;
         self.local.active = false;
+        drop(state);
+        runtime.changed.notify_all();
         Ok(false)
     }
 }
 
-impl<'a> Deref for FinalizationLease<'a> {
-    type Target = Finalization<'a>;
+impl<'runtime> Deref for FinalizationLease<'runtime> {
+    type Target = Finalization<'runtime>;
 
     fn deref(&self) -> &Self::Target {
         &self.local
@@ -727,7 +790,9 @@ impl Drop for FinalizationLease<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FinalizationRuntime, State, acquire_finalization_for_recovery};
+    #[cfg(feature = "system")]
+    use super::FinalizationLease;
+    use super::{FinalizationRuntime, State};
     use crate::error::{Error, Result};
     use crate::id::{StudyId, TrialId};
     use crate::storage::{
@@ -754,6 +819,8 @@ mod tests {
         last: Mutex<FinalizationObservation>,
         acquisitions: Mutex<Vec<FinalizationAcquireRequest>>,
         acquisition_error: bool,
+        acquisition_lease_lost: bool,
+        acquisition_outcome_uncertain: bool,
     }
 
     impl RecoveryProbe {
@@ -773,7 +840,19 @@ mod tests {
                 last: Mutex::new(last),
                 acquisitions: Mutex::new(Vec::new()),
                 acquisition_error,
+                acquisition_lease_lost: false,
+                acquisition_outcome_uncertain: false,
             }
+        }
+
+        fn with_acquisition_lease_lost(mut self) -> Self {
+            self.acquisition_lease_lost = true;
+            self
+        }
+
+        fn with_acquisition_outcome_uncertain(mut self) -> Self {
+            self.acquisition_outcome_uncertain = true;
+            self
         }
     }
 
@@ -809,6 +888,12 @@ mod tests {
             request: FinalizationAcquireRequest,
         ) -> Result<FinalizationToken> {
             self.acquisitions.lock().unwrap().push(request);
+            if self.acquisition_lease_lost {
+                return Err(Error::LeaseLost);
+            }
+            if self.acquisition_outcome_uncertain {
+                return Err(Error::OutcomeUncertain("ambiguous acquire response".into()));
+            }
             if self.acquisition_error {
                 return Err(Error::Storage("ambiguous acquire response".into()));
             }
@@ -910,7 +995,7 @@ mod tests {
         let study = StudyId::new(91);
         let observed = vacant(study, 4, 9);
         let probe = RecoveryProbe::new(study, [observed], false);
-        acquire_finalization_for_recovery(&probe, study)
+        super::acquire_finalization_for_recovery(&probe, study)
             .expect("recovery acquires vacant finalization");
         assert_eq!(
             *probe.acquisitions.lock().unwrap(),
@@ -925,7 +1010,7 @@ mod tests {
         let observed = held(study, 3, 7);
         let probe = RecoveryProbe::new(study, [observed], false);
         let started = std::time::Instant::now();
-        acquire_finalization_for_recovery(&probe, study)
+        super::acquire_finalization_for_recovery(&probe, study)
             .expect("recovery acquires finalization after grace period");
         assert!(started.elapsed() >= super::RECOVERY_FINALIZATION_GRACE);
         assert_eq!(
@@ -942,7 +1027,7 @@ mod tests {
         let renewed = held(study, 3, 8);
         let probe = RecoveryProbe::new(study, [initial, renewed], false);
         assert!(matches!(
-            acquire_finalization_for_recovery(&probe, study),
+            super::acquire_finalization_for_recovery(&probe, study),
             Err(Error::Backpressure(_))
         ));
         assert!(probe.acquisitions.lock().unwrap().is_empty());
@@ -955,7 +1040,7 @@ mod tests {
         let initial = held(study, 3, 7);
         let released = vacant(study, 3, 8);
         let probe = RecoveryProbe::new(study, [initial, released], false);
-        acquire_finalization_for_recovery(&probe, study)
+        super::acquire_finalization_for_recovery(&probe, study)
             .expect("recovery acquires finalization after release");
         assert_eq!(
             *probe.acquisitions.lock().unwrap(),
@@ -969,15 +1054,40 @@ mod tests {
         let observed = vacant(study, 0, 0);
         let probe = RecoveryProbe::new(study, [observed], true);
         assert!(matches!(
-            acquire_finalization_for_recovery(&probe, study),
+            super::acquire_finalization_for_recovery(&probe, study),
             Err(Error::Storage(message)) if message == "ambiguous acquire response"
+        ));
+        assert_eq!(probe.acquisitions.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn recovery_preserves_outcome_uncertain_without_retry() {
+        let study = StudyId::new(98);
+        let observed = vacant(study, 0, 0);
+        let probe =
+            RecoveryProbe::new(study, [observed], false).with_acquisition_outcome_uncertain();
+        assert!(matches!(
+            super::acquire_finalization_for_recovery(&probe, study),
+            Err(Error::OutcomeUncertain(message)) if message == "ambiguous acquire response"
+        ));
+        assert_eq!(probe.acquisitions.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn recovery_preserves_lease_lost_when_observation_is_unchanged() {
+        let study = StudyId::new(97);
+        let observed = vacant(study, 0, 0);
+        let probe = RecoveryProbe::new(study, [observed], false).with_acquisition_lease_lost();
+        assert!(matches!(
+            super::acquire_finalization_for_recovery(&probe, study),
+            Err(Error::LeaseLost)
         ));
         assert_eq!(probe.acquisitions.lock().unwrap().len(), 1);
     }
 
     #[cfg(feature = "system")]
     #[test]
-    fn renewal_at_atomic_acquire_race_returns_lease_lost_without_retry() {
+    fn renewal_at_atomic_acquire_race_returns_backpressure_without_retry() {
         let storage = MemStorage::new();
         let study = storage
             .create_study(StudyConfig::new("recovery-acquire-race"))
@@ -991,8 +1101,8 @@ mod tests {
             acquire_calls: AtomicUsize::new(0),
         };
         assert!(matches!(
-            acquire_finalization_for_recovery(&racing, study),
-            Err(Error::LeaseLost)
+            super::acquire_finalization_for_recovery(&racing, study),
+            Err(Error::Backpressure(_))
         ));
         assert_eq!(racing.acquire_calls.load(Ordering::SeqCst), 1);
     }
@@ -1003,7 +1113,7 @@ mod tests {
         let study = StudyId::new(96);
         let probe = RecoveryProbe::new(study, [held(study, 2, 4)], false);
         assert!(matches!(
-            acquire_finalization_for_recovery(&probe, study),
+            super::acquire_finalization_for_recovery(&probe, study),
             Err(Error::Backpressure(_))
         ));
         assert!(probe.acquisitions.lock().unwrap().is_empty());
@@ -1095,7 +1205,7 @@ mod tests {
     fn poison_requires_a_fresh_runtime() {
         let runtime = FinalizationRuntime::new();
         let finalization = runtime.enter_finalization().unwrap();
-        finalization.poison().unwrap();
+        finalization.poison();
         drop(finalization);
         assert!(matches!(runtime.enter_seam(), Err(Error::Conflict(_))));
         FinalizationRuntime::new()
@@ -1107,7 +1217,7 @@ mod tests {
     fn poisoned_active_finalization_rejects_further_callbacks() {
         let runtime = FinalizationRuntime::new();
         let finalization = runtime.enter_finalization().unwrap();
-        finalization.poison().unwrap();
+        finalization.poison();
         let called = Arc::new(AtomicBool::new(false));
         let callback_called = Arc::clone(&called);
         let result = finalization.call_with_baseline(false, || {
@@ -1119,5 +1229,70 @@ mod tests {
             Err(Error::Conflict(message)) if message.contains("seam runtime is poisoned")
         ));
         assert!(!called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn absent_baseline_panic_propagates_and_poison_survives_mutex_poison() {
+        let runtime = FinalizationRuntime::new();
+        let finalization = runtime.enter_finalization().unwrap();
+        let worker = thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    finalization.call_with_baseline(false, || -> Result<()> {
+                        let _state = runtime.state.lock().unwrap();
+                        panic!("injected callback panic while holding coordinator lock")
+                    })
+                })
+                .join()
+        });
+        assert!(
+            worker.is_err(),
+            "callback panic must propagate to its joiner"
+        );
+        drop(finalization);
+        assert!(
+            matches!(runtime.enter_seam(), Err(Error::Conflict(message)) if message.contains("seam runtime is poisoned"))
+        );
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn callback_panic_drop_releases_durable_finalization_claim() {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
+        let study = storage
+            .create_study(StudyConfig::new("finalization-callback-panic-drop"))
+            .unwrap();
+        let lifecycle = storage.trial_lifecycle().unwrap();
+        let token = lifecycle
+            .acquire_finalization(FinalizationAcquireRequest::new(study))
+            .unwrap();
+        let runtime = FinalizationRuntime::new();
+        let local = runtime.enter_finalization().unwrap();
+        let lease = FinalizationLease::start(local, Arc::clone(&storage), token).unwrap();
+
+        let callback = thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    lease.call_with_baseline(false, || -> Result<()> {
+                        panic!("injected finalization callback panic")
+                    })
+                })
+                .join()
+        });
+        assert!(
+            callback.is_err(),
+            "callback panic must propagate to its joiner"
+        );
+
+        drop(lease);
+        assert!(
+            !storage
+                .trial_lifecycle()
+                .unwrap()
+                .observe_finalization(study)
+                .unwrap()
+                .held(),
+            "dropping the lease after unwind releases its durable claim"
+        );
     }
 }

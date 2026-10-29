@@ -1,0 +1,98 @@
+use crate::attrs::UserAttrs;
+use crate::error::Result;
+use crate::id::StudyId;
+use crate::storage::ParamWrite;
+use serde::{Deserialize, Serialize};
+
+/// One serializable, fully staged import.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportBatch {
+    /// Studies in source order.
+    pub studies: Vec<ImportStudy>,
+    /// Trials in source order. Each trial's [`ImportTrial::study`] indexes
+    /// [`studies`](Self::studies).
+    pub trials: Vec<ImportTrial>,
+}
+
+/// One study staged for import.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportStudy {
+    /// The complete study configuration.
+    pub config: crate::study::StudyConfig,
+    /// Portable user-owned study attributes.
+    pub user_attrs: UserAttrs,
+}
+
+/// One trial staged for import.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportTrial {
+    /// Source-study index into [`ImportBatch::studies`].
+    pub study: usize,
+    /// Parameters and their source distributions, in source order.
+    pub params: Vec<ParamWrite>,
+    /// Accepted intermediate reports, in source order.
+    #[serde(with = "super::serialization::json_steps")]
+    pub intermediates: Vec<(u64, Vec<f64>)>,
+    /// Portable user-owned trial attributes.
+    pub user_attrs: UserAttrs,
+    /// Optional typed constraint vector.
+    #[serde(with = "super::serialization::json_optional_f64_vec")]
+    pub constraints: Option<Vec<f64>>,
+    /// The source trial's terminal or unfinished state.
+    pub outcome: ImportOutcome,
+}
+
+/// Terminal state represented by a staged import trial.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ImportOutcome {
+    /// Record final objective values and complete the trial.
+    Complete(#[serde(with = "super::serialization::json_f64_vec")] Vec<f64>),
+    /// Preserve accepted intermediates and leave a pruned terminal trial.
+    Pruned,
+    /// Record the failure reason and leave a failed terminal trial.
+    Failed(String),
+    /// Preserve the trial as paused, without terminal objective values.
+    Unfinished,
+}
+
+/// Outcome for one staged trial in an [`ImportBatchResult`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImportTrialOutcome {
+    /// The trial was committed in the destination.
+    Committed,
+    /// The trial was safely abandoned as an incompatible source record.
+    Incompatible {
+        /// The parameter or metadata that could not be represented.
+        param: String,
+        /// The backend's explanation of the incompatibility.
+        reason: String,
+    },
+}
+
+/// Result of one atomic import publication.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportBatchResult {
+    /// Destination study ids, in the same order as [`ImportBatch::studies`].
+    pub study_ids: Vec<StudyId>,
+    /// Per-trial outcomes, in the same order as [`ImportBatch::trials`].
+    pub outcomes: Vec<ImportTrialOutcome>,
+}
+
+/// Optional storage capability for all-or-none import publication.
+pub trait AtomicImportStorage: Send + Sync {
+    /// Publishes one completely staged batch at one backend commit point.
+    ///
+    /// `Incompatible` is a successful, explicit skip. Any other error aborts
+    /// the complete batch. A lost response after a backend commit is
+    /// ambiguous; implementations must not silently retry the submission.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error when publication fails. An incompatible trial
+    /// is reported in the successful result as an explicit skip.
+    /// [`crate::error::Error::OutcomeUncertain`] means the backend cannot tell whether its
+    /// commit point was reached (`SQLite` reports it for a failed `COMMIT`):
+    /// the batch may have been published, so read the destination before
+    /// submitting it again.
+    fn import_batch(&self, batch: &ImportBatch) -> Result<ImportBatchResult>;
+}

@@ -33,8 +33,10 @@
 //! such as the empty file a breaker killed between creating and writing it
 //! leaves behind, is neither a fence nor absence. The breaker stops there,
 //! and the waiter keeps its ordinary backoff and reports its timeout with the
-//! marker path. Like a pre-lease lock below, it is never removed
-//! automatically: nothing in it proves whose it is or that its writer is gone.
+//! marker path. While the observed generation's append ticket exists, it is
+//! never removed automatically: nothing in it proves whose it is or that its
+//! writer is gone. Once that generation has no ticket and no candidate, the
+//! sweep at the next open removes it with the generation's other sidecars.
 //!
 //! A pre-lease symlink/file is still readable for diagnostics and mixed-version
 //! timeout messages, but it is never automatically reclaimed: without a
@@ -71,11 +73,13 @@ use super::durable_dir;
 use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::id::WorkerId;
-use crate::telemetry::{Metric, OperationId, Outcome, duration_micros, record};
+use crate::telemetry::{Metric, OperationId, Outcome};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 /// How long to sleep between attempts, at most.
@@ -91,10 +95,10 @@ fn lock_io_error(path: &Path, err: &std::io::Error) -> Error {
 
 /// Records one terminal append-lock acquisition result.
 fn record_lock_acquisition(started: Instant, outcome: Outcome) {
-    record(
+    crate::telemetry::record(
         Metric::JournalLockWait,
         outcome,
-        duration_micros(started.elapsed()),
+        crate::telemetry::duration_micros(started.elapsed()),
         OperationId::NONE,
     );
 }
@@ -111,9 +115,12 @@ fn acquisition_outcome(contended: bool, terminal: Outcome) -> Outcome {
     }
 }
 
-/// The process-local part of a lease nonce. The process id is mixed in below,
-/// so separate worker processes do not start with the same nonce sequence.
+/// The per-process counter part of a lease nonce; [`next_nonce`] mixes it
+/// with a per-process random seed.
 static NEXT_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// This process's random nonce seed, drawn once (see [`next_nonce`]).
+static NONCE_SEED: OnceLock<u64> = OnceLock::new();
 
 /// An acquired lease. Dropping it releases the lease if this generation still
 /// owns the published directory.
@@ -347,6 +354,13 @@ impl FileLock {
             std::thread::sleep(backoff);
             backoff = (backoff * 2).min(MAX_BACKOFF);
         }
+    }
+
+    /// Removes sidecars left by generations that no longer hold or contend
+    /// for the lease. Call it while holding the lease, once per open:
+    /// it scans the lock's directory.
+    pub(super) fn sweep_orphan_sidecars(&self) {
+        sweep_orphan_sidecars(&self.lease.path, self.lease.identity.nonce);
     }
 
     /// Verifies this lease's identity, epoch and freshness before mutation.
@@ -593,6 +607,9 @@ impl LeaseState {
         }
         let _ = std::fs::remove_file(&self.heartbeat_path);
         let _ = std::fs::remove_file(&self.append_ticket_path);
+        // O(1): only the current epoch's marker. Markers a breaker left for
+        // older epochs belong to a generation with no ticket once this
+        // returns, so the next open's `sweep_orphan_sidecars` collects them.
         if let Ok(status) = self.status.lock() {
             let _ =
                 std::fs::remove_file(revoke_path(&self.path, self.identity.nonce, status.epoch));
@@ -697,14 +714,39 @@ impl Owner {
     }
 }
 
-/// Creates a process/generation-unique nonce without adding a random or OS
-/// dependency to the core. A live process id separates independent atomic
-/// sequences; the counter separates acquisitions in one process.
+/// Creates a lease nonce unique to this acquisition without adding a random
+/// dependency to the core.
+///
+/// Nonces name the append ticket, sidecars and revoke markers, so they must
+/// differ across processes that share a journal directory, including
+/// processes on other hosts or in other PID namespaces, and a restarted
+/// container whose worker reuses the previous incarnation's process id.
+/// The seed comes from the standard library's per-process random hash keys
+/// ([`RandomState`]), mixed with the process id and the wall clock. Within a
+/// process, the counter added to the seed passes through a bijective mix, so
+/// one process never repeats a nonce. Exclusive file creation still turns
+/// any cross-process collision into a retry with the next nonce.
 fn next_nonce() -> u64 {
+    let seed = *NONCE_SEED.get_or_init(|| {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        hasher.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos()),
+        );
+        hasher.finish()
+    });
     let counter = NEXT_NONCE.fetch_add(1, Ordering::Relaxed);
-    let pid = u64::from(std::process::id());
-    let nonce = (pid << 32) ^ counter;
+    let nonce = mix64(seed.wrapping_add(counter));
     if nonce == 0 { 1 } else { nonce }
+}
+
+/// `SplitMix64`'s finalizer: a bijection on `u64` that spreads nearby inputs.
+const fn mix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 /// `<path>.candidate-<nonce>` is built completely before publication.
@@ -732,6 +774,48 @@ fn append_ticket_path(path: &Path, nonce: u64) -> PathBuf {
 /// `<path>.revoke-<nonce>-<epoch>` fences the epoch a stale breaker observed.
 fn revoke_path(path: &Path, nonce: u64, epoch: u64) -> PathBuf {
     append_suffix(path, &format!(".revoke-{nonce}-{epoch}"))
+}
+
+/// Cleans revoke markers, heartbeat sidecars and heartbeat renewal temps
+/// whose generation has no published or in-flight lease. An append ticket
+/// protects a generation from ticket creation until release, a candidate
+/// covers the same window, and the current owner is always retained. This
+/// includes an incomplete revoke marker: once its generation has no ticket
+/// or candidate, no breaker can still be writing it. One directory scan, so
+/// it runs once per open, never per mutation.
+fn sweep_orphan_sidecars(path: &Path, active_nonce: u64) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Some(name) = path.file_name() else {
+        return;
+    };
+    let name = name.to_string_lossy();
+    let lease_prefix = format!("{name}.lease-");
+    let revoke_prefix = format!("{name}.revoke-");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        let nonce = file_name
+            .strip_prefix(&lease_prefix)
+            .or_else(|| file_name.strip_prefix(&revoke_prefix))
+            // `<nonce>`, `<nonce>-<epoch>` or `<nonce>.renew-<epoch>`.
+            .and_then(|suffix| suffix.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|value| value.parse::<u64>().ok());
+        let Some(nonce) = nonce else {
+            continue;
+        };
+        if nonce == active_nonce
+            || append_ticket_path(path, nonce).symlink_metadata().is_ok()
+            || candidate_path(path, nonce).symlink_metadata().is_ok()
+        {
+            continue;
+        }
+        let _ = std::fs::remove_file(entry.path());
+    }
 }
 
 /// The result of inspecting a generation-specific revoke marker.
@@ -1013,8 +1097,9 @@ enum StaleBreak {
     Kept,
     /// The observed epoch's revoke marker exists but is not a complete
     /// matching marker, so it is neither this breaker's fence nor absence. A
-    /// breaker killed between creating and writing it leaves this state, and
-    /// nothing removes it automatically.
+    /// breaker killed between creating and writing it leaves this state; only
+    /// the open-time sweep removes it, once the observed generation's append
+    /// ticket and candidate are gone.
     Blocked(PathBuf),
 }
 
@@ -1135,7 +1220,6 @@ mod tests {
     use crate::clock::{Clock, ManualClock};
     use crate::id::WorkerId;
     use crate::telemetry::METRICS_TARGET;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -1206,7 +1290,7 @@ mod tests {
             event.record(&mut captured);
             self.events
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .expect("lock event capture mutex poisoned")
                 .push(captured);
         }
 
@@ -1276,13 +1360,15 @@ mod tests {
         open_global_metrics_gate();
         let dir = super::super::tests::temp_dir("lock-telemetry-panic");
         let path = dir.path().join("study.jsonl.lock");
+        let thread_path = path.clone();
         let clock = Arc::new(ManualClock::new(2_000));
-        let clock_dyn: Arc<dyn Clock> = clock;
-        let result = catch_unwind(AssertUnwindSafe(|| {
+        let result = std::thread::spawn(move || {
+            let clock_dyn: Arc<dyn Clock> = clock;
             tracing::subscriber::with_default(PanicSubscriber, || {
-                let _ = FileLock::acquire(&path, WorkerId::new(1), &clock_dyn, 10, 50);
+                let _ = FileLock::acquire(&thread_path, WorkerId::new(1), &clock_dyn, 10, 50);
             });
-        }));
+        })
+        .join();
         result.expect_err("lock telemetry panic must propagate");
         path.symlink_metadata()
             .expect_err("RAII lock must release after a success-record panic");
@@ -1312,7 +1398,7 @@ mod tests {
         );
         let outcomes: Vec<String> = events
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("lock event capture mutex poisoned")
             .iter()
             .filter(|event| event.metric == "journal_lock_wait")
             .map(|event| event.outcome.clone())
@@ -1356,6 +1442,105 @@ mod tests {
         let recovered = lock(&path, 2, &clock, 10);
         assert_eq!(super::read_owner(&path).unwrap().worker, WorkerId::new(2));
         drop(recovered);
+    }
+
+    #[test]
+    fn released_generations_stale_epoch_marker_is_swept_at_next_open() {
+        let dir = super::super::tests::temp_dir("lock-release-revoke-cleanup");
+        let path = dir.path().join("study.jsonl.lock");
+        let clock = Arc::new(ManualClock::new(1_750));
+        let held = lock(&path, 1, &clock, 10);
+        let stale_marker = super::revoke_path(&path, held.lease.identity.nonce, 99);
+        std::fs::write(&stale_marker, b"stale epoch").unwrap();
+
+        drop(held);
+        assert!(
+            stale_marker.symlink_metadata().is_ok(),
+            "release stays O(1): it removes only the current epoch's marker"
+        );
+
+        let next = lock(&path, 2, &clock, 10);
+        next.sweep_orphan_sidecars();
+        assert!(
+            stale_marker.symlink_metadata().is_err(),
+            "the open sweep must collect a released generation's older markers"
+        );
+        drop(next);
+    }
+
+    #[test]
+    fn acquire_alone_never_scans_for_sidecars() {
+        let dir = super::super::tests::temp_dir("lock-acquire-no-sweep");
+        let path = dir.path().join("study.jsonl.lock");
+        let clock = Arc::new(ManualClock::new(1_775));
+        let orphan = super::heartbeat_path(&path, u64::MAX - 3);
+        std::fs::write(&orphan, b"orphan").unwrap();
+
+        let held = lock(&path, 1, &clock, 10);
+
+        assert!(
+            orphan.symlink_metadata().is_ok(),
+            "a per-mutation acquire must not pay for a directory scan"
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn open_sweep_removes_orphan_sidecars_and_keeps_live_generations() {
+        let dir = super::super::tests::temp_dir("lock-open-sidecar-sweep");
+        let path = dir.path().join("study.jsonl.lock");
+        let clock = Arc::new(ManualClock::new(1_800));
+        let orphan_nonce = u64::MAX - 17;
+        let orphan_owner = Owner {
+            worker: WorkerId::new(99),
+            nonce: orphan_nonce,
+            epoch: 1,
+            at_millis: 1_000,
+        };
+        let heartbeat = super::heartbeat_path(&path, orphan_nonce);
+        let revoke = super::revoke_path(&path, orphan_nonce, 1);
+        let renew_temp = super::append_suffix(&heartbeat, ".renew-4");
+        std::fs::write(&heartbeat, orphan_owner.encode()).unwrap();
+        std::fs::write(&revoke, orphan_owner.encode()).unwrap();
+        std::fs::write(&renew_temp, orphan_owner.encode()).unwrap();
+
+        // A contender between ticket creation and publication, and one
+        // still building its candidate: both keep their sidecars.
+        let ticketed = u64::MAX - 29;
+        let ticketed_heartbeat = super::heartbeat_path(&path, ticketed);
+        std::fs::write(super::append_ticket_path(&path, ticketed), b"").unwrap();
+        std::fs::write(&ticketed_heartbeat, b"live").unwrap();
+        let building = u64::MAX - 31;
+        let building_revoke = super::revoke_path(&path, building, 2);
+        std::fs::create_dir(super::candidate_path(&path, building)).unwrap();
+        std::fs::write(&building_revoke, b"live").unwrap();
+
+        let held = lock(&path, 1, &clock, 10);
+        held.sweep_orphan_sidecars();
+
+        for (orphan, what) in [
+            (&heartbeat, "heartbeat"),
+            (&revoke, "revoke marker"),
+            (&renew_temp, "heartbeat renewal temp"),
+        ] {
+            assert!(
+                orphan.symlink_metadata().is_err(),
+                "the open sweep must remove an orphan generation's {what}"
+            );
+        }
+        assert!(
+            ticketed_heartbeat.symlink_metadata().is_ok(),
+            "a generation holding an append ticket keeps its heartbeat"
+        );
+        assert!(
+            building_revoke.symlink_metadata().is_ok(),
+            "a generation with a candidate keeps its revoke marker"
+        );
+        assert!(
+            held.lease.heartbeat_path.symlink_metadata().is_ok(),
+            "the sweeping owner keeps its own heartbeat"
+        );
+        drop(held);
     }
 
     #[test]
@@ -1462,6 +1647,40 @@ mod tests {
         drop(successor);
     }
 
+    /// A restarted container's worker often has the same process id as the
+    /// incarnation before it. Revoke markers that incarnation left behind are
+    /// named by `(nonce, epoch)`, so a nonce derived only from the process id
+    /// and a per-process counter would make the new lease read one of them as
+    /// its own fence and lose itself on the first renewal.
+    #[test]
+    fn a_previous_same_pid_incarnations_revoke_markers_do_not_fence_a_new_lease() {
+        let dir = super::super::tests::temp_dir("lock-same-pid-incarnation");
+        let path = dir.path().join("study.jsonl.lock");
+        let clock = Arc::new(ManualClock::new(7_000));
+        let pid = u64::from(std::process::id());
+        // The counter values a previous incarnation with this pid used,
+        // generously around this process's current position (other tests
+        // acquire concurrently).
+        let start = super::NEXT_NONCE.load(std::sync::atomic::Ordering::SeqCst);
+        for counter in start..start + 4096 {
+            let nonce = (pid << 32) ^ counter;
+            let stale = Owner {
+                worker: WorkerId::new(1),
+                nonce,
+                epoch: 1,
+                at_millis: 1_000,
+            };
+            std::fs::write(super::revoke_path(&path, nonce, 1), stale.encode()).unwrap();
+        }
+        let mut lease = lock(&path, 1, &clock, 10_000);
+        stop_renewer(&mut lease);
+        lease
+            .lease
+            .renew()
+            .expect("a fresh lease is not fenced by an earlier incarnation's marker");
+        drop(lease);
+    }
+
     #[test]
     fn revoke_marker_creation_failure_cannot_break_the_observed_owner() {
         let dir = super::super::tests::temp_dir("lock-revoke-create-failure");
@@ -1529,7 +1748,8 @@ mod tests {
             super::revoke_path(&path, held.nonce, held.epoch),
         )
         .unwrap();
-        old.lease
+        let _ = old
+            .lease
             .renew()
             .expect_err("an expired lease cannot renew");
         assert_eq!(
@@ -1615,7 +1835,7 @@ mod tests {
         let observer_clock = Arc::new(ManualClock::new(u64::MAX));
         let observer: Arc<dyn Clock> = observer_clock;
         let blocked = FileLock::acquire(&path, WorkerId::new(2), &observer, 300, 900);
-        blocked.expect_err("a renewing owner must not be stolen");
+        let _ = blocked.expect_err("a renewing owner must not be stolen");
 
         // Once renewal really stops, the same observer may reclaim after its
         // local grace period; no wall-clock jump is needed.
@@ -1647,7 +1867,7 @@ mod tests {
         let blocked_clock: Arc<dyn Clock> = clock;
         // The contender waits past a full grace window while renewal continues.
         let blocked = FileLock::acquire(&path, WorkerId::new(2), &blocked_clock, 300, 900);
-        blocked.expect_err("a renewed long mutation must not be stolen");
+        let _ = blocked.expect_err("a renewed long mutation must not be stolen");
         drop(old);
     }
 

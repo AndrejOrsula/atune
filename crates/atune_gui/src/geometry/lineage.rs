@@ -9,7 +9,7 @@
 //! spaced left-to-right within each level — which the app draws as nodes and
 //! parent→child edges.
 
-use super::{P, index_fraction};
+use super::shared::P;
 use atune_core::study::LineageEntry;
 use std::collections::BTreeMap;
 
@@ -66,7 +66,7 @@ pub(crate) fn lineage_tree(entries: &[LineageEntry]) -> LineageTree {
         .zip(&depths)
         .map(|(entry, &depth)| {
             let slot = per_level_next.entry(depth).or_default();
-            let x = index_fraction(*slot, per_level_count[&depth]);
+            let x = super::shared::index_fraction(*slot, per_level_count[&depth]);
             *slot += 1;
             LineageNode {
                 number: entry.number.get(),
@@ -189,9 +189,9 @@ mod tests {
     use super::lineage_tree;
     use crate::demo;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
-    use atune_core::space::Assignment;
-    use atune_core::study::{Direction, LineageEntry, StudyView, fork_lineage};
+    use atune_core::study::{Direction, LineageEntry, StudyView};
     use atune_core::trial::{FrozenTrial, TrialState};
+    use std::collections::BTreeMap;
 
     fn trial(number: u64, parent: Option<TrialId>, value: f64) -> FrozenTrial {
         let mut t = FrozenTrial::new(
@@ -210,13 +210,15 @@ mod tests {
         parents
             .iter()
             .enumerate()
-            .map(|(number, &(trial, parent))| LineageEntry {
-                trial: TrialId::new(trial + 1),
-                number: TrialNumber::new(number as u64),
-                parent: parent.map(|parent| TrialId::new(parent + 1)),
-                mutation: Assignment::new(),
-                value: None,
-                origin: None,
+            .map(|(number, &(trial, parent))| {
+                LineageEntry::new(
+                    TrialId::new(trial + 1),
+                    TrialNumber::new(number as u64),
+                    parent.map(|parent| TrialId::new(parent + 1)),
+                    atune_core::space::Assignment::new(),
+                    None,
+                    None,
+                )
             })
             .collect()
     }
@@ -224,7 +226,7 @@ mod tests {
     /// Independent copy of the original bounded ancestor walk, used as the
     /// behavior oracle for varied parent graphs.
     fn reference_depths(entries: &[LineageEntry]) -> Vec<usize> {
-        let index: std::collections::BTreeMap<_, _> = entries
+        let index: BTreeMap<_, _> = entries
             .iter()
             .enumerate()
             .map(|(index, entry)| (entry.trial, index))
@@ -270,7 +272,7 @@ mod tests {
         view.upsert(trial(1, Some(TrialId::new(1)), 3.0));
         view.upsert(trial(2, Some(TrialId::new(2)), 2.0));
         view.upsert(trial(3, Some(TrialId::new(1)), 4.0));
-        let tree = lineage_tree(&fork_lineage(&view));
+        let tree = lineage_tree(&atune_core::study::fork_lineage(&view));
 
         assert_eq!(tree.max_depth, 2);
         let depths: Vec<usize> = tree.nodes.iter().map(|n| n.depth).collect();
@@ -292,7 +294,7 @@ mod tests {
         let mut view = StudyView::new(StudyId::new(0), vec![Direction::Minimize], None);
         view.upsert(trial(0, None, 1.0));
         view.upsert(trial(1, None, 2.0));
-        let tree = lineage_tree(&fork_lineage(&view));
+        let tree = lineage_tree(&atune_core::study::fork_lineage(&view));
         assert_eq!(tree.max_depth, 0);
         assert_eq!(tree.edges, [] as [(usize, usize); 0]);
         assert!(tree.nodes.iter().all(|n| n.pos.y == 0.5));
@@ -301,7 +303,7 @@ mod tests {
     #[test]
     fn the_demo_pbt_study_has_a_fork_tree() {
         let data = &demo::demo_studies()[0];
-        let tree = lineage_tree(&fork_lineage(&data.view));
+        let tree = lineage_tree(&atune_core::study::fork_lineage(&data.view));
         assert!(
             tree.max_depth >= 1,
             "the demo forks at least one generation"

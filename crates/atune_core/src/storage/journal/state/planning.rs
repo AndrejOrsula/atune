@@ -1,6 +1,8 @@
 //! state planning and mutation construction.
 
 #[cfg(test)]
+use super::OUTBOX_VISITS;
+#[cfg(test)]
 use super::SYNC_VISITS;
 use super::{
     BTreeMap, BorrowedOutboxRecord, Cursor, Distribution, Error, Excluded,
@@ -9,12 +11,11 @@ use super::{
     OutboxRecord, ParamEntry, ParamValue, ParamValueRepr, Result, Scope, SnapshotConsistency,
     SnapshotRequest, StateBlob, StorageSnapshot, StudyConfig, StudyCreateOutcome, StudyId,
     StudyLoadOutcome, StudySummary, SyncPage, TrialDelta, TrialId, TrialNumber, TrialRecord,
-    TrialState, TrialTemplate, TrialTemplateRepr, Unbounded, UserAttrs, canonical_state_scope,
-    finalization_blob, finalization_scope, is_reserved_finalization_scope, no_study, no_trial,
-    overflow, plan_finalization_acquire, plan_finalization_release, plan_finalization_renew,
-    read_finalization_observation, unsupported, validate_finalization_access,
-    validate_outbox_terminal, validate_user_attr_key,
+    TrialState, TrialTemplate, TrialTemplateRepr, Unbounded, UserAttrs,
 };
+use crate::attrs;
+use crate::id::WorkerId;
+use crate::storage::{finalization, lifecycle};
 
 impl JournalState {
     // ---------------------------------------------------------------- reads
@@ -24,7 +25,7 @@ impl JournalState {
         self.studies
             .get(&study)
             .map(|entry| entry.cfg.clone())
-            .ok_or_else(|| no_study(study))
+            .ok_or_else(|| super::no_study(study))
     }
 
     /// Lists study identities in the journal's stable id order.
@@ -55,7 +56,7 @@ impl JournalState {
         self.studies
             .get(&study)
             .map(|entry| entry.user_attrs.clone())
-            .ok_or_else(|| no_study(study))
+            .ok_or_else(|| super::no_study(study))
     }
 
     /// One trial's snapshot.
@@ -63,14 +64,17 @@ impl JournalState {
         self.trials
             .get(&trial)
             .map(|entry| entry.trial.clone())
-            .ok_or_else(|| no_trial(trial))
+            .ok_or_else(|| super::no_trial(trial))
     }
 
     /// Returns the complete current lease observation for raw or managed
     /// records. Raw records have the zero metadata values used by the memory
     /// oracle; managed records read their durable owner/epoch/sequence.
     pub(crate) fn observe_lifecycle(&self, trial: TrialId) -> Result<LeaseObservation> {
-        let entry = self.trials.get(&trial).ok_or_else(|| no_trial(trial))?;
+        let entry = self
+            .trials
+            .get(&trial)
+            .ok_or_else(|| super::no_trial(trial))?;
         let life = self.lifecycle.get(&trial);
         Ok(LeaseObservation::new(
             trial,
@@ -94,9 +98,9 @@ impl JournalState {
         study: StudyId,
     ) -> Result<FinalizationObservation> {
         if !self.studies.contains_key(&study) {
-            return Err(no_study(study));
+            return Err(super::no_study(study));
         }
-        read_finalization_observation(study, finalization_blob(self, study))
+        finalization::read_finalization_observation(study, super::finalization_blob(self, study))
     }
 
     /// Plans a durable finalization claim acquisition as an ordinary state
@@ -107,12 +111,12 @@ impl JournalState {
         request: FinalizationAcquireRequest,
     ) -> Result<(Op, FinalizationToken)> {
         if !self.studies.contains_key(&request.study) {
-            return Err(no_study(request.study));
+            return Err(super::no_study(request.study));
         }
-        let scope = finalization_scope(request.study);
+        let scope = finalization::finalization_scope(request.study);
         let (blob, token) = {
             let current = self.states.get(&scope);
-            plan_finalization_acquire(current, request)?
+            finalization::plan_finalization_acquire(current, request)?
         };
         Ok((Op::PutState { scope, blob }, token))
     }
@@ -124,12 +128,12 @@ impl JournalState {
         token: FinalizationToken,
     ) -> Result<(Op, FinalizationObservation)> {
         if !self.studies.contains_key(&token.study()) {
-            return Err(no_study(token.study()));
+            return Err(super::no_study(token.study()));
         }
-        let scope = finalization_scope(token.study());
+        let scope = finalization::finalization_scope(token.study());
         let (blob, observation) = {
             let current = self.states.get(&scope);
-            plan_finalization_renew(current, token)?
+            finalization::plan_finalization_renew(current, token)?
         };
         Ok((Op::PutState { scope, blob }, observation))
     }
@@ -138,12 +142,12 @@ impl JournalState {
     /// record. The activation fence remains in the replacement blob.
     pub(crate) fn plan_finalization_release(&self, token: FinalizationToken) -> Result<(Op, ())> {
         if !self.studies.contains_key(&token.study()) {
-            return Err(no_study(token.study()));
+            return Err(super::no_study(token.study()));
         }
-        let scope = finalization_scope(token.study());
+        let scope = finalization::finalization_scope(token.study());
         let (blob, result) = {
             let current = self.states.get(&scope);
-            plan_finalization_release(current, token)?
+            finalization::plan_finalization_release(current, token)?
         };
         Ok((Op::PutState { scope, blob }, result))
     }
@@ -170,7 +174,7 @@ impl JournalState {
         let study = self
             .studies
             .get(&study_id)
-            .ok_or_else(|| no_study(study_id))?;
+            .ok_or_else(|| super::no_study(study_id))?;
         let study_seq = study.seq;
         let Some(cursor) = request.after() else {
             return Ok(study_seq);
@@ -210,14 +214,19 @@ impl JournalState {
         // Outboxes are derived from terminal operations, but keeping this check
         // at the page boundary makes forged or otherwise inconsistent in-memory
         // state fail closed instead of producing a cursor that cannot be resumed.
-        validate_outbox_terminal("outbox", cursor.key(), record, trial.trial.state)?;
+        lifecycle::validate_outbox_terminal("outbox", cursor.key(), record, trial.trial.state)?;
         Ok(cursor.horizon())
     }
 
-    /// Selects one page's borrowed outbox candidates in one metadata pass.
+    /// Selects one page's borrowed outbox candidates in ascending position.
     ///
-    /// The core page assembler retains only the smallest bounded subset and
-    /// measures each selected payload before cloning it. This iterator thus
+    /// The study's trials are read in sequence order from the cursor's
+    /// position, through the `updates` index [`sync`](Self::sync) reads, and
+    /// each contributes its own outboxes; so a page visits the records at and
+    /// after its cursor instead of every outbox the journal holds, and
+    /// the caller may stop once the page's retained limit is reached. The core
+    /// page assembler still retains only the smallest bounded subset and
+    /// measures each selected payload before cloning it, so this iterator
     /// never materializes the journal's complete outbox history.
     pub(crate) fn outbox_page_candidates(
         &self,
@@ -225,32 +234,44 @@ impl JournalState {
         after: Option<(u64, OutboxKey)>,
         horizon: u64,
     ) -> impl Iterator<Item = Result<BorrowedOutboxRecord<'_>>> + '_ {
-        self.outboxes.iter().filter_map(move |(key, record)| {
-            let Some(trial) = self.trials.get(&key.trial_id()) else {
-                return Some(Err(no_trial(key.trial_id())));
-            };
-            if trial.study != study_id || trial.seq > horizon {
-                return None;
-            }
-            let position = (trial.seq, *key);
-            if after.is_some_and(|after| position <= after) {
-                return None;
-            }
-            Some(
-                validate_outbox_terminal("outbox", *key, record, trial.trial.state).map(|()| {
-                    BorrowedOutboxRecord {
-                        terminal_seq: trial.seq,
-                        key: *key,
-                        record,
-                    }
-                }),
-            )
-        })
+        let start = after.map_or((0, TrialId::new(0)), |(seq, key)| (seq, key.trial_id()));
+        self.studies
+            .get(&study_id)
+            .into_iter()
+            .flat_map(move |study| study.updates.range(start..))
+            .take_while(move |(seq, _)| *seq <= horizon)
+            .flat_map(move |&(seq, trial_id)| {
+                let first = OutboxKey::new(trial_id, WorkerId::new(0), 0);
+                let last = OutboxKey::new(trial_id, WorkerId::new(u64::MAX), u64::MAX);
+                self.outboxes
+                    .range(first..=last)
+                    .map(move |(key, record)| (seq, trial_id, *key, record))
+            })
+            .inspect(|_| {
+                #[cfg(test)]
+                OUTBOX_VISITS.set(OUTBOX_VISITS.get() + 1);
+            })
+            .filter(move |(seq, _, key, _)| after.is_none_or(|after| (*seq, *key) > after))
+            .map(move |(seq, trial_id, key, record)| {
+                let trial = self
+                    .trials
+                    .get(&trial_id)
+                    .ok_or_else(|| super::no_trial(trial_id))?;
+                lifecycle::validate_outbox_terminal("outbox", key, record, trial.trial.state)?;
+                Ok(BorrowedOutboxRecord {
+                    terminal_seq: seq,
+                    key,
+                    record,
+                })
+            })
     }
 
     /// Everything that happened in `study` after `cursor`.
     pub(crate) fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
-        let entry = self.studies.get(&study).ok_or_else(|| no_study(study))?;
+        let entry = self
+            .studies
+            .get(&study)
+            .ok_or_else(|| super::no_study(study))?;
         let deltas: Vec<TrialDelta> = entry
             .updates
             .range((Excluded((cursor.get(), TrialId::new(u64::MAX))), Unbounded))
@@ -294,7 +315,10 @@ impl JournalState {
                 more: false,
             });
         }
-        let entry = self.studies.get(&study).ok_or_else(|| no_study(study))?;
+        let entry = self
+            .studies
+            .get(&study)
+            .ok_or_else(|| super::no_study(study))?;
         let delta = |(seq, id): &(u64, TrialId)| {
             self.trials
                 .get(id)
@@ -370,7 +394,7 @@ impl JournalState {
                 let trial = self
                     .trials
                     .get(&record.key.trial_id())
-                    .ok_or_else(|| no_trial(record.key.trial_id()))?;
+                    .ok_or_else(|| super::no_trial(record.key.trial_id()))?;
                 if trial.study == request.study() {
                     outboxes.push(record.clone());
                 }
@@ -395,7 +419,7 @@ impl JournalState {
         // `Error::InvalidSpace` here if one ever could.
         cfg.validate()?;
         if self.next_study == u64::MAX {
-            return Err(overflow("study id"));
+            return Err(super::overflow("study id"));
         }
         let study = StudyId::new(self.next_study);
         Ok((Op::CreateStudy { study, config: cfg }, study))
@@ -425,19 +449,24 @@ impl JournalState {
         template: Option<&TrialTemplate>,
         now: u64,
     ) -> Result<(Op, TrialRecord)> {
-        let entry = self.studies.get(&study).ok_or_else(|| no_study(study))?;
+        let entry = self
+            .studies
+            .get(&study)
+            .ok_or_else(|| super::no_study(study))?;
         let number = entry.next_number;
         // Reserve everything before anything is written: an overflow must
         // leave the study exactly as it was rather than half-advanced.
         number
             .checked_add(1)
-            .ok_or_else(|| overflow("trial number"))?;
+            .ok_or_else(|| super::overflow("trial number"))?;
         entry
             .seq
             .checked_add(1)
-            .ok_or_else(|| overflow("sequence"))?;
+            .ok_or_else(|| super::overflow("sequence"))?;
         let raw_id = self.next_trial;
-        raw_id.checked_add(1).ok_or_else(|| overflow("trial id"))?;
+        raw_id
+            .checked_add(1)
+            .ok_or_else(|| super::overflow("trial id"))?;
 
         let id = TrialId::new(raw_id);
         let number = TrialNumber::new(number);
@@ -470,9 +499,12 @@ impl JournalState {
         to: TrialState,
     ) -> Result<Option<Op>> {
         if self.lifecycle.contains_key(&trial) {
-            return Err(unsupported("try_transition"));
+            return Err(super::unsupported("try_transition"));
         }
-        let entry = self.trials.get(&trial).ok_or_else(|| no_trial(trial))?;
+        let entry = self
+            .trials
+            .get(&trial)
+            .ok_or_else(|| super::no_trial(trial))?;
         // The current-state check comes first, so a stale `from` can never be
         // reported as an illegal transition.
         if entry.trial.state != from {
@@ -497,7 +529,7 @@ impl JournalState {
         let seen = &self
             .studies
             .get(&study)
-            .ok_or_else(|| no_study(study))?
+            .ok_or_else(|| super::no_study(study))?
             .seen;
 
         let mut in_batch: BTreeMap<&str, &Distribution> = BTreeMap::new();
@@ -552,7 +584,7 @@ impl JournalState {
         let expected = self
             .studies
             .get(&study)
-            .ok_or_else(|| no_study(study))?
+            .ok_or_else(|| super::no_study(study))?
             .cfg
             .directions()
             .len();
@@ -575,8 +607,10 @@ impl JournalState {
         key: &str,
         value: serde_json::Value,
     ) -> Result<Op> {
-        validate_user_attr_key(key)?;
-        self.studies.get(&study).ok_or_else(|| no_study(study))?;
+        attrs::validate_user_attr_key(key)?;
+        self.studies
+            .get(&study)
+            .ok_or_else(|| super::no_study(study))?;
         Ok(Op::SetStudyUserAttr {
             study,
             key: key.to_owned(),
@@ -591,7 +625,7 @@ impl JournalState {
         key: &str,
         value: serde_json::Value,
     ) -> Result<Op> {
-        validate_user_attr_key(key)?;
+        attrs::validate_user_attr_key(key)?;
         self.writable(trial, "set_trial_user_attr")?;
         Ok(Op::SetTrialUserAttr {
             trial,
@@ -618,7 +652,7 @@ impl JournalState {
     /// Validates a state write: the scope's owner has to exist.
     pub(crate) fn plan_put_state(&self, scope: Scope, blob: StateBlob) -> Result<Op> {
         if let Some(trial) = self.managed_trial_for_scope(&scope) {
-            return Err(unsupported(&format!("put_state for {trial}")));
+            return Err(super::unsupported(&format!("put_state for {trial}")));
         }
         match &scope {
             Scope::Study(study)
@@ -626,15 +660,15 @@ impl JournalState {
             | Scope::Scheduler(study)
             | Scope::Named(study, _) => {
                 if !self.studies.contains_key(study) {
-                    return Err(no_study(*study));
+                    return Err(super::no_study(*study));
                 }
-                if is_reserved_finalization_scope(&scope, *study) {
+                if finalization::is_reserved_finalization_scope(&scope, *study) {
                     return Err(Error::Unsupported(
                         "finalization ownership state is reserved".into(),
                     ));
                 }
-                if canonical_state_scope(&scope).is_some() {
-                    validate_finalization_access(
+                if super::canonical_state_scope(&scope).is_some() {
+                    super::validate_finalization_access(
                         self,
                         *study,
                         None,
@@ -644,7 +678,7 @@ impl JournalState {
             }
             Scope::Trial(trial) => {
                 if !self.trials.contains_key(trial) {
-                    return Err(no_trial(*trial));
+                    return Err(super::no_trial(*trial));
                 }
             }
         }

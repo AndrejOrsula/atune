@@ -22,14 +22,15 @@
 
 #![expect(clippy::float_cmp, reason = "tests compare exact constants")]
 
+use super::helpers;
 use super::linalg::{self, MAX_CONDITION};
 use super::{
     Cmaes, Config, Constants, MAX_DIMENSION, MAX_POPULATION, MIN_POPULATION, STATE_KIND,
-    STATE_VERSION, Settings, box_muller, default_population_size, is_continuous, standard_normals,
+    STATE_VERSION, Settings, box_muller, default_population_size, is_continuous,
 };
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::sampler::Sampler;
-use atune_core::seed::{rng_from_seed, seed_for_name};
+use atune_core::seed;
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use atune_core::storage::StateBlob;
 use atune_core::study::{Direction, StudyView};
@@ -46,9 +47,9 @@ fn legacy() -> Cmaes {
 
 /// A two-parameter continuous space — the workhorse.
 fn bowl_space() -> SpaceSchema {
-    SpaceSchema::new([
-        ParamSpec::new("x", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
-        ParamSpec::new("y", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
+    SpaceSchema::try_new([
+        ParamSpec::try_new("x", Distribution::try_new_with_float(-5.0, 5.0).unwrap()).unwrap(),
+        ParamSpec::try_new("y", Distribution::try_new_with_float(-5.0, 5.0).unwrap()).unwrap(),
     ])
     .unwrap()
 }
@@ -57,20 +58,44 @@ fn bowl_space() -> SpaceSchema {
 /// Two of them (`lr`, `plain`) are continuous and therefore CMA-ES-driven; the
 /// rest are drawn independently.
 fn mixed_space() -> SpaceSchema {
-    SpaceSchema::new([
-        ParamSpec::new("lr", Distribution::float_log(1e-5, 1e-1).unwrap()).unwrap(),
-        ParamSpec::new("plain", Distribution::float(-2.0, 7.5).unwrap()).unwrap(),
-        ParamSpec::new("stepped", Distribution::float_step(0.0, 1.0, 0.25).unwrap()).unwrap(),
-        ParamSpec::new("hidden", Distribution::int_log(16, 512).unwrap()).unwrap(),
-        ParamSpec::new("epochs", Distribution::int(1, 16).unwrap()).unwrap(),
-        ParamSpec::new("stepped_int", Distribution::int_step(0, 100, 7).unwrap()).unwrap(),
-        ParamSpec::new(
-            "opt",
-            Distribution::cat_labels(["adam", "sgd", "rmsprop"]).unwrap(),
+    SpaceSchema::try_new([
+        ParamSpec::try_new(
+            "lr",
+            Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
         )
         .unwrap(),
-        ParamSpec::new("amp", Distribution::boolean()).unwrap(),
-        ParamSpec::new("pinned", Distribution::float(1.5, 1.5).unwrap()).unwrap(),
+        ParamSpec::try_new(
+            "plain",
+            Distribution::try_new_with_float(-2.0, 7.5).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new(
+            "stepped",
+            Distribution::try_new_with_stepped_float(0.0, 1.0, 0.25).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new(
+            "hidden",
+            Distribution::try_new_with_log_int(16, 512).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("epochs", Distribution::try_new_with_int(1, 16).unwrap()).unwrap(),
+        ParamSpec::try_new(
+            "stepped_int",
+            Distribution::try_new_with_stepped_int(0, 100, 7).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new(
+            "opt",
+            Distribution::try_new_with_categorical_labels(["adam", "sgd", "rmsprop"]).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("amp", Distribution::new_with_boolean()).unwrap(),
+        ParamSpec::try_new(
+            "pinned",
+            Distribution::try_new_with_float(1.5, 1.5).unwrap(),
+        )
+        .unwrap(),
     ])
     .unwrap()
 }
@@ -82,7 +107,7 @@ fn view(space: Option<SpaceSchema>) -> StudyView {
 
 /// Trial metadata for trial `n` under study seed `seed`.
 fn meta(n: u64, seed: u64) -> TrialMeta {
-    TrialMeta::derive(TrialId::new(100 + n), TrialNumber::new(n), seed)
+    TrialMeta::new_with_study_seed(TrialId::new(100 + n), TrialNumber::new(n), seed)
 }
 
 /// A finished trial record for trial `n` carrying `params` and `value`.
@@ -225,7 +250,10 @@ fn the_lazy_eigendecomposition_rule_is_the_standard_one() {
     // …and it is exactly floor(1/(10·d·(c1+cmu))).
     let n = f64::from(u16::try_from(MAX_DIMENSION).unwrap());
     let want = (1.0 / (10.0 * n * (sparse.c_1 + sparse.c_mu))).floor();
-    assert_eq!(super::interval_from_rate(1.0 / want), sparse.eigen_interval);
+    assert_eq!(
+        super::state::interval_from_rate(1.0 / want),
+        sparse.eigen_interval
+    );
     assert!(
         (f64::from(u32::try_from(sparse.eigen_interval).unwrap()) - want).abs() < 1e-9,
         "{} vs {want}",
@@ -255,23 +283,26 @@ fn box_muller_is_the_hand_computed_transform() {
 /// they claim to be.
 #[test]
 fn the_normal_stream_is_standard_and_reproducible() {
-    let mut rng = rng_from_seed(seed_for_name(7, "cmaes"));
-    let sample = standard_normals(&mut rng, 20_000);
+    let mut rng = seed::rng_from_seed(seed::seed_for_name(7, "cmaes"));
+    let sample = helpers::standard_normals(&mut rng, 20_000);
     assert!(sample.iter().all(|z| z.is_finite()));
     let mean = sample.iter().sum::<f64>() / 20_000.0;
     let var = sample.iter().map(|z| (z - mean) * (z - mean)).sum::<f64>() / 20_000.0;
     assert!(mean.abs() < 0.03, "mean {mean}");
     assert!((var - 1.0).abs() < 0.05, "variance {var}");
 
-    let mut a = rng_from_seed(seed_for_name(7, "cmaes"));
-    let mut b = rng_from_seed(seed_for_name(7, "cmaes"));
-    assert_eq!(standard_normals(&mut a, 9), standard_normals(&mut b, 9));
+    let mut a = seed::rng_from_seed(seed::seed_for_name(7, "cmaes"));
+    let mut b = seed::rng_from_seed(seed::seed_for_name(7, "cmaes"));
+    assert_eq!(
+        helpers::standard_normals(&mut a, 9),
+        helpers::standard_normals(&mut b, 9)
+    );
     // An odd length discards the second deviate of the last pair, so the first
     // `n` of a longer draw are the same numbers.
-    let mut c = rng_from_seed(seed_for_name(7, "cmaes"));
-    let long = standard_normals(&mut c, 10);
-    let mut d = rng_from_seed(seed_for_name(7, "cmaes"));
-    let short = standard_normals(&mut d, 9);
+    let mut c = seed::rng_from_seed(seed::seed_for_name(7, "cmaes"));
+    let long = helpers::standard_normals(&mut c, 10);
+    let mut d = seed::rng_from_seed(seed::seed_for_name(7, "cmaes"));
+    let short = helpers::standard_normals(&mut d, 9);
     assert_eq!(&long[..9], &*short);
 }
 
@@ -401,9 +432,12 @@ fn symmetrization_averages_the_triangles() {
 /// generation on a 1-D space so the arithmetic is checkable by eye.
 #[test]
 fn the_mean_becomes_the_weighted_average_of_the_parents() {
-    let space =
-        SpaceSchema::new([ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap()])
-            .unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new(
+        "x",
+        Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+    )
+    .unwrap()])
+    .unwrap();
     let v = view(Some(space.clone()));
     // lambda = 4 for d = 1 -> mu = 2.
     let cmaes = legacy();
@@ -416,7 +450,11 @@ fn the_mean_becomes_the_weighted_average_of_the_parents() {
             .after_trial(&v, &finished(n, a, f64::from(u32::try_from(n).unwrap())))
             .unwrap();
     }
-    assert_eq!(cmaes.generation(), 1, "four offspring close one generation");
+    assert_eq!(
+        cmaes.generation().unwrap(),
+        1,
+        "four offspring close one generation"
+    );
 
     let constants = Constants::new(1, 4);
     let want: f64 = constants
@@ -425,7 +463,7 @@ fn the_mean_becomes_the_weighted_average_of_the_parents() {
         .zip(&points)
         .map(|(w, x)| w * x)
         .sum();
-    let mean = cmaes.mean().unwrap();
+    let mean = cmaes.mean().unwrap().unwrap();
     assert!(
         (mean[0] - want).abs() < 1e-12,
         "mean {} vs weighted average {want}",
@@ -440,9 +478,9 @@ fn the_mean_becomes_the_weighted_average_of_the_parents() {
 /// `σ' = σ₀·exp((c_σ/d_σ)(‖p_σ‖/χ_d − 1))`.
 #[test]
 fn the_step_size_follows_cumulative_step_size_adaptation() {
-    let space = SpaceSchema::new([
-        ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
-        ParamSpec::new("y", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new("x", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
+        ParamSpec::try_new("y", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
     ])
     .unwrap();
     let v = view(Some(space.clone()));
@@ -457,7 +495,7 @@ fn the_step_size_follows_cumulative_step_size_adaptation() {
             .after_trial(&v, &finished(n, a, f64::from(u32::try_from(n).unwrap())))
             .unwrap();
     }
-    assert_eq!(cmaes.generation(), 1);
+    assert_eq!(cmaes.generation().unwrap(), 1);
 
     let c = Constants::new(2, 6);
     // y_i = (x_i − 0.5)/sigma0, ranked by loss = trial number (already sorted).
@@ -471,14 +509,14 @@ fn the_step_size_follows_cumulative_step_size_adaptation() {
     let p_sigma = [gain * y_w[0], gain * y_w[1]];
     let norm = p_sigma[0].hypot(p_sigma[1]);
     let want = sigma0 * ((c.c_sigma / c.d_sigma) * ((norm / c.chi_n) - 1.0)).exp();
-    let got = cmaes.sigma().unwrap();
+    let got = cmaes.sigma().unwrap().unwrap();
     assert!(
         (got - want).abs() < 1e-12,
         "sigma {got} vs hand-computed {want}"
     );
 
     // And the mean moved to the weighted average, as above.
-    let mean = cmaes.mean().unwrap();
+    let mean = cmaes.mean().unwrap().unwrap();
     for i in 0..2 {
         let want: f64 = c.weights.iter().zip(&points).map(|(w, p)| w * p[i]).sum();
         assert!((mean[i] - want).abs() < 1e-12);
@@ -499,20 +537,23 @@ fn the_covariance_learns_the_landscape() {
         let value = 100.0_f64.mul_add(x * x, y * y);
         cmaes.after_trial(&v, &finished(n, a, value)).unwrap();
     }
-    assert!(cmaes.generation() >= 15, "the search must have advanced");
-    let cov = cmaes.covariance().unwrap();
+    assert!(
+        cmaes.generation().unwrap() >= 15,
+        "the search must have advanced"
+    );
+    let cov = cmaes.covariance().unwrap().unwrap();
     assert!(cov.iter().flatten().all(|v| v.is_finite()));
     assert!(
         cov[1][1] > cov[0][0],
         "the long axis (y) must carry more variance: C = {cov:?}"
     );
     assert_eq!(
-        cmaes.covariance_resets(),
+        cmaes.covariance_resets().unwrap(),
         0,
         "a healthy search never resets"
     );
     // And it is actually finding the optimum at the origin.
-    let mean = cmaes.mean().unwrap();
+    let mean = cmaes.mean().unwrap().unwrap();
     let x_at_mean = space
         .distribution("x")
         .unwrap()
@@ -599,7 +640,7 @@ impl HandConstants {
     }
 
     /// Ros & Hansen's separable equations, derived independently of `Constants`.
-    fn separable(dim: usize, lambda: usize) -> Self {
+    fn new_with_separable(dim: usize, lambda: usize) -> Self {
         let n = as_f64(dim);
         let mu = (lambda / 2).max(1);
         let raw: Vec<f64> = (1..=mu)
@@ -615,7 +656,7 @@ impl HandConstants {
         let c_mu_full = 2.0 / mu_eff / (n + 2.0_f64.sqrt()).powi(2)
             + (1.0 - 1.0 / mu_eff)
                 * 1.0_f64.min((2.0 * mu_eff - 1.0) / ((n + 2.0).powi(2) + mu_eff));
-        let c_mu = c_mu_full * (n + 2.0) / 3.0;
+        let c_mu = (c_mu_full * (n + 2.0) / 3.0).min(1.0 - c_1);
         let chi_n = n.sqrt() * (1.0 - 1.0 / (4.0 * n) + 1.0 / (21.0 * n * n));
         Self {
             weights,
@@ -738,7 +779,7 @@ struct Advance {
 impl Reference {
     /// The starting distribution: mean at the centre of the box, `C = I`, both
     /// paths at zero — what `ensure_initialised` sets up.
-    fn start(dim: usize, sigma0: f64) -> Self {
+    fn new(dim: usize, sigma0: f64) -> Self {
         Self {
             dim,
             mean: vec![0.5; dim],
@@ -962,9 +1003,9 @@ fn assert_guards_are_inert(mean: &[f64], sigma: f64, cov: &[Vec<f64>]) {
 /// value a trial records **is** the unit coordinate the sampler drew — which is
 /// what lets the golden reconstruct the update from the trial record alone.
 fn unit_square() -> SpaceSchema {
-    SpaceSchema::new([
-        ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
-        ParamSpec::new("y", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+    SpaceSchema::try_new([
+        ParamSpec::try_new("x", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
+        ParamSpec::try_new("y", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
     ])
     .unwrap()
 }
@@ -1059,7 +1100,7 @@ fn the_update_equations_match_a_hand_computed_multi_generation_golden() {
     let lambda = default_population_size(2);
     assert_eq!(lambda, 6, "the golden is written for lambda = 6, mu = 3");
     let k = HandConstants::new(2, lambda);
-    let mut reference = Reference::start(2, cmaes.initial_sigma());
+    let mut reference = Reference::new(2, cmaes.initial_sigma());
 
     let mut trial = 0_u64;
     let mut whitening_departure = 0.0_f64;
@@ -1089,7 +1130,7 @@ fn the_update_equations_match_a_hand_computed_multi_generation_golden() {
             trial += 1;
         }
         assert_eq!(
-            cmaes.generation(),
+            cmaes.generation().unwrap(),
             generation + 1,
             "lambda offspring must close exactly one generation"
         );
@@ -1100,7 +1141,7 @@ fn the_update_equations_match_a_hand_computed_multi_generation_golden() {
     }
 
     assert_eq!(
-        cmaes.covariance_resets(),
+        cmaes.covariance_resets().unwrap(),
         0,
         "the golden fixture must never take the degeneracy recovery"
     );
@@ -1153,8 +1194,11 @@ fn the_offspring_is_a_draw_from_the_learned_distribution() {
             // coordinate is skipped rather than asserted about.
             let clamped = x.iter().any(|c| *c == 0.0 || *c == 1.0);
             if !clamped {
-                let mut rng = rng_from_seed(seed_for_name(meta(trial, SEED).sampler_seed, "cmaes"));
-                let z = standard_normals(&mut rng, 2);
+                let mut rng = seed::rng_from_seed(seed::seed_for_name(
+                    meta(trial, SEED).sampler_seed,
+                    "cmaes",
+                ));
+                let z = helpers::standard_normals(&mut rng, 2);
                 let step: Vec<f64> = (0..2)
                     .map(|i| (x[i] - state.mean[i]) / state.sigma)
                     .collect();
@@ -1187,7 +1231,10 @@ fn the_offspring_is_a_draw_from_the_learned_distribution() {
         checked >= 40,
         "only {checked} of 48 offspring were unclamped; the invariant barely ran"
     );
-    assert!(cmaes.generation() >= 7, "the covariance must have adapted");
+    assert!(
+        cmaes.generation().unwrap() >= 7,
+        "the covariance must have adapted"
+    );
 }
 
 /// **The `h_σ = 0` branch, driven into existence and pinned.**
@@ -1230,7 +1277,7 @@ fn the_heaviside_branch_fires_and_restores_the_lost_variance() {
     // leave it at zero either way.
     state.p_c = vec![0.4];
 
-    let mut reference = Reference::start(1, 0.2);
+    let mut reference = Reference::new(1, 0.2);
     reference.p_c = vec![0.4];
     let k = HandConstants::new(1, MIN_POPULATION);
 
@@ -1301,8 +1348,8 @@ fn separable_multi_step_h_sigma_matches_hand_equations() {
         },
         &["x".to_owned(), "y".to_owned()],
     );
-    let mut reference = Reference::start(dim, super::DEFAULT_INITIAL_SIGMA);
-    let constants = HandConstants::separable(dim, lambda);
+    let mut reference = Reference::new(dim, super::DEFAULT_INITIAL_SIGMA);
+    let constants = HandConstants::new_with_separable(dim, lambda);
     let offsets = [[1.48, 1.48], [1.48, 1.48], [0.4, -0.6], [-0.3, 0.2]];
     // Reference: cmaes 0.13.0 `SepCMA(mean=[.5,.5], sigma=.2,
     // bounds=[[0,1],[0,1]], population_size=4)` with these four ranked points
@@ -1340,7 +1387,7 @@ fn separable_multi_step_h_sigma_matches_hand_equations() {
         if generation == 0 {
             // Mutation oracle: remove the SepCMA generation offset and the
             // independently computed first h_sigma switches to zero.
-            let mut historical = Reference::start(dim, super::DEFAULT_INITIAL_SIGMA);
+            let mut historical = Reference::new(dim, super::DEFAULT_INITIAL_SIGMA);
             assert_eq!(historical.advance(&constants, &members).h_sigma, 0.0);
         }
         let advance = reference.advance_sep_cma(&constants, &members);
@@ -1429,27 +1476,43 @@ fn every_generated_config_is_inside_its_declared_support() {
 /// CMA-ES drives exactly the continuous dimensions and nothing else.
 #[test]
 fn only_the_continuous_dimensions_are_driven() {
-    assert!(is_continuous(&Distribution::float(0.0, 1.0).unwrap()));
-    assert!(is_continuous(&Distribution::float_log(1e-3, 1.0).unwrap()));
-    assert!(!is_continuous(
-        &Distribution::float_step(0.0, 1.0, 0.25).unwrap()
+    assert!(is_continuous(
+        &Distribution::try_new_with_float(0.0, 1.0).unwrap()
     ));
-    assert!(!is_continuous(&Distribution::int(1, 16).unwrap()));
-    assert!(!is_continuous(&Distribution::int_log(16, 512).unwrap()));
-    assert!(!is_continuous(
-        &Distribution::cat_labels(["a", "b"]).unwrap()
+    assert!(is_continuous(
+        &Distribution::try_new_with_log_float(1e-3, 1.0).unwrap()
     ));
-    assert!(!is_continuous(&Distribution::boolean()));
+    assert!(!is_continuous(
+        &Distribution::try_new_with_stepped_float(0.0, 1.0, 0.25).unwrap()
+    ));
+    assert!(!is_continuous(
+        &Distribution::try_new_with_int(1, 16).unwrap()
+    ));
+    assert!(!is_continuous(
+        &Distribution::try_new_with_log_int(16, 512).unwrap()
+    ));
+    assert!(!is_continuous(
+        &Distribution::try_new_with_categorical_labels(["a", "b"]).unwrap()
+    ));
+    assert!(!is_continuous(&Distribution::new_with_boolean()));
     // A degenerate `low == high` float is a fixed value, not a dimension.
-    assert!(!is_continuous(&Distribution::float(1.5, 1.5).unwrap()));
+    assert!(!is_continuous(
+        &Distribution::try_new_with_float(1.5, 1.5).unwrap()
+    ));
 
     let space = mixed_space();
     let v = view(Some(space.clone()));
     let cmaes = legacy();
     round(&cmaes, &v, &space, 0, 3, 1.0);
-    assert_eq!(cmaes.driven(), vec!["lr".to_owned(), "plain".to_owned()]);
-    assert_eq!(cmaes.population_size(), Some(default_population_size(2)));
-    assert_eq!(cmaes.covariance().unwrap().len(), 2);
+    assert_eq!(
+        cmaes.driven().unwrap(),
+        vec!["lr".to_owned(), "plain".to_owned()]
+    );
+    assert_eq!(
+        cmaes.population_size().unwrap(),
+        Some(default_population_size(2))
+    );
+    assert_eq!(cmaes.covariance().unwrap().unwrap().len(), 2);
 }
 
 /// The discrete parameters are the **independent** draw, keyed on
@@ -1495,7 +1558,7 @@ fn a_float_whose_span_overflows_is_not_driven_and_does_not_abort_a_study() {
     use atune_core::study::{Budget, Study, StudyConfig};
     use std::sync::Arc;
 
-    let huge = || Distribution::float(-1e308, 1e308).unwrap();
+    let huge = || Distribution::try_new_with_float(-1e308, 1e308).unwrap();
     // The distribution is perfectly valid, and both of its bounds are finite.
     huge().validate().unwrap();
     let Distribution::Float { low, high, .. } = huge() else {
@@ -1516,12 +1579,12 @@ fn a_float_whose_span_overflows_is_not_driven_and_does_not_abort_a_study() {
     // A log float can never trip the guard: both bounds are finite and
     // positive, so `high - low < high` is finite by construction.
     assert!(is_continuous(
-        &Distribution::float_log(1e-300, 1e300).unwrap()
+        &Distribution::try_new_with_log_float(1e-300, 1e300).unwrap()
     ));
 
     // A space made only of such floats is the same clean refusal an
     // all-discrete space gets — not a NaN, and not a silent random search.
-    let alone = SpaceSchema::new([ParamSpec::new("w", huge()).unwrap()]).unwrap();
+    let alone = SpaceSchema::try_new([ParamSpec::try_new("w", huge()).unwrap()]).unwrap();
     let err = legacy()
         .sample_relative(&view(Some(alone.clone())), &meta(0, 1), &alone)
         .unwrap_err();
@@ -1529,9 +1592,9 @@ fn a_float_whose_span_overflows_is_not_driven_and_does_not_abort_a_study() {
 
     // Alongside a usable dimension it is simply drawn independently, and every
     // value it produces is inside its declared support.
-    let space = SpaceSchema::new([
-        ParamSpec::new("w", huge()).unwrap(),
-        ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new("w", huge()).unwrap(),
+        ParamSpec::try_new("x", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
     ])
     .unwrap();
     let v = view(Some(space.clone()));
@@ -1556,7 +1619,7 @@ fn a_float_whose_span_overflows_is_not_driven_and_does_not_abort_a_study() {
             );
         }
     }
-    assert_eq!(cmaes.driven(), vec!["x".to_owned()]);
+    assert_eq!(cmaes.driven().unwrap(), vec!["x".to_owned()]);
 
     // …and the reviewer's end-to-end repro: a real study over that space now
     // finishes its budget instead of failing with `sampled F64(NaN)`.
@@ -1568,7 +1631,7 @@ fn a_float_whose_span_overflows_is_not_driven_and_does_not_abort_a_study() {
             .storage(Arc::new(MemStorage::new()) as Arc<dyn Storage>)
             .sampler(sampler)
             .clock(Arc::new(ManualClock::new(0)))
-            .budget(Budget::trials(64))
+            .budget(Budget::new_with_trials(64))
             .create(
                 StudyConfig::new("overflowing-span")
                     .with_seed(4)
@@ -1578,11 +1641,11 @@ fn a_float_whose_span_overflows_is_not_driven_and_does_not_abort_a_study() {
         study
             .optimize(|ctx: &mut TrialCtx<'_>| -> atune_core::Result<Outcome> {
                 let w = ctx
-                    .suggest("w", &Distribution::float(-1e308, 1e308)?)?
+                    .suggest("w", &Distribution::try_new_with_float(-1e308, 1e308)?)?
                     .as_f64()
                     .unwrap();
                 let x = ctx
-                    .suggest("x", &Distribution::float(0.0, 1.0)?)?
+                    .suggest("x", &Distribution::try_new_with_float(0.0, 1.0)?)?
                     .as_f64()
                     .unwrap();
                 Ok(w.mul_add(1e-308, x).into())
@@ -1595,10 +1658,14 @@ fn a_float_whose_span_overflows_is_not_driven_and_does_not_abort_a_study() {
 /// A space CMA-ES cannot handle is refused, loudly and by name.
 #[test]
 fn an_all_discrete_space_is_a_clean_error() {
-    let space = SpaceSchema::new([
-        ParamSpec::new("opt", Distribution::cat_labels(["adam", "sgd"]).unwrap()).unwrap(),
-        ParamSpec::new("epochs", Distribution::int(1, 16).unwrap()).unwrap(),
-        ParamSpec::new("amp", Distribution::boolean()).unwrap(),
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new(
+            "opt",
+            Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("epochs", Distribution::try_new_with_int(1, 16).unwrap()).unwrap(),
+        ParamSpec::try_new("amp", Distribution::new_with_boolean()).unwrap(),
     ])
     .unwrap();
     let v = view(Some(space.clone()));
@@ -1615,9 +1682,15 @@ fn an_all_discrete_space_is_a_clean_error() {
 #[test]
 fn too_many_dimensions_is_a_clean_error() {
     let specs: Vec<ParamSpec> = (0..=MAX_DIMENSION)
-        .map(|i| ParamSpec::new(format!("p{i}"), Distribution::float(0.0, 1.0).unwrap()).unwrap())
+        .map(|i| {
+            ParamSpec::try_new(
+                format!("p{i}"),
+                Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+            )
+            .unwrap()
+        })
         .collect();
-    let space = SpaceSchema::new(specs).unwrap();
+    let space = SpaceSchema::try_new(specs).unwrap();
     let v = view(Some(space.clone()));
     let err = legacy()
         .sample_relative(&v, &meta(0, 1), &space)
@@ -1626,9 +1699,15 @@ fn too_many_dimensions_is_a_clean_error() {
 
     // Exactly at the cap it works.
     let specs: Vec<ParamSpec> = (0..MAX_DIMENSION)
-        .map(|i| ParamSpec::new(format!("p{i}"), Distribution::float(0.0, 1.0).unwrap()).unwrap())
+        .map(|i| {
+            ParamSpec::try_new(
+                format!("p{i}"),
+                Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+            )
+            .unwrap()
+        })
         .collect();
-    let space = SpaceSchema::new(specs).unwrap();
+    let space = SpaceSchema::try_new(specs).unwrap();
     let v = view(Some(space.clone()));
     let cmaes = legacy();
     assert_eq!(
@@ -1654,12 +1733,12 @@ fn a_define_by_run_study_falls_back_to_independent_draws() {
             .unwrap()
             .is_empty()
     );
-    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let value = cmaes
         .sample_independent(&v, &meta(0, 1), "x", &dist)
         .unwrap();
     assert!(dist.contains(&value));
-    assert!(cmaes.driven().is_empty(), "nothing was driven");
+    assert!(cmaes.driven().unwrap().is_empty(), "nothing was driven");
 }
 
 // ---- trap 1: non-finite floats never reach the state blob ----------------
@@ -1686,7 +1765,7 @@ fn a_non_finite_objective_is_refused_and_the_state_stays_finite() {
         round(&cmaes, &v, &space, n, 8, value);
     }
     // Nothing was ever admitted, so no generation closed.
-    assert_eq!(cmaes.generation(), 0);
+    assert_eq!(cmaes.generation().unwrap(), 0);
 
     let blob = cmaes.state().unwrap().unwrap();
     // Round-trip through JSON text exactly as storage does, then decode.
@@ -1728,7 +1807,7 @@ fn a_non_finite_objective_is_refused_and_the_state_stays_finite() {
         round(&mixed, &v, &space, n, 12, value);
     }
     assert!(
-        mixed.generation() > 0,
+        mixed.generation().unwrap() > 0,
         "the finite results closed a generation"
     );
     let text = serde_json::to_string(&mixed.state().unwrap().unwrap()).unwrap();
@@ -1760,7 +1839,7 @@ fn the_sanitizer_scrubs_a_poisoned_state() {
     state.p_sigma = vec![0.0, f64::NEG_INFINITY];
     state.cov = vec![f64::NAN, 0.0, 0.0, 1.0];
     state.scales = vec![0.0, f64::NAN];
-    state.population = vec![super::Scored {
+    state.population = vec![super::state::Scored {
         loss: f64::NAN,
         x: vec![0.1, 0.2],
     }];
@@ -1805,14 +1884,14 @@ fn a_mismatched_restore_is_a_clean_error() {
     let err = legacy().restore_state(&foreign).unwrap_err();
     assert!(err.to_string().contains("cannot restore"), "{err}");
     let old = StateBlob::new(STATE_KIND, STATE_VERSION + 1, blob.data.clone());
-    legacy().restore_state(&old).unwrap_err();
+    let _ = legacy().restore_state(&old).unwrap_err();
 
     // A different space: same dimension, different parameter names. The restore
     // itself cannot see the space, so the rejection lands at the first sample —
     // and it is an error, not an out-of-bounds panic.
-    let renamed = SpaceSchema::new([
-        ParamSpec::new("a", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
-        ParamSpec::new("b", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
+    let renamed = SpaceSchema::try_new([
+        ParamSpec::try_new("a", Distribution::try_new_with_float(-5.0, 5.0).unwrap()).unwrap(),
+        ParamSpec::try_new("b", Distribution::try_new_with_float(-5.0, 5.0).unwrap()).unwrap(),
     ])
     .unwrap();
     let resumed = legacy();
@@ -1823,16 +1902,16 @@ fn a_mismatched_restore_is_a_clean_error() {
     assert!(err.to_string().contains("different search space"), "{err}");
 
     // A different *dimension* is caught the same way.
-    let wider = SpaceSchema::new([
-        ParamSpec::new("x", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
-        ParamSpec::new("y", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
-        ParamSpec::new("z", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
+    let wider = SpaceSchema::try_new([
+        ParamSpec::try_new("x", Distribution::try_new_with_float(-5.0, 5.0).unwrap()).unwrap(),
+        ParamSpec::try_new("y", Distribution::try_new_with_float(-5.0, 5.0).unwrap()).unwrap(),
+        ParamSpec::try_new("z", Distribution::try_new_with_float(-5.0, 5.0).unwrap()).unwrap(),
     ])
     .unwrap();
     let resumed = legacy();
     resumed.restore_state(&blob).unwrap();
 
-    resumed
+    let _ = resumed
         .sample_relative(&view(Some(wider.clone())), &meta(12, 5), &wider)
         .unwrap_err();
 
@@ -1919,7 +1998,7 @@ fn corruptions() -> Vec<Corruption> {
             "scored offspring",
             Box::new(|s: &mut super::CmaesState| {
                 s.population = vec![
-                    super::Scored {
+                    super::state::Scored {
                         loss: 1.0,
                         x: vec![0.5, 0.5],
                     };
@@ -1932,7 +2011,7 @@ fn corruptions() -> Vec<Corruption> {
             Box::new(|s: &mut super::CmaesState| {
                 s.pending.insert(
                     999,
-                    super::Offspring {
+                    super::state::Offspring {
                         generation: s.generation,
                         x: vec![0.5],
                     },
@@ -1978,7 +2057,7 @@ fn a_corrupt_blob_is_rejected_field_by_field() {
     let mut data = serde_json::to_value(&good).unwrap();
     data["sigma"] = serde_json::Value::Null;
     let blob = StateBlob::new(STATE_KIND, STATE_VERSION, data);
-    legacy().restore_state(&blob).unwrap_err();
+    let _ = legacy().restore_state(&blob).unwrap_err();
 }
 
 /// An uninitialised blob must be blank in every field, the covariance reset
@@ -1991,7 +2070,7 @@ fn a_blank_blob_with_a_forged_reset_count_is_refused() {
     let blob = StateBlob::encode(STATE_KIND, STATE_VERSION, &blank).unwrap();
     let fresh = legacy();
     fresh.restore_state(&blob).unwrap();
-    assert_eq!(fresh.covariance_resets(), 0);
+    assert_eq!(fresh.covariance_resets().unwrap(), 0);
 
     let forged = super::CmaesState {
         resets: 7,
@@ -2025,7 +2104,10 @@ fn a_restored_sampler_draws_the_identical_next_offspring() {
             f64::from(u32::try_from(n % 7).unwrap()).mul_add(0.517_3, -1.25),
         );
     }
-    assert!(original.generation() > 0, "the state must be non-trivial");
+    assert!(
+        original.generation().unwrap() > 0,
+        "the state must be non-trivial"
+    );
 
     let blob = original.state().unwrap().unwrap();
     let text = serde_json::to_string(&blob).unwrap();
@@ -2076,9 +2158,9 @@ fn a_trial_that_evaluated_other_parameters_is_not_scored() {
         tampered.insert("y", ParamValue::F64(-2.5));
         cmaes.after_trial(&v, &finished(n, tampered, 0.5)).unwrap();
     }
-    assert_eq!(cmaes.generation(), 0, "no offspring may be scored");
+    assert_eq!(cmaes.generation().unwrap(), 0, "no offspring may be scored");
     let state = cmaes.state.lock().unwrap();
-    assert_eq!(state.population, [] as [crate::cmaes::Scored; 0]);
+    assert_eq!(state.population, [] as [crate::cmaes::state::Scored; 0]);
     assert!(state.pending.is_empty(), "every job is still released");
 }
 
@@ -2098,7 +2180,7 @@ fn an_unusable_trial_still_releases_its_offspring() {
     }
     let state = cmaes.state.lock().unwrap();
     assert!(state.pending.is_empty(), "{} leaked", state.pending.len());
-    assert_eq!(state.population, [] as [crate::cmaes::Scored; 0]);
+    assert_eq!(state.population, [] as [crate::cmaes::state::Scored; 0]);
 }
 
 /// At the in-flight cap the sampler refuses the draw rather than forgetting an
@@ -2115,7 +2197,7 @@ fn the_in_flight_cap_is_typed_backpressure_rather_than_eviction() {
         let mut state = cmaes.state.lock().unwrap();
         state.ensure_initialised(&cmaes.config, &["x".to_owned(), "y".to_owned()]);
         for n in 0..u64::try_from(super::MAX_PENDING).unwrap() {
-            let offspring = state.draw_offspring(&mut rng_from_seed(n));
+            let offspring = state.draw_offspring(&mut seed::rng_from_seed(n));
             state.record_pending(n, offspring).unwrap();
         }
     }
@@ -2164,9 +2246,12 @@ fn a_multi_objective_study_is_ignored_without_leaking() {
 /// A maximizing study ranks the *largest* value best.
 #[test]
 fn the_direction_flips_the_ranking() {
-    let space =
-        SpaceSchema::new([ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap()])
-            .unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new(
+        "x",
+        Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+    )
+    .unwrap()])
+    .unwrap();
     let maximize = StudyView::new(
         StudyId::new(1),
         vec![Direction::Maximize],
@@ -2188,8 +2273,8 @@ fn the_direction_flips_the_ranking() {
         up.after_trial(&maximize, &finished(n, a, -value)).unwrap();
         down.after_trial(&minimize, &finished(n, b, value)).unwrap();
     }
-    assert_eq!(up.mean(), down.mean());
-    assert_eq!(up.sigma(), down.sigma());
+    assert_eq!(up.mean().unwrap(), down.mean().unwrap());
+    assert_eq!(up.sigma().unwrap(), down.sigma().unwrap());
 }
 
 // ---- degenerate cases ----------------------------------------------------
@@ -2197,9 +2282,12 @@ fn the_direction_flips_the_ranking() {
 /// `d = 1` and `λ = 2` — the smallest search there is — runs cleanly.
 #[test]
 fn the_smallest_search_is_clean() {
-    let space =
-        SpaceSchema::new([ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap()])
-            .unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new(
+        "x",
+        Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+    )
+    .unwrap()])
+    .unwrap();
     let v = view(Some(space.clone()));
     let cmaes = legacy().with_population_size(MIN_POPULATION);
     for n in 0..40_u64 {
@@ -2215,8 +2303,12 @@ fn the_smallest_search_is_clean() {
             .after_trial(&v, &finished(n, drawn, (x - 0.3) * (x - 0.3)))
             .unwrap();
     }
-    assert_eq!(cmaes.population_size(), Some(2));
-    assert_eq!(cmaes.generation(), 20, "two offspring per generation");
+    assert_eq!(cmaes.population_size().unwrap(), Some(2));
+    assert_eq!(
+        cmaes.generation().unwrap(),
+        20,
+        "two offspring per generation"
+    );
     let state = cmaes.state.lock().unwrap();
     assert!(linalg::all_finite(&state.cov) && linalg::all_finite(&state.mean));
     assert!(state.sigma.is_finite() && state.sigma > 0.0);
@@ -2234,10 +2326,10 @@ fn an_all_equal_generation_is_clean_and_deterministic() {
             round(&cmaes, &v, &space, n, 99, 7.0);
         }
         (
-            cmaes.mean().unwrap(),
-            cmaes.sigma().unwrap(),
-            cmaes.covariance().unwrap(),
-            cmaes.generation(),
+            cmaes.mean().unwrap().unwrap(),
+            cmaes.sigma().unwrap().unwrap(),
+            cmaes.covariance().unwrap().unwrap(),
+            cmaes.generation().unwrap(),
         )
     };
     let first = run();
@@ -2349,8 +2441,12 @@ fn cmaes_beats_random_on_a_smooth_bowl() {
 
     /// A 5-D bowl centred at 1.0 in every coordinate.
     fn bowl_5d() -> SpaceSchema {
-        SpaceSchema::new((0..5).map(|i| {
-            ParamSpec::new(format!("x{i}"), Distribution::float(-5.0, 5.0).unwrap()).unwrap()
+        SpaceSchema::try_new((0..5).map(|i| {
+            ParamSpec::try_new(
+                format!("x{i}"),
+                Distribution::try_new_with_float(-5.0, 5.0).unwrap(),
+            )
+            .unwrap()
         }))
         .unwrap()
     }
@@ -2360,7 +2456,7 @@ fn cmaes_beats_random_on_a_smooth_bowl() {
             .storage(Arc::new(MemStorage::new()) as Arc<dyn Storage>)
             .sampler(sampler)
             .clock(Arc::new(ManualClock::new(0)))
-            .budget(Budget::trials(200))
+            .budget(Budget::new_with_trials(200))
             .create(
                 StudyConfig::new("quality")
                     .with_seed(seed)
@@ -2372,7 +2468,10 @@ fn cmaes_beats_random_on_a_smooth_bowl() {
                 let mut acc = 0.0;
                 for i in 0..5 {
                     let v = ctx
-                        .suggest(&format!("x{i}"), &Distribution::float(-5.0, 5.0)?)?
+                        .suggest(
+                            &format!("x{i}"),
+                            &Distribution::try_new_with_float(-5.0, 5.0)?,
+                        )?
                         .as_f64()
                         .unwrap();
                     acc += (v - 1.0) * (v - 1.0);
@@ -2428,4 +2527,33 @@ fn cmaes_beats_random_on_a_smooth_bowl() {
         "the median margin collapsed to {median}x; the smallest median any prefix of the \
          4096-seed sweep showed was 271x"
     );
+}
+
+/// A poisoned state is reported by every public getter and trial callback.
+#[test]
+fn poisoned_state_is_reported_by_getters_and_after_trial() {
+    use atune_core::error::Error;
+
+    let cmaes = legacy();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let _state = cmaes.state.lock().unwrap();
+                panic!("poison CMA-ES state for regression test");
+            })
+            .join()
+            .unwrap_err();
+    });
+
+    assert!(matches!(cmaes.generation(), Err(Error::Sampler(_))));
+    assert!(matches!(cmaes.sigma(), Err(Error::Sampler(_))));
+    assert!(matches!(cmaes.mean(), Err(Error::Sampler(_))));
+    assert!(matches!(cmaes.covariance(), Err(Error::Sampler(_))));
+    assert!(matches!(cmaes.population_size(), Err(Error::Sampler(_))));
+    assert!(matches!(cmaes.driven(), Err(Error::Sampler(_))));
+    assert!(matches!(cmaes.covariance_resets(), Err(Error::Sampler(_))));
+    assert!(matches!(
+        cmaes.after_trial(&view(None), &finished(0, Assignment::new(), 0.0)),
+        Err(Error::Sampler(message)) if message.contains("poisoned")
+    ));
 }

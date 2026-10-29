@@ -4,13 +4,13 @@ use atune_facade::online::{Mabc, OnlineTuner, PbtLite, Policy};
 use atune_facade::study::Direction;
 use pyo3::prelude::*;
 
-use super::run;
+use super::support;
 
 #[test]
 fn online_tuners_match_rust_and_restore_the_next_choice() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"online_parity",
             c"
@@ -44,7 +44,10 @@ for policy, direction in cases:
             ("batch_size", vec![16.0, 32.0]),
         ];
         let policies: [(Policy, Direction); 2] = [
-            (Mabc::ucb(4).exploration(0.75).into(), Direction::Maximize),
+            (
+                Mabc::new_with_ucb(4).exploration(0.75).into(),
+                Direction::Maximize,
+            ),
             (
                 PbtLite::new(2).factors(0.7, 1.3).into(),
                 Direction::Minimize,
@@ -154,7 +157,7 @@ fn assert_case_matches(
 fn online_tuner_invalid_inputs_raise_atune_error() {
     crate::init_python();
     Python::attach(|py| {
-        run(
+        support::run(
             py,
             c"online_validation",
             c"

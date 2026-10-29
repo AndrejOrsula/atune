@@ -1,11 +1,15 @@
 //! DTO conversions between protocol representations and core values.
 
-use super::{
-    Assignment, BTreeMap, Cursor, Deserialize, Distribution, FrozenTrial,
-    LifecycleOutboxRecordRepr, PageToken, ParamValue, ReplicateResult, Scope, Serialize,
-    SnapshotConsistency, SnapshotRequest, StateBlob, StudyId, TrialDelta, TrialDeltaChunkRepr,
-    TrialId, TrialNumber, TrialState, TrialTemplate, UserAttrs, WireF64, WorkerId,
-};
+use atune_core::attrs::UserAttrs;
+use atune_core::id::{StudyId, TrialId, TrialNumber, WorkerId};
+use atune_core::seed_protocol::ReplicateResult;
+use atune_core::space::{Assignment, Distribution, ParamValue};
+use atune_core::storage::{Cursor, Scope, SnapshotConsistency, SnapshotRequest, StateBlob};
+use atune_core::trial::{FrozenTrial, TrialDelta, TrialState, TrialTemplate};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use super::{LifecycleOutboxRecordRepr, PageToken, TrialDeltaChunkRepr, WireF64};
 
 /// A [`ParamValue`] whose float arm survives JSON. Shape matches `ParamValue`'s
 /// own derived form (`{"F64": 0.5}`).
@@ -80,10 +84,9 @@ impl From<TrialTemplate> for TrialTemplateRepr {
 
 impl From<TrialTemplateRepr> for TrialTemplate {
     fn from(repr: TrialTemplateRepr) -> Self {
-        Self {
-            fixed: assignment_from_repr(&repr.fixed),
-            parent: repr.parent,
-        }
+        let mut template = Self::new_with_fixed_params(assignment_from_repr(&repr.fixed));
+        template.parent = repr.parent;
+        template
     }
 }
 
@@ -383,30 +386,26 @@ impl From<FrozenTrial> for FrozenTrialRepr {
 
 impl From<FrozenTrialRepr> for FrozenTrial {
     fn from(repr: FrozenTrialRepr) -> Self {
-        Self {
-            id: repr.id,
-            number: repr.number,
-            study: repr.study,
-            state: repr.state,
-            params: assignment_from_repr(&repr.params),
-            distributions: repr.distributions,
-            values: repr.values.map(|values| WireF64::unwrap_all(&values)),
-            intermediates: repr
-                .intermediates
-                .into_iter()
-                .map(|(step, values)| (step, WireF64::unwrap_all(&values)))
-                .collect(),
-            created_at_millis: repr.created_at_millis,
-            finished_at_millis: repr.finished_at_millis,
-            heartbeat_millis: repr.heartbeat_millis,
-            retries: repr.retries,
-            error: repr.error,
-            worker: repr.worker,
-            parent: repr.parent,
-            replicates: repr.replicates,
-            constraints: WireF64::unwrap_all(&repr.constraints),
-            user_attrs: repr.user_attrs,
-        }
+        let mut trial = Self::new(repr.id, repr.number, repr.study, repr.created_at_millis);
+        trial.state = repr.state;
+        trial.params = assignment_from_repr(&repr.params);
+        trial.distributions = repr.distributions;
+        trial.values = repr.values.map(|values| WireF64::unwrap_all(&values));
+        trial.intermediates = repr
+            .intermediates
+            .into_iter()
+            .map(|(step, values)| (step, WireF64::unwrap_all(&values)))
+            .collect();
+        trial.finished_at_millis = repr.finished_at_millis;
+        trial.heartbeat_millis = repr.heartbeat_millis;
+        trial.retries = repr.retries;
+        trial.error = repr.error;
+        trial.worker = repr.worker;
+        trial.parent = repr.parent;
+        trial.replicates = repr.replicates;
+        trial.constraints = WireF64::unwrap_all(&repr.constraints);
+        trial.user_attrs = repr.user_attrs;
+        trial
     }
 }
 
@@ -522,9 +521,6 @@ impl From<TrialDelta> for TrialDeltaRepr {
 
 impl From<TrialDeltaRepr> for TrialDelta {
     fn from(repr: TrialDeltaRepr) -> Self {
-        Self {
-            seq: repr.seq,
-            trial: repr.trial.into(),
-        }
+        Self::new(repr.seq, repr.trial.into())
     }
 }

@@ -7,15 +7,15 @@
 //!
 //! | Problem | Objectives | True front | What it adds |
 //! |---|---|---|---|
-//! | [`MoProblem::zdt3`] | 2 | five **disconnected** arcs of `f₂ = 1 − √f₁ − f₁·sin(10πf₁)` | a front with gaps: a diversity mechanism must keep every arc alive |
-//! | [`MoProblem::zdt4`] | 2 | convex, `f₂ = 1 − √f₁` | `21ⁿ⁻¹` local fronts (`21⁹` at `n = 10`; a Rastrigin `g`): the multimodality test |
-//! | [`MoProblem::zdt6`] | 2 | concave, `f₂ = 1 − f₁²`, `f₁ ≥ 0.2808` | a biased, non-uniform mapping from the decision space to the front |
-//! | [`MoProblem::dtlz1`] | 3 | the simplex `Σ fᵢ = ½` | a linear front behind `11ᵏ − 1` local fronts |
-//! | [`MoProblem::dtlz3`] | 3 | the unit sphere octant | DTLZ2's front behind DTLZ1's multimodal `g` |
-//! | [`MoProblem::dtlz4`] | 3 | the unit sphere octant | `xᵢ¹⁰⁰` crowds the decision space onto the front's edges: a density bias |
-//! | [`MoProblem::dtlz5`] | 3 | a **degenerate** quarter circle on the sphere | a one-dimensional front embedded in three objectives |
-//! | [`MoProblem::dtlz6`] | 3 | the same quarter circle | DTLZ5 with the hard `g = Σ xᵢ^0.1` |
-//! | [`MoProblem::dtlz7`] | 3 | four **disconnected** patches | a disconnected surface front |
+//! | [`MoProblem::try_new_with_zdt3`] | 2 | five **disconnected** arcs of `f₂ = 1 − √f₁ − f₁·sin(10πf₁)` | a front with gaps: a diversity mechanism must keep every arc alive |
+//! | [`MoProblem::try_new_with_zdt4`] | 2 | convex, `f₂ = 1 − √f₁` | `21ⁿ⁻¹` local fronts (`21⁹` at `n = 10`; a Rastrigin `g`): the multimodality test |
+//! | [`MoProblem::try_new_with_zdt6`] | 2 | concave, `f₂ = 1 − f₁²`, `f₁ ≥ 0.2808` | a biased, non-uniform mapping from the decision space to the front |
+//! | [`MoProblem::try_new_with_dtlz1`] | 3 | the simplex `Σ fᵢ = ½` | a linear front behind `11ᵏ − 1` local fronts |
+//! | [`MoProblem::try_new_with_dtlz3`] | 3 | the unit sphere octant | DTLZ2's front behind DTLZ1's multimodal `g` |
+//! | [`MoProblem::try_new_with_dtlz4`] | 3 | the unit sphere octant | `xᵢ¹⁰⁰` crowds the decision space onto the front's edges: a density bias |
+//! | [`MoProblem::try_new_with_dtlz5`] | 3 | a **degenerate** quarter circle on the sphere | a one-dimensional front embedded in three objectives |
+//! | [`MoProblem::try_new_with_dtlz6`] | 3 | the same quarter circle | DTLZ5 with the hard `g = Σ xᵢ^0.1` |
+//! | [`MoProblem::try_new_with_dtlz7`] | 3 | four **disconnected** patches | a disconnected surface front |
 //!
 //! The formulae are in-house from the original papers: E. Zitzler,
 //! K. Deb and L. Thiele, "Comparison of Multiobjective Evolutionary
@@ -23,15 +23,21 @@
 //! and K. Deb, L. Thiele, M. Laumanns and E. Zitzler, "Scalable Test Problems
 //! for Evolutionary Multiobjective Optimization", in *Evolutionary
 //! Multiobjective Optimization*, Springer, 2005 (DTLZ). Every DTLZ problem is
-//! built with `m = 3` objectives, matching [`MoProblem::dtlz2`].
+//! built with `m = 3` objectives, matching [`MoProblem::try_new_with_dtlz2`].
 //!
 //! The front constants (the ZDT3 and DTLZ7 segment ends, ZDT6's smallest
 //! `f₁`) are numerical roots, not closed forms; the tests re-derive each one by
 //! scanning the front's defining function, so a typo cannot survive.
 
-use super::{FrontSurface, Kind, MoProblem, TrueFront, euclid, fraction, octant_lattice};
-use atune_core::{Error, Result};
-use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+use super::mo_problem::FrontSurface;
+use super::mo_problem::Kind;
+use super::mo_problem::MoProblem;
+use super::mo_problem::TrueFront;
+use atune_core::Error;
+use atune_core::Result;
+use std::f64::consts::FRAC_PI_2;
+use std::f64::consts::FRAC_PI_4;
+use std::f64::consts::PI;
 
 /// The `f₁` intervals of ZDT3's true front: where `1 − √f₁ − f₁·sin(10πf₁)`
 /// reaches a new running minimum. Each interval ends at a local minimum of that
@@ -62,18 +68,18 @@ type Build = fn(usize) -> Result<MoProblem>;
 /// name, its canonical decision-space dimension, and its constructor. The one
 /// source of those dimensions, for the suite and for name lookups alike.
 const SUITE: [(&str, usize, Build); 12] = [
-    ("zdt1", 30, MoProblem::zdt1),
-    ("zdt2", 30, MoProblem::zdt2),
-    ("zdt3", 30, MoProblem::zdt3),
-    ("zdt4", 10, MoProblem::zdt4),
-    ("zdt6", 10, MoProblem::zdt6),
-    ("dtlz1", 7, MoProblem::dtlz1),
-    ("dtlz2", 12, MoProblem::dtlz2),
-    ("dtlz3", 12, MoProblem::dtlz3),
-    ("dtlz4", 12, MoProblem::dtlz4),
-    ("dtlz5", 12, MoProblem::dtlz5),
-    ("dtlz6", 12, MoProblem::dtlz6),
-    ("dtlz7", 22, MoProblem::dtlz7),
+    ("zdt1", 30, MoProblem::try_new_with_zdt1),
+    ("zdt2", 30, MoProblem::try_new_with_zdt2),
+    ("zdt3", 30, MoProblem::try_new_with_zdt3),
+    ("zdt4", 10, MoProblem::try_new_with_zdt4),
+    ("zdt6", 10, MoProblem::try_new_with_zdt6),
+    ("dtlz1", 7, MoProblem::try_new_with_dtlz1),
+    ("dtlz2", 12, MoProblem::try_new_with_dtlz2),
+    ("dtlz3", 12, MoProblem::try_new_with_dtlz3),
+    ("dtlz4", 12, MoProblem::try_new_with_dtlz4),
+    ("dtlz5", 12, MoProblem::try_new_with_dtlz5),
+    ("dtlz6", 12, MoProblem::try_new_with_dtlz6),
+    ("dtlz7", 22, MoProblem::try_new_with_dtlz7),
 ];
 
 /// DTLZ4's meta-variable exponent `α`, the papers' value.
@@ -84,7 +90,7 @@ const DTLZ4_ALPHA: f64 = 100.0;
 const SURFACE_STEPS: usize = 64;
 
 /// The side of the `(u, v)` lattice a surface front's IGD target set is taken
-/// on: `12² = 144`, about [`REFERENCE_SET_SIZE`](super::REFERENCE_SET_SIZE).
+/// on: `12² = 144`, about [`REFERENCE_SET_SIZE`](super::mo_problem::REFERENCE_SET_SIZE).
 const SURFACE_REFERENCE_STEPS: usize = 12;
 
 /// The divisions of the simplex lattice DTLZ1's front is sampled on:
@@ -92,7 +98,7 @@ const SURFACE_REFERENCE_STEPS: usize = 12;
 const SIMPLEX_DIVISIONS: usize = 63;
 
 /// The simplex lattice divisions for DTLZ1's IGD target set:
-/// `(15 + 1)(15 + 2)/2 = 136` points, about [`REFERENCE_SET_SIZE`](super::REFERENCE_SET_SIZE).
+/// `(15 + 1)(15 + 2)/2 = 136` points, about [`REFERENCE_SET_SIZE`](super::mo_problem::REFERENCE_SET_SIZE).
 const SIMPLEX_REFERENCE_DIVISIONS: usize = 15;
 
 /// How many damped Gauss–Newton steps refine the nearest surface point.
@@ -144,7 +150,7 @@ impl SuiteKind {
         match self {
             Self::Zdt3 => {
                 let f1 = at(0);
-                let g = super::zdt_g(x);
+                let g = super::mo_problem::zdt_g(x);
                 let ratio = f1 / g;
                 let h = ratio.mul_add(-(10.0 * PI * f1).sin(), 1.0 - ratio.sqrt());
                 vec![f1, g * h]
@@ -169,7 +175,7 @@ impl SuiteKind {
                     return vec![f64::NAN, f64::NAN];
                 }
                 let f1 = 1.0 - (-4.0 * x0).exp() * (6.0 * PI * x0).sin().powi(6);
-                let mean = rest.iter().sum::<f64>() / super::count(rest.len());
+                let mean = rest.iter().sum::<f64>() / super::mo_problem::count(rest.len());
                 let g = 9.0f64.mul_add(mean.powf(0.25), 1.0);
                 let ratio = f1 / g;
                 vec![f1, g * ratio.mul_add(-ratio, 1.0)]
@@ -205,7 +211,10 @@ impl SuiteKind {
                 if rest.is_empty() {
                     return vec![f1, f2, f64::NAN];
                 }
-                let g = 9.0f64.mul_add(rest.iter().sum::<f64>() / super::count(rest.len()), 1.0);
+                let g = 9.0f64.mul_add(
+                    rest.iter().sum::<f64>() / super::mo_problem::count(rest.len()),
+                    1.0,
+                );
                 let h = 3.0 - (dtlz7_q(f1) + dtlz7_q(f2)) / (1.0 + g);
                 vec![f1, f2, (1.0 + g) * h]
             }
@@ -219,7 +228,10 @@ impl SuiteKind {
     /// `values` is already checked finite and of the right arity.
     pub(super) fn closed_form_distance(self, values: &[f64]) -> Option<f64> {
         match self {
-            Self::Dtlz1 => Some(euclid(values, &project_onto_simplex(values, 0.5))),
+            Self::Dtlz1 => Some(super::mo_problem::euclid(
+                values,
+                &project_onto_simplex(values, 0.5),
+            )),
             Self::Dtlz3 | Self::Dtlz4 => {
                 let norm = values.iter().map(|v| v * v).sum::<f64>().sqrt();
                 Some((norm - 1.0).abs())
@@ -236,8 +248,8 @@ impl SuiteKind {
     /// DTLZ1/DTLZ3's `g ≤ 225k` (each term `(x − ½)² − cos(…) ≤ 1.25`),
     /// DTLZ4/DTLZ5's `g ≤ k/4`, DTLZ6's `g ≤ k`, DTLZ7's `(1 + g)·h ≤ 11·3`.
     pub(super) fn wide_reference(self, dim: usize) -> Vec<f64> {
-        let k = super::exact_count(dim.saturating_sub(2));
-        let tail = super::exact_count(dim.saturating_sub(1));
+        let k = super::mo_problem::exact_count(dim.saturating_sub(2));
+        let tail = super::mo_problem::exact_count(dim.saturating_sub(1));
         match self {
             Self::Zdt3 => vec![1.1, 11.0],
             Self::Zdt4 => vec![1.1, 45.0f64.mul_add(tail, 1.0)],
@@ -261,7 +273,7 @@ fn multimodal_g(distance: &[f64]) -> f64 {
             centred.mul_add(centred, -(20.0 * PI * centred).cos())
         })
         .sum();
-    100.0 * (super::exact_count(distance.len()) + sum)
+    100.0 * (super::mo_problem::exact_count(distance.len()) + sum)
 }
 
 /// DTLZ2/DTLZ4/DTLZ5's distance function, `g = Σ (xᵢ − ½)²`.
@@ -311,7 +323,7 @@ fn project_onto_simplex(values: &[f64], total: f64) -> Vec<f64> {
     let mut threshold = 0.0;
     for (index, value) in sorted.iter().enumerate() {
         running += value;
-        let candidate = (running - total) / super::count(index + 1);
+        let candidate = (running - total) / super::mo_problem::count(index + 1);
         if value - candidate > 0.0 {
             threshold = candidate;
         }
@@ -325,7 +337,10 @@ fn surface_lattice(surface: FrontSurface, steps: usize) -> Vec<Vec<f64>> {
     let mut points = Vec::with_capacity(steps * steps);
     for i in 0..steps {
         for j in 0..steps {
-            points.push(surface(fraction(i, last), fraction(j, last)));
+            points.push(surface(
+                super::mo_problem::fraction(i, last),
+                super::mo_problem::fraction(j, last),
+            ));
         }
     }
     points
@@ -339,9 +354,9 @@ fn simplex_lattice(divisions: usize) -> Vec<Vec<f64>> {
     for i in 0..=divisions {
         for j in 0..=divisions - i {
             points.push(vec![
-                0.5 * fraction(i, divisions),
-                0.5 * fraction(j, divisions),
-                0.5 * fraction(divisions - i - j, divisions),
+                0.5 * super::mo_problem::fraction(i, divisions),
+                0.5 * super::mo_problem::fraction(j, divisions),
+                0.5 * super::mo_problem::fraction(divisions - i - j, divisions),
             ]);
         }
     }
@@ -369,8 +384,8 @@ pub(super) fn refine_on_surface(
     let side = steps.max(1);
     let last = side - 1;
     let (mut u, mut v) = (
-        fraction(nearest / side, last),
-        fraction(nearest % side, last),
+        super::mo_problem::fraction(nearest / side, last),
+        super::mo_problem::fraction(nearest % side, last),
     );
     for _ in 0..SURFACE_REFINEMENTS {
         let residual: Vec<f64> = surface(u, v)
@@ -395,7 +410,7 @@ pub(super) fn refine_on_surface(
                 scale.mul_add(step_u, u).clamp(0.0, 1.0),
                 scale.mul_add(step_v, v).clamp(0.0, 1.0),
             );
-            let distance = euclid(values, &surface(cu, cv));
+            let distance = super::mo_problem::euclid(values, &surface(cu, cv));
             if distance < best {
                 best = distance;
                 (u, v) = (cu, cv);
@@ -457,7 +472,7 @@ fn too_few_dimensions(problem: &str, dim: usize, minimum: usize) -> Error {
 impl MoProblem {
     /// Builds an extended-suite problem: checks `dim`, and derives the
     /// hypervolume reference from the front.
-    fn suite_build(
+    fn try_new_with_suite_definition(
         which: SuiteKind,
         label: &str,
         ranges: &[(f64, f64)],
@@ -469,7 +484,7 @@ impl MoProblem {
             return Err(too_few_dimensions(label, ranges.len(), minimum_dim));
         }
         let reference = padded_nadir(&front.samples, n_objectives);
-        Self::build(
+        Self::try_new_with_definition(
             Kind::Suite(which),
             &format!("{label}-{}d", ranges.len()),
             ranges,
@@ -490,20 +505,14 @@ impl MoProblem {
     }
 
     /// The spherical octant front DTLZ3 and DTLZ4 share with
-    /// [`dtlz2`](MoProblem::dtlz2); the distance to it is closed-form.
+    /// [`dtlz2`](MoProblem::try_new_with_dtlz2); the distance to it is closed-form.
     fn octant_front() -> TrueFront {
         TrueFront {
-            samples: octant_lattice(SURFACE_STEPS),
+            samples: super::mo_problem::octant_lattice(SURFACE_STEPS),
             curve: None,
             surface: None,
-            reference_set: octant_lattice(SURFACE_REFERENCE_STEPS),
+            reference_set: super::mo_problem::octant_lattice(SURFACE_REFERENCE_STEPS),
         }
-    }
-
-    /// The decision-variable bounds, in declaration order (`x0`, `x1`, …).
-    #[must_use]
-    pub fn bounds(&self) -> Vec<(f64, f64)> {
-        self.vars.iter().map(|var| (var.low, var.high)).collect()
     }
 
     /// The whole continuous ZDT/DTLZ family at the canonical dimensions of the
@@ -556,19 +565,19 @@ impl MoProblem {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`] for `dim < 2`.
-    pub fn zdt3(dim: usize) -> Result<Self> {
+    pub fn try_new_with_zdt3(dim: usize) -> Result<Self> {
         /// The five arcs, parametrized in proportion to their `f₁` lengths.
         fn curve(u: f64) -> Vec<f64> {
             let f1 = onto_segments(u, &ZDT3_SEGMENTS);
             vec![f1, f1.mul_add(-(10.0 * PI * f1).sin(), 1.0 - f1.sqrt())]
         }
-        Self::suite_build(
+        Self::try_new_with_suite_definition(
             SuiteKind::Zdt3,
             "zdt3",
             &vec![(0.0, 1.0); dim],
             2,
             2,
-            TrueFront::parametric(curve),
+            TrueFront::new(curve),
         )
     }
 
@@ -583,7 +592,7 @@ impl MoProblem {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`] for `dim < 2`.
-    pub fn zdt4(dim: usize) -> Result<Self> {
+    pub fn try_new_with_zdt4(dim: usize) -> Result<Self> {
         /// The convex front `f₂ = 1 − √f₁`.
         fn curve(u: f64) -> Vec<f64> {
             vec![u, 1.0 - u.sqrt()]
@@ -592,13 +601,13 @@ impl MoProblem {
         if let Some(first) = ranges.first_mut() {
             *first = (0.0, 1.0);
         }
-        Self::suite_build(
+        Self::try_new_with_suite_definition(
             SuiteKind::Zdt4,
             "zdt4",
             &ranges,
             2,
             2,
-            TrueFront::parametric(curve),
+            TrueFront::new(curve),
         )
     }
 
@@ -614,19 +623,19 @@ impl MoProblem {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`] for `dim < 2`.
-    pub fn zdt6(dim: usize) -> Result<Self> {
+    pub fn try_new_with_zdt6(dim: usize) -> Result<Self> {
         /// The concave front `f₂ = 1 − f₁²` over `f₁ ∈ [ZDT6_F1_MIN, 1]`.
         fn curve(u: f64) -> Vec<f64> {
             let f1 = (1.0 - ZDT6_F1_MIN).mul_add(u, ZDT6_F1_MIN);
             vec![f1, f1.mul_add(-f1, 1.0)]
         }
-        Self::suite_build(
+        Self::try_new_with_suite_definition(
             SuiteKind::Zdt6,
             "zdt6",
             &vec![(0.0, 1.0); dim],
             2,
             2,
-            TrueFront::parametric(curve),
+            TrueFront::new(curve),
         )
     }
 
@@ -649,8 +658,8 @@ impl MoProblem {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`] for `dim < 3`.
-    pub fn dtlz1(dim: usize) -> Result<Self> {
-        Self::suite_build(
+    pub fn try_new_with_dtlz1(dim: usize) -> Result<Self> {
+        Self::try_new_with_suite_definition(
             SuiteKind::Dtlz1,
             "dtlz1",
             &vec![(0.0, 1.0); dim],
@@ -668,15 +677,15 @@ impl MoProblem {
     /// **DTLZ3** with three objectives in `dim` dimensions over `[0, 1]^dim`
     /// (Deb et al. 2005).
     ///
-    /// [`dtlz2`](MoProblem::dtlz2)'s spherical map with DTLZ1's multimodal `g`:
+    /// [`dtlz2`](MoProblem::try_new_with_dtlz2)'s spherical map with DTLZ1's multimodal `g`:
     /// the front is the unit sphere octant `Σ fᵢ² = 1` (`xᵢ = ½` for `i ≥ 2`),
     /// behind `3ᵏ − 1` local fronts.
     ///
     /// # Errors
     ///
     /// [`Error::InvalidSpace`] for `dim < 3`.
-    pub fn dtlz3(dim: usize) -> Result<Self> {
-        Self::suite_build(
+    pub fn try_new_with_dtlz3(dim: usize) -> Result<Self> {
+        Self::try_new_with_suite_definition(
             SuiteKind::Dtlz3,
             "dtlz3",
             &vec![(0.0, 1.0); dim],
@@ -689,7 +698,7 @@ impl MoProblem {
     /// **DTLZ4** with three objectives in `dim` dimensions over `[0, 1]^dim`
     /// (Deb et al. 2005).
     ///
-    /// [`dtlz2`](MoProblem::dtlz2) with the position variables raised to
+    /// [`dtlz2`](MoProblem::try_new_with_dtlz2) with the position variables raised to
     /// `α = 100` before the spherical map (`θᵢ = xᵢ^α·π/2`). The front is still
     /// the unit sphere octant, but uniform decision vectors crowd onto its
     /// `θ = 0` edges: a test of whether a searcher keeps diversity against a
@@ -698,8 +707,8 @@ impl MoProblem {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`] for `dim < 3`.
-    pub fn dtlz4(dim: usize) -> Result<Self> {
-        Self::suite_build(
+    pub fn try_new_with_dtlz4(dim: usize) -> Result<Self> {
+        Self::try_new_with_suite_definition(
             SuiteKind::Dtlz4,
             "dtlz4",
             &vec![(0.0, 1.0); dim],
@@ -721,35 +730,35 @@ impl MoProblem {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`] for `dim < 3`.
-    pub fn dtlz5(dim: usize) -> Result<Self> {
-        Self::suite_build(
+    pub fn try_new_with_dtlz5(dim: usize) -> Result<Self> {
+        Self::try_new_with_suite_definition(
             SuiteKind::Dtlz5,
             "dtlz5",
             &vec![(0.0, 1.0); dim],
             3,
             3,
-            TrueFront::parametric(degenerate_arc),
+            TrueFront::new(degenerate_arc),
         )
     }
 
     /// **DTLZ6** with three objectives in `dim` dimensions over `[0, 1]^dim`
     /// (Deb et al. 2005).
     ///
-    /// [`dtlz5`](MoProblem::dtlz5) with `g = Σ_{i≥2} xᵢ^0.1`, whose steep
+    /// [`dtlz5`](MoProblem::try_new_with_dtlz5) with `g = Σ_{i≥2} xᵢ^0.1`, whose steep
     /// approach to `xᵢ = 0` makes the same degenerate front much harder to
     /// reach.
     ///
     /// # Errors
     ///
     /// [`Error::InvalidSpace`] for `dim < 3`.
-    pub fn dtlz6(dim: usize) -> Result<Self> {
-        Self::suite_build(
+    pub fn try_new_with_dtlz6(dim: usize) -> Result<Self> {
+        Self::try_new_with_suite_definition(
             SuiteKind::Dtlz6,
             "dtlz6",
             &vec![(0.0, 1.0); dim],
             3,
             3,
-            TrueFront::parametric(degenerate_arc),
+            TrueFront::new(degenerate_arc),
         )
     }
 
@@ -766,7 +775,7 @@ impl MoProblem {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`] for `dim < 3`.
-    pub fn dtlz7(dim: usize) -> Result<Self> {
+    pub fn try_new_with_dtlz7(dim: usize) -> Result<Self> {
         /// The four patches, each axis parametrized across both intervals.
         fn surface(u: f64, v: f64) -> Vec<f64> {
             let (f1, f2) = (
@@ -775,7 +784,7 @@ impl MoProblem {
             );
             vec![f1, f2, 6.0 - dtlz7_q(f1) - dtlz7_q(f2)]
         }
-        Self::suite_build(
+        Self::try_new_with_suite_definition(
             SuiteKind::Dtlz7,
             "dtlz7",
             &vec![(0.0, 1.0); dim],
@@ -795,12 +804,16 @@ fn degenerate_arc(u: f64) -> Vec<f64> {
 #[cfg(test)]
 #[expect(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
-    use super::{
-        DTLZ7_SEGMENTS, MoProblem, SUITE, SuiteKind, ZDT3_SEGMENTS, ZDT6_F1_MIN, dtlz7_q,
-        project_onto_simplex,
-    };
-    use crate::nsga2_bench::{MoSearcher, run_with_population};
-    use atune_core::space::{Assignment, Distribution, ParamValue};
+    use super::DTLZ7_SEGMENTS;
+    use super::MoProblem;
+    use super::SUITE;
+    use super::SuiteKind;
+    use super::ZDT3_SEGMENTS;
+    use super::ZDT6_F1_MIN;
+    use crate::nsga2_bench::MoSearcher;
+    use atune_core::space::Assignment;
+    use atune_core::space::Distribution;
+    use atune_core::space::ParamValue;
     use std::f64::consts::PI;
 
     /// The assignment at problem coordinates `coords`.
@@ -831,7 +844,7 @@ mod tests {
         let mut record = f64::NAN;
         let mut open = false;
         for index in 0..=steps {
-            let f = super::fraction(index, steps);
+            let f = super::super::mo_problem::fraction(index, steps);
             let v = value(f);
             if record.is_nan() || better(v, record) {
                 record = v;
@@ -870,7 +883,7 @@ mod tests {
             );
         }
 
-        let dtlz7 = record_runs(steps, dtlz7_q, |v, record| v > record);
+        let dtlz7 = record_runs(steps, super::dtlz7_q, |v, record| v > record);
         assert_eq!(dtlz7.len(), DTLZ7_SEGMENTS.len(), "{dtlz7:?}");
         for ((low, high), (scan_low, scan_high)) in DTLZ7_SEGMENTS.iter().zip(&dtlz7) {
             assert!((low - scan_low).abs() < tolerance, "{low} vs {scan_low}");
@@ -882,7 +895,7 @@ mod tests {
 
         let zdt6_min = (0..=steps)
             .map(|index| {
-                let x = super::fraction(index, steps);
+                let x = super::super::mo_problem::fraction(index, steps);
                 1.0 - (-4.0 * x).exp() * (6.0 * PI * x).sin().powi(6)
             })
             .fold(f64::INFINITY, f64::min);
@@ -896,7 +909,7 @@ mod tests {
     fn zdt_pareto_points_evaluate_to_the_analytic_front() {
         let dim = 10;
         // ZDT3: inside each arc, f₂ = 1 − √f₁ − f₁·sin(10πf₁) at distance 0.
-        let zdt3 = MoProblem::zdt3(dim).unwrap();
+        let zdt3 = MoProblem::try_new_with_zdt3(dim).unwrap();
         for (low, high) in ZDT3_SEGMENTS {
             let f1 = 0.5 * (low + high);
             let f = zdt3.eval(&point(&padded(&[f1], 0.0, dim)));
@@ -912,7 +925,7 @@ mod tests {
         assert!(zdt3.distance_to_front(&gap) > 1e-2, "{gap:?}");
 
         // ZDT4: the global front is ZDT1's; a local front (xᵢ = 1) is not.
-        let zdt4 = MoProblem::zdt4(dim).unwrap();
+        let zdt4 = MoProblem::try_new_with_zdt4(dim).unwrap();
         for f1 in [0.0, 0.25, 0.64, 1.0] {
             let f = zdt4.eval(&point(&padded(&[f1], 0.0, dim)));
             assert!((f[1] - (1.0 - f1.sqrt())).abs() < 1e-12, "{f:?}");
@@ -922,7 +935,7 @@ mod tests {
         assert!(zdt4.distance_to_front(&local) > 1.0, "{local:?}");
 
         // ZDT6: f₂ = 1 − f₁², with f₁ never below the front's left end.
-        let zdt6 = MoProblem::zdt6(dim).unwrap();
+        let zdt6 = MoProblem::try_new_with_zdt6(dim).unwrap();
         for x0 in [0.0, 0.0815, 0.3, 0.5, 0.9] {
             let f = zdt6.eval(&point(&padded(&[x0], 0.0, dim)));
             assert!(f[0] >= ZDT6_F1_MIN - 1e-9, "{f:?}");
@@ -938,7 +951,7 @@ mod tests {
         let positions = [[0.0, 0.0], [0.2, 0.9], [0.5, 0.5], [0.73, 0.11], [1.0, 1.0]];
 
         // DTLZ1: Σ f = ½ on the front, ½(1 + g) off it.
-        let dtlz1 = MoProblem::dtlz1(7).unwrap();
+        let dtlz1 = MoProblem::try_new_with_dtlz1(7).unwrap();
         for position in positions {
             let f = dtlz1.eval(&point(&padded(&position, 0.5, 7)));
             assert!((f.iter().sum::<f64>() - 0.5).abs() < 1e-12, "{f:?}");
@@ -952,7 +965,10 @@ mod tests {
         );
 
         // DTLZ3 and DTLZ4: Σ f² = 1 on the front.
-        for problem in [MoProblem::dtlz3(12).unwrap(), MoProblem::dtlz4(12).unwrap()] {
+        for problem in [
+            MoProblem::try_new_with_dtlz3(12).unwrap(),
+            MoProblem::try_new_with_dtlz4(12).unwrap(),
+        ] {
             for position in positions {
                 let f = problem.eval(&point(&padded(&position, 0.5, 12)));
                 let norm_sq = f.iter().map(|v| v * v).sum::<f64>();
@@ -961,15 +977,15 @@ mod tests {
             }
         }
         // DTLZ4's bias: x₀ = x₁ = ½ maps to (almost exactly) the f₁ corner.
-        let biased = MoProblem::dtlz4(12)
+        let biased = MoProblem::try_new_with_dtlz4(12)
             .unwrap()
             .eval(&point(&padded(&[0.5, 0.5], 0.5, 12)));
         assert!((biased[0] - 1.0).abs() < 1e-12, "{biased:?}");
 
         // DTLZ5 and DTLZ6: the degenerate arc, f₁ = f₂ and Σ f² = 1.
         for (problem, fill) in [
-            (MoProblem::dtlz5(12).unwrap(), 0.5),
-            (MoProblem::dtlz6(12).unwrap(), 0.0),
+            (MoProblem::try_new_with_dtlz5(12).unwrap(), 0.5),
+            (MoProblem::try_new_with_dtlz6(12).unwrap(), 0.0),
         ] {
             for position in positions {
                 let f = problem.eval(&point(&padded(&position, fill, 12)));
@@ -989,7 +1005,7 @@ mod tests {
         }
 
         // DTLZ7: f₃ = 6 − Σ fⱼ(1 + sin 3πfⱼ) on the front.
-        let dtlz7 = MoProblem::dtlz7(22).unwrap();
+        let dtlz7 = MoProblem::try_new_with_dtlz7(22).unwrap();
         for (f1, f2) in [
             (0.0, 0.0),
             (0.1, 0.7),
@@ -999,7 +1015,7 @@ mod tests {
         ] {
             let f = dtlz7.eval(&point(&padded(&[f1, f2], 0.0, 22)));
             assert!(
-                (f[2] - (6.0 - dtlz7_q(f1) - dtlz7_q(f2))).abs() < 1e-12,
+                (f[2] - (6.0 - super::dtlz7_q(f1) - super::dtlz7_q(f2))).abs() < 1e-12,
                 "{f:?}"
             );
             assert!(
@@ -1016,14 +1032,14 @@ mod tests {
     #[test]
     fn the_simplex_projection_is_exact() {
         // Inside the positive orthant: the plane projection, (1/6, 1/6, 1/6).
-        let projected = project_onto_simplex(&[0.5, 0.5, 0.5], 0.5);
+        let projected = super::project_onto_simplex(&[0.5, 0.5, 0.5], 0.5);
         assert!(projected.iter().all(|v| (v - 1.0 / 6.0).abs() < 1e-15));
         // A point whose plane projection leaves the orthant clips to an edge.
         assert_eq!(
-            project_onto_simplex(&[2.0, 0.0, 0.0], 0.5),
+            super::project_onto_simplex(&[2.0, 0.0, 0.0], 0.5),
             vec![0.5, 0.0, 0.0]
         );
-        let dtlz1 = MoProblem::dtlz1(3).unwrap();
+        let dtlz1 = MoProblem::try_new_with_dtlz1(3).unwrap();
         assert!((dtlz1.distance_to_front(&[0.5, 0.5, 0.5]) - 1.0 / 3.0_f64.sqrt()).abs() < 1e-12);
     }
 
@@ -1102,18 +1118,18 @@ mod tests {
 
     #[test]
     fn too_few_dimensions_is_an_error_not_a_nan_problem() {
-        MoProblem::zdt3(1).expect_err("zdt3 requires at least two dimensions");
-        MoProblem::zdt4(1).expect_err("zdt4 requires at least two dimensions");
-        MoProblem::zdt6(0).expect_err("zdt6 requires at least two dimensions");
+        let _ = MoProblem::try_new_with_zdt3(1).expect_err("zdt3 requires at least two dimensions");
+        let _ = MoProblem::try_new_with_zdt4(1).expect_err("zdt4 requires at least two dimensions");
+        let _ = MoProblem::try_new_with_zdt6(0).expect_err("zdt6 requires at least two dimensions");
         for build in [
-            MoProblem::dtlz1,
-            MoProblem::dtlz3,
-            MoProblem::dtlz4,
-            MoProblem::dtlz5,
-            MoProblem::dtlz6,
-            MoProblem::dtlz7,
+            MoProblem::try_new_with_dtlz1,
+            MoProblem::try_new_with_dtlz3,
+            MoProblem::try_new_with_dtlz4,
+            MoProblem::try_new_with_dtlz5,
+            MoProblem::try_new_with_dtlz6,
+            MoProblem::try_new_with_dtlz7,
         ] {
-            build(2).expect_err("DTLZ requires at least three dimensions");
+            let _ = build(2).expect_err("DTLZ requires at least three dimensions");
             build(3).expect("three dimensions are accepted");
         }
         // A malformed vector evaluates to NaN objectives instead of panicking.
@@ -1136,7 +1152,7 @@ mod tests {
             MoProblem::named("zdt1", 5).unwrap().unwrap().bounds().len(),
             5
         );
-        MoProblem::named("zdt3", 1)
+        let _ = MoProblem::named("zdt3", 1)
             .unwrap()
             .expect_err("zdt3 requires at least two dimensions");
         assert_eq!(MoProblem::canonical_dim("zdt5"), None);
@@ -1146,8 +1162,13 @@ mod tests {
 
     #[test]
     fn nsga2_runs_end_to_end_on_the_extended_suite() {
-        for problem in [MoProblem::zdt3(4).unwrap(), MoProblem::dtlz7(4).unwrap()] {
-            let report = run_with_population(MoSearcher::Nsga2, &problem, 64, 3, 8).unwrap();
+        for problem in [
+            MoProblem::try_new_with_zdt3(4).unwrap(),
+            MoProblem::try_new_with_dtlz7(4).unwrap(),
+        ] {
+            let report =
+                crate::nsga2_bench::run_with_population(MoSearcher::Nsga2, &problem, 64, 3, 8)
+                    .unwrap();
             assert_eq!(report.evaluations(), 64, "{}", problem.name());
             assert!(report.front_size() > 0, "{}", problem.name());
             assert!(

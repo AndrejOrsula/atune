@@ -33,7 +33,7 @@ use atune_core::study::{Budget, Study, StudyConfig};
 use support::TempDir;
 
 fn lr_policy() -> Open {
-    Open::log(1e-5..=1e-2).up()
+    Open::new_with_log(1e-5..=1e-2).up()
 }
 
 /// A declared-space study whose `lr` is open: the builder writes the slot at
@@ -42,11 +42,12 @@ fn lr_policy() -> Open {
 /// with an `Incompatible` error.
 #[test]
 fn builder_policy_persists_and_the_closed_suggest_is_refused() {
-    let schema =
-        SpaceSchema::new([
-            ParamSpec::new("lr", Distribution::float_log(1e-5, 1e-2).unwrap()).unwrap(),
-        ])
-        .unwrap();
+    let schema = SpaceSchema::try_new([ParamSpec::try_new(
+        "lr",
+        Distribution::try_new_with_log_float(1e-5, 1e-2).unwrap(),
+    )
+    .unwrap()])
+    .unwrap();
     let study = Study::builder()
         .policy(SpacePolicy::new().insert("lr", lr_policy()).unwrap())
         .create(StudyConfig::new("declared-open").with_space(schema))
@@ -78,11 +79,12 @@ fn builder_policy_persists_and_the_closed_suggest_is_refused() {
 /// one range, one home.
 #[test]
 fn builder_refuses_a_policy_disagreeing_with_the_declared_space() {
-    let schema =
-        SpaceSchema::new([
-            ParamSpec::new("lr", Distribution::float_log(1e-5, 1e-1).unwrap()).unwrap(),
-        ])
-        .unwrap();
+    let schema = SpaceSchema::try_new([ParamSpec::try_new(
+        "lr",
+        Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
+    )
+    .unwrap()])
+    .unwrap();
     let refused = Study::builder()
         .policy(SpacePolicy::new().insert("lr", lr_policy()).unwrap())
         .create(StudyConfig::new("disagreeing").with_space(schema));
@@ -116,7 +118,7 @@ fn first_suggest_open_registers_and_a_disagreeing_later_one_is_refused() {
 
     // Disagreeing seed: refused, naming both.
     let mut ctx = study.ask().unwrap().unwrap();
-    let refused = ctx.suggest_open_f64("lr", Open::log(1e-5..=1e-1).up());
+    let refused = ctx.suggest_open_f64("lr", Open::new_with_log(1e-5..=1e-1).up());
     assert!(
         matches!(refused, Err(Error::Incompatible { .. })),
         "a policy is fixed when first declared, got {refused:?}"
@@ -138,7 +140,10 @@ fn suggest_open_kinds_must_match_their_seed() {
         .unwrap();
     let mut ctx = study.ask().unwrap().unwrap();
     assert!(matches!(
-        ctx.suggest_open_f64("width", Open::new(Distribution::int(64, 512).unwrap())),
+        ctx.suggest_open_f64(
+            "width",
+            Open::new(Distribution::try_new_with_int(64, 512).unwrap())
+        ),
         Err(Error::InvalidSpace(_))
     ));
     assert!(matches!(
@@ -147,7 +152,7 @@ fn suggest_open_kinds_must_match_their_seed() {
     ));
     // An unordered seed is refused by `Open::validate` itself.
     assert!(matches!(
-        ctx.suggest_open_f64("flag", Open::new(Distribution::boolean())),
+        ctx.suggest_open_f64("flag", Open::new(Distribution::new_with_boolean())),
         Err(Error::Unsupported(_))
     ));
     study.tell_failed(ctx, "kind mismatches").unwrap();
@@ -161,7 +166,7 @@ fn suggest_open_kinds_must_match_their_seed() {
 fn two_workers_registering_different_parameters_lose_neither() {
     let dir = TempDir::new("racing");
     let path = dir.join("racing.atj");
-    let storage: Arc<dyn Storage> = Arc::new(JournalStorage::open(&path).unwrap());
+    let storage: Arc<dyn Storage> = Arc::new(JournalStorage::try_new(&path).unwrap());
     let study = Study::builder()
         .storage(Arc::clone(&storage))
         .create(StudyConfig::new("racing"))
@@ -183,7 +188,7 @@ fn two_workers_registering_different_parameters_lose_neither() {
                     _ => {
                         ctx.suggest_open_int(
                             "width",
-                            Open::new(Distribution::int(64, 512).unwrap()).up(),
+                            Open::new(Distribution::try_new_with_int(64, 512).unwrap()).up(),
                         )
                         .unwrap();
                     }
@@ -223,8 +228,11 @@ fn two_workers_registering_different_parameters_lose_neither() {
     // Both slots survived: a third worker's suggests agree with both.
     let mut ctx = reader.ask().unwrap().unwrap();
     ctx.suggest_open_f64("lr", lr_policy()).unwrap();
-    ctx.suggest_open_int("width", Open::new(Distribution::int(64, 512).unwrap()).up())
-        .unwrap();
+    ctx.suggest_open_int(
+        "width",
+        Open::new(Distribution::try_new_with_int(64, 512).unwrap()).up(),
+    )
+    .unwrap();
     reader.tell(ctx, 0.0.into()).unwrap();
 }
 
@@ -271,7 +279,7 @@ fn a_held_out_replay_answers_from_the_record_and_registers_nothing() {
     // different seed, which the write-once rule would refuse had the replay
     // leaked one.
     let mut ctx = study.ask().unwrap().unwrap();
-    ctx.suggest_open_f64("never_drawn", Open::log(1e-4..=1e-1).up())
+    ctx.suggest_open_f64("never_drawn", Open::new_with_log(1e-4..=1e-1).up())
         .unwrap();
     study.tell(ctx, 0.0.into()).unwrap();
 }
@@ -287,15 +295,18 @@ fn an_open_bound_grows_through_the_real_study_loop() {
     use atune_core::space::{Assignment, ParamSpec, ParamValue, Scale, SpaceSchema};
     use atune_core::study::StudyEvent;
 
-    let schema =
-        SpaceSchema::new([ParamSpec::new("x", Distribution::float(0.0, 100.0).unwrap()).unwrap()])
-            .unwrap();
+    let schema = SpaceSchema::try_new([ParamSpec::try_new(
+        "x",
+        Distribution::try_new_with_float(0.0, 100.0).unwrap(),
+    )
+    .unwrap()])
+    .unwrap();
     let events: Arc<Mutex<Vec<StudyEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&events);
     let study = Study::builder()
         .policy(
             SpacePolicy::new()
-                .insert("x", Open::linear(0.0..=100.0).up())
+                .insert("x", Open::new_with_linear(0.0..=100.0).up())
                 .unwrap(),
         )
         .observer(Arc::new(move |event: &StudyEvent| {
@@ -320,7 +331,9 @@ fn an_open_bound_grows_through_the_real_study_loop() {
         let mut fixed = Assignment::new();
         fixed.insert("x", ParamValue::F64(x));
         study
-            .enqueue(atune_core::trial::TrialTemplate::fixed(fixed))
+            .enqueue(atune_core::trial::TrialTemplate::new_with_fixed_params(
+                fixed,
+            ))
             .unwrap();
     }
     for _ in 0..80 {
@@ -349,13 +362,16 @@ fn an_open_bound_grows_through_the_real_study_loop() {
     assert!(grew, "the growth decision must be emitted as an event");
 
     // Control: an interior optimum never grows.
-    let schema =
-        SpaceSchema::new([ParamSpec::new("x", Distribution::float(0.0, 100.0).unwrap()).unwrap()])
-            .unwrap();
+    let schema = SpaceSchema::try_new([ParamSpec::try_new(
+        "x",
+        Distribution::try_new_with_float(0.0, 100.0).unwrap(),
+    )
+    .unwrap()])
+    .unwrap();
     let control = Study::builder()
         .policy(
             SpacePolicy::new()
-                .insert("x", Open::linear(0.0..=100.0).up())
+                .insert("x", Open::new_with_linear(0.0..=100.0).up())
                 .unwrap(),
         )
         .create(
@@ -388,17 +404,20 @@ fn an_open_bound_grows_through_the_real_study_loop() {
 fn create_pressed_constrained_study(storage: &Arc<dyn Storage>) -> StudyId {
     use atune_core::space::{Assignment, ParamValue};
 
-    let schema =
-        SpaceSchema::new([ParamSpec::new("x", Distribution::float(0.0, 100.0).unwrap()).unwrap()])
-            .unwrap();
+    let schema = SpaceSchema::try_new([ParamSpec::try_new(
+        "x",
+        Distribution::try_new_with_float(0.0, 100.0).unwrap(),
+    )
+    .unwrap()])
+    .unwrap();
     let study = Study::builder()
         .storage(Arc::clone(storage))
         .policy(
             SpacePolicy::new()
-                .insert("x", Open::linear(0.0..=100.0).up())
+                .insert("x", Open::new_with_linear(0.0..=100.0).up())
                 .unwrap(),
         )
-        .budget(Budget::trials(16))
+        .budget(Budget::new_with_trials(16))
         .create(StudyConfig::new("reopen-hydrated-growth").with_space(schema))
         .unwrap();
 
@@ -415,7 +434,9 @@ fn create_pressed_constrained_study(storage: &Arc<dyn Storage>) -> StudyId {
         let mut fixed = Assignment::new();
         fixed.insert("x", ParamValue::F64(value));
         study
-            .enqueue(atune_core::trial::TrialTemplate::fixed(fixed))
+            .enqueue(atune_core::trial::TrialTemplate::new_with_fixed_params(
+                fixed,
+            ))
             .unwrap();
     }
     for _ in 0..16 {
@@ -431,7 +452,7 @@ fn create_pressed_constrained_study(storage: &Arc<dyn Storage>) -> StudyId {
 fn assert_reopened_growth_uses_hydrated_constraints(storage: Arc<dyn Storage>, study_id: StudyId) {
     let study = Study::builder()
         .storage(storage)
-        .budget(Budget::trials(17))
+        .budget(Budget::new_with_trials(17))
         .load(study_id)
         .unwrap();
     let mut ctx = study.ask().unwrap().unwrap();
@@ -464,9 +485,9 @@ fn reopened_journal_open_policy_growth_uses_hydrated_constraints() {
     let path = dir.join("study.atj");
     let study;
     {
-        let storage: Arc<dyn Storage> = Arc::new(JournalStorage::open(&path).unwrap());
+        let storage: Arc<dyn Storage> = Arc::new(JournalStorage::try_new(&path).unwrap());
         study = create_pressed_constrained_study(&storage);
     }
-    let storage: Arc<dyn Storage> = Arc::new(JournalStorage::open(&path).unwrap());
+    let storage: Arc<dyn Storage> = Arc::new(JournalStorage::try_new(&path).unwrap());
     assert_reopened_growth_uses_hydrated_constraints(storage, study);
 }

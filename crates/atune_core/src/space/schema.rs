@@ -20,7 +20,7 @@ impl ParamSpec {
     ///
     /// [`Error::InvalidSpace`] if the name is empty or the distribution is
     /// malformed.
-    pub fn new(name: impl Into<String>, distribution: Distribution) -> Result<Self> {
+    pub fn try_new(name: impl Into<String>, distribution: Distribution) -> Result<Self> {
         let name = name.into();
         if name.is_empty() {
             return Err(Error::InvalidSpace(
@@ -63,9 +63,9 @@ impl ParamSpec {
 /// ```
 /// use atune_core::space::{Distribution, ParamSpec, SpaceSchema};
 ///
-/// let schema = SpaceSchema::new([
-///     ParamSpec::new("lr", Distribution::float_log(1e-5, 1e-2).unwrap()).unwrap(),
-///     ParamSpec::new("batch", Distribution::int_log(16, 512).unwrap()).unwrap(),
+/// let schema = SpaceSchema::try_new([
+///     ParamSpec::try_new("lr", Distribution::try_new_with_log_float(1e-5, 1e-2).unwrap()).unwrap(),
+///     ParamSpec::try_new("batch", Distribution::try_new_with_log_int(16, 512).unwrap()).unwrap(),
 /// ])
 /// .unwrap();
 ///
@@ -85,7 +85,7 @@ pub struct SpaceSchema {
 impl SpaceSchema {
     /// An empty schema.
     #[must_use]
-    pub fn empty() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
@@ -94,11 +94,11 @@ impl SpaceSchema {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`] if a name occurs twice.
-    pub fn new<I>(specs: I) -> Result<Self>
+    pub fn try_new<I>(specs: I) -> Result<Self>
     where
         I: IntoIterator<Item = ParamSpec>,
     {
-        let mut schema = Self::empty();
+        let mut schema = Self::new();
         for spec in specs {
             schema.push(spec)?;
         }
@@ -134,7 +134,7 @@ impl SpaceSchema {
     /// [`Error::InvalidSpace`] if the name is empty or already declared, or
     /// the distribution is malformed.
     pub fn declare(&mut self, name: impl Into<String>, distribution: Distribution) -> Result<()> {
-        self.push(ParamSpec::new(name, distribution)?)
+        self.push(ParamSpec::try_new(name, distribution)?)
     }
 
     /// The declaration for `name`, if it exists.
@@ -220,7 +220,7 @@ impl TryFrom<Vec<ParamSpec>> for SpaceSchema {
     type Error = Error;
 
     fn try_from(specs: Vec<ParamSpec>) -> Result<Self> {
-        Self::new(specs)
+        Self::try_new(specs)
     }
 }
 
@@ -246,10 +246,18 @@ mod tests {
     use crate::space::{Assignment, Distribution, ParamValue};
 
     fn schema() -> SpaceSchema {
-        SpaceSchema::new([
-            ParamSpec::new("lr", Distribution::float_log(1e-5, 1e-2).unwrap()).unwrap(),
-            ParamSpec::new("batch", Distribution::int_step(16, 64, 16).unwrap()).unwrap(),
-            ParamSpec::new("amp", Distribution::boolean()).unwrap(),
+        SpaceSchema::try_new([
+            ParamSpec::try_new(
+                "lr",
+                Distribution::try_new_with_log_float(1e-5, 1e-2).unwrap(),
+            )
+            .unwrap(),
+            ParamSpec::try_new(
+                "batch",
+                Distribution::try_new_with_stepped_int(16, 64, 16).unwrap(),
+            )
+            .unwrap(),
+            ParamSpec::try_new("amp", Distribution::new_with_boolean()).unwrap(),
         ])
         .unwrap()
     }
@@ -271,24 +279,24 @@ mod tests {
         assert_eq!(schema.get("nope"), None);
         assert_eq!(
             schema.distribution("amp").cloned(),
-            Some(Distribution::boolean())
+            Some(Distribution::new_with_boolean())
         );
         assert_eq!(schema.len(), 3);
         assert!(!schema.is_empty());
-        assert!(SpaceSchema::empty().is_empty());
+        assert!(SpaceSchema::new().is_empty());
     }
 
     #[test]
     fn duplicate_names_are_rejected() {
-        let dup = SpaceSchema::new([
-            ParamSpec::new("x", Distribution::boolean()).unwrap(),
-            ParamSpec::new("x", Distribution::boolean()).unwrap(),
+        let dup = SpaceSchema::try_new([
+            ParamSpec::try_new("x", Distribution::new_with_boolean()).unwrap(),
+            ParamSpec::try_new("x", Distribution::new_with_boolean()).unwrap(),
         ]);
         assert!(matches!(dup, Err(Error::InvalidSpace(_))));
 
         let mut schema = schema();
         assert!(matches!(
-            schema.declare("lr", Distribution::boolean()),
+            schema.declare("lr", Distribution::new_with_boolean()),
             Err(Error::InvalidSpace(_))
         ));
     }
@@ -296,11 +304,11 @@ mod tests {
     #[test]
     fn empty_names_and_bad_distributions_are_rejected() {
         assert!(matches!(
-            ParamSpec::new("", Distribution::boolean()),
+            ParamSpec::try_new("", Distribution::new_with_boolean()),
             Err(Error::InvalidSpace(_))
         ));
         assert!(matches!(
-            ParamSpec::new(
+            ParamSpec::try_new(
                 "x",
                 Distribution::Float {
                     low: 1.0,
@@ -318,13 +326,17 @@ mod tests {
         // batch: 16, 32, 48, 64 (4) × amp: 2 = 8, but `lr` is continuous.
         assert_eq!(schema().cardinality(), None);
 
-        let finite = SpaceSchema::new([
-            ParamSpec::new("batch", Distribution::int_step(16, 64, 16).unwrap()).unwrap(),
-            ParamSpec::new("amp", Distribution::boolean()).unwrap(),
+        let finite = SpaceSchema::try_new([
+            ParamSpec::try_new(
+                "batch",
+                Distribution::try_new_with_stepped_int(16, 64, 16).unwrap(),
+            )
+            .unwrap(),
+            ParamSpec::try_new("amp", Distribution::new_with_boolean()).unwrap(),
         ])
         .unwrap();
         assert_eq!(finite.cardinality(), Some(8));
-        assert_eq!(SpaceSchema::empty().cardinality(), Some(1));
+        assert_eq!(SpaceSchema::new().cardinality(), Some(1));
     }
 
     #[test]

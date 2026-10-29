@@ -17,7 +17,7 @@ impl TrialLifecycleStorage for ExternalLifecycle {
         &self,
         _request: ReserveAndCreateRequest,
     ) -> Result<ReservationOutcome> {
-        Ok(ReservationOutcome::Created(TrialReservation::from_parts(
+        Ok(ReservationOutcome::Created(TrialReservation::new(
             TrialId::new(1),
         )))
     }
@@ -27,7 +27,7 @@ impl TrialLifecycleStorage for ExternalLifecycle {
     }
 
     fn observe(&self, trial: TrialId) -> Result<LeaseObservation> {
-        Ok(LeaseObservation::from_parts(
+        Ok(LeaseObservation::new(
             trial,
             TrialState::Waiting,
             None,
@@ -38,11 +38,7 @@ impl TrialLifecycleStorage for ExternalLifecycle {
     }
 
     fn claim(&self, _request: ClaimRequest) -> Result<TrialOwnerToken> {
-        Ok(TrialOwnerToken::from_parts(
-            TrialId::new(1),
-            WorkerId::new(2),
-            1,
-        ))
+        Ok(TrialOwnerToken::new(TrialId::new(1), WorkerId::new(2), 1))
     }
 
     fn renew(&self, request: RenewRequest) -> Result<LeaseObservation> {

@@ -6,8 +6,7 @@
 //! values map linearly over their observed range; categoricals and booleans map
 //! by index.
 
-use super::encode;
-use super::{P, norm};
+use super::shared::P;
 use atune_core::study::StudyView;
 
 /// One point on a slice plot.
@@ -25,7 +24,7 @@ pub(crate) fn slice_points(view: &StudyView, param: &str, obj: usize) -> Vec<Sli
     let objective_count = view.directions().len();
     view.completed()
         .filter_map(|t| {
-            let raw = t.params.get(param).map(encode)?;
+            let raw = t.params.get(param).map(super::shared::encode)?;
             let values = t.objective_value()?;
             if values.len() != objective_count {
                 return None;
@@ -49,11 +48,16 @@ pub(crate) struct SliceGeometry {
 
 /// Maps slice points into the normalized plot box.
 pub(crate) fn slice_geometry(points: &[SlicePoint]) -> SliceGeometry {
-    let (x_lo, x_hi) = super::bounds(points.iter().map(|p| p.raw));
-    let (y_lo, y_hi) = super::bounds(points.iter().map(|p| p.value));
+    let (x_lo, x_hi) = super::shared::bounds(points.iter().map(|p| p.raw));
+    let (y_lo, y_hi) = super::shared::bounds(points.iter().map(|p| p.value));
     let markers = points
         .iter()
-        .map(|p| P::new(norm(p.raw, x_lo, x_hi), norm(p.value, y_lo, y_hi)))
+        .map(|p| {
+            P::new(
+                super::shared::norm(p.raw, x_lo, x_hi),
+                super::shared::norm(p.value, y_lo, y_hi),
+            )
+        })
         .collect();
     SliceGeometry {
         markers,

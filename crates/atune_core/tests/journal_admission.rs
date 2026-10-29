@@ -11,7 +11,11 @@ mod journal_support;
 mod support;
 
 use atune_core::error::Error;
-use atune_core::storage::{JournalOptions, JournalStorage, Storage};
+use atune_core::id::{StudyId, WorkerId};
+use atune_core::storage::lifecycle::{
+    ClaimRequest, ClaimTarget, RenewRequest, ReserveAndCreateRequest, TrialOwnerToken,
+};
+use atune_core::storage::{Cursor, JournalOptions, JournalStorage, ReservationOutcome, Storage};
 use atune_core::study::StudyConfig;
 use serde_json::Value;
 use std::fs::OpenOptions;
@@ -40,7 +44,7 @@ fn file_len(path: &Path) -> u64 {
 fn exact_record_limit_reopens_and_one_byte_over_is_typed() {
     let dir = TempDir::new("record-boundary");
     let path = dir.join("study.jsonl");
-    let storage = JournalStorage::with_options(&path, options()).expect("open journal");
+    let storage = JournalStorage::try_new_with_options(&path, options()).expect("open journal");
     storage
         .create_study(StudyConfig::new("record-boundary"))
         .expect("create study");
@@ -53,10 +57,10 @@ fn exact_record_limit_reopens_and_one_byte_over_is_typed() {
         .max()
         .expect("header and record");
     let exact = options().max_record_bytes(max_line + 1);
-    JournalStorage::open_read_only_with(&path, exact).expect("exact line limit reopens");
+    JournalStorage::try_new_read_only_with_options(&path, exact).expect("exact line limit reopens");
 
     let over = options().max_record_bytes(max_line);
-    let error = JournalStorage::open_read_only_with(&path, over).unwrap_err();
+    let error = JournalStorage::try_new_read_only_with_options(&path, over).unwrap_err();
     assert!(resource_limit(&error), "over-limit line must be typed");
 }
 
@@ -65,7 +69,7 @@ fn projected_record_and_image_limits_reject_before_publication() {
     let dir = TempDir::new("writer-boundary");
     let path = dir.join("study.jsonl");
     let small = options().max_record_bytes(512);
-    let storage = JournalStorage::with_options(&path, small.clone()).expect("open journal");
+    let storage = JournalStorage::try_new_with_options(&path, small.clone()).expect("open journal");
     let study = storage
         .create_study(StudyConfig::new("writer-boundary"))
         .expect("create study under record cap");
@@ -82,7 +86,7 @@ fn projected_record_and_image_limits_reject_before_publication() {
     drop(storage);
 
     let current = journal_support::logical_len(&path);
-    let image_limited = JournalStorage::with_options(
+    let image_limited = JournalStorage::try_new_with_options(
         &path,
         small
             .max_record_bytes(16 * 1024)
@@ -105,8 +109,10 @@ fn projected_record_and_image_limits_reject_before_publication() {
 fn many_small_records_hit_the_count_cap_without_torn_state() {
     let dir = TempDir::new("count-boundary");
     let path = dir.join("study.jsonl");
-    let limited = options().max_records(2);
-    let storage = JournalStorage::with_options(&path, limited.clone()).expect("open journal");
+    // With compaction on, the third operation would compact first.
+    let limited = options().max_records(2).compaction(false);
+    let storage =
+        JournalStorage::try_new_with_options(&path, limited.clone()).expect("open journal");
     let study = storage
         .create_study(StudyConfig::new("count-boundary"))
         .expect("first operation admitted");
@@ -118,7 +124,7 @@ fn many_small_records_hit_the_count_cap_without_torn_state() {
     assert!(resource_limit(&error), "third operation must hit count cap");
     assert_eq!(file_len(&path), before, "count refusal publishes nothing");
     drop(storage);
-    JournalStorage::open_read_only_with(&path, limited).expect("exact count reopens");
+    JournalStorage::try_new_read_only_with_options(&path, limited).expect("exact count reopens");
 }
 
 #[test]
@@ -126,7 +132,8 @@ fn snapshot_rejection_preserves_cache_and_same_options_reopen() {
     let dir = TempDir::new("snapshot-count-boundary");
     let path = dir.join("study.jsonl");
     let limited = options().snapshot_every(None).max_records(2);
-    let storage = JournalStorage::with_options(&path, limited.clone()).expect("open journal");
+    let storage =
+        JournalStorage::try_new_with_options(&path, limited.clone()).expect("open journal");
     let study = storage
         .create_study(StudyConfig::new("snapshot-count-boundary"))
         .expect("first operation admitted");
@@ -148,7 +155,7 @@ fn snapshot_rejection_preserves_cache_and_same_options_reopen() {
     );
     drop(storage);
 
-    let reopened = JournalStorage::open_read_only_with(&path, limited)
+    let reopened = JournalStorage::try_new_read_only_with_options(&path, limited)
         .expect("same finite options must reopen the canonical journal");
     assert_eq!(
         reopened.study_config(study).unwrap().name(),
@@ -161,7 +168,8 @@ fn nested_json_attribute_is_bounded_before_publication() {
     let dir = TempDir::new("nested-collection-boundary");
     let path = dir.join("study.jsonl");
     let limited = options().max_record_entries(64);
-    let storage = JournalStorage::with_options(&path, limited.clone()).expect("open journal");
+    let storage =
+        JournalStorage::try_new_with_options(&path, limited.clone()).expect("open journal");
     let study = storage
         .create_study(StudyConfig::new("nested-collection-boundary"))
         .expect("first operation admitted");
@@ -178,12 +186,14 @@ fn nested_json_attribute_is_bounded_before_publication() {
 
     drop(storage);
     let larger = limited.with_max_record_entries(256);
-    let storage = JournalStorage::with_options(&path, larger.clone()).expect("open larger cap");
+    let storage =
+        JournalStorage::try_new_with_options(&path, larger.clone()).expect("open larger cap");
     storage
         .set_study_user_attr(study, "nested", nested.clone())
         .expect("larger finite cap admits nested value");
     drop(storage);
-    let reopened = JournalStorage::open_read_only_with(&path, larger).expect("reopen larger cap");
+    let reopened =
+        JournalStorage::try_new_read_only_with_options(&path, larger).expect("reopen larger cap");
     assert_eq!(reopened.study_user_attrs(study).unwrap()["nested"], nested);
 }
 
@@ -192,7 +202,7 @@ fn forged_nested_json_record_is_rejected_before_typed_decode() {
     let dir = TempDir::new("nested-read-boundary");
     let path = dir.join("study.jsonl");
     let larger = options().max_record_entries(256);
-    let storage = JournalStorage::with_options(&path, larger).expect("open journal");
+    let storage = JournalStorage::try_new_with_options(&path, larger).expect("open journal");
     let study = storage
         .create_study(StudyConfig::new("nested-read-boundary"))
         .expect("create study");
@@ -205,8 +215,9 @@ fn forged_nested_json_record_is_rejected_before_typed_decode() {
         .expect("write nested record under larger cap");
     drop(storage);
 
-    let error = JournalStorage::open_read_only_with(&path, options().max_record_entries(64))
-        .expect_err("forged nested record must hit the entry cap");
+    let error =
+        JournalStorage::try_new_read_only_with_options(&path, options().max_record_entries(64))
+            .expect_err("forged nested record must hit the entry cap");
     assert!(matches!(
         error,
         Error::ResourceLimit { ref resource, limit: 64 } if resource == "journal record entries"
@@ -218,7 +229,8 @@ fn malformed_record_keeps_byte_offset_error_under_entry_cap() {
     let dir = TempDir::new("nested-malformed-boundary");
     let path = dir.join("study.jsonl");
     let limited = options().max_record_entries(64);
-    let storage = JournalStorage::with_options(&path, limited.clone()).expect("open journal");
+    let storage =
+        JournalStorage::try_new_with_options(&path, limited.clone()).expect("open journal");
     storage
         .create_study(StudyConfig::new("nested-malformed-boundary"))
         .expect("create study");
@@ -233,7 +245,7 @@ fn malformed_record_keeps_byte_offset_error_under_entry_cap() {
         .expect("write malformed line");
     drop(file);
 
-    let error = JournalStorage::open_read_only_with(&path, limited).unwrap_err();
+    let error = JournalStorage::try_new_read_only_with_options(&path, limited).unwrap_err();
     assert!(matches!(
         error,
         Error::Storage(detail) if detail.contains("byte")
@@ -245,7 +257,7 @@ fn hostile_length_prefix_is_bounded_before_json_decode() {
     let dir = TempDir::new("hostile-prefix");
     let path = dir.join("study.jsonl");
     let base = options().max_record_bytes(128);
-    let storage = JournalStorage::with_options(&path, base.clone()).expect("open journal");
+    let storage = JournalStorage::try_new_with_options(&path, base.clone()).expect("open journal");
     drop(storage);
     journal_support::write_legacy(&path);
     let mut file = OpenOptions::new()
@@ -255,7 +267,7 @@ fn hostile_length_prefix_is_bounded_before_json_decode() {
     file.write_all(&[b'{'; 129]).expect("write hostile line");
     drop(file);
 
-    let error = JournalStorage::open_read_only_with(&path, base).unwrap_err();
+    let error = JournalStorage::try_new_read_only_with_options(&path, base).unwrap_err();
     assert!(
         resource_limit(&error),
         "hostile line must hit the record cap"
@@ -266,7 +278,7 @@ fn hostile_length_prefix_is_bounded_before_json_decode() {
 fn oversized_snapshot_is_typed_instead_of_cache_fallback() {
     let dir = TempDir::new("snapshot-boundary");
     let path = dir.join("study.jsonl");
-    let storage = JournalStorage::with_options(&path, options()).expect("open journal");
+    let storage = JournalStorage::try_new_with_options(&path, options()).expect("open journal");
     let study = storage
         .create_study(StudyConfig::new("snapshot-boundary"))
         .expect("create study");
@@ -282,7 +294,8 @@ fn oversized_snapshot_is_typed_instead_of_cache_fallback() {
     std::fs::write(&snapshot, oversized).expect("forge oversized snapshot");
 
     let error =
-        JournalStorage::open_read_only_with(&path, options().max_snapshot_bytes(cap)).unwrap_err();
+        JournalStorage::try_new_read_only_with_options(&path, options().max_snapshot_bytes(cap))
+            .unwrap_err();
     assert!(
         resource_limit(&error),
         "oversized snapshot must not fall back"
@@ -293,7 +306,7 @@ fn oversized_snapshot_is_typed_instead_of_cache_fallback() {
 fn forged_snapshot_operation_count_is_typed() {
     let dir = TempDir::new("forged-count");
     let path = dir.join("study.jsonl");
-    let storage = JournalStorage::with_options(&path, options()).expect("open journal");
+    let storage = JournalStorage::try_new_with_options(&path, options()).expect("open journal");
     let study = storage
         .create_study(StudyConfig::new("forged-count"))
         .expect("create study");
@@ -307,7 +320,7 @@ fn forged_snapshot_operation_count_is_typed() {
     value["ops"] = Value::from(u64::MAX);
     std::fs::write(&snapshot, serde_json::to_vec(&value).unwrap()).expect("forge count");
 
-    let error = JournalStorage::open_read_only_with(&path, options()).unwrap_err();
+    let error = JournalStorage::try_new_read_only_with_options(&path, options()).unwrap_err();
     assert!(
         resource_limit(&error),
         "forged operation count must be typed"
@@ -319,7 +332,7 @@ fn explicit_larger_finite_option_round_trips_valid_input() {
     let dir = TempDir::new("large-opt-in");
     let path = dir.join("study.jsonl");
     let small = options().max_record_bytes(512);
-    let storage = JournalStorage::with_options(&path, small.clone()).expect("open journal");
+    let storage = JournalStorage::try_new_with_options(&path, small.clone()).expect("open journal");
     let study = storage
         .create_study(StudyConfig::new("large-opt-in"))
         .expect("create study");
@@ -330,12 +343,14 @@ fn explicit_larger_finite_option_round_trips_valid_input() {
     drop(storage);
 
     let larger = small.max_record_bytes(4 * 1024);
-    let storage = JournalStorage::with_options(&path, larger.clone()).expect("open larger opt-in");
+    let storage =
+        JournalStorage::try_new_with_options(&path, larger.clone()).expect("open larger opt-in");
     storage
         .set_study_user_attr(study, "large", Value::String("x".repeat(2_000)))
         .expect("larger finite option admits valid input");
     drop(storage);
-    let reopened = JournalStorage::open_read_only_with(&path, larger).expect("reopen opt-in");
+    let reopened =
+        JournalStorage::try_new_read_only_with_options(&path, larger).expect("reopen opt-in");
     assert_eq!(
         reopened.study_user_attrs(study).unwrap()["large"],
         Value::String("x".repeat(2_000))
@@ -346,7 +361,7 @@ fn explicit_larger_finite_option_round_trips_valid_input() {
 fn truncated_record_below_cap_keeps_committed_prefix_recovery() {
     let dir = TempDir::new("torn-prefix");
     let path = dir.join("study.jsonl");
-    let storage = JournalStorage::with_options(&path, options()).expect("open journal");
+    let storage = JournalStorage::try_new_with_options(&path, options()).expect("open journal");
     let study = storage
         .create_study(StudyConfig::new("torn-prefix"))
         .expect("create study");
@@ -358,6 +373,263 @@ fn truncated_record_below_cap_keeps_committed_prefix_recovery() {
     file.write_all(b"{\"record\":\"op\"")
         .expect("write torn suffix");
     drop(file);
-    let reopened = JournalStorage::open_read_only_with(&path, options()).expect("replay prefix");
+    let reopened =
+        JournalStorage::try_new_read_only_with_options(&path, options()).expect("replay prefix");
     reopened.study_config(study).unwrap();
+}
+
+// ---------------------------------------------------------------- compaction
+//
+// lifetime, so a study that renewed leases long enough became unwritable.
+// Compaction folds the replayed state into one `base` record and restarts the
+// counted totals there.
+
+/// A count cap small enough to cross many times in one test. The regression
+/// is 10⁶ one-second renewals against the 1,048,576-record default; this is
+/// the same ratio of renewals to cap, at a size that runs in seconds.
+const RENEWAL_CAP: usize = 64;
+
+fn data_files(path: &Path) -> usize {
+    std::fs::read_dir(journal_support::data_dir(path))
+        .expect("read the data directory")
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .expect("data directory entry")
+                .file_name()
+                .to_string_lossy()
+                .starts_with("data-")
+        })
+        .count()
+}
+
+fn header(path: &Path) -> Value {
+    let canonical = std::fs::read_to_string(path).expect("read the canonical journal");
+    serde_json::from_str(canonical.lines().next().expect("header line")).expect("header JSON")
+}
+
+fn claimed(storage: &JournalStorage, study: StudyId, worker: WorkerId) -> TrialOwnerToken {
+    let lifecycle = storage.trial_lifecycle().expect("journal lifecycle");
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .expect("reserve a trial")
+    {
+        ReservationOutcome::Created(reservation) => Some(reservation),
+        ReservationOutcome::Exhausted => None,
+    }
+    .expect("an unbounded study reserves");
+    lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            worker,
+            1_000,
+        ))
+        .expect("claim the trial")
+}
+
+#[test]
+fn renewals_far_past_the_record_cap_stay_admitted() {
+    let dir = TempDir::new("renewal-cap");
+    let path = dir.join("study.jsonl");
+    let limited = options().max_records(RENEWAL_CAP);
+    let storage =
+        JournalStorage::try_new_with_options(&path, limited.clone()).expect("open journal");
+    let study = storage
+        .create_study(StudyConfig::new("renewal-cap"))
+        .expect("create study");
+    let worker = WorkerId::new(3);
+    let token = claimed(&storage, study, worker);
+    let lifecycle = storage.trial_lifecycle().expect("journal lifecycle");
+
+    let renewals = 16 * RENEWAL_CAP as u64;
+    for at in 1..=renewals {
+        lifecycle
+            .renew(RenewRequest::new(token, 1_000 + at))
+            .unwrap_or_else(|error| panic!("renewal {at} of {renewals} refused: {error}"));
+    }
+
+    let ops = storage.ops().expect("count the live records");
+    assert!(
+        (1..=RENEWAL_CAP as u64).contains(&ops),
+        "the live journal stays under the cap: {ops} records"
+    );
+    assert!(
+        header(&path)["compaction"]["generation"].as_u64() > Some(1),
+        "the renewals crossed the cap more than once: {}",
+        header(&path)
+    );
+    assert!(
+        data_files(&path) <= 2,
+        "compaction collects the data files it superseded: {}",
+        data_files(&path)
+    );
+    let observed = lifecycle.observe(token.trial_id()).expect("observe");
+    assert_eq!(observed.owner(), Some(worker));
+    assert_eq!(observed.heartbeat_seq(), renewals + 1);
+    drop(storage);
+
+    let reopened = JournalStorage::try_new_read_only_with_options(&path, limited)
+        .expect("the compacted journal reopens under the same cap");
+    let observed = reopened
+        .trial_lifecycle()
+        .expect("journal lifecycle")
+        .observe(token.trial_id())
+        .expect("observe after reopen");
+    assert_eq!(observed.heartbeat_seq(), renewals + 1);
+}
+
+#[test]
+fn the_cap_still_refuses_when_compaction_is_off() {
+    let dir = TempDir::new("renewal-cap-off");
+    let path = dir.join("study.jsonl");
+    let limited = options().max_records(RENEWAL_CAP).compaction(false);
+    let storage = JournalStorage::try_new_with_options(&path, limited).expect("open journal");
+    let study = storage
+        .create_study(StudyConfig::new("renewal-cap-off"))
+        .expect("create study");
+    let token = claimed(&storage, study, WorkerId::new(3));
+    let lifecycle = storage.trial_lifecycle().expect("journal lifecycle");
+    let admitted = (1..=1_000)
+        .map(|at| lifecycle.renew(RenewRequest::new(token, 1_000 + at)))
+        .take_while(Result::is_ok)
+        .count();
+    assert_eq!(
+        admitted,
+        RENEWAL_CAP - 3,
+        "study, reservation and claim count"
+    );
+    let error = lifecycle
+        .renew(RenewRequest::new(token, 9_999))
+        .expect_err("the cap refuses");
+    assert!(resource_limit(&error), "the refusal is typed: {error:?}");
+    assert!(header(&path).get("compaction").is_none());
+}
+
+#[test]
+fn a_base_too_large_for_one_record_leaves_the_cap_refusal() {
+    let dir = TempDir::new("renewal-cap-big-base");
+    let path = dir.join("study.jsonl");
+    // Each attribute fits a record; the base holding both does not.
+    let limited = options()
+        .max_records(RENEWAL_CAP)
+        .max_record_bytes(4 * 1024);
+    let storage = JournalStorage::try_new_with_options(&path, limited).expect("open journal");
+    let study = storage
+        .create_study(StudyConfig::new("renewal-cap-big-base"))
+        .expect("create study");
+    for key in ["first", "second"] {
+        storage
+            .set_study_user_attr(study, key, Value::String("x".repeat(2_500)))
+            .expect("an attribute fits one record");
+    }
+    let token = claimed(&storage, study, WorkerId::new(4));
+    let lifecycle = storage.trial_lifecycle().expect("journal lifecycle");
+    let admitted = (1..=1_000)
+        .map(|at| lifecycle.renew(RenewRequest::new(token, 1_000 + at)))
+        .take_while(Result::is_ok)
+        .count();
+    assert_eq!(
+        admitted,
+        RENEWAL_CAP - 5,
+        "study, two attributes, reservation and claim count"
+    );
+    let error = lifecycle
+        .renew(RenewRequest::new(token, 9_999))
+        .expect_err("the cap refuses");
+    assert!(
+        matches!(&error, Error::ResourceLimit { resource, limit }
+            if resource == "journal records" && *limit == RENEWAL_CAP),
+        "the record cap refuses, not the base that could not be written: {error:?}"
+    );
+    assert!(header(&path).get("compaction").is_none());
+    let error = storage
+        .compact()
+        .expect_err("an explicit compaction reports");
+    assert!(
+        matches!(&error, Error::ResourceLimit { resource, .. } if resource == "journal record bytes"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_reader_follows_a_compaction_it_did_not_see() {
+    let dir = TempDir::new("compaction-reader");
+    let path = dir.join("study.jsonl");
+    let writer = JournalStorage::try_new_with_options(&path, options()).expect("open writer");
+    let study = writer
+        .create_study(StudyConfig::new("compaction-reader"))
+        .expect("create study");
+    writer.create_trial(study, None).expect("trial 0");
+    let reader =
+        JournalStorage::try_new_read_only_with_options(&path, options()).expect("open reader");
+    let (seen, cursor) = reader.sync(study, Cursor::BEGIN).expect("first page");
+    assert_eq!(seen.len(), 1);
+
+    // The reader has not seen trial 1 when the extent holding it is collected.
+    writer.create_trial(study, None).expect("trial 1");
+    writer.compact().expect("compact on demand");
+    assert_eq!(
+        writer.ops().expect("live records"),
+        1,
+        "only the base is live"
+    );
+    assert_eq!(header(&path)["format"], 7);
+    assert_eq!(header(&path)["compaction"]["generation"], 1);
+    writer.create_trial(study, None).expect("trial 2");
+
+    let (later, _) = reader.sync(study, cursor).expect("page after compaction");
+    let numbers: Vec<u64> = later.iter().map(|delta| delta.trial.number.get()).collect();
+    assert_eq!(
+        numbers,
+        [1, 2],
+        "a cursor from before the compaction pages on"
+    );
+    assert_eq!(reader.ops().expect("reader live records"), 2);
+    let (all, _) = reader.sync(study, Cursor::BEGIN).expect("whole study");
+    assert_eq!(all.len(), 3);
+}
+
+#[test]
+fn a_writer_that_lost_its_data_file_to_compaction_starts_another() {
+    let dir = TempDir::new("compaction-writers");
+    let path = dir.join("study.jsonl");
+    let first = JournalStorage::try_new_with_options(&path, options()).expect("open first");
+    let study = first
+        .create_study(StudyConfig::new("compaction-writers"))
+        .expect("create study");
+    let second = JournalStorage::try_new_with_options(&path, options()).expect("open second");
+    second.create_trial(study, None).expect("trial 0");
+    // `first` still holds its open data file when `second` collects it.
+    second.compact().expect("compact");
+    let trial = first.create_trial(study, None).expect("trial 1");
+    drop((first, second));
+
+    let reopened =
+        JournalStorage::try_new_read_only_with_options(&path, options()).expect("reopen");
+    assert_eq!(
+        reopened.get_trial(trial.id).expect("trial 1").number.get(),
+        1
+    );
+    assert_eq!(reopened.ops().expect("live records"), 2);
+}
+
+#[test]
+fn a_snapshot_from_before_a_compaction_is_ignored() {
+    let dir = TempDir::new("compaction-snapshot");
+    let path = dir.join("study.jsonl");
+    let storage = JournalStorage::try_new_with_options(&path, options()).expect("open journal");
+    let study = storage
+        .create_study(StudyConfig::new("compaction-snapshot"))
+        .expect("create study");
+    storage.create_trial(study, None).expect("trial 0");
+    storage.snapshot().expect("snapshot");
+    storage.compact().expect("compact");
+    storage.create_trial(study, None).expect("trial 1");
+    drop(storage);
+
+    let reopened =
+        JournalStorage::try_new_read_only_with_options(&path, options()).expect("reopen");
+    let (all, _) = reopened.sync(study, Cursor::BEGIN).expect("whole study");
+    assert_eq!(all.len(), 2);
+    assert_eq!(reopened.ops().expect("live records"), 2);
 }

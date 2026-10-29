@@ -200,7 +200,7 @@ mod tests {
     fn float_distribution_json() {
         // Parse rather than byte-match: the exact shortest float rendering
         // (`1e-5` vs `0.00001`) is `serde_json`'s call, and Optuna reads either.
-        let dist = Distribution::float_log(1e-5, 1e-2).unwrap();
+        let dist = Distribution::try_new_with_log_float(1e-5, 1e-2).unwrap();
         let value: serde_json::Value = serde_json::from_str(&distribution_json(&dist)).unwrap();
         assert_eq!(value["name"], "FloatDistribution");
         assert_eq!(value["attributes"]["low"], 1e-5);
@@ -211,16 +211,19 @@ mod tests {
 
     #[test]
     fn int_and_categorical_and_bool_json() {
-        let int: serde_json::Value =
-            serde_json::from_str(&distribution_json(&Distribution::int_log(1, 512).unwrap()))
-                .unwrap();
+        let int: serde_json::Value = serde_json::from_str(&distribution_json(
+            &Distribution::try_new_with_log_int(1, 512).unwrap(),
+        ))
+        .unwrap();
         assert_eq!(int["name"], "IntDistribution");
         assert_eq!(int["attributes"]["low"], 1);
         assert_eq!(int["attributes"]["high"], 512);
         assert_eq!(int["attributes"]["log"], true);
         assert_eq!(int["attributes"]["step"], 1);
 
-        let cat = Distribution::cat(CatChoices::new(["adam", "sgd"]).unwrap());
+        let cat = Distribution::new_with_categorical_choices(
+            CatChoices::try_new(["adam", "sgd"]).unwrap(),
+        );
         let cat: serde_json::Value = serde_json::from_str(&distribution_json(&cat)).unwrap();
         assert_eq!(cat["name"], "CategoricalDistribution");
         assert_eq!(
@@ -238,13 +241,15 @@ mod tests {
 
     #[test]
     fn internal_repr_matches_optuna_to_internal_repr() {
-        let float = Distribution::float(0.0, 1.0).unwrap();
+        let float = Distribution::try_new_with_float(0.0, 1.0).unwrap();
         assert_eq!(internal_repr(&float, &ParamValue::F64(0.25)), Some(0.25));
 
-        let int = Distribution::int(1, 10).unwrap();
+        let int = Distribution::try_new_with_int(1, 10).unwrap();
         assert_eq!(internal_repr(&int, &ParamValue::I64(7)), Some(7.0));
 
-        let cat = Distribution::cat(CatChoices::new(["a", "b", "c"]).unwrap());
+        let cat = Distribution::new_with_categorical_choices(
+            CatChoices::try_new(["a", "b", "c"]).unwrap(),
+        );
         assert_eq!(internal_repr(&cat, &ParamValue::Cat(2)), Some(2.0));
 
         assert_eq!(

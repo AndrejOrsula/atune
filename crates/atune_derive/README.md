@@ -9,7 +9,7 @@ well-lit half of atune's two-layer space model (the string DSL is the dynamic
 half; both lower to the same `SpaceSchema`/`Distribution` engine).
 
 ```rust
-use atune::prelude::*;
+use atune::Space;
 
 #[derive(Space, Default)]
 struct Ppo {

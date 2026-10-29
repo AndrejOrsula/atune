@@ -3,11 +3,20 @@ use super::{
     OutboxAdvanceRequest, OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent, OutboxKey,
     OutboxPhase, Outcome, ReplacementOutcome, ReplacementSpec, Result, Scope, Study, StudyEvent,
     StudyView, TerminalOutcome, TerminalRequest, TrialCtx, TrialId, TrialLifecycleStorage,
-    TrialNumber, TrialOwnerToken, TrialState, TrialTemplate, combine_errors, terminal_state,
+    TrialNumber, TrialOwnerToken, TrialState, TrialTemplate,
 };
 use crate::storage::OutboxPageRequest;
 use crate::study::finalization::FinalizationLease;
 use crate::telemetry::OperationId;
+
+/// The trial state committed by a terminal lifecycle outcome.
+const fn terminal_state(outcome: &TerminalOutcome) -> TrialState {
+    match outcome {
+        TerminalOutcome::Complete(_) => TrialState::Complete,
+        TerminalOutcome::Pruned => TrialState::Pruned,
+        TerminalOutcome::Failed(_) => TrialState::Failed,
+    }
+}
 
 impl Study {
     /// Completes a trial with its objective values.
@@ -148,7 +157,7 @@ impl Study {
         outcome: TerminalOutcome,
     ) -> Result<()> {
         let trial = self.external_trial(token)?;
-        let operation = self.trial_operation(trial.id);
+        let operation = self.trial_operation(trial.id)?;
         let lifecycle = self.lifecycle()?;
         let key = OutboxKey::from_token(token);
         if !Self::terminal_already_recorded(lifecycle, key, trial.id, &outcome)? {
@@ -187,7 +196,7 @@ impl Study {
         // per-trial map. External finalization commonly has NONE, because the
         // operation may belong to another process; a live map entry is carried
         // through the complete outbox drain when one exists.
-        let operation = self.trial_operation(token.trial_id());
+        let operation = self.trial_operation(token.trial_id())?;
         let key = OutboxKey::from_token(token);
         let terminal_state = terminal_state(&outcome);
         let lifecycle = self.lifecycle()?;
@@ -251,7 +260,7 @@ impl Study {
                 // Usually `NONE`: this path finalizes work an external scripted
                 // worker was handed, so the operation that started the trial
                 // belongs to that worker's process, not this handle.
-                operation: self.end_trial_operation(trial.id),
+                operation: self.end_trial_operation(trial.id)?,
             });
         }
         self.process_outbox_owned(key, operation, admission)
@@ -305,9 +314,9 @@ impl Study {
         let meta = *ctx.meta();
         let trial = meta.id;
         let lifecycle = self.lifecycle()?;
-        let token = ctx.owner_token()?;
+        let token = ctx.commit_owner_token()?;
         let retry = self.retry_for_attempt(ctx);
-        let operation = self.trial_operation(trial);
+        let operation = self.trial_operation(trial)?;
         // Join the renewer before the fenced pause commit (see the owned path).
         ctx.stop_lease();
         if let Err(error) = ctx.fenced_mutate(FencedMutation::Pause) {
@@ -333,7 +342,7 @@ impl Study {
             worker: token.worker(),
             from: TrialState::Running,
             to: TrialState::Paused,
-            operation: self.end_trial_operation(trial),
+            operation: self.end_trial_operation(trial)?,
         });
         Ok(())
     }
@@ -346,7 +355,7 @@ impl Study {
         let meta = *ctx.meta();
         let trial = meta.id;
         let lifecycle = self.lifecycle()?;
-        let token = ctx.owner_token()?;
+        let token = ctx.commit_owner_token()?;
         let retry = self.retry_for_attempt(ctx);
         let sampler_state = match self.capture_sampler_state(admission) {
             Ok(state) => state,
@@ -419,7 +428,7 @@ impl Study {
             to: TrialState::Paused,
             // A pause ends the in-flight span; the resume that wakes the trial
             // opens a new one.
-            operation: self.end_trial_operation(trial),
+            operation: self.end_trial_operation(trial)?,
         });
         Ok(())
     }
@@ -447,12 +456,13 @@ impl Study {
             return FinalizationIntent::new();
         };
         let replacement = ReplacementSpec::new(
-            TrialTemplate::fixed(ctx.configuration_snapshot()),
+            TrialTemplate::new_with_fixed_params(ctx.configuration_snapshot()),
             attempt,
             Some(source),
         )
         .with_max_trials(self.budget.max_trials);
-        FinalizationIntent::new().with_effect(OutboxEffectIntent::replacement(0, replacement))
+        FinalizationIntent::new()
+            .with_effect(OutboxEffectIntent::new_with_replacement(0, replacement))
     }
 
     /// Terminalizes a failure while the caller already owns local finalization
@@ -473,7 +483,7 @@ impl Study {
         admission: &FinalizationLease<'_>,
     ) -> Result<()> {
         let failure = TerminalOutcome::Failed(format!("{context}: {primary}"));
-        let operation = self.trial_operation(trial);
+        let operation = self.trial_operation(trial)?;
         match lifecycle.terminal_with_intent_owned(
             admission.token(),
             TerminalRequest::new(token, failure).with_operation(operation),
@@ -487,18 +497,18 @@ impl Study {
                     worker: token.worker(),
                     from: TrialState::Running,
                     to: TrialState::Failed,
-                    operation: self.end_trial_operation(trial),
+                    operation: self.end_trial_operation(trial)?,
                 });
                 match self.process_outbox_owned(key, operation, admission) {
                     Ok(()) => Err(primary),
-                    Err(cleanup) => Err(combine_errors(
+                    Err(cleanup) => Err(super::coordination::combine_errors(
                         "failed lifecycle recovery cleanup",
                         &primary,
                         &cleanup,
                     )),
                 }
             }
-            Err(cleanup) => Err(combine_errors(
+            Err(cleanup) => Err(super::coordination::combine_errors(
                 "failed lifecycle recovery terminal fallback",
                 &primary,
                 &cleanup,
@@ -560,11 +570,11 @@ impl Study {
         retry: Option<(TrialId, u32)>,
     ) -> Result<()> {
         let meta = *ctx.meta();
-        let token = ctx.owner_token()?;
+        let token = ctx.commit_owner_token()?;
         // The operation is owned by the running trial. Read it before the
         // terminal event below removes it, then use the same value for every
         // outbox request in this live drain.
-        let operation = self.trial_operation(meta.id);
+        let operation = self.trial_operation(meta.id)?;
         let lifecycle = self.lifecycle()?;
         if let Some(admission) = self.admit_or_state_free()? {
             let result = self
@@ -658,7 +668,7 @@ impl Study {
                 worker: self.worker,
                 from: TrialState::Running,
                 to: terminal_state,
-                operation: self.end_trial_operation(meta.id),
+                operation: self.end_trial_operation(meta.id)?,
             });
         }
         self.process_outbox_owned(key, operation, admission)
@@ -685,7 +695,7 @@ impl Study {
         lifecycle: &dyn TrialLifecycleStorage,
     ) -> Result<()> {
         let meta = *ctx.meta();
-        let token = ctx.owner_token()?;
+        let token = ctx.commit_owner_token()?;
         let key = OutboxKey::from_token(token);
         if Self::terminal_already_recorded(lifecycle, key, meta.id, outcome)? {
             ctx.stop_lease();
@@ -760,14 +770,14 @@ impl Study {
             Ok(_) => {
                 match self.finish_state_free_terminal(token, trial, number, TrialState::Failed) {
                     Ok(()) => Err(primary),
-                    Err(cleanup) => Err(combine_errors(
+                    Err(cleanup) => Err(super::coordination::combine_errors(
                         "failed lifecycle recovery cleanup",
                         &primary,
                         &cleanup,
                     )),
                 }
             }
-            Err(cleanup) => Err(combine_errors(
+            Err(cleanup) => Err(super::coordination::combine_errors(
                 "failed lifecycle recovery terminal fallback",
                 &primary,
                 &cleanup,
@@ -793,7 +803,7 @@ impl Study {
             worker: token.worker(),
             from: TrialState::Running,
             to: state,
-            operation: self.end_trial_operation(trial),
+            operation: self.end_trial_operation(trial)?,
         });
         self.hand_off_state_free_outbox()
     }
@@ -867,7 +877,10 @@ impl Study {
         let mut next_id = 0_u32;
         for fork in ctx.forks() {
             let replacement = self.build_fork_replacement(fork)?;
-            intent = intent.with_effect(OutboxEffectIntent::replacement(next_id, replacement));
+            intent = intent.with_effect(OutboxEffectIntent::new_with_replacement(
+                next_id,
+                replacement,
+            ));
             next_id = next_id.checked_add(1).ok_or_else(|| Error::OutOfRange {
                 param: "forks".into(),
                 detail: "more than u32::MAX finalization effects".into(),
@@ -875,12 +888,15 @@ impl Study {
         }
         if let Some((source, attempt)) = retry {
             let replacement = ReplacementSpec::new(
-                TrialTemplate::fixed(ctx.configuration_snapshot()),
+                TrialTemplate::new_with_fixed_params(ctx.configuration_snapshot()),
                 attempt,
                 Some(source),
             )
             .with_max_trials(self.budget.max_trials);
-            intent = intent.with_effect(OutboxEffectIntent::replacement(next_id, replacement));
+            intent = intent.with_effect(OutboxEffectIntent::new_with_replacement(
+                next_id,
+                replacement,
+            ));
         }
         Ok(intent)
     }
@@ -902,7 +918,10 @@ impl Study {
         let mut next_id = 0_u32;
         for fork in ctx.forks() {
             let replacement = self.build_fork_replacement(fork)?;
-            intent = intent.with_effect(OutboxEffectIntent::replacement(next_id, replacement));
+            intent = intent.with_effect(OutboxEffectIntent::new_with_replacement(
+                next_id,
+                replacement,
+            ));
             next_id = next_id.checked_add(1).ok_or_else(|| Error::OutOfRange {
                 param: "forks".into(),
                 detail: "more than u32::MAX finalization effects".into(),
@@ -910,12 +929,15 @@ impl Study {
         }
         if let Some((source, attempt)) = retry {
             let replacement = ReplacementSpec::new(
-                TrialTemplate::fixed(ctx.configuration_snapshot()),
+                TrialTemplate::new_with_fixed_params(ctx.configuration_snapshot()),
                 attempt,
                 Some(source),
             )
             .with_max_trials(self.budget.max_trials);
-            intent = intent.with_effect(OutboxEffectIntent::replacement(next_id, replacement));
+            intent = intent.with_effect(OutboxEffectIntent::new_with_replacement(
+                next_id,
+                replacement,
+            ));
         }
         Ok(intent)
     }
@@ -964,7 +986,7 @@ impl Study {
                     Ok(true) => {
                         result = match self.recover_finalizations_inner(&admission) {
                             Ok(()) => Err(primary),
-                            Err(cleanup) => Err(combine_errors(
+                            Err(cleanup) => Err(super::coordination::combine_errors(
                                 "finalization rescan cleanup",
                                 &primary,
                                 &cleanup,
@@ -973,7 +995,7 @@ impl Study {
                     }
                     Ok(false) => return Err(primary),
                     Err(cleanup) => {
-                        return Err(combine_errors(
+                        return Err(super::coordination::combine_errors(
                             "finalization completion cleanup",
                             &primary,
                             &cleanup,
@@ -1012,7 +1034,7 @@ impl Study {
         // older handle could restore a stale seam while another drainer runs.
         self.restore_seam_state_owned(admission)?;
         let lifecycle = self.lifecycle()?;
-        let mut request = OutboxPageRequest::defaults(self.id);
+        let mut request = OutboxPageRequest::new_with_defaults(self.id);
         let mut horizon = None;
         loop {
             let page = lifecycle.list_outbox_page(request.clone())?;
@@ -1075,7 +1097,7 @@ impl Study {
                             "outbox page continuation does not follow recovery order".into(),
                         ));
                     }
-                    request = OutboxPageRequest::defaults(self.id).with_after(next);
+                    request = OutboxPageRequest::new_with_defaults(self.id).with_after(next);
                 }
                 (true, Some(_), None) => {
                     return Err(Error::Conflict(
@@ -1160,7 +1182,7 @@ impl Study {
                         match command {
                             Command::ResumeTrial(target) => {
                                 self.validate_resume_command(target)?;
-                                effects.push(OutboxEffectIntent::resume(next_id, target));
+                                effects.push(OutboxEffectIntent::new_with_resume(next_id, target));
                                 next_id =
                                     next_id.checked_add(1).ok_or_else(|| Error::OutOfRange {
                                         param: "scheduler commands".into(),
@@ -1255,7 +1277,7 @@ impl Study {
                             Ok(target) if target.state.is_finished() => {}
                             Ok(_) => return Err(primary),
                             Err(check) => {
-                                return Err(combine_errors(
+                                return Err(super::coordination::combine_errors(
                                     "resume replay race check failed",
                                     &primary,
                                     &check,

@@ -4,6 +4,7 @@ use super::{
 };
 use crate::space::GrowthReplay;
 use crate::study::space_policy;
+use std::collections::BTreeSet;
 
 impl Study {
     /// Persists `policy` into this study's per-parameter slots — the
@@ -57,7 +58,7 @@ impl Study {
     /// growing space, so a study that has (or is registering) a policy
     /// refuses it — clause 1 for a sampler that enumerates a construction
     /// snapshot (`Grid`), clause 2 for one that persists bound-relative
-    /// state (`Cmaes`, `Dehb`, `Nsga2`, and fail-closed any future sampler
+    /// state (`Cmaes`, `Dehb`, `Nsga2`, `Nsga3`, and fail-closed any future sampler
     /// whose [`state`](crate::sampler::Sampler::state) is `Some`).
     fn refuse_bound_coupled_sampler(&self) -> Result<()> {
         if self.sampler.snapshots_space() {
@@ -96,7 +97,7 @@ impl Study {
     /// fault from the on-demand policy reads.
     pub fn live_distribution(&self, name: &str, seed: &Distribution) -> Result<Distribution> {
         let view = self.view()?;
-        let schema = SpaceSchema::new([crate::space::ParamSpec::new(name, seed.clone())?])?;
+        let schema = SpaceSchema::try_new([crate::space::ParamSpec::try_new(name, seed.clone())?])?;
         let widened = self.widened_space(&view, schema, OperationId::next())?;
         Ok(widened
             .distribution(name)
@@ -147,7 +148,7 @@ impl Study {
         let mut cache = self
             .growth
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .map_err(|_| Error::Storage("the study growth cache lock is poisoned".into()))?;
         cache.refresh_policy(&*self.storage, self.id, self.config.space(), view)?;
         if cache.policy.is_empty() {
             return Ok((space, Vec::new()));
@@ -158,9 +159,9 @@ impl Study {
         self.refuse_bound_coupled_sampler()?;
         if self.config.directions().len() > 1 {
             return Err(Error::Unsupported(
-                "multi-objective growth is unsupported: NSGA-II is the only front-ranking \
-                 built-in and it persists a bound-relative population; the advisory half \
-                 (`atune doctor`) still reads multi-objective studies"
+                "multi-objective growth is unsupported: growth replay orders candidate trials \
+                 by a single objective, which is undefined for multi-objective studies; the \
+                 advisory half (`atune doctor`) still reads multi-objective studies"
                     .into(),
             ));
         }
@@ -260,9 +261,9 @@ pub(super) struct GrowthCache {
     /// trial* is re-read once (another worker may have registered it
     /// define-by-run — a state write advances no cursor, so the trial is
     /// the only signal this worker gets) and then trusted.
-    absent: std::collections::BTreeSet<String>,
+    absent: BTreeSet<String>,
     /// Absent names already re-read after appearing in a trial.
-    confirmed_closed: std::collections::BTreeSet<String>,
+    confirmed_closed: BTreeSet<String>,
     /// The replayed growth state, rebuilt when the known policy set grows.
     replay: Option<GrowthReplay>,
     /// How many replay decisions have been emitted as events.
@@ -281,7 +282,7 @@ impl GrowthCache {
         declared: Option<&SpaceSchema>,
         view: &StudyView,
     ) -> Result<()> {
-        let mut candidates: std::collections::BTreeSet<String> = declared
+        let mut candidates: BTreeSet<String> = declared
             .map(|space| space.names().map(str::to_owned).collect())
             .unwrap_or_default();
         for name in view.parameter_names() {

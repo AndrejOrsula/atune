@@ -222,7 +222,7 @@ impl Probe {
         }
     }
 
-    fn with_callback_hold(
+    fn new_with_callback_hold(
         sync_recovery: bool,
         sync_scheduler: bool,
         callback_hold: Arc<CallbackHold>,
@@ -403,7 +403,7 @@ impl ProbeSampler {
 
 impl Sampler for ProbeSampler {
     fn infer_relative_space(&self, _study: &StudyView) -> Result<SpaceSchema> {
-        Ok(SpaceSchema::empty())
+        Ok(SpaceSchema::new())
     }
 
     fn sample_relative(
@@ -469,7 +469,7 @@ impl FailsOnceSampler {
         }
     }
 
-    fn with_pause_gate(gate: Arc<RescanRaceGate>) -> Self {
+    fn new_with_pause_gate(gate: Arc<RescanRaceGate>) -> Self {
         Self {
             failed: AtomicBool::new(false),
             pause_gate: Some(gate),
@@ -480,7 +480,7 @@ impl FailsOnceSampler {
 
 impl Sampler for FailsOnceSampler {
     fn infer_relative_space(&self, _study: &StudyView) -> Result<SpaceSchema> {
-        Ok(SpaceSchema::empty())
+        Ok(SpaceSchema::new())
     }
 
     fn sample_relative(
@@ -528,7 +528,7 @@ struct RescanSampler {
 
 impl Sampler for RescanSampler {
     fn infer_relative_space(&self, _study: &StudyView) -> Result<SpaceSchema> {
-        Ok(SpaceSchema::empty())
+        Ok(SpaceSchema::new())
     }
 
     fn sample_relative(
@@ -948,7 +948,7 @@ impl ScopedStorage {
         }
     }
 
-    fn new_rescan(inner: Arc<MemStorage>, gate: Arc<RescanRaceGate>) -> Self {
+    fn new_with_rescan(inner: Arc<MemStorage>, gate: Arc<RescanRaceGate>) -> Self {
         let key = OutboxKey::new(TrialId::new(u64::MAX), WorkerId::new(u64::MAX), u64::MAX);
         Self {
             lifecycle: ScopedLifecycle {
@@ -964,7 +964,7 @@ impl ScopedStorage {
         }
     }
 
-    fn new_paged(inner: Arc<MemStorage>, page_spy: Arc<PageSpy>) -> Self {
+    fn new_with_paged(inner: Arc<MemStorage>, page_spy: Arc<PageSpy>) -> Self {
         let key = OutboxKey::new(TrialId::new(u64::MAX), WorkerId::new(u64::MAX), u64::MAX);
         Self {
             lifecycle: ScopedLifecycle {
@@ -980,7 +980,7 @@ impl ScopedStorage {
         }
     }
 
-    fn new_page_failure(
+    fn new_with_page_failure(
         inner: Arc<MemStorage>,
         page_spy: Arc<PageSpy>,
         page_failure: PageFailure,
@@ -1456,10 +1456,11 @@ fn add_done_effect_outbox(storage: &Arc<MemStorage>, study: StudyId) -> OutboxKe
     let key = lifecycle
         .terminal_with_intent(
             TerminalRequest::new(token, TerminalOutcome::Complete(vec![0.0])),
-            FinalizationIntent::new().with_effect(OutboxEffectIntent::replacement(7, spec.clone())),
+            FinalizationIntent::new()
+                .with_effect(OutboxEffectIntent::new_with_replacement(7, spec.clone())),
         )
         .expect("commit effect outbox");
-    let effect = OutboxEffectIntent::replacement(7, spec).key(key);
+    let effect = OutboxEffectIntent::new_with_replacement(7, spec).key(key);
     lifecycle
         .create_replacement(effect)
         .expect("create completed replacement effect");
@@ -1701,7 +1702,11 @@ fn assert_done(storage: &MemStorage, expected: usize) {
 fn same_study_different_outboxes_serialize_stateful_callbacks() {
     let (storage, study) = new_study();
     let keys = add_outboxes(&storage, study, 2);
-    let probe = Arc::new(Probe::with_callback_hold(false, false, CallbackHold::new()));
+    let probe = Arc::new(Probe::new_with_callback_hold(
+        false,
+        false,
+        CallbackHold::new(),
+    ));
 
     let results = load_recoverers_with_live_owner(&storage, study, &keys, &probe);
     assert_eq!(
@@ -1756,7 +1761,11 @@ fn same_study_different_outboxes_serialize_stateful_callbacks() {
 fn same_study_same_outbox_serializes_callbacks_and_replays_idempotently() {
     let (storage, study) = new_study();
     let keys = add_outboxes(&storage, study, 1);
-    let probe = Arc::new(Probe::with_callback_hold(false, false, CallbackHold::new()));
+    let probe = Arc::new(Probe::new_with_callback_hold(
+        false,
+        false,
+        CallbackHold::new(),
+    ));
 
     let results = load_recoverers_with_live_owner(&storage, study, &[keys[0], keys[0]], &probe);
     assert_eq!(
@@ -1820,7 +1829,7 @@ fn recovery_pages_large_history_without_unbounded_listing() {
     let done_key = add_done_effect_outbox(&storage, study);
     let foreign_key = add_state_free_outbox(&storage, foreign);
     let spy = PageSpy::new();
-    let paged_storage: Arc<dyn Storage> = Arc::new(ScopedStorage::new_paged(
+    let paged_storage: Arc<dyn Storage> = Arc::new(ScopedStorage::new_with_paged(
         Arc::clone(&storage),
         Arc::clone(&spy),
     ));
@@ -1890,7 +1899,7 @@ fn unsupported_recovery_paging_fails_closed_without_full_listing() {
         .expect("create unsupported-paging study");
     let key = add_state_free_outbox(&storage, study);
     let spy = PageSpy::new();
-    let scoped: Arc<dyn Storage> = Arc::new(ScopedStorage::new_page_failure(
+    let scoped: Arc<dyn Storage> = Arc::new(ScopedStorage::new_with_page_failure(
         Arc::clone(&storage),
         Arc::clone(&spy),
         PageFailure::Unsupported,
@@ -1942,7 +1951,7 @@ fn oversized_recovery_record_fails_closed_without_full_listing() {
         .expect("create oversized-paging study");
     let key = add_oversized_outbox(&storage, study);
     let spy = PageSpy::new();
-    let scoped: Arc<dyn Storage> = Arc::new(ScopedStorage::new_paged(
+    let scoped: Arc<dyn Storage> = Arc::new(ScopedStorage::new_with_paged(
         Arc::clone(&storage),
         Arc::clone(&spy),
     ));
@@ -1993,7 +2002,7 @@ fn later_page_resource_limit_preserves_prior_progress_and_stops_before_failed_pa
         .expect("create later-page recovery study");
     let keys = add_outboxes(&storage, study, 513);
     let spy = PageSpy::new();
-    let scoped: Arc<dyn Storage> = Arc::new(ScopedStorage::new_page_failure(
+    let scoped: Arc<dyn Storage> = Arc::new(ScopedStorage::new_with_page_failure(
         Arc::clone(&storage),
         Arc::clone(&spy),
         PageFailure::ResourceLimitAtCall(2),
@@ -2401,7 +2410,7 @@ fn observer_cross_thread_reentry_gets_bounded_backpressure() {
 fn state_free_terminal_after_drain_scan_is_recovered_before_release() {
     let gate = RescanRaceGate::new();
     let inner = Arc::new(MemStorage::new());
-    let storage: Arc<dyn Storage> = Arc::new(ScopedStorage::new_rescan(
+    let storage: Arc<dyn Storage> = Arc::new(ScopedStorage::new_with_rescan(
         Arc::clone(&inner),
         Arc::clone(&gate),
     ));
@@ -2466,7 +2475,7 @@ fn state_free_terminal_after_drain_scan_is_recovered_before_release() {
 fn normal_tell_rescans_state_free_terminal_before_release() {
     let gate = RescanRaceGate::new();
     let inner = Arc::new(MemStorage::new());
-    let storage: Arc<dyn Storage> = Arc::new(ScopedStorage::new_rescan(
+    let storage: Arc<dyn Storage> = Arc::new(ScopedStorage::new_with_rescan(
         Arc::clone(&inner),
         Arc::clone(&gate),
     ));
@@ -2531,7 +2540,7 @@ fn normal_tell_rescans_state_free_terminal_before_release() {
 fn finalize_owned_rescans_state_free_terminal_before_release() {
     let gate = RescanRaceGate::new();
     let inner = Arc::new(MemStorage::new());
-    let storage: Arc<dyn Storage> = Arc::new(ScopedStorage::new_rescan(
+    let storage: Arc<dyn Storage> = Arc::new(ScopedStorage::new_with_rescan(
         Arc::clone(&inner),
         Arc::clone(&gate),
     ));
@@ -2598,7 +2607,7 @@ fn finalize_owned_rescans_state_free_terminal_before_release() {
 fn tell_paused_rescans_state_free_terminal_before_release() {
     let gate = RescanRaceGate::new();
     let inner = Arc::new(MemStorage::new());
-    let storage: Arc<dyn Storage> = Arc::new(ScopedStorage::new_rescan(
+    let storage: Arc<dyn Storage> = Arc::new(ScopedStorage::new_with_rescan(
         Arc::clone(&inner),
         Arc::clone(&gate),
     ));
@@ -2679,8 +2688,8 @@ fn state_free_invalid_fork_falls_back_to_failed_retry() {
             .scheduler(Arc::new(InvalidForkOnSecondReport {
                 reports: AtomicUsize::new(0),
             }))
-            .budget(Budget::trials(3))
-            .retry_policy(RetryPolicy::times(1))
+            .budget(Budget::new_with_trials(3))
+            .retry_policy(RetryPolicy::new_with_max_retries(1))
             .parallelism(2)
             .worker(WorkerId::new(608))
             .create(StudyConfig::new("state-free-invalid-fork"))
@@ -2778,8 +2787,8 @@ fn state_free_terminal_validation_falls_back_to_failed_retry() {
                 gate: Arc::clone(&gate),
             }))
             .scheduler(Arc::new(NopScheduler::new()))
-            .budget(Budget::trials(3))
-            .retry_policy(RetryPolicy::times(1))
+            .budget(Budget::new_with_trials(3))
+            .retry_policy(RetryPolicy::new_with_max_retries(1))
             .parallelism(2)
             .worker(WorkerId::new(609))
             .create(StudyConfig::new("state-free-terminal-validation"))
@@ -2947,7 +2956,7 @@ fn active_poison_preserves_primary_error_and_pending_outboxes() {
     let gate = RescanRaceGate::new();
     let storage = Arc::new(MemStorage::new());
     let storage_trait: Arc<dyn Storage> = Arc::clone(&storage) as Arc<dyn Storage>;
-    let sampler = Arc::new(FailsOnceSampler::with_pause_gate(Arc::clone(&gate)));
+    let sampler = Arc::new(FailsOnceSampler::new_with_pause_gate(Arc::clone(&gate)));
     let owner: &'static Study = Box::leak(Box::new(
         Study::builder()
             .storage(storage_trait)
@@ -3155,7 +3164,7 @@ fn deferred_fork_is_asked_before_parallel_optimize_returns() {
         Study::builder()
             .storage(Arc::clone(&storage) as Arc<dyn Storage>)
             .scheduler(Arc::clone(&scheduler) as Arc<dyn Scheduler>)
-            .budget(Budget::unbounded().with_fidelity_units(2))
+            .budget(Budget::new().with_fidelity_units(2))
             .parallelism(2)
             .worker(WorkerId::new(609))
             .create(StudyConfig::new("deferred-fork-optimize"))
@@ -3309,7 +3318,7 @@ fn deferred_resume_is_asked_before_parallel_optimize_returns() {
         Study::builder()
             .storage(Arc::clone(&storage) as Arc<dyn Storage>)
             .scheduler(Arc::clone(&scheduler) as Arc<dyn Scheduler>)
-            .budget(Budget::unbounded().with_fidelity_units(2))
+            .budget(Budget::new().with_fidelity_units(2))
             .parallelism(2)
             .worker(WorkerId::new(610))
             .create(StudyConfig::new("deferred-resume-optimize"))

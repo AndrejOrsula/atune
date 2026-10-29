@@ -14,6 +14,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,15 +25,42 @@ CONSTRAINTS = ROOT / "docs" / "requirements-constraints.txt"
 # it, uv resolves for whichever interpreter it finds first, and a runner that
 # also holds a newer managed Python resolves a different lock.
 PYTHON_FLOOR = "3.10"
-COMPILE_COMMAND = (
-    "uv pip compile --upgrade --universal --python-version 3.10 --generate-hashes "
-    "--constraint docs/requirements-constraints.txt "
-    "docs/requirements.in --output-file docs/requirements.txt"
-)
+# The UTC instant the lock resolves at (`--exclude-newer`), shared with the
+# release lock check and moved forward only on purpose.
+EXCLUDE_NEWER = ROOT / ".github" / "release" / "python-lock-exclude-newer"
+TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 PACKAGE_LINE = re.compile(
     r"^([A-Za-z0-9][A-Za-z0-9_.-]*)==[^\s#]+(?:\s*;.*)?(?:\s*\\)?$"
 )
 DIRECT_LINE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)(?:\[[^]]+\])?==([^\s#]+)$")
+
+
+def exclude_newer() -> str:
+    """Read the one recorded UTC resolution instant."""
+
+    values = [
+        line.strip()
+        for line in EXCLUDE_NEWER.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if len(values) != 1 or TIMESTAMP.fullmatch(values[0]) is None:
+        raise ValueError(
+            f"{EXCLUDE_NEWER}: expected one UTC timestamp, found {values!r}"
+        )
+    # Reject a well-shaped but impossible instant such as month 13.
+    datetime.strptime(values[0], "%Y-%m-%dT%H:%M:%SZ")
+    return values[0]
+
+
+def compile_command(cutoff: str) -> str:
+    """Return the command the lock header records for ``cutoff``."""
+
+    return (
+        f"uv pip compile --upgrade --exclude-newer {cutoff} --universal "
+        "--python-version 3.10 --generate-hashes "
+        "--constraint docs/requirements-constraints.txt "
+        "docs/requirements.in --output-file docs/requirements.txt"
+    )
 
 
 def _name(value: str) -> str:
@@ -134,6 +162,11 @@ def check_shape() -> list[str]:
 def check_freshness() -> list[str]:
     """Resolve into a temporary file and compare bytes with the committed lock."""
 
+    try:
+        cutoff = exclude_newer()
+    except (OSError, ValueError) as error:
+        return [f"no lock resolution instant: {error}"]
+    regenerate = compile_command(cutoff)
     with tempfile.TemporaryDirectory(prefix="atune-docs-lock-") as directory:
         candidate = Path(directory) / "requirements.txt"
         command = [
@@ -141,6 +174,8 @@ def check_freshness() -> list[str]:
             "pip",
             "compile",
             "--upgrade",
+            "--exclude-newer",
+            cutoff,
             "--universal",
             "--python-version",
             PYTHON_FLOOR,
@@ -149,7 +184,7 @@ def check_freshness() -> list[str]:
             "docs/requirements-constraints.txt",
             "docs/requirements.in",
             "--custom-compile-command",
-            COMPILE_COMMAND,
+            regenerate,
             "--output-file",
             str(candidate),
         ]
@@ -184,7 +219,7 @@ def check_freshness() -> list[str]:
             tofile="fresh uv resolution",
         )
     )
-    return [f"{LOCK} is stale; regenerate with `{COMPILE_COMMAND}`\n{diff[:12000]}"]
+    return [f"{LOCK} is stale; regenerate with `{regenerate}`\n{diff[:12000]}"]
 
 
 def main() -> int:

@@ -147,14 +147,16 @@ fn file_extension(spec: &str) -> Option<String> {
 /// constructor the CLI's `open_journal` uses so behavior stays consistent.
 #[cfg(feature = "system")]
 fn open_journal(spec: &str) -> crate::Result<Arc<dyn Storage>> {
-    Ok(Arc::new(atune_core::storage::JournalStorage::open(spec)?))
+    Ok(Arc::new(atune_core::storage::JournalStorage::try_new(
+        spec,
+    )?))
 }
 
 /// The `*.atj` read arm, when `system` is available: existing file only.
 #[cfg(feature = "system")]
 fn open_journal_read_only(spec: &str) -> crate::Result<Arc<dyn Storage>> {
     Ok(Arc::new(
-        atune_core::storage::JournalStorage::open_read_only(spec)?,
+        atune_core::storage::JournalStorage::try_new_read_only(spec)?,
     ))
 }
 
@@ -181,13 +183,13 @@ fn open_journal(spec: &str) -> crate::Result<Arc<dyn Storage>> {
 /// The `SQLite` arm, when `sqlite` is available: create-or-open the database.
 #[cfg(feature = "sqlite")]
 fn open_sqlite(spec: &str) -> crate::Result<Arc<dyn Storage>> {
-    Ok(Arc::new(crate::sqlite::SqliteStorage::open(spec)?))
+    Ok(Arc::new(crate::sqlite::SqliteStorage::try_new(spec)?))
 }
 
 /// The `SQLite` read arm, when `sqlite` is available: existing file only.
 #[cfg(feature = "sqlite")]
 fn open_sqlite_read_only(spec: &str) -> crate::Result<Arc<dyn Storage>> {
-    Ok(Arc::new(crate::sqlite::SqliteStorage::open_read_only(
+    Ok(Arc::new(crate::sqlite::SqliteStorage::try_new_read_only(
         spec,
     )?))
 }
@@ -217,7 +219,7 @@ fn open_sqlite(spec: &str) -> crate::Result<Arc<dyn Storage>> {
 #[cfg(feature = "remote")]
 fn open_remote(spec: &str) -> crate::Result<Arc<dyn Storage>> {
     let addr = spec.strip_prefix("atune://").unwrap_or(spec);
-    Ok(Arc::new(crate::remote::RemoteStorage::connect(addr)?))
+    Ok(Arc::new(crate::remote::RemoteStorage::try_new(addr)?))
 }
 
 /// The `atune://` read arm, when `remote` is available: negotiate the
@@ -225,9 +227,9 @@ fn open_remote(spec: &str) -> crate::Result<Arc<dyn Storage>> {
 #[cfg(feature = "remote")]
 fn open_remote_read_only(spec: &str) -> crate::Result<Arc<dyn Storage>> {
     let addr = spec.strip_prefix("atune://").unwrap_or(spec);
-    Ok(Arc::new(crate::remote::RemoteStorage::connect_observer(
-        addr,
-    )?))
+    Ok(Arc::new(
+        crate::remote::RemoteStorage::try_new_with_observer(addr)?,
+    ))
 }
 
 /// The `atune://` read arm, when `remote` is off: [`Error::Unsupported`] because
@@ -515,7 +517,7 @@ mod tests {
         // Keep the writable facade handle alive: the observer must not need
         // the writer lock, recover the pending outbox, or publish a side file.
         let observed = open_storage_read_only(spec).expect("open while writer is alive");
-        let mut reader = StudyReader::new(observed, study).expect("hydrate active journal");
+        let mut reader = StudyReader::try_new(observed, study).expect("hydrate active journal");
         assert_eq!(reader.view().len(), 1);
         assert_eq!(
             reader.view().all().next().expect("completed trial").state,
@@ -551,7 +553,7 @@ mod tests {
         let _restore_mode = read_only_file_mode(&path, 0o444);
 
         let storage = open_storage_read_only(spec).expect("open read-only journal");
-        let reader = StudyReader::new(storage, study).expect("hydrate read-only journal");
+        let reader = StudyReader::try_new(storage, study).expect("hydrate read-only journal");
         assert_eq!(reader.config().name(), "observer");
         assert!(reader.view().all().next().is_none());
         assert_eq!(
@@ -593,7 +595,7 @@ mod tests {
     #[cfg(feature = "remote")]
     #[test]
     fn read_only_remote_spec_connects_as_an_observer() {
-        use crate::remote::{ServeConfig, serve_with};
+        use crate::remote::{self, ServeConfig};
         use std::net::TcpListener;
         use std::sync::Arc;
 
@@ -603,7 +605,7 @@ mod tests {
             .expect("create study before serving");
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback server");
         let address = listener.local_addr().expect("read loopback address");
-        std::thread::spawn(move || serve_with(backend, listener, ServeConfig::default()));
+        std::thread::spawn(move || remote::serve_with(backend, listener, ServeConfig::default()));
 
         let spec = format!("atune://{address}");
         let observed = open_storage_read_only(&spec).expect("observer facade opens remote");
@@ -712,7 +714,7 @@ mod tests {
         // contents while both handles are open; only the main file and names
         // are part of this no-mutation assertion.
         let observed = open_storage_read_only(spec).expect("open while writer is alive");
-        let mut reader = StudyReader::new(observed, study).expect("hydrate active database");
+        let mut reader = StudyReader::try_new(observed, study).expect("hydrate active database");
         assert_eq!(reader.view().len(), 1);
         assert_eq!(
             reader.view().all().next().expect("completed trial"),

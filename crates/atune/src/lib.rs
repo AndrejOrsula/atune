@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-#![cfg_attr(docsrs, feature(doc_cfg))]
 //! `atune` — Rust-native hyperparameter optimization, built for reinforcement
 //! learning.
 //!
@@ -16,11 +15,12 @@
 //! Rastrigin function on four threads, reproducibly:
 //!
 //! ```
-//! use atune::prelude::*;
+//! use atune::space::Scale;
+//! use atune::study::{Budget, Study, StudyConfig};
 //!
 //! let study = Study::builder()
 //!     .parallelism(4)
-//!     .budget(Budget::trials(256))
+//!     .budget(Budget::new_with_trials(256))
 //!     .create(StudyConfig::new("rastrigin").with_seed(42))?;
 //!
 //! study.optimize(|ctx| {
@@ -66,8 +66,7 @@
 //!
 //! | Layer | Contents |
 //! |---|---|
-//! | [`prelude`] | what writing an *objective* needs, and nothing else |
-//! | crate root | the same handful of names, for callers who dislike glob imports |
+//! | crate root | common types lifted for ergonomic access |
 //! | [`attrs`], [`checkpoint`], [`clock`], [`error`], [`exec`], [`id`], [`objective`], [`online`], [`pareto`], [`sampler`], [`scheduler`], [`seed`], [`seed_protocol`], [`space`], [`storage`], [`study`], [`telemetry`], [`trial`] | one module per `atune_core` module, complete enough to *implement* a seam |
 //! | [`atune_core`] | the escape hatch — everything, uncurated |
 //!
@@ -113,7 +112,7 @@
 //!   Optuna](https://andrejorsula.github.io/atune/latest/howto/optuna-interop/)). The
 //!   RDB-sqlite writer is the separate **`optuna-rdb`** feature (`= ["optuna-compat",
 //!   "sqlite"]`): `atune export --optuna-rdb` writes Optuna's relational
-//!   `sqlite:///…` `RDBStorage` database, its schema mirrored from Optuna 4.9.0's
+//!   `sqlite:///…` `RDBStorage` database, its schema mirrored from Optuna 5.0.0's
 //!   own output.
 //! - **`remote`** — the network storage backend, in the [`remote`]
 //!   module, re-exported as [`storage::RemoteStorage`](storage). A thin
@@ -174,13 +173,9 @@
 
 pub use atune_core;
 
-// The crate root carries the prelude's own names (minus `Arc`), for callers
-// who prefer `atune::Study` to a glob import, plus a few extras: `atune_core`,
-// the user-attribute names, `open_storage`/`open_storage_read_only`, and
-// `auto_sampler`.
-// Every root sampler, scheduler, and storage name is also in the prelude (the
-// catalog generator checks both directions). Anything larger belongs in a
-// module below.
+// Common types are lifted to the crate root for ergonomic access. Full module
+// paths remain available for callers implementing a seam or choosing a
+// specific subsystem API.
 pub use atune_core::objective::{Objective, Outcome, TrialCtx};
 pub use atune_core::online::{Mabc, OnlineTuner, PbtLite};
 pub use atune_core::sampler::{Dehb, Grid, Nsga2, Nsga3, Qmc, Random, Sampler, Tpe};
@@ -211,8 +206,8 @@ pub use atune_core::{Error, RESERVED_USER_ATTR_PREFIX, Result, UserAttrs, valida
 /// grammar.
 ///
 /// ```
-/// use atune::prelude::*;
 /// use atune::space::Assignment;
+/// use atune::Space;
 ///
 /// #[derive(Space, Default)]
 /// struct Ppo {
@@ -307,44 +302,6 @@ pub mod transfer;
 pub mod auto_sampler;
 pub use auto_sampler::auto_sampler;
 
-/// Everything an objective needs, for `use atune::prelude::*;`.
-///
-/// Deliberately the *author of an objective*'s working set — the study handle,
-/// its configuration and budget, the context the suggest API hangs off, the
-/// default storage and samplers, and the error type. Implementing a seam
-/// (a storage backend, a sampler, a scheduler) needs more; take it from the
-/// modules below, which mirror `atune_core`'s module map.
-///
-/// [`Arc`](std::sync::Arc) is re-exported because every seam is injected as
-/// `Arc<dyn _>` — a study cannot be built without naming it, so the quickstart
-/// would otherwise open with a `std` import before it says anything about
-/// tuning.
-pub mod prelude {
-    pub use std::sync::Arc;
-
-    pub use crate::{Error, Result};
-    pub use atune_core::objective::{Objective, Outcome, TrialCtx};
-    pub use atune_core::online::{Mabc, OnlineTuner, PbtLite};
-    pub use atune_core::sampler::{Dehb, Grid, Nsga2, Nsga3, Qmc, Random, Sampler, Tpe};
-    pub use atune_core::scheduler::{
-        AshaPruner, Decision, FanReportMode, FreezeThaw, HyperbandPruner, MedianPruner,
-        NopScheduler, Patient, Pbt, Scheduler, WilcoxonPruner,
-    };
-    pub use atune_core::scheduler::{PopulationDecision, PopulationReport, PopulationReportMode};
-    pub use atune_core::seed::Stream;
-    pub use atune_core::seed_protocol::{Aggregate, Pairing, SeedProtocol};
-    pub use atune_core::space::{Distribution, ParamSpec, ParamValue, Scale, Space, SpaceSchema};
-    pub use atune_core::storage::{MemStorage, Storage};
-    pub use atune_core::study::{
-        Budget, Direction, Study, StudyConfig, StudyEvent, StudyObserver, StudyReader,
-        StudySnapshot, StudyView, TracingObserver,
-    };
-    pub use atune_core::trial::{FrozenTrial, TrialState};
-    /// The `#[derive(Space)]` macro, so `#[derive(Space)]` resolves from the
-    /// prelude glob (the trait of the same name is re-exported just above).
-    pub use atune_derive::Space;
-}
-
 /// Portable user-owned JSON metadata and its reserved namespace.
 pub mod attrs {
     pub use atune_core::attrs::{RESERVED_USER_ATTR_PREFIX, UserAttrs, validate_user_attr_key};
@@ -434,7 +391,7 @@ pub mod scheduler {
     pub use crate::pb2::Pb2;
     // Mirrors `atune_core::scheduler`'s public surface exactly, `FreezeThaw`'s
     // whole group included. That group used to be missing here while
-    // `FreezeThaw` was exported at the crate root and from the prelude, so
+    // `FreezeThaw` was exported at the crate root, so
     // `atune::FreezeThaw` resolved and `atune::scheduler::FreezeThaw` did not
     // either. The `catalog` generator now fails on that shape of divergence rather
     // than documenting whichever list happens to be longer, so it cannot come
@@ -502,9 +459,10 @@ pub mod pareto {
     pub use atune_core::pareto::constraint;
     pub use atune_core::pareto::{
         CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, MAX_EXACT_HYPERVOLUME_DIM, Point,
-        TrialConstraints, constrained_dominates, constraint_scope, crowding_distance, dominates,
-        fast_non_dominated_sort, hssp, hypervolume, hypervolume_wfg, is_feasible, nadir_point,
-        non_domination_ranks, pareto_front_indices, total_violation, worst_constraints,
+        TrialConstraints, compare_violations, constrained_dominates, constraint_scope,
+        crowding_distance, dominates, fast_non_dominated_sort, hssp, hypervolume, hypervolume_wfg,
+        is_feasible, nadir_point, non_domination_ranks, pareto_front_indices, total_violation,
+        worst_constraints,
     };
 }
 

@@ -5,7 +5,7 @@
 //! exist, so `--mode check` cannot silently stop covering one.
 
 use crate::error::Error;
-use crate::generated_doc::{GeneratedDoc, Mode, Outcome, run_one};
+use crate::generated_doc::{GeneratedDoc, Mode, Outcome};
 use crate::generators;
 
 /// Every generated page, in the order they are processed.
@@ -52,7 +52,7 @@ pub fn run(mode: Mode) -> Result<(), Vec<Error>> {
     let generators = generators();
 
     for doc in &generators {
-        match run_one(doc.as_ref(), mode) {
+        match crate::generated_doc::run_one(doc.as_ref(), mode) {
             Ok(Outcome::Unchanged) => {
                 if mode == Mode::Write {
                     println!("unchanged  {}", doc.path());

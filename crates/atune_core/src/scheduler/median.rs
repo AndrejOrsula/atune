@@ -10,7 +10,7 @@
 //! # The variance-aware variant
 //!
 //! RL learning curves are noisy, so a plain percentile prunes trials that are
-//! only *momentarily* behind. [`MedianPruner::variance_aware`] prunes only when
+//! only *momentarily* behind. [`MedianPruner::new_with_variance_aware`] prunes only when
 //! the gap to the percentile **exceeds a dispersion estimate** of the
 //! competitors at that step (their standard deviation or interquartile range,
 //! scaled by [`kappa`](MedianPruner::with_kappa)) — so noise alone, whose gaps
@@ -18,15 +18,17 @@
 //! is a single noisy sample per step; leave it off when each report already
 //! averages many episodes.
 
-use super::rung::value_at_step;
-use super::{Decision, Scheduler, SchedulerState};
+use super::api::{Decision, FanReportMode, Scheduler, SchedulerState};
+use super::rung;
 use crate::error::{Error, Result};
 use crate::study::{Direction, StudyView};
 use crate::trial::TrialMeta;
 
 /// How the variance-aware variant estimates the spread of the competitors at a
 /// step.
+/// This enum may gain variants; downstream matches must handle unknown variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Dispersion {
     /// The population standard deviation of the competitors' values.
     #[default]
@@ -85,7 +87,7 @@ pub enum Dispersion {
 /// let pruner = MedianPruner::new().with_startup_trials(10);
 ///
 /// // The variance-aware variant: prune only past 1 standard deviation of noise.
-/// let robust = MedianPruner::variance_aware();
+/// let robust = MedianPruner::new_with_variance_aware();
 /// # let _ = (pruner, robust);
 /// ```
 #[derive(Debug, Clone)]
@@ -137,7 +139,7 @@ impl MedianPruner {
     /// [`Error::InvalidSpace`](crate::error::Error::InvalidSpace) if `percentile`
     /// is not strictly inside `(0, 100)` — `0` or `100` would prune everything or
     /// nothing.
-    pub fn percentile(percentile: f64) -> Result<Self> {
+    pub fn try_new_with_percentile(percentile: f64) -> Result<Self> {
         if !(percentile.is_finite() && percentile > 0.0 && percentile < 100.0) {
             return Err(Error::InvalidSpace(format!(
                 "percentile must be finite and in (0, 100), got {percentile}"
@@ -153,7 +155,7 @@ impl MedianPruner {
     /// one [`Dispersion::Std`] of the competitors (see the [type
     /// docs](MedianPruner#the-variance-aware-variant-docs04-rl-and-oniromd-a2)).
     #[must_use]
-    pub const fn variance_aware() -> Self {
+    pub const fn new_with_variance_aware() -> Self {
         Self {
             dispersion: Some(Dispersion::Std),
             ..Self::new()
@@ -250,7 +252,7 @@ impl MedianPruner {
         // bar (Optuna's `nanpercentile`).
         let mut competitors: Vec<f64> = view
             .completed()
-            .filter_map(|trial| value_at_step(trial, step, self.obj))
+            .filter_map(|trial| rung::value_at_step(trial, step, self.obj))
             .filter(|v| !v.is_nan())
             .collect();
         if competitors.len() < self.min_trials {
@@ -297,8 +299,8 @@ impl MedianPruner {
 }
 
 impl Scheduler for MedianPruner {
-    fn fan_report_mode(&self) -> super::FanReportMode {
-        super::FanReportMode::AlignedAggregate
+    fn fan_report_mode(&self) -> FanReportMode {
+        FanReportMode::AlignedAggregate
     }
 
     /// Prunes a trial worse than the percentile at its current step; see the
@@ -419,7 +421,7 @@ mod tests {
     }
 
     fn meta() -> TrialMeta {
-        TrialMeta::derive(TrialId::new(9), TrialNumber::new(9), 0)
+        TrialMeta::new_with_study_seed(TrialId::new(9), TrialNumber::new(9), 0)
     }
     use crate::trial::TrialMeta;
 
@@ -511,7 +513,7 @@ mod tests {
         for (n, value) in [0.30, 0.40, 0.50, 0.60, 0.70].into_iter().enumerate() {
             v.upsert(completed(n as u64, &[(1, value)]));
         }
-        let pruner = MedianPruner::variance_aware().with_startup_trials(5);
+        let pruner = MedianPruner::new_with_variance_aware().with_startup_trials(5);
         // Median is 0.50; std of {0.3,0.4,0.5,0.6,0.7} is ~0.1414. A value of
         // 0.62 is worse than the median by 0.12 < std -> within noise, keep.
         assert_eq!(
@@ -538,7 +540,7 @@ mod tests {
             v.upsert(completed(n as u64, &[(1, value)]));
         }
         // IQR of {.3,.4,.5,.6,.7} = P75 - P25 = 0.6 - 0.4 = 0.2.
-        let pruner = MedianPruner::variance_aware()
+        let pruner = MedianPruner::new_with_variance_aware()
             .with_dispersion(Dispersion::Iqr)
             .with_startup_trials(5);
         // Worse by 0.15 < IQR 0.2 -> keep; worse by 0.30 > 0.2 -> prune.
@@ -590,11 +592,15 @@ mod tests {
 
     #[test]
     fn percentile_constructor_rejects_out_of_range() {
-        MedianPruner::percentile(0.0).expect_err("zero percentile must be rejected");
-        MedianPruner::percentile(100.0).expect_err("100th percentile must be rejected");
-        MedianPruner::percentile(f64::NAN).expect_err("NaN percentile must be rejected");
-        MedianPruner::percentile(f64::INFINITY).expect_err("infinite percentile must be rejected");
-        MedianPruner::percentile(25.0).expect("valid percentile must be accepted");
+        let _ = MedianPruner::try_new_with_percentile(0.0)
+            .expect_err("zero percentile must be rejected");
+        let _ = MedianPruner::try_new_with_percentile(100.0)
+            .expect_err("100th percentile must be rejected");
+        let _ = MedianPruner::try_new_with_percentile(f64::NAN)
+            .expect_err("NaN percentile must be rejected");
+        let _ = MedianPruner::try_new_with_percentile(f64::INFINITY)
+            .expect_err("infinite percentile must be rejected");
+        MedianPruner::try_new_with_percentile(25.0).expect("valid percentile must be accepted");
         assert!(MedianPruner::new().state().unwrap().is_none());
     }
 
@@ -608,7 +614,7 @@ mod tests {
             MedianPruner::new().with_min_trials(0),
             MedianPruner::new().with_objective(1),
         ] {
-            pruner
+            let _ = pruner
                 .on_report(&view, &meta(), 1, &[0.5])
                 .expect_err("invalid report must be rejected");
         }
@@ -635,7 +641,7 @@ mod tests {
             let study = Study::builder()
                 .clock(Arc::new(ManualClock::new(0)))
                 .scheduler(Arc::new(MedianPruner::new().with_startup_trials(5)))
-                .budget(Budget::trials(30))
+                .budget(Budget::new_with_trials(30))
                 .create(StudyConfig::new("median-e2e").with_seed(seed))
                 .unwrap();
             study

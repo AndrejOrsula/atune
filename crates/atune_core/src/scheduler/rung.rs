@@ -60,7 +60,7 @@ pub const MIN_REDUCTION_FACTOR: u32 = 2;
 /// use atune_core::scheduler::RungLadder;
 ///
 /// // η = 3, from 1 up to 27: gating rungs are 1, 3, 9 (27 is the finish line).
-/// let ladder = RungLadder::new(1, 27, 3)?;
+/// let ladder = RungLadder::try_new(1, 27, 3)?;
 /// assert_eq!(ladder.rungs(), [1, 3, 9]);
 /// assert_eq!(ladder.rung_at_step(9), Some(2));
 /// assert_eq!(ladder.rung_at_step(5), None); // between rungs
@@ -90,7 +90,7 @@ impl RungLadder {
     /// min_resource`, or if <code>reduction_factor < [MIN_REDUCTION_FACTOR]</code> — none
     /// of which describe a usable ladder, and each of which is reported rather
     /// than clamped so the caller learns its schedule was nonsense.
-    pub fn new(min_resource: u64, max_resource: u64, reduction_factor: u32) -> Result<Self> {
+    pub fn try_new(min_resource: u64, max_resource: u64, reduction_factor: u32) -> Result<Self> {
         if min_resource == 0 {
             return Err(Error::InvalidSpace(
                 "a rung ladder needs min_resource >= 1: a rung at step 0 gates every trial before \
@@ -225,9 +225,9 @@ pub(super) const fn occupies_population(state: TrialState) -> bool {
 /// `in_bracket` filters by [`Hyperband`](super::HyperbandPruner) bracket
 /// membership (a trial competes only against its own bracket); pass `|_| true`
 /// for a plain [`AshaPruner`](super::AshaPruner), whose whole study is one
-/// bracket. The reporting trial is **not** in the view yet (it was created after
-/// the ask-time sync), so it never counts itself here — the caller adds its own
-/// value explicitly.
+/// bracket. A resumed reporting trial can already be in the view with an
+/// earlier value at this rung, so a caller excludes the reporter through
+/// `in_bracket` and adds its current value explicitly.
 #[must_use]
 pub(crate) fn competitors_at_rung(
     view: &StudyView,
@@ -275,7 +275,7 @@ pub fn is_promotable(
     // This helper is public and can be called without first constructing a
     // `RungLadder`. Refuse the invalid schedule before the division below;
     // callers that need a typed configuration error should use
-    // `RungLadder::new`, while this predicate remains total for direct inputs.
+    // `RungLadder::try_new`, while this predicate remains total for direct inputs.
     if reduction_factor < MIN_REDUCTION_FACTOR {
         return false;
     }
@@ -322,6 +322,7 @@ fn rank_best_first(a: f64, b: f64, direction: Direction) -> core::cmp::Ordering 
 /// One rung of a [`RungTable`]: the resource level and every value that reached
 /// it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RungOccupancy {
     /// The rung's resource level.
     pub resource: u64,
@@ -340,6 +341,7 @@ pub struct RungOccupancy {
 /// caller can persist or ship it — it round-trips through a
 /// [`StateBlob`](crate::storage::StateBlob) unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RungTable {
     /// One entry per gating rung, ascending by resource.
     pub rungs: Vec<RungOccupancy>,
@@ -455,7 +457,7 @@ mod tests {
 
     #[test]
     fn ladder_rungs_stop_below_the_finish_line() {
-        let ladder = RungLadder::new(1, 27, 3).unwrap();
+        let ladder = RungLadder::try_new(1, 27, 3).unwrap();
         assert_eq!(ladder.rungs(), [1, 3, 9]);
         assert_eq!(ladder.rung_at_step(1), Some(0));
         assert_eq!(ladder.rung_at_step(9), Some(2));
@@ -472,26 +474,26 @@ mod tests {
     #[test]
     fn a_single_fidelity_ladder_has_no_rungs_and_is_clean() {
         // min == max: nothing to trade, nothing to gate — not an error.
-        let ladder = RungLadder::new(5, 5, 3).unwrap();
+        let ladder = RungLadder::try_new(5, 5, 3).unwrap();
         assert!(ladder.is_empty());
         assert_eq!(ladder.rung_at_step(5), None);
         // A single gating rung is equally clean.
-        let single = RungLadder::new(5, 10, 3).unwrap();
+        let single = RungLadder::try_new(5, 10, 3).unwrap();
         assert_eq!(single.rungs(), [5], "5 < 10, 15 >= 10");
         assert_eq!(single.len(), 1);
     }
 
     #[test]
     fn ladder_rejects_nonsense_schedules_without_panicking() {
-        RungLadder::new(0, 10, 3).expect_err("rung at step 0");
-        RungLadder::new(10, 5, 3).expect_err("max below min");
-        RungLadder::new(1, 10, 1).expect_err("reduction factor 1");
-        RungLadder::new(1, 10, 0).expect_err("reduction factor 0");
+        let _ = RungLadder::try_new(0, 10, 3).expect_err("rung at step 0");
+        let _ = RungLadder::try_new(10, 5, 3).expect_err("max below min");
+        let _ = RungLadder::try_new(1, 10, 1).expect_err("reduction factor 1");
+        let _ = RungLadder::try_new(1, 10, 0).expect_err("reduction factor 0");
     }
 
     #[test]
     fn a_wide_ladder_saturates_instead_of_wrapping() {
-        let ladder = RungLadder::new(1, u64::MAX, 10).unwrap();
+        let ladder = RungLadder::try_new(1, u64::MAX, 10).unwrap();
         // Ascending, strictly below max, and it terminated.
         assert!(ladder.rungs().windows(2).all(|w| w[0] < w[1]));
         assert!(ladder.rungs().iter().all(|&r| r < u64::MAX));
@@ -607,7 +609,7 @@ mod tests {
     /// "typed rung tables in `Scope::Scheduler`, not attr-string hacks".
     #[test]
     fn a_rung_table_round_trips_through_a_state_blob() {
-        let ladder = RungLadder::new(1, 27, 3).unwrap();
+        let ladder = RungLadder::try_new(1, 27, 3).unwrap();
         let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
         view.upsert(trial(
             0,

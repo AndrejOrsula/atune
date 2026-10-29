@@ -11,9 +11,7 @@
 
 #![expect(clippy::float_cmp, reason = "tests compare exact constants")]
 
-use super::variation::{
-    GeneKind, binary_tournament, crossover, mutate, polynomial_delta, random_unit_vector, sbx_child,
-};
+use super::variation::{self, GeneKind};
 use super::{
     DEFAULT_CROSSOVER_ETA, DEFAULT_MUTATION_ETA, DEFAULT_POPULATION_SIZE, Individual,
     MAX_POPULATION_SIZE, MIN_POPULATION_SIZE, Nsga2, Nsga2State,
@@ -22,7 +20,7 @@ use crate::error::Error;
 use crate::id::{StudyId, TrialId, TrialNumber};
 use crate::pareto::crowding_distance;
 use crate::sampler::Sampler;
-use crate::sampler::genetic::{FitnessCache, evaluated_the_bred_config, gene_kinds};
+use crate::sampler::genetic::{self, FitnessCache};
 use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use crate::storage::StateBlob;
 use crate::study::Direction::{self, Maximize, Minimize};
@@ -30,6 +28,7 @@ use crate::study::StudyView;
 use crate::trial::{FrozenTrial, TrialMeta, TrialState};
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use std::collections::BTreeMap;
 
 const STUDY: StudyId = StudyId::new(1);
 
@@ -37,9 +36,9 @@ const STUDY: StudyId = StudyId::new(1);
 /// the identity — so a recorded parameter value **is** its genome coordinate and
 /// a golden can be read straight off the trial record.
 fn unit_square() -> SpaceSchema {
-    SpaceSchema::new([
-        ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
-        ParamSpec::new("y", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+    SpaceSchema::try_new([
+        ParamSpec::try_new("x", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
+        ParamSpec::try_new("y", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
     ])
     .unwrap()
 }
@@ -49,7 +48,7 @@ fn view(space: &SpaceSchema, directions: Vec<Direction>) -> StudyView {
 }
 
 fn meta(number: u64) -> TrialMeta {
-    TrialMeta::derive(TrialId::new(100 + number), TrialNumber::new(number), 42)
+    TrialMeta::new_with_study_seed(TrialId::new(100 + number), TrialNumber::new(number), 42)
 }
 
 /// A completed trial carrying `params` and `values`.
@@ -94,7 +93,7 @@ fn sbx_is_the_hand_computed_child() {
             (1.0 / (2.0 * (1.0 - u))).powf(exponent)
         };
         let expected = 0.5 * ((1.0 + beta) * x1 + (1.0 - beta) * x2);
-        let got = sbx_child(x1, x2, u, eta);
+        let got = variation::sbx_child(x1, x2, u, eta);
         assert!(
             (got - expected.clamp(0.0, 1.0)).abs() < 1e-15,
             "u = {u}: {got} != {expected}"
@@ -104,19 +103,19 @@ fn sbx_is_the_hand_computed_child() {
     // Two spot values worked out by hand, to catch an exponent that is right in
     // form but wrong in value.
     //   u = 0.5  → β = 1^(1/21) = 1     → c₁ = ½·(2·0.25 + 0·0.75) = 0.25 = x₁
-    assert!((sbx_child(x1, x2, 0.5, eta) - 0.25).abs() < 1e-15);
+    assert!((variation::sbx_child(x1, x2, 0.5, eta) - 0.25).abs() < 1e-15);
     //   u = 0    → β = 0                → c₁ = ½·(0.25 + 0.75) = 0.5, the midpoint
-    assert!((sbx_child(x1, x2, 0.0, eta) - 0.5).abs() < 1e-15);
+    assert!((variation::sbx_child(x1, x2, 0.0, eta) - 0.5).abs() < 1e-15);
 
     // `u ≤ 0.5` contracts (β ≤ 1: the child lies between the parents);
     // `u > 0.5` expands (β ≥ 1: it may leave the interval). This is the
     // property the branch split exists for, so it is asserted directly.
-    let contracted = sbx_child(x1, x2, 0.2, eta);
+    let contracted = variation::sbx_child(x1, x2, 0.2, eta);
     assert!(
         (0.25..=0.75).contains(&contracted),
         "u < 0.5 must contract, got {contracted}"
     );
-    let expanded = sbx_child(x1, x2, 0.999_999_9, eta);
+    let expanded = variation::sbx_child(x1, x2, 0.999_999_9, eta);
     assert!(
         expanded < 0.25,
         "u -> 1 must expand past the parents, got {expanded}"
@@ -125,11 +124,11 @@ fn sbx_is_the_hand_computed_child() {
     // Identical parents give that parent back for every u — SBX has no
     // diversity to work with.
     for u in [0.0_f64, 0.3, 0.7, 0.99] {
-        assert!((sbx_child(0.4, 0.4, u, eta) - 0.4).abs() < 1e-15);
+        assert!((variation::sbx_child(0.4, 0.4, u, eta) - 0.4).abs() < 1e-15);
     }
     // A degenerate `u` cannot produce a NaN on a library path.
-    assert!(sbx_child(0.3, 0.8, 1.0, eta).is_finite());
-    assert_eq!(sbx_child(0.3, 0.8, 1.0, eta), 0.3);
+    assert!(variation::sbx_child(0.3, 0.8, 1.0, eta).is_finite());
+    assert_eq!(variation::sbx_child(0.3, 0.8, 1.0, eta), 0.3);
 }
 
 /// The distribution index really controls the spread: a larger `η_c` pushes `β`
@@ -140,14 +139,14 @@ fn sbx_is_the_hand_computed_child() {
 #[test]
 fn a_larger_crossover_eta_keeps_children_closer_to_their_parent() {
     let (x1, x2) = (0.2_f64, 0.8_f64);
-    let tight = (sbx_child(x1, x2, 0.2, 100.0) - x1).abs();
-    let loose = (sbx_child(x1, x2, 0.2, 2.0) - x1).abs();
+    let tight = (variation::sbx_child(x1, x2, 0.2, 100.0) - x1).abs();
+    let loose = (variation::sbx_child(x1, x2, 0.2, 2.0) - x1).abs();
     assert!(
         tight < loose,
         "eta 100 spread {tight} should be tighter than eta 2 spread {loose}"
     );
     // And β = 0 (u = 0) is exactly the parents' midpoint.
-    assert!((sbx_child(x1, x2, 0.0, 20.0) - 0.5).abs() < 1e-15);
+    assert!((variation::sbx_child(x1, x2, 0.0, 20.0) - 0.5).abs() < 1e-15);
 }
 
 // =========================================================================
@@ -171,28 +170,28 @@ fn polynomial_mutation_is_the_hand_computed_delta() {
             1.0 - (2.0 * (1.0 - u)).powf(exponent)
         };
         assert!(
-            (polynomial_delta(u, eta) - expected).abs() < 1e-15,
+            (variation::polynomial_delta(u, eta) - expected).abs() < 1e-15,
             "u = {u}"
         );
     }
 
     // Hand-worked anchors.
     //   u = 0   → δ = 0^(1/21) − 1 = −1 (the largest possible downward jump)
-    assert_eq!(polynomial_delta(0.0, eta), -1.0);
+    assert_eq!(variation::polynomial_delta(0.0, eta), -1.0);
     //   u = 0.5 → δ = 1 − 1^(1/21) = 0 (no perturbation at all)
-    assert_eq!(polynomial_delta(0.5, eta), 0.0);
+    assert_eq!(variation::polynomial_delta(0.5, eta), 0.0);
     //   u → 1   → δ → 1
-    assert_eq!(polynomial_delta(1.0, eta), 1.0);
+    assert_eq!(variation::polynomial_delta(1.0, eta), 1.0);
 
     // Symmetry about u = 0.5: δ(0.5+t) = −δ(0.5−t).
     for t in [0.1_f64, 0.2, 0.45] {
-        let up = polynomial_delta(0.5 + t, eta);
-        let down = polynomial_delta(0.5 - t, eta);
+        let up = variation::polynomial_delta(0.5 + t, eta);
+        let down = variation::polynomial_delta(0.5 - t, eta);
         assert!((up + down).abs() < 1e-15, "t = {t}: {up} vs {down}");
     }
     // δ never leaves [−1, 1].
     for u in [0.0_f64, 0.01, 0.3, 0.5, 0.7, 0.99, 1.0] {
-        assert!((-1.0..=1.0).contains(&polynomial_delta(u, eta)));
+        assert!((-1.0..=1.0).contains(&variation::polynomial_delta(u, eta)));
     }
 }
 
@@ -273,8 +272,8 @@ fn crossover_and_mutation_follow_the_documented_rng_stream() {
 
     // ---- the production path ---------------------------------------------
     let mut rng = ChaCha8Rng::seed_from_u64(20_260_721);
-    let mut child = crossover(&parent_a, &parent_b, &kinds, eta_c, swap, &mut rng);
-    mutate(&mut child, &kinds, eta_m, rate, &mut rng);
+    let mut child = variation::crossover(&parent_a, &parent_b, &kinds, eta_c, swap, &mut rng);
+    variation::mutate(&mut child, &kinds, eta_m, rate, &mut rng);
 
     for (index, (got, want)) in child.iter().zip(&expected).enumerate() {
         assert!((got - want).abs() < 1e-15, "gene {index}: {got} != {want}");
@@ -296,7 +295,7 @@ fn a_categorical_gene_is_never_blended() {
     let a = [0.1_f64; 8];
     let b = [0.9_f64; 8];
     let mut rng = ChaCha8Rng::seed_from_u64(5);
-    let child = crossover(&a, &b, &kinds, DEFAULT_CROSSOVER_ETA, 0.5, &mut rng);
+    let child = variation::crossover(&a, &b, &kinds, DEFAULT_CROSSOVER_ETA, 0.5, &mut rng);
     for gene in child {
         assert!(
             gene == 0.1 || gene == 0.9,
@@ -307,12 +306,12 @@ fn a_categorical_gene_is_never_blended() {
     // swap = 0 always keeps parent A; swap = 1 always takes parent B.
     let mut rng = ChaCha8Rng::seed_from_u64(6);
     assert_eq!(
-        crossover(&a, &b, &kinds, DEFAULT_CROSSOVER_ETA, 0.0, &mut rng),
+        variation::crossover(&a, &b, &kinds, DEFAULT_CROSSOVER_ETA, 0.0, &mut rng),
         a.to_vec()
     );
     let mut rng = ChaCha8Rng::seed_from_u64(6);
     assert_eq!(
-        crossover(&a, &b, &kinds, DEFAULT_CROSSOVER_ETA, 1.0, &mut rng),
+        variation::crossover(&a, &b, &kinds, DEFAULT_CROSSOVER_ETA, 1.0, &mut rng),
         b.to_vec()
     );
 }
@@ -325,20 +324,20 @@ fn mutation_respects_its_rate_and_the_unit_bounds() {
     // rate 0: nothing changes, but the stream still advances by 2d.
     let mut rng = ChaCha8Rng::seed_from_u64(11);
     let mut child = vec![0.5; 6];
-    mutate(&mut child, &kinds, DEFAULT_MUTATION_ETA, 0.0, &mut rng);
+    variation::mutate(&mut child, &kinds, DEFAULT_MUTATION_ETA, 0.0, &mut rng);
     assert_eq!(child, vec![0.5; 6]);
 
     // rate 1: every gene moves (δ = 0 only at exactly u = 0.5, measure zero).
     let mut rng = ChaCha8Rng::seed_from_u64(12);
     let mut child = vec![0.5; 6];
-    mutate(&mut child, &kinds, DEFAULT_MUTATION_ETA, 1.0, &mut rng);
+    variation::mutate(&mut child, &kinds, DEFAULT_MUTATION_ETA, 1.0, &mut rng);
     assert!(child.iter().all(|gene| (0.0..=1.0).contains(gene)));
     assert!(child.iter().any(|gene| (*gene - 0.5).abs() > 0.0));
 
     // Extreme genes are clamped back in, never pushed out.
     let mut rng = ChaCha8Rng::seed_from_u64(13);
     let mut edges = vec![0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
-    mutate(&mut edges, &kinds, DEFAULT_MUTATION_ETA, 1.0, &mut rng);
+    variation::mutate(&mut edges, &kinds, DEFAULT_MUTATION_ETA, 1.0, &mut rng);
     assert!(edges.iter().all(|gene| (0.0..=1.0).contains(gene)));
 }
 
@@ -347,8 +346,8 @@ fn mutation_respects_its_rate_and_the_unit_bounds() {
 fn a_random_unit_vector_is_reproducible_and_in_range() {
     let mut a = ChaCha8Rng::seed_from_u64(3);
     let mut b = ChaCha8Rng::seed_from_u64(3);
-    let va = random_unit_vector(&mut a, 5);
-    assert_eq!(va, random_unit_vector(&mut b, 5));
+    let va = variation::random_unit_vector(&mut a, 5);
+    assert_eq!(va, variation::random_unit_vector(&mut b, 5));
     assert!(va.iter().all(|gene| (0.0..1.0).contains(gene)));
 }
 
@@ -378,7 +377,7 @@ fn the_tournament_prefers_lower_rank_then_larger_crowding() {
     let mut distinct_draws = 0_u32;
     for seed in 0..256_u64 {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let picked = binary_tournament(&rank, &crowding, &mut rng).unwrap();
+        let picked = variation::binary_tournament(&rank, &crowding, &mut rng).unwrap();
 
         // Replay the same two draws, then apply the definition independently.
         let mut reference = ChaCha8Rng::seed_from_u64(seed);
@@ -425,7 +424,7 @@ fn the_tournament_prefers_lower_rank_then_larger_crowding() {
         observed_ties += 1;
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         assert_eq!(
-            binary_tournament(&tied_rank, &tied_crowding, &mut rng),
+            variation::binary_tournament(&tied_rank, &tied_crowding, &mut rng),
             Some(second),
             "seed {seed}: a complete tie must go to the second draw ({first} vs {second})"
         );
@@ -437,11 +436,11 @@ fn the_tournament_prefers_lower_rank_then_larger_crowding() {
 
     // An empty population selects nobody rather than panicking on `0..0`.
     let mut rng = ChaCha8Rng::seed_from_u64(1);
-    assert_eq!(binary_tournament(&[], &[], &mut rng), None);
+    assert_eq!(variation::binary_tournament(&[], &[], &mut rng), None);
 
     // Exactly two `random_range` draws, whatever the outcome.
     let mut actual = ChaCha8Rng::seed_from_u64(77);
-    let _ = binary_tournament(&[0, 0, 0, 0], &[1.0, 1.0, 1.0, 1.0], &mut actual);
+    let _ = variation::binary_tournament(&[0, 0, 0, 0], &[1.0, 1.0, 1.0, 1.0], &mut actual);
     let mut expected = ChaCha8Rng::seed_from_u64(77);
     let _ = expected.random_range(0..4_usize);
     let _ = expected.random_range(0..4_usize);
@@ -492,7 +491,7 @@ fn crowding_is_measured_within_each_front_not_over_the_pool() {
     ];
     let points: Vec<crate::pareto::Point<'_>> = values
         .iter()
-        .map(|v| crate::pareto::Point::unconstrained(v))
+        .map(|v| crate::pareto::Point::new_with_unconstrained(v))
         .collect();
     let (ranks, crowding) = super::rank_and_crowd(&points, &[Minimize, Minimize]);
 
@@ -559,7 +558,7 @@ fn breeding_one_child_is_the_hand_worked_composition() {
             member(0.70, 0.30, 8.0, 8.0),  // front 1, alone
         ],
         offspring: Vec::new(),
-        pending: std::collections::BTreeMap::new(),
+        pending: BTreeMap::new(),
     };
     let space = unit_square();
     let directions = [Minimize, Minimize];
@@ -709,7 +708,7 @@ fn elitist_survival_is_the_hand_worked_truncation() {
             individual(3.0, 6.0),
             individual(8.0, 8.0),
         ],
-        pending: std::collections::BTreeMap::new(),
+        pending: BTreeMap::new(),
     };
 
     state.survive(&[Minimize, Minimize]);
@@ -807,7 +806,7 @@ fn elitist_truncation_breaks_a_crowding_tie_toward_the_incumbent() {
             individual(8.0, 2.0),
             individual(10.0, 0.0),
         ],
-        pending: std::collections::BTreeMap::new(),
+        pending: BTreeMap::new(),
     };
     state.survive(&[Minimize, Minimize]);
     let survivors: Vec<Vec<f64>> = state
@@ -839,7 +838,7 @@ fn elitist_truncation_breaks_a_crowding_tie_toward_the_incumbent() {
         generation: 0,
         elite: vec![clone_of(0.1), clone_of(0.2)],
         offspring: vec![clone_of(0.3), clone_of(0.4)],
-        pending: std::collections::BTreeMap::new(),
+        pending: BTreeMap::new(),
     };
     flat.survive(&[Minimize, Minimize]);
     let genes: Vec<Vec<f64>> = flat
@@ -896,7 +895,7 @@ fn survival_ranks_a_maximized_objective_in_its_own_direction() {
         generation: 0,
         elite: vec![individual(10.0, 0.0), individual(0.0, 10.0)],
         offspring: vec![individual(5.0, 5.0), individual(6.0, 4.0)],
-        pending: std::collections::BTreeMap::new(),
+        pending: BTreeMap::new(),
     };
     let values = |state: &Nsga2State| -> Vec<Vec<f64>> {
         state
@@ -943,7 +942,7 @@ fn elitism_keeps_a_parent_that_beats_every_child() {
         generation: 0,
         elite: vec![individual(0.0, 0.0), individual(9.0, 9.0)],
         offspring: vec![individual(5.0, 5.0), individual(6.0, 6.0)],
-        pending: std::collections::BTreeMap::new(),
+        pending: BTreeMap::new(),
     };
     state.survive(&[Minimize, Minimize]);
     assert_eq!(state.elite.len(), 2);
@@ -972,7 +971,7 @@ fn survival_prefers_feasible_individuals() {
         // The two best objectives violate; the two worst are feasible.
         elite: vec![member(0.0, 5.0), member(1.0, 3.0)],
         offspring: vec![member(8.0, -1.0), member(9.0, -1.0)],
-        pending: std::collections::BTreeMap::new(),
+        pending: BTreeMap::new(),
     };
     state.survive(&[Minimize]);
     let survivors: Vec<f64> = state
@@ -1000,12 +999,12 @@ fn construction_validates_the_population_size() {
     assert_eq!(Nsga2::new().generation(), 0);
     assert_eq!(Nsga2::new().elite_values(), [] as [Vec<f64>; 0]);
 
-    Nsga2::with_population_size(MIN_POPULATION_SIZE).unwrap();
-    Nsga2::with_population_size(MAX_POPULATION_SIZE).unwrap();
+    Nsga2::try_new_with_population_size(MIN_POPULATION_SIZE).unwrap();
+    Nsga2::try_new_with_population_size(MAX_POPULATION_SIZE).unwrap();
     for bad in [0, 1, MAX_POPULATION_SIZE + 1] {
         assert!(
             matches!(
-                Nsga2::with_population_size(bad),
+                Nsga2::try_new_with_population_size(bad),
                 Err(Error::InvalidSpace(_))
             ),
             "population {bad} must be refused"
@@ -1026,15 +1025,27 @@ fn construction_validates_the_population_size() {
 /// Gene kinds follow the distribution kind, not the value type.
 #[test]
 fn gene_kinds_split_numeric_from_categorical() {
-    let space = SpaceSchema::new([
-        ParamSpec::new("a", Distribution::float_log(1e-5, 1e-2).unwrap()).unwrap(),
-        ParamSpec::new("b", Distribution::int_step(0, 100, 5).unwrap()).unwrap(),
-        ParamSpec::new("c", Distribution::cat_labels(["adam", "sgd"]).unwrap()).unwrap(),
-        ParamSpec::new("d", Distribution::boolean()).unwrap(),
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new(
+            "a",
+            Distribution::try_new_with_log_float(1e-5, 1e-2).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new(
+            "b",
+            Distribution::try_new_with_stepped_int(0, 100, 5).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new(
+            "c",
+            Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("d", Distribution::new_with_boolean()).unwrap(),
     ])
     .unwrap();
     assert_eq!(
-        gene_kinds(&space),
+        genetic::gene_kinds(&space),
         vec![
             GeneKind::Numeric,
             GeneKind::Numeric,
@@ -1048,20 +1059,32 @@ fn gene_kinds_split_numeric_from_categorical() {
 /// kind — the property `from_unit` guarantees and this sampler relies on.
 #[test]
 fn every_sampled_value_is_in_its_support() {
-    let space = SpaceSchema::new([
-        ParamSpec::new("lr", Distribution::float_log(1e-5, 1e-2).unwrap()).unwrap(),
-        ParamSpec::new("batch", Distribution::int_log(16, 512).unwrap()).unwrap(),
-        ParamSpec::new("steps", Distribution::int_step(0, 100, 7).unwrap()).unwrap(),
-        ParamSpec::new(
-            "opt",
-            Distribution::cat_labels(["adam", "sgd", "rms"]).unwrap(),
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new(
+            "lr",
+            Distribution::try_new_with_log_float(1e-5, 1e-2).unwrap(),
         )
         .unwrap(),
-        ParamSpec::new("amp", Distribution::boolean()).unwrap(),
+        ParamSpec::try_new(
+            "batch",
+            Distribution::try_new_with_log_int(16, 512).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new(
+            "steps",
+            Distribution::try_new_with_stepped_int(0, 100, 7).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new(
+            "opt",
+            Distribution::try_new_with_categorical_labels(["adam", "sgd", "rms"]).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("amp", Distribution::new_with_boolean()).unwrap(),
     ])
     .unwrap();
     let view = view(&space, vec![Minimize, Maximize]);
-    let sampler = Nsga2::with_population_size(4).unwrap();
+    let sampler = Nsga2::try_new_with_population_size(4).unwrap();
 
     // Told back as they go, so the loop covers the *bred* path (generations 1+)
     // and not only the uniform initial population.
@@ -1093,12 +1116,12 @@ fn every_sampled_value_is_in_its_support() {
 /// mis-indexing the genome.
 #[test]
 fn a_spaceless_or_drifted_study_falls_back_cleanly() {
-    let sampler = Nsga2::with_population_size(4).unwrap();
+    let sampler = Nsga2::try_new_with_population_size(4).unwrap();
     let empty = StudyView::new(STUDY, vec![Minimize], None);
     assert!(sampler.infer_relative_space(&empty).unwrap().is_empty());
     assert!(
         sampler
-            .sample_relative(&empty, &meta(0), &SpaceSchema::empty())
+            .sample_relative(&empty, &meta(0), &SpaceSchema::new())
             .unwrap()
             .is_empty()
     );
@@ -1108,9 +1131,12 @@ fn a_spaceless_or_drifted_study_falls_back_cleanly() {
     let view_two = view(&two, vec![Minimize, Minimize]);
     sampler.sample_relative(&view_two, &meta(0), &two).unwrap();
 
-    let one =
-        SpaceSchema::new([ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap()])
-            .unwrap();
+    let one = SpaceSchema::try_new([ParamSpec::try_new(
+        "x",
+        Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+    )
+    .unwrap()])
+    .unwrap();
     let drifted = sampler
         .sample_relative(&view(&one, vec![Minimize, Minimize]), &meta(1), &one)
         .unwrap();
@@ -1133,19 +1159,29 @@ fn the_bred_config_guard_rejects_a_template_trial() {
     let mut params = Assignment::new();
     params.insert("x", ParamValue::F64(0.25));
     params.insert("y", ParamValue::F64(0.75));
-    assert!(evaluated_the_bred_config(&space, &params, &genes));
+    assert!(genetic::evaluated_the_bred_config(&space, &params, &genes));
 
     // A template overrode one parameter: the trial did not evaluate the bred
     // point, so it must not be admitted.
     let mut overridden = params.clone();
     overridden.insert("x", ParamValue::F64(0.9));
-    assert!(!evaluated_the_bred_config(&space, &overridden, &genes));
+    assert!(!genetic::evaluated_the_bred_config(
+        &space,
+        &overridden,
+        &genes
+    ));
 
     // A missing parameter, and a genome of the wrong length.
     let mut missing = Assignment::new();
     missing.insert("x", ParamValue::F64(0.25));
-    assert!(!evaluated_the_bred_config(&space, &missing, &genes));
-    assert!(!evaluated_the_bred_config(&space, &params, &[0.25]));
+    assert!(!genetic::evaluated_the_bred_config(
+        &space, &missing, &genes
+    ));
+    assert!(!genetic::evaluated_the_bred_config(
+        &space,
+        &params,
+        &[0.25]
+    ));
 }
 
 /// A trial whose parameters were fixed by a template must not be recorded as
@@ -1158,7 +1194,7 @@ fn a_template_trial_never_poisons_the_population() {
 
     // Two trials whose parameters the loop's template chain overrode with a
     // warm start: nothing is admitted, so the generation never closes.
-    let poisoned = Nsga2::with_population_size(2).unwrap();
+    let poisoned = Nsga2::try_new_with_population_size(2).unwrap();
     for number in 0..2_u64 {
         let bred = poisoned
             .sample_relative(&view, &meta(number), &space)
@@ -1185,7 +1221,7 @@ fn a_template_trial_never_poisons_the_population() {
     // The same two trials, evaluated at the points that *were* bred: both are
     // admitted and the generation closes — so the guard discriminates rather
     // than refusing everything.
-    let clean = Nsga2::with_population_size(2).unwrap();
+    let clean = Nsga2::try_new_with_population_size(2).unwrap();
     for number in 0..2_u64 {
         let bred = clean.sample_relative(&view, &meta(number), &space).unwrap();
         clean
@@ -1204,7 +1240,7 @@ fn non_finite_objectives_and_constraints_are_not_admitted() {
     let view = view(&space, vec![Minimize, Minimize]);
 
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        let sampler = Nsga2::with_population_size(2).unwrap();
+        let sampler = Nsga2::try_new_with_population_size(2).unwrap();
         let bred = sampler.sample_relative(&view, &meta(0), &space).unwrap();
         let trial = completed(0, &bred, vec![bad, 1.0]);
         sampler.after_trial(&view, &trial).unwrap();
@@ -1217,7 +1253,7 @@ fn non_finite_objectives_and_constraints_are_not_admitted() {
     }
 
     // The same for a constraint value.
-    let sampler = Nsga2::with_population_size(2).unwrap();
+    let sampler = Nsga2::try_new_with_population_size(2).unwrap();
     let bred = sampler.sample_relative(&view, &meta(0), &space).unwrap();
     let mut trial = completed(0, &bred, vec![1.0, 1.0]);
     trial.constraints = vec![f64::NAN];
@@ -1232,7 +1268,7 @@ fn non_finite_objectives_and_constraints_are_not_admitted() {
 fn only_well_formed_finished_trials_are_admitted() {
     let space = unit_square();
     let view = view(&space, vec![Minimize, Minimize]);
-    let sampler = Nsga2::with_population_size(2).unwrap();
+    let sampler = Nsga2::try_new_with_population_size(2).unwrap();
     let bred = sampler.sample_relative(&view, &meta(0), &space).unwrap();
 
     // Never asked for: no pending job, so nothing happens.
@@ -1276,7 +1312,7 @@ fn sampling_is_deterministic_for_a_fixed_seed() {
     let view = view(&space, vec![Minimize, Minimize]);
 
     let run = || {
-        let sampler = Nsga2::with_population_size(4).unwrap();
+        let sampler = Nsga2::try_new_with_population_size(4).unwrap();
         let mut trace: Vec<Assignment> = Vec::new();
         for number in 0..12_u64 {
             let assignment = sampler
@@ -1323,7 +1359,7 @@ fn a_restored_sampler_continues_identically() {
     };
 
     // Reference: one sampler for all 16 trials.
-    let reference = Nsga2::with_population_size(4).unwrap();
+    let reference = Nsga2::try_new_with_population_size(4).unwrap();
     let mut expected: Vec<Assignment> = Vec::new();
     for number in 0..16_u64 {
         let assignment = reference
@@ -1337,7 +1373,7 @@ fn a_restored_sampler_continues_identically() {
     }
 
     // Torn down after trial 7, resumed into a *fresh* sampler from the blob.
-    let first = Nsga2::with_population_size(4).unwrap();
+    let first = Nsga2::try_new_with_population_size(4).unwrap();
     let mut actual: Vec<Assignment> = Vec::new();
     for number in 0..8_u64 {
         let assignment = first.sample_relative(&view, &meta(number), &space).unwrap();
@@ -1350,7 +1386,7 @@ fn a_restored_sampler_continues_identically() {
     let blob = first.state().unwrap().unwrap();
     drop(first);
 
-    let resumed = Nsga2::with_population_size(4).unwrap();
+    let resumed = Nsga2::try_new_with_population_size(4).unwrap();
     resumed.restore_state(&blob).unwrap();
     for number in 8..16_u64 {
         let assignment = resumed
@@ -1378,7 +1414,7 @@ fn a_restored_sampler_continues_identically() {
 fn a_finite_state_encodes_byte_identically() {
     let space = unit_square();
     let view = view(&space, vec![Minimize, Minimize]);
-    let sampler = Nsga2::with_population_size(4).unwrap();
+    let sampler = Nsga2::try_new_with_population_size(4).unwrap();
     for number in 0..2_u64 {
         let assignment = sampler
             .sample_relative(&view, &meta(number), &space)
@@ -1406,7 +1442,7 @@ fn a_finite_state_encodes_byte_identically() {
 fn four_trial_state() -> StateBlob {
     let space = unit_square();
     let view = view(&space, vec![Minimize, Minimize]);
-    let sampler = Nsga2::with_population_size(4).unwrap();
+    let sampler = Nsga2::try_new_with_population_size(4).unwrap();
     for number in 0..4_u64 {
         let assignment = sampler
             .sample_relative(&view, &meta(number), &space)
@@ -1426,21 +1462,21 @@ fn restore_validates_the_blob_shape() {
     // A blob from another producer, or another version.
     let foreign = StateBlob::new("dehb", 2, good.data.clone());
     assert!(matches!(
-        Nsga2::with_population_size(4)
+        Nsga2::try_new_with_population_size(4)
             .unwrap()
             .restore_state(&foreign),
         Err(Error::Incompatible { ref param, .. }) if param == "sampler state"
     ));
     let future = StateBlob::new(good.kind.clone(), good.version + 1, good.data.clone());
     assert!(matches!(
-        Nsga2::with_population_size(4)
+        Nsga2::try_new_with_population_size(4)
             .unwrap()
             .restore_state(&future),
         Err(Error::Incompatible { .. })
     ));
 
     // A different population size is a different search.
-    let err = Nsga2::with_population_size(8)
+    let err = Nsga2::try_new_with_population_size(8)
         .unwrap()
         .restore_state(&good)
         .unwrap_err();
@@ -1455,7 +1491,7 @@ fn restore_validates_the_blob_shape() {
         let mut state: Nsga2State = good.decode().unwrap();
         mutate(&mut state);
         let blob = StateBlob::encode("nsga2", 1, &state).unwrap();
-        Nsga2::with_population_size(4)
+        Nsga2::try_new_with_population_size(4)
             .unwrap()
             .restore_state(&blob)
             .unwrap_err()
@@ -1495,7 +1531,7 @@ fn restore_validates_the_blob_shape() {
     assert!(matches!(corrupt(&|state| state.dim = 0), Error::Sampler(_)));
 
     // …and the untouched blob still restores.
-    Nsga2::with_population_size(4)
+    Nsga2::try_new_with_population_size(4)
         .unwrap()
         .restore_state(&good)
         .unwrap();
@@ -1524,7 +1560,7 @@ fn a_non_finite_state_is_refused_by_encode_and_by_restore() {
         );
         let mut nulled = good.clone();
         *nulled.data.pointer_mut(pointer).unwrap() = serde_json::Value::Null;
-        let non_finite = Nsga2::with_population_size(4)
+        let non_finite = Nsga2::try_new_with_population_size(4)
             .unwrap()
             .restore_state(&nulled)
             .unwrap_err();
@@ -1574,7 +1610,7 @@ fn the_pending_job_map_refuses_work_instead_of_forgetting_it() {
 fn reseed_is_a_documented_no_op() {
     let space = unit_square();
     let view = view(&space, vec![Minimize, Minimize]);
-    let sampler = Nsga2::with_population_size(4).unwrap();
+    let sampler = Nsga2::try_new_with_population_size(4).unwrap();
     let before = sampler.sample_relative(&view, &meta(0), &space).unwrap();
     sampler.reseed(999);
     let after = sampler.sample_relative(&view, &meta(0), &space).unwrap();
@@ -1605,10 +1641,10 @@ fn the_fitness_cache_reuses_an_unchanged_elite_and_recomputes_a_changed_one() {
             member(0.70, 0.30, 8.0, 8.0),
         ],
         offspring: Vec::new(),
-        pending: std::collections::BTreeMap::new(),
+        pending: BTreeMap::new(),
     };
     let space = unit_square();
-    let params = super::Params::defaults();
+    let params = super::Params::new();
     let cache = FitnessCache::default();
     let mut seed = 0_u64;
     let mut breed_both = |state: &Nsga2State, directions: &[Direction]| {
@@ -1672,7 +1708,7 @@ fn a_job_the_view_reports_failed_is_released_at_the_next_ask() {
         view
     };
 
-    let running = Nsga2::with_population_size(2).unwrap();
+    let running = Nsga2::try_new_with_population_size(2).unwrap();
     running.sample_relative(&empty, &meta(0), &space).unwrap();
     running
         .sample_relative(&with_trial_0(TrialState::Running), &meta(1), &space)
@@ -1683,7 +1719,7 @@ fn a_job_the_view_reports_failed_is_released_at_the_next_ask() {
         "a running trial keeps its job"
     );
 
-    let abandoned = Nsga2::with_population_size(2).unwrap();
+    let abandoned = Nsga2::try_new_with_population_size(2).unwrap();
     abandoned.sample_relative(&empty, &meta(0), &space).unwrap();
     abandoned
         .sample_relative(&with_trial_0(TrialState::Failed), &meta(1), &space)
@@ -1702,7 +1738,7 @@ fn a_job_the_view_reports_failed_is_released_at_the_next_ask() {
 #[test]
 fn abandoned_reservations_cannot_exhaust_the_pending_job_map() {
     let space = unit_square();
-    let sampler = Nsga2::with_population_size(2).unwrap();
+    let sampler = Nsga2::try_new_with_population_size(2).unwrap();
     let cap = u64::try_from(super::MAX_PENDING_JOBS).unwrap();
     let mut failed = view(&space, vec![Minimize, Minimize]);
     {

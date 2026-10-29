@@ -1,7 +1,7 @@
 //! Unix process primitives: process groups, non-reaping waits, and
 //! cancellable pipe readers.
 
-use super::{Reader, retry_interrupted};
+use super::wait::Reader;
 use rustix::fd::AsFd;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -30,7 +30,7 @@ pub(super) fn required_reader<R>(pipe: Option<R>, cap: usize, stream: &str) -> i
 where
     R: Read + AsFd + Send + 'static,
 {
-    let pipe = super::required_pipe(pipe, stream)?;
+    let pipe = super::wait::required_pipe(pipe, stream)?;
     let (cancel, signal) = UnixStream::pair()?;
     Reader::spawn(
         pipe,
@@ -45,14 +45,14 @@ where
 ///
 /// A cancellation wins over pending pipe data, so a reader asked to stop
 /// stops. `poll` is retried on `EINTR`; see
-/// [`retry_interrupted`](super::retry_interrupted).
+/// [`retry_interrupted`](super::wait::retry_interrupted).
 fn wait_readable(pipe: &impl AsFd, cancel: &UnixStream) -> io::Result<bool> {
     use rustix::event::{PollFd, PollFlags, poll};
 
     let events = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
     loop {
         let mut fds = [PollFd::new(pipe, events), PollFd::new(cancel, events)];
-        retry_interrupted(|| poll(&mut fds, None).map_err(io::Error::from))?;
+        super::wait::retry_interrupted(|| poll(&mut fds, None).map_err(io::Error::from))?;
         if fds[1].revents().intersects(events) {
             return Ok(false);
         }
@@ -63,7 +63,7 @@ fn wait_readable(pipe: &impl AsFd, cancel: &UnixStream) -> io::Result<bool> {
 }
 
 /// `SIGKILL`s the child's process group in owning mode; see
-/// [`kill_group`](super::kill_group).
+/// [`kill_group`](super::wait::kill_group).
 pub(super) fn kill_process_group(child: &Child, own_process_group: bool) {
     if own_process_group {
         // The pgid equals the leader's pid; `Pid::from_raw` only rejects a
@@ -92,7 +92,7 @@ pub(super) fn kill_process_group(child: &Child, own_process_group: bool) {
 /// `try_wait` reaps. The moment it reports an exit, the kernel is free to hand
 /// that pid to somebody else — and the pid of a child spawned by this module is
 /// also its **process-group id**, because `build_command` makes it a group
-/// leader. [`kill_group`](super::kill_group) then signals whatever now owns
+/// leader. [`kill_group`](super::wait::kill_group) then signals whatever now owns
 /// that number.
 ///
 /// The window is short, and on a machine that never recycles a pid it is empty.
@@ -121,7 +121,9 @@ pub(super) fn has_exited(child: &mut Child) -> io::Result<bool> {
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
     // A signal handled while the call runs is not an answer; ask again. See
     // `retry_interrupted`.
-    let status = retry_interrupted(|| waitid(WaitId::Pid(pid), options).map_err(io::Error::from))?;
+    let status = super::wait::retry_interrupted(|| {
+        waitid(WaitId::Pid(pid), options).map_err(io::Error::from)
+    })?;
     Ok(status.is_some())
 }
 
@@ -140,7 +142,7 @@ pub(super) fn await_exit(child: &mut Child) -> io::Result<()> {
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
     // Restarted by the kernel only under `SA_RESTART`, which a handler need
     // not have set; see `retry_interrupted`.
-    retry_interrupted(|| waitid(WaitId::Pid(pid), options).map_err(io::Error::from))?;
+    super::wait::retry_interrupted(|| waitid(WaitId::Pid(pid), options).map_err(io::Error::from))?;
     Ok(())
 }
 
@@ -154,7 +156,7 @@ mod tests {
         use std::io;
 
         let mut calls = 0_u32;
-        let answer = super::retry_interrupted(|| {
+        let answer = super::super::wait::retry_interrupted(|| {
             calls += 1;
             if calls <= 2 {
                 Err(io::Error::from(Errno::INTR))
@@ -165,8 +167,10 @@ mod tests {
         .expect("EINTR is retried");
         assert_eq!((answer, calls), ("answered", 3));
 
-        let error = super::retry_interrupted(|| -> io::Result<()> { Err(Errno::CHILD.into()) })
-            .expect_err("ECHILD is a real failure");
+        let error = super::super::wait::retry_interrupted(|| -> io::Result<()> {
+            Err(Errno::CHILD.into())
+        })
+        .expect_err("ECHILD is a real failure");
         assert_eq!(error.raw_os_error(), Some(Errno::CHILD.raw_os_error()));
     }
 

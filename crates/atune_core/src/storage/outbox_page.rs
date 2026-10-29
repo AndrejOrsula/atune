@@ -102,7 +102,7 @@ impl OutboxPageRequest {
 
     /// Creates a request using the finite default page bounds.
     #[must_use]
-    pub const fn defaults(study: StudyId) -> Self {
+    pub const fn new_with_defaults(study: StudyId) -> Self {
         Self::new(
             study,
             DEFAULT_OUTBOX_PAGE_MAX_RECORDS,
@@ -249,13 +249,13 @@ impl OutboxPage {
 }
 
 /// A borrowed candidate selected by a backend without cloning its payload.
-pub(crate) struct BorrowedOutboxRecord<'a> {
+pub(crate) struct BorrowedOutboxRecord<'record> {
     /// The immutable terminal trial sequence used for ordering.
     pub(crate) terminal_seq: u64,
     /// The durable outbox key used to break sequence ties.
     pub(crate) key: OutboxKey,
     /// The current record payload.
-    pub(crate) record: &'a OutboxRecord,
+    pub(crate) record: &'record OutboxRecord,
 }
 
 impl core::fmt::Debug for BorrowedOutboxRecord<'_> {
@@ -492,7 +492,7 @@ mod tests {
     #[test]
     fn request_defaults_and_cursor_round_trip() {
         let study = StudyId::new(4);
-        let request = OutboxPageRequest::defaults(study);
+        let request = OutboxPageRequest::new_with_defaults(study);
         assert_eq!(request.study(), study);
         assert_eq!(request.max_records(), DEFAULT_OUTBOX_PAGE_MAX_RECORDS);
         assert_eq!(request.max_bytes(), DEFAULT_OUTBOX_PAGE_MAX_BYTES);

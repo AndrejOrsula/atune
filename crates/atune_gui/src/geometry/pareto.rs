@@ -10,7 +10,7 @@
 //! could normalize outside the box. Meaningful only for a two-objective study
 //! (`view.directions().len() == 2`); the app shows an explanatory note otherwise.
 
-use super::{P, norm};
+use super::shared::P;
 use atune_core::study::StudyView;
 
 /// The screen-independent geometry of the Pareto view.
@@ -58,9 +58,14 @@ pub(crate) fn pareto_geometry(view: &StudyView) -> ParetoGeometry {
         .collect();
     front_values.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let (x_lo, x_hi) = super::bounds(all_values.iter().map(|(a, _)| *a));
-    let (y_lo, y_hi) = super::bounds(all_values.iter().map(|(_, b)| *b));
-    let map = |(a, b): (f64, f64)| P::new(norm(a, x_lo, x_hi), norm(b, y_lo, y_hi));
+    let (x_lo, x_hi) = super::shared::bounds(all_values.iter().map(|(a, _)| *a));
+    let (y_lo, y_hi) = super::shared::bounds(all_values.iter().map(|(_, b)| *b));
+    let map = |(a, b): (f64, f64)| {
+        P::new(
+            super::shared::norm(a, x_lo, x_hi),
+            super::shared::norm(b, y_lo, y_hi),
+        )
+    };
 
     ParetoGeometry {
         all: all_values.iter().copied().map(map).collect(),

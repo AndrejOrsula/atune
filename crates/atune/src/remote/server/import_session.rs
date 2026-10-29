@@ -1,11 +1,11 @@
 //! Bounded, expiring staging for the optional atomic-import capability.
 
-use crate::remote::wire::{AtomicImportToken, encoded_len};
+use crate::remote::wire::{self, AtomicImportToken};
 use atune_core::error::{Error, Result};
 use atune_core::storage::{ImportBatch, ImportStudy, ImportTrial};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The encoded staging portion of one atomic-import session.  It is separate
@@ -46,13 +46,13 @@ pub(super) struct ImportSessionCache {
 }
 
 #[derive(Serialize)]
-struct ImportChunkRef<'a> {
-    studies: &'a [ImportStudy],
-    trials: &'a [ImportTrial],
+struct ImportChunkRef<'chunk> {
+    studies: &'chunk [ImportStudy],
+    trials: &'chunk [ImportTrial],
 }
 
 impl ImportSessionCache {
-    pub(super) fn with_limits(
+    pub(super) fn new_with_limits(
         incarnation: u64,
         max_entries: usize,
         max_bytes: usize,
@@ -87,7 +87,9 @@ impl ImportSessionCache {
                 resource: "atomic import trial count".to_owned(),
                 limit: usize::MAX,
             })?;
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock().map_err(|_| {
+            Error::Storage("remote atomic-import staging state is poisoned".to_owned())
+        })?;
         Self::expire_locked(&mut state);
         if state.sessions.len() >= state.max_entries {
             return Err(Error::Backpressure(
@@ -128,14 +130,16 @@ impl ImportSessionCache {
                 "remote atomic-import staging chunk is empty".to_owned(),
             ));
         }
-        let chunk_bytes = encoded_len(&ImportChunkRef {
+        let chunk_bytes = wire::encoded_len(&ImportChunkRef {
             studies: &studies,
             trials: &trials,
         })
         .map_err(|err| {
             Error::Storage(format!("remote atomic-import chunk sizing failed: {err}"))
         })?;
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock().map_err(|_| {
+            Error::Storage("remote atomic-import staging state is poisoned".to_owned())
+        })?;
         Self::expire_locked(&mut state);
         Self::check_token(&state, token)?;
         let max_bytes = state.max_bytes;
@@ -204,7 +208,9 @@ impl ImportSessionCache {
         owner: u64,
         token: AtomicImportToken,
     ) -> Result<ImportBatch> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock().map_err(|_| {
+            Error::Storage("remote atomic-import staging state is poisoned".to_owned())
+        })?;
         Self::expire_locked(&mut state);
         Self::check_token(&state, token)?;
         let Some(record) = state.sessions.get(&token) else {
@@ -238,7 +244,9 @@ impl ImportSessionCache {
     }
 
     pub(super) fn abort_for_owner(&self, owner: u64, token: AtomicImportToken) -> Result<()> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock().map_err(|_| {
+            Error::Storage("remote atomic-import staging state is poisoned".to_owned())
+        })?;
         Self::expire_locked(&mut state);
         Self::check_token(&state, token)?;
         if state
@@ -256,10 +264,13 @@ impl ImportSessionCache {
         Ok(())
     }
 
-    pub(super) fn abort_owner(&self, owner: u64) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+    pub(super) fn abort_owner(&self, owner: u64) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| {
+            Error::Storage("remote atomic-import staging state is poisoned".to_owned())
+        })?;
         Self::expire_locked(&mut state);
         Self::remove_where(&mut state, |record| record.owner == owner);
+        Ok(())
     }
 
     fn check_token(state: &ImportSessionState, token: AtomicImportToken) -> Result<()> {
@@ -303,14 +314,14 @@ impl ImportSessionCache {
 }
 
 #[derive(Debug)]
-pub(super) struct ImportOwnerGuard<'a> {
-    pub(super) cache: &'a ImportSessionCache,
+pub(super) struct ImportOwnerGuard<'cache> {
+    pub(super) cache: &'cache ImportSessionCache,
     pub(super) owner: u64,
 }
 
 impl Drop for ImportOwnerGuard<'_> {
     fn drop(&mut self) {
-        self.cache.abort_owner(self.owner);
+        let _ = self.cache.abort_owner(self.owner);
     }
 }
 
@@ -321,7 +332,8 @@ mod tests {
     use atune_core::storage::ImportStudy;
     use atune_core::study::StudyConfig;
     use std::collections::BTreeMap;
-    use std::sync::PoisonError;
+    use std::sync::Arc;
+    use std::thread;
     use std::time::{Duration, Instant};
 
     fn study(name: &str) -> ImportStudy {
@@ -345,7 +357,7 @@ mod tests {
     fn mass_expiry_removes_every_expired_session_and_keeps_exact_bytes() {
         const SESSIONS: usize = 64;
         let ttl = Duration::from_mins(1);
-        let cache = ImportSessionCache::with_limits(7, SESSIONS, usize::MAX, ttl);
+        let cache = ImportSessionCache::new_with_limits(7, SESSIONS, usize::MAX, ttl);
         let tokens: Vec<_> = (0..SESSIONS)
             .map(|index| staged(&cache, 1, &format!("study-{index}")))
             .collect();
@@ -353,7 +365,7 @@ mod tests {
         let later = Instant::now()
             .checked_add(ttl * 2)
             .expect("two TTLs from now is a representable instant");
-        let mut state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = cache.state.lock().expect("healthy staging state");
         // Odd sessions were touched at `later`; at `later` the even half has
         // been idle for two TTLs and expires in the same pass.
         let mut live_bytes = 0_usize;
@@ -396,12 +408,12 @@ mod tests {
 
     #[test]
     fn owner_abort_removes_all_its_sessions_and_keeps_exact_bytes() {
-        let cache = ImportSessionCache::with_limits(7, 16, usize::MAX, Duration::from_mins(1));
+        let cache = ImportSessionCache::new_with_limits(7, 16, usize::MAX, Duration::from_mins(1));
         for index in 0..6 {
             staged(&cache, 1 + index % 2, &format!("owned-{index}"));
         }
         let kept = {
-            let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let state = cache.state.lock().expect("healthy staging state");
             state
                 .sessions
                 .values()
@@ -410,11 +422,39 @@ mod tests {
                 .sum::<usize>()
         };
 
-        cache.abort_owner(1);
+        cache.abort_owner(1).expect("healthy staging state");
 
-        let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = cache.state.lock().expect("healthy staging state");
         assert_eq!(state.sessions.len(), 3);
         assert!(state.sessions.values().all(|record| record.owner == 2));
         assert_eq!(state.bytes, kept);
+    }
+
+    #[test]
+    fn poisoned_staging_cache_returns_error_and_owner_cleanup_skips_it() {
+        let cache = ImportSessionCache::new_with_limits(7, 4, usize::MAX, Duration::from_mins(1));
+        let poisoner = Arc::clone(&cache);
+        assert!(
+            thread::spawn(move || {
+                let _state = poisoner.state.lock().expect("initially healthy");
+                panic!("poison staging state");
+            })
+            .join()
+            .is_err()
+        );
+
+        assert!(matches!(
+            cache.begin_for_owner(1, 0, 0),
+            Err(Error::Storage(message)) if message.contains("poisoned")
+        ));
+        assert!(matches!(
+            cache.abort_owner(1),
+            Err(Error::Storage(message)) if message.contains("poisoned")
+        ));
+        // Connection-guard cleanup remains non-panicking during unwinding.
+        let _guard = super::ImportOwnerGuard {
+            cache: &cache,
+            owner: 1,
+        };
     }
 }

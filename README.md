@@ -19,11 +19,12 @@ Three statements — create, optimize, read the best trial — minimise the 2-D
 Rastrigin function on four threads, reproducibly:
 
 ```rust
-use atune::prelude::*;
+use atune::space::Scale;
+use atune::study::{Budget, Study, StudyConfig};
 
 let study = Study::builder()
     .parallelism(4)
-    .budget(Budget::trials(256))
+    .budget(Budget::new_with_trials(256))
     .create(StudyConfig::new("rastrigin").with_seed(42))?;
 
 study.optimize(|ctx| {

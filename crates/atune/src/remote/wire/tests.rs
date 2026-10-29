@@ -1,17 +1,15 @@
 //! Wire protocol tests.
 #![allow(clippy::float_cmp, reason = "tests compare exact values")]
 
-use super::framing::{write_response_capped, write_response_capped_atomic_import_commit};
+use super::representation::{FRAME_RESERVE, MIN_PAGE_BYTES};
 use super::{
-    ATOMIC_IMPORT_UNKNOWN_PREFIX, AtomicImportResponseEnvelope, AtomicImportV1Response, ChunkWork,
-    ClientHello, ClientRole, DEFAULT_PAGE_BYTES, FRAME_RESERVE, FrozenTrialRepr, LIFECYCLE_VERSION,
-    LifecycleChoicesRepr, LifecycleOutboxCursorRepr, LifecycleOutboxKeyRepr,
+    ATOMIC_IMPORT_UNKNOWN_PREFIX, AtomicImportResponseEnvelope, AtomicImportV1Response,
+    BACKPRESSURE_PREFIX, ChunkWork, ClientHello, ClientRole, DEFAULT_PAGE_BYTES, FrozenTrialRepr,
+    LIFECYCLE_VERSION, LifecycleChoicesRepr, LifecycleOutboxCursorRepr, LifecycleOutboxKeyRepr,
     LifecycleOutboxPageItemRepr, LifecycleOutboxPageRepr, LifecycleOutboxPageRequestRepr,
-    LifecycleResponseEnvelope, LifecycleV1Response, MAX_FRAME_BYTES, MIN_PAGE_BYTES,
-    OUTCOME_UNCERTAIN_PREFIX, PageLimit, Payload, Request, RequestEnvelope, RequestEnvelopeRef,
-    ResponseEnvelope, ResponseEnvelopeRef, ServerHello, WIRE_VERSION, WireError, WireF64,
-    WireResult, chunk_sync_page, chunk_trial, chunk_trial_with_work, encode_frame, encoded_len,
-    encoded_len_frozen_trial, read_frame, trim_outbox_page_response, write_frame,
+    LifecycleResponseEnvelope, LifecycleV1Response, MAX_FRAME_BYTES, OUTCOME_UNCERTAIN_PREFIX,
+    PageLimit, Payload, Request, RequestEnvelope, RequestEnvelopeRef, ResponseEnvelope,
+    ResponseEnvelopeRef, ServerHello, WIRE_VERSION, WireError, WireF64, WireResult,
 };
 use atune_core::error::Error;
 use atune_core::id::{StudyId, TrialId, TrialNumber, WorkerId};
@@ -38,7 +36,7 @@ fn dense_trial(id: u64, reports: u64) -> FrozenTrial {
 fn encoded_len_measures_without_allocating_the_payload() {
     let trial = FrozenTrialRepr::from(dense_trial(1, 64));
     assert_eq!(
-        encoded_len(&trial).unwrap(),
+        super::representation::encoded_len(&trial).unwrap(),
         serde_json::to_vec(&trial).unwrap().len()
     );
 }
@@ -55,8 +53,8 @@ fn a_trial_denser_than_one_page_is_split_and_reassembles_whole() {
     let mut collected: Vec<(u64, Vec<WireF64>)> = Vec::new();
     let mut from = 0;
     loop {
-        let (chunk, _) =
-            chunk_trial(&trial, from, limit, MIN_PAGE_BYTES).expect("chunking must succeed");
+        let (chunk, _) = super::representation::chunk_trial(&trial, from, limit, MIN_PAGE_BYTES)
+            .expect("chunking must succeed");
         assert_eq!(chunk.total, REPORTS);
         assert_eq!(chunk.from, from);
         assert!(chunk.len() <= 32, "a chunk must honour its bound");
@@ -87,8 +85,14 @@ fn indexed_continuation_scans_only_the_emitted_window() {
         ..PageLimit::default()
     };
     let mut work = ChunkWork::default();
-    let (chunk, _) = chunk_trial_with_work(&trial, 9_000, limit, MIN_PAGE_BYTES, &mut work)
-        .expect("the indexed window fits");
+    let (chunk, _) = super::representation::chunk_trial_with_work(
+        &trial,
+        9_000,
+        limit,
+        MIN_PAGE_BYTES,
+        &mut work,
+    )
+    .expect("the indexed window fits");
     assert_eq!(chunk.from, 9_000);
     assert_eq!(chunk.len(), 2);
     assert_eq!(work.report_rows_cloned, 2);
@@ -102,8 +106,12 @@ fn indexed_continuation_scans_only_the_emitted_window() {
 #[test]
 fn full_trial_sizing_matches_the_wire_representation_without_report_cloning() {
     let trial = dense_trial(1, 33);
-    let expected = encoded_len(&FrozenTrialRepr::from(trial.clone())).unwrap();
-    assert_eq!(encoded_len_frozen_trial(&trial).unwrap(), expected);
+    let expected =
+        super::representation::encoded_len(&FrozenTrialRepr::from(trial.clone())).unwrap();
+    assert_eq!(
+        super::representation::encoded_len_frozen_trial(&trial).unwrap(),
+        expected
+    );
 }
 
 #[test]
@@ -114,15 +122,12 @@ fn multi_page_trial_head_identity_preserves_nonfinite_and_signed_zero_bits() {
     trial.params.insert("float", ParamValue::F64(f64::NAN));
     trial.distributions.insert(
         "float".to_owned(),
-        Distribution::float(-0.0, 1.0).expect("finite distribution bounds"),
+        Distribution::try_new_with_float(-0.0, 1.0).expect("finite distribution bounds"),
     );
-    trial.replicates = vec![ReplicateResult {
-        replicate: 0,
-        seed: 7,
-        values: vec![f64::NAN, -0.0],
-        intermediates: vec![(1, vec![f64::INFINITY, -0.0])],
-        constraints: vec![f64::NEG_INFINITY, f64::NAN],
-    }];
+    let mut replicate = ReplicateResult::new(0, 7, vec![f64::NAN, -0.0]);
+    replicate.intermediates = vec![(1, vec![f64::INFINITY, -0.0])];
+    replicate.constraints = vec![f64::NEG_INFINITY, f64::NAN];
+    trial.replicates = vec![replicate];
 
     let limit = PageLimit {
         max_intermediates: 7,
@@ -132,7 +137,7 @@ fn multi_page_trial_head_identity_preserves_nonfinite_and_signed_zero_bits() {
     let mut head: Option<FrozenTrialRepr> = None;
     let mut pages = 0;
     loop {
-        let (chunk, _) = chunk_trial(&trial, from, limit, MIN_PAGE_BYTES)
+        let (chunk, _) = super::representation::chunk_trial(&trial, from, limit, MIN_PAGE_BYTES)
             .expect("the nonfinite trial must split into bounded pages");
         let (page_head, _) = chunk.clone().split();
         if let Some(expected) = &head {
@@ -179,7 +184,7 @@ fn multi_page_trial_head_identity_preserves_nonfinite_and_signed_zero_bits() {
 fn a_single_report_over_the_page_budget_is_rejected_before_emission() {
     let mut trial = dense_trial(1, 0);
     trial.intermediates = vec![(0, vec![0.5; 20_000])];
-    let error = chunk_trial(&trial, 0, PageLimit::default(), MIN_PAGE_BYTES)
+    let error = super::representation::chunk_trial(&trial, 0, PageLimit::default(), MIN_PAGE_BYTES)
         .expect_err("a report larger than one page must fail closed");
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(error.to_string().contains("page budget"), "{error}");
@@ -192,7 +197,7 @@ fn a_trial_head_over_the_page_budget_is_rejected_before_emission() {
         "large".to_owned(),
         serde_json::Value::String("x".repeat(MIN_PAGE_BYTES)),
     );
-    let error = chunk_trial(&trial, 0, PageLimit::default(), MIN_PAGE_BYTES)
+    let error = super::representation::chunk_trial(&trial, 0, PageLimit::default(), MIN_PAGE_BYTES)
         .expect_err("a trial head larger than one page must fail closed");
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(error.to_string().contains("page budget"), "{error}");
@@ -210,7 +215,7 @@ fn a_sync_page_over_budget_drops_a_delta_instead_of_covering_it() {
         cursor: atune_core::storage::Cursor::new(20),
         more: false,
     };
-    let payload = chunk_sync_page(
+    let payload = super::representation::chunk_sync_page(
         page,
         PageLimit {
             max_bytes: 0,
@@ -244,7 +249,8 @@ fn an_untruncated_sync_page_keeps_the_backend_cursor() {
         cursor: atune_core::storage::Cursor::new(9),
         more: false,
     };
-    let payload = chunk_sync_page(page, PageLimit::default()).expect("chunking must succeed");
+    let payload = super::representation::chunk_sync_page(page, PageLimit::default())
+        .expect("chunking must succeed");
     let Payload::Sync { cursor, more, .. } = payload else {
         panic!("expected a sync payload");
     };
@@ -275,7 +281,7 @@ fn a_paged_response_stays_within_encoded_budget_plus_stated_overhead() {
     let whole: Vec<TrialDelta> = (1..=64)
         .map(|id| TrialDelta::new(id * 10, dense_trial(id, 20_000)))
         .collect();
-    let unpaged = encoded_len(&whole).unwrap();
+    let unpaged = super::representation::encoded_len(&whole).unwrap();
 
     for max_bytes in [0_u32, 128 * 1024, 1024 * 1024, DEFAULT_PAGE_BYTES] {
         let limit = PageLimit {
@@ -283,7 +289,7 @@ fn a_paged_response_stays_within_encoded_budget_plus_stated_overhead() {
             ..PageLimit::default()
         };
         let budget = limit.budget();
-        let payload = chunk_sync_page(
+        let payload = super::representation::chunk_sync_page(
             SyncPage {
                 deltas: whole.clone(),
                 cursor: atune_core::storage::Cursor::new(640),
@@ -293,7 +299,7 @@ fn a_paged_response_stays_within_encoded_budget_plus_stated_overhead() {
         )
         .expect("chunking must succeed");
 
-        let frame = encoded_len(&WireResult::Ok(payload)).unwrap();
+        let frame = super::representation::encoded_len(&WireResult::Ok(payload)).unwrap();
         let ceiling = budget + FRAME_RESERVE;
         assert!(
             frame <= ceiling,
@@ -307,7 +313,7 @@ fn a_paged_response_stays_within_encoded_budget_plus_stated_overhead() {
         // The frame the reader will accept must also fit the hard cap, or
         // the bound would only hold on paper.
         assert!(
-            encode_frame(&"placeholder", MAX_FRAME_BYTES)
+            super::framing::encode_frame(&"placeholder", MAX_FRAME_BYTES)
                 .unwrap()
                 .is_some()
                 && frame <= MAX_FRAME_BYTES,
@@ -330,8 +336,11 @@ fn a_trial_chunk_stays_within_encoded_budget_plus_stated_overhead() {
     let mut from = 0;
     let mut walks = 0;
     loop {
-        let (chunk, measured) = chunk_trial(&trial, from, limit, budget).unwrap();
-        let frame = encoded_len(&WireResult::Ok(Payload::Trial(chunk.clone()))).unwrap();
+        let (chunk, measured) =
+            super::representation::chunk_trial(&trial, from, limit, budget).unwrap();
+        let frame =
+            super::representation::encoded_len(&WireResult::Ok(Payload::Trial(chunk.clone())))
+                .unwrap();
         assert!(
             frame <= budget + FRAME_RESERVE,
             "chunk from {from} encoded to {frame}, over the {}-byte ceiling",
@@ -366,10 +375,14 @@ fn a_restart_replacement_round_trips_and_plain_ones_keep_their_bytes() {
     use atune_core::storage::{OutboxEffect, ReplacementSpec};
     use atune_core::trial::TrialTemplate;
 
-    let plain = ReplacementSpec::new(TrialTemplate::fixed(Assignment::new()), 0, None);
+    let plain = ReplacementSpec::new(
+        TrialTemplate::new_with_fixed_params(Assignment::new()),
+        0,
+        None,
+    );
     let restart = plain.clone().with_restart(
         TrialId::new(3),
-        RestartMode::shrink_perturb(0.5, 0.01).unwrap(),
+        RestartMode::try_new_with_shrink_perturb(0.5, 0.01).unwrap(),
     );
     for spec in [plain.clone(), restart] {
         let effect = OutboxEffect::CreateReplacement(spec);
@@ -387,14 +400,20 @@ fn a_restart_replacement_round_trips_and_plain_ones_keep_their_bytes() {
 #[test]
 fn a_frame_round_trips() {
     let mut buf = Vec::new();
-    write_frame(&mut buf, &"hello").unwrap();
+    super::framing::write_frame(&mut buf, &"hello").unwrap();
     assert_eq!(buf.last(), Some(&b'\n'));
     let mut reader = Cursor::new(buf);
-    let frame = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+    let frame = super::framing::read_frame(&mut reader, MAX_FRAME_BYTES)
+        .unwrap()
+        .unwrap();
     let value: String = serde_json::from_slice(&frame).unwrap();
     assert_eq!(value, "hello");
     // A second read at EOF is a clean end of stream.
-    assert!(read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().is_none());
+    assert!(
+        super::framing::read_frame(&mut reader, MAX_FRAME_BYTES)
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// An oversized line is rejected at the cap, without a huge allocation.
@@ -402,7 +421,7 @@ fn a_frame_round_trips() {
 fn an_oversized_frame_is_rejected_at_the_cap() {
     // 40 bytes with no newline, against a 16-byte cap.
     let mut reader = Cursor::new(vec![b'x'; 40]);
-    let err = read_frame(&mut reader, 16).expect_err("must reject");
+    let err = super::framing::read_frame(&mut reader, 16).expect_err("must reject");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     assert!(err.to_string().contains("cap"), "{err}");
 
@@ -410,12 +429,16 @@ fn an_oversized_frame_is_rejected_at_the_cap() {
     let mut ok = vec![b'a'; 16];
     ok.push(b'\n');
     assert_eq!(
-        read_frame(&mut Cursor::new(ok), 16).unwrap().unwrap().len(),
+        super::framing::read_frame(&mut Cursor::new(ok), 16)
+            .unwrap()
+            .unwrap()
+            .len(),
         16
     );
     let mut over = vec![b'a'; 17];
     over.push(b'\n');
-    read_frame(&mut Cursor::new(over), 16).expect_err("oversized frame must be rejected");
+    super::framing::read_frame(&mut Cursor::new(over), 16)
+        .expect_err("oversized frame must be rejected");
 }
 
 /// The write side is capped too: a frame over the cap is never encoded for
@@ -426,11 +449,13 @@ fn encode_frame_refuses_to_emit_an_over_cap_frame() {
     // A value serializing to more than the cap yields no bytes to send.
     let big = "x".repeat(64);
     assert!(
-        encode_frame(&big, 16).unwrap().is_none(),
+        super::framing::encode_frame(&big, 16).unwrap().is_none(),
         "an over-cap frame must not be encoded for the wire"
     );
     // A value within the cap encodes with its terminating newline.
-    let encoded = encode_frame(&"ok", 64).unwrap().expect("fits the cap");
+    let encoded = super::framing::encode_frame(&"ok", 64)
+        .unwrap()
+        .expect("fits the cap");
     assert_eq!(encoded.last(), Some(&b'\n'));
     let value: String = serde_json::from_slice(&encoded[..encoded.len() - 1]).unwrap();
     assert_eq!(value, "ok");
@@ -445,12 +470,14 @@ fn write_response_substitutes_a_small_error_frame_over_cap() {
     let mut buf = Vec::new();
     // A tiny cap forces the substitution for an ordinary small response.
     let response = WireResult::Ok(Payload::StudyId(StudyId::new(123_456_789)));
-    write_response_capped(&mut buf, 7, 0x1_0000_0007, &response, 8).unwrap();
+    super::framing::write_response_capped(&mut buf, 7, 0x1_0000_0007, &response, 8).unwrap();
     // A normal follow-up frame written right after must remain readable.
-    write_frame(&mut buf, &"next").unwrap();
+    super::framing::write_frame(&mut buf, &"next").unwrap();
 
     let mut reader = Cursor::new(buf);
-    let first = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+    let first = super::framing::read_frame(&mut reader, MAX_FRAME_BYTES)
+        .unwrap()
+        .unwrap();
     let envelope: ResponseEnvelope = serde_json::from_slice(&first).unwrap();
     assert_eq!(
         envelope.seq, 7,
@@ -464,7 +491,9 @@ fn write_response_substitutes_a_small_error_frame_over_cap() {
         other => panic!("expected a substituted Storage error, got {other:?}"),
     }
     // Alignment held: the follow-up is read as itself, not as the capped one.
-    let second = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+    let second = super::framing::read_frame(&mut reader, MAX_FRAME_BYTES)
+        .unwrap()
+        .unwrap();
     let value: String = serde_json::from_slice(&second).unwrap();
     assert_eq!(value, "next", "the stream must stay aligned after a cap");
 }
@@ -480,8 +509,15 @@ fn atomic_import_over_cap_response_marks_commit_outcome_unknown() {
         )),
     ));
     let mut buf = Vec::new();
-    write_response_capped_atomic_import_commit(&mut buf, 7, 0x1_0000_0007, &response, 8).unwrap();
-    let frame = read_frame(&mut Cursor::new(buf), MAX_FRAME_BYTES)
+    super::framing::write_response_capped_atomic_import_commit(
+        &mut buf,
+        7,
+        0x1_0000_0007,
+        &response,
+        8,
+    )
+    .unwrap();
+    let frame = super::framing::read_frame(&mut Cursor::new(buf), MAX_FRAME_BYTES)
         .unwrap()
         .expect("the replacement error frame is present");
     let envelope: ResponseEnvelope = serde_json::from_slice(&frame).unwrap();
@@ -534,14 +570,14 @@ fn outbox_page_final_wire_size_trims_trailing_items_with_a_cursor() {
     let two_response = WireResult::Ok(Payload::Lifecycle(LifecycleResponseEnvelope::LifecycleV1(
         LifecycleV1Response::OutboxPage(two),
     )));
-    let cap = encoded_len(&ResponseEnvelopeRef {
+    let cap = super::representation::encoded_len(&ResponseEnvelopeRef {
         seq: 7,
         request_id: 0x1_0000_0007,
         result: &two_response,
     })
     .unwrap();
     let mut trimmed = full;
-    trim_outbox_page_response(7, 0x1_0000_0007, &mut trimmed, cap).unwrap();
+    super::framing::trim_outbox_page_response(7, 0x1_0000_0007, &mut trimmed, cap).unwrap();
     let WireResult::Ok(Payload::Lifecycle(LifecycleResponseEnvelope::LifecycleV1(
         LifecycleV1Response::OutboxPage(page),
     ))) = &trimmed
@@ -552,7 +588,7 @@ fn outbox_page_final_wire_size_trims_trailing_items_with_a_cursor() {
     assert!(page.more);
     assert_eq!(page.next, page.items.last().map(|entry| entry.cursor));
     assert!(
-        encoded_len(&ResponseEnvelopeRef {
+        super::representation::encoded_len(&ResponseEnvelopeRef {
             seq: 7,
             request_id: 0x1_0000_0007,
             result: &trimmed,
@@ -618,7 +654,7 @@ fn read_frame_surfaces_a_socket_timeout_instead_of_hanging() {
     let mut reader = BufReader::new(stream);
 
     let start = Instant::now();
-    let err = read_frame(&mut reader, MAX_FRAME_BYTES)
+    let err = super::framing::read_frame(&mut reader, MAX_FRAME_BYTES)
         .expect_err("a silent peer must time out, not hang");
     assert!(
         matches!(
@@ -639,7 +675,7 @@ fn read_frame_surfaces_a_socket_timeout_instead_of_hanging() {
 #[test]
 fn a_torn_frame_is_an_error() {
     let mut reader = Cursor::new(b"half a line".to_vec());
-    let err = read_frame(&mut reader, MAX_FRAME_BYTES).expect_err("torn");
+    let err = super::framing::read_frame(&mut reader, MAX_FRAME_BYTES).expect_err("torn");
     assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
 }
 
@@ -736,6 +772,55 @@ fn outcome_uncertain_keeps_the_v5_storage_grammar() {
 }
 
 #[test]
+fn negotiated_storage_escaping_is_injective_and_preserves_typed_errors() {
+    let literal_messages = [
+        format!("{BACKPRESSURE_PREFIX}literal backend refusal"),
+        format!("{OUTCOME_UNCERTAIN_PREFIX}literal backend state"),
+        format!("remote storage literal escape v1: {BACKPRESSURE_PREFIX}nested"),
+        "\0atune-internal-storage-literal-v1\0 literal backend marker".to_owned(),
+        "ordinary storage error".to_owned(),
+    ];
+    for message in literal_messages {
+        let mut wire = WireError::from_error(&Error::Storage(message.clone()));
+        wire.encode_storage_literal_for_connection(true);
+        let json = serde_json::to_string(&wire).unwrap();
+        let decoded: WireError = serde_json::from_str(&json).unwrap();
+        assert!(
+            matches!(decoded.into_error_with_storage_escaping(true), Error::Storage(ref received) if received == &message),
+            "literal message changed: {json}"
+        );
+
+        let mut legacy = WireError::from_error(&Error::Storage(message.clone()));
+        legacy.encode_storage_literal_for_connection(false);
+        let decoded: WireError =
+            serde_json::from_str(&serde_json::to_string(&legacy).unwrap()).unwrap();
+        if message.starts_with(BACKPRESSURE_PREFIX) {
+            assert!(matches!(decoded.into_error(), Error::Backpressure(_)));
+        } else if message.starts_with(OUTCOME_UNCERTAIN_PREFIX) {
+            assert!(matches!(decoded.into_error(), Error::OutcomeUncertain(_)));
+        } else {
+            assert!(matches!(decoded.into_error(), Error::Storage(ref value) if value == &message));
+        }
+    }
+
+    for original in [
+        Error::Backpressure("typed pressure".to_owned()),
+        Error::OutcomeUncertain("typed uncertainty".to_owned()),
+    ] {
+        let mut wire = WireError::from_error(&original);
+        wire.encode_storage_literal_for_connection(true);
+        let decoded: WireError =
+            serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
+        let rebuilt = decoded.into_error_with_storage_escaping(true);
+        assert!(matches!(
+            (&original, &rebuilt),
+            (Error::Backpressure(_), Error::Backpressure(_))
+                | (Error::OutcomeUncertain(_), Error::OutcomeUncertain(_))
+        ));
+    }
+}
+
+#[test]
 fn v5_page_and_replay_errors_remain_typed_after_round_trip() {
     let cases = [
         WireError::PageRestart("expired".to_owned()),
@@ -786,13 +871,13 @@ fn remote_outbox_page_rejects_limits_above_server_budget() {
 
 #[test]
 fn lifecycle_telemetry_identity_keeps_client_namespace() {
-    let first = super::LifecycleOperationId::v1(11, 7)
+    let first = super::LifecycleOperationId::new(11, 7)
         .telemetry_operation()
         .get();
-    let other_client = super::LifecycleOperationId::v1(12, 7)
+    let other_client = super::LifecycleOperationId::new(12, 7)
         .telemetry_operation()
         .get();
-    let other_sequence = super::LifecycleOperationId::v1(11, 8)
+    let other_sequence = super::LifecycleOperationId::new(11, 8)
         .telemetry_operation()
         .get();
     assert_ne!(first, 0);
@@ -875,6 +960,7 @@ fn v5_handshake_matches_the_checked_in_compatibility_fixture() {
         outbox_pages: Some(OutboxPagesCapability::CURRENT),
         atomic_import: Some(AtomicImportCapability::CURRENT),
         finalization_ownership: Some(FinalizationOwnershipCapability::CURRENT),
+        storage_error_escaping: None,
         role: ClientRole::Writer,
     };
     let server = ServerHello {
@@ -884,6 +970,7 @@ fn v5_handshake_matches_the_checked_in_compatibility_fixture() {
         outbox_pages: Some(OutboxPagesCapability::CURRENT),
         atomic_import: Some(AtomicImportCapability::CURRENT),
         finalization_ownership: Some(FinalizationOwnershipCapability::CURRENT),
+        storage_error_escaping: None,
         error: None,
         server_incarnation: 1,
         role: ClientRole::Writer,

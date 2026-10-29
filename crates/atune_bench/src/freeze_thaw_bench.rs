@@ -27,14 +27,14 @@
 //! paused and resumed sets — is reproducible
 //! (`docs/concepts/determinism.md`).
 
-use crate::synthetic::{LabeledCurve, noise_seed};
+use crate::synthetic::LabeledCurve;
 use atune_core::id::TrialId;
 use atune_core::objective::{Outcome, TrialCtx};
 use atune_core::scheduler::{Command, Decision, Scheduler};
 use atune_core::study::{Budget, Direction, Study, StudyConfig};
 use atune_core::trial::{FrozenTrial, TrialState};
 use atune_core::{Error, Result};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The decisions a [`RecordingScheduler`] observed, keyed by trial id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -76,13 +76,17 @@ impl RecordingScheduler {
     }
 
     /// A snapshot of the decisions observed so far.
-    #[must_use]
-    pub fn log(&self) -> DecisionLog {
-        self.lock().clone()
+    ///
+    /// # Errors
+    /// Returns [`Error::Scheduler`] if the recording log mutex is poisoned.
+    pub fn log(&self) -> Result<DecisionLog> {
+        Ok(self.lock()?.clone())
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, DecisionLog> {
-        self.log.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> Result<MutexGuard<'_, DecisionLog>> {
+        self.log
+            .lock()
+            .map_err(|_| Error::Scheduler("recording scheduler log mutex poisoned".into()))
     }
 }
 
@@ -95,8 +99,13 @@ impl Scheduler for RecordingScheduler {
         values: &[f64],
     ) -> Result<Decision> {
         let decision = self.inner.on_report(study, trial, step, values)?;
-        if matches!(decision, Decision::Pause) {
-            self.lock().pauses.push((trial.id, step));
+        match &decision {
+            Decision::Pause => self.lock()?.pauses.push((trial.id, step)),
+            Decision::Continue
+            | Decision::Prune
+            | Decision::Fork { .. }
+            | Decision::Restart { .. } => {}
+            _ => return Err(Error::Unsupported("unsupported scheduler decision".into())),
         }
         Ok(decision)
     }
@@ -109,7 +118,8 @@ impl Scheduler for RecordingScheduler {
         let commands = self.inner.on_trial_end(study, trial)?;
         for command in &commands {
             match command {
-                Command::ResumeTrial(target) => self.lock().resumes.push(*target),
+                Command::ResumeTrial(target) => self.lock()?.resumes.push(*target),
+                _ => return Err(Error::Unsupported("unsupported scheduler command".into())),
             }
         }
         Ok(commands)
@@ -123,7 +133,8 @@ impl Scheduler for RecordingScheduler {
         let commands = self.inner.resume_candidates(study)?;
         for command in &commands {
             match command {
-                Command::ResumeTrial(target) => self.lock().resumes.push(*target),
+                Command::ResumeTrial(target) => self.lock()?.resumes.push(*target),
+                _ => return Err(Error::Unsupported("unsupported scheduler command".into())),
             }
         }
         Ok(commands)
@@ -234,7 +245,7 @@ impl FreezeThawReport {
 /// executed by the loop and observed through a [`RecordingScheduler`].
 ///
 /// `seed` is the study seed; it also derives each trial's independent noise
-/// realization ([`noise_seed`]), so the whole run is reproducible from it.
+/// realization ([`crate::synthetic::noise_seed`]), so the whole run is reproducible from it.
 ///
 /// # Errors
 ///
@@ -255,13 +266,13 @@ pub fn run(
     let study = Study::builder()
         .clock(Arc::new(atune_core::clock::ManualClock::new(0)))
         .scheduler(Arc::<RecordingScheduler>::clone(&recording))
-        .budget(Budget::trials(count))
+        .budget(Budget::new_with_trials(count))
         .create(config)?;
 
     study.optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
         let number = ctx.meta().number.get();
         let curve = &curve_at(curves, number)?.curve;
-        let trial_seed = noise_seed(seed, number);
+        let trial_seed = crate::synthetic::noise_seed(seed, number);
         let id = ctx.meta().id.get();
         // Continue from the checkpoint a resume handed us, so a thawed trial
         // advances rather than replays (`docs/extending/objective-and-executor.md`).
@@ -276,7 +287,7 @@ pub fn run(
     })?;
 
     let view = study.view()?;
-    let log = recording.log();
+    let log = recording.log()?;
 
     let mut outcomes = Vec::with_capacity(curves.len());
     let mut total_steps = 0_u64;
@@ -334,7 +345,7 @@ fn curve_at(curves: &[LabeledCurve], number: u64) -> Result<&LabeledCurve> {
 
 #[cfg(test)]
 mod tests {
-    use super::run;
+
     use crate::synthetic::{LabeledCurve, LearningCurve};
     use atune_core::scheduler::{FreezeThaw, NopScheduler};
     use atune_core::study::Direction;
@@ -345,10 +356,10 @@ mod tests {
     #[test]
     fn nop_scheduler_freezes_nothing() {
         let curves = vec![
-            LabeledCurve::new("a", LearningCurve::saturating(0.6, 2.0)),
-            LabeledCurve::new("b", LearningCurve::saturating(0.9, 0.5)),
+            LabeledCurve::new("a", LearningCurve::new_with_saturating(0.6, 2.0)),
+            LabeledCurve::new("b", LearningCurve::new_with_saturating(0.9, 0.5)),
         ];
-        let report = run(
+        let report = super::run(
             Arc::new(NopScheduler::new()),
             &curves,
             Direction::Maximize,
@@ -365,13 +376,33 @@ mod tests {
     #[test]
     fn a_run_is_reproducible() {
         let curves = vec![
-            LabeledCurve::new("win", LearningCurve::saturating(0.95, 0.9)),
-            LabeledCurve::new("dec", LearningCurve::deceptive(0.6)),
-            LabeledCurve::new("dec", LearningCurve::deceptive(0.6)),
+            LabeledCurve::new("win", LearningCurve::new_with_saturating(0.95, 0.9)),
+            LabeledCurve::new("dec", LearningCurve::new_with_deceptive(0.6)),
+            LabeledCurve::new("dec", LearningCurve::new_with_deceptive(0.6)),
         ];
-        let ft = || Arc::new(FreezeThaw::new(1).unwrap());
-        let once = run(ft(), &curves, Direction::Maximize, 8, 7).unwrap();
-        let twice = run(ft(), &curves, Direction::Maximize, 8, 7).unwrap();
+        let ft = || Arc::new(FreezeThaw::try_new(1).unwrap());
+        let once = super::run(ft(), &curves, Direction::Maximize, 8, 7).unwrap();
+        let twice = super::run(ft(), &curves, Direction::Maximize, 8, 7).unwrap();
         assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn poisoned_decision_log_returns_a_typed_error() {
+        let recorder = Arc::new(super::RecordingScheduler::new(
+            Arc::new(NopScheduler::new()),
+        ));
+        let joined = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = recorder.log.lock().expect("fresh log mutex");
+                    panic!("poison recorder log");
+                })
+                .join()
+        });
+        assert!(joined.is_err(), "the scoped worker panic is observed");
+        assert!(
+            matches!(recorder.log(), Err(atune_core::Error::Scheduler(message)) if message == "recording scheduler log mutex poisoned"),
+            "a poisoned log is reported, never recovered"
+        );
     }
 }

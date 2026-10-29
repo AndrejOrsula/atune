@@ -12,7 +12,7 @@
 use std::net::TcpListener;
 
 use crate::cli::ServeArgs;
-use crate::common::{CliError, CliResult, escape_plain_text};
+use crate::common::{self, CliError, CliResult};
 
 /// Runs the server until the process is stopped.
 ///
@@ -33,24 +33,24 @@ pub(crate) fn serve(args: &ServeArgs) -> CliResult<()> {
     // should be readable in the same place.
     let config = atune::remote::ServeConfig::new().with_max_connections(args.max_connections);
     let limit = config.max_connections();
-    let display_storage = escape_plain_text(&args.storage);
+    let display_storage = common::escape_plain_text(&args.storage);
 
     if local.ip().is_loopback() {
-        println!(
+        common::write_stdout(&format!(
             "atune serve: listening on {local} (loopback), serving `{display_storage}`, up to \
-             {limit} concurrent workers"
-        );
+             {limit} concurrent workers\n"
+        ))?;
     } else {
-        println!(
+        common::write_stdout(&format!(
             "atune serve: listening on {local} (NON-LOOPBACK), serving `{display_storage}`, up to \
-             {limit} concurrent workers"
-        );
-        eprintln!(
+             {limit} concurrent workers\n"
+        ))?;
+        common::write_stderr_line(&format!(
             "atune serve: WARNING — non-loopback bind {local}. This store has no authentication \
              or TLS: anyone who can reach it can read and modify every study. Restrict access \
              with a VPN or mTLS proxy and a host firewall/ACL; never expose it directly to the \
              internet. See https://andrejorsula.github.io/atune/latest/howto/resume-and-scale/"
-        );
+        ));
     }
 
     // The accept loop never returns; the `!` coerces to `CliResult<()>`.

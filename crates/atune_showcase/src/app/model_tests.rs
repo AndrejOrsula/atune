@@ -41,13 +41,13 @@ impl ModelService for Fake {
 }
 
 fn session(points: usize) -> Session {
-    let config = RunConfig::demo(
+    let config = RunConfig::new_with_demo(
         Problem::Rastrigin,
         SamplerChoice::Random,
         SchedulerChoice::None,
     )
     .with_budget(150);
-    let mut controller = Controller::new(config).unwrap();
+    let mut controller = Controller::try_new(config).unwrap();
     controller.start();
     for _ in 0..points {
         assert!(controller.tick());
@@ -65,7 +65,7 @@ fn reply(session: &Session, key: ModelKey) -> ModelReply {
     let (inputs, targets) = belief::training_data(&session.controller);
     ModelReply::Fit {
         key,
-        raster: model_job::fit(key.2, model_job::size(inputs.len()), &inputs, &targets)
+        raster: model_job::fit(key.map, model_job::size(inputs.len()), &inputs, &targets)
             .map(|(_, raster)| raster),
     }
 }
@@ -136,7 +136,7 @@ fn worker_discards_stale_completed_map_and_generation_replies() {
     session.refresh_model(&ctx, &|| 0.0);
     assert_eq!(session.model_points(), None, "completed count changed");
     let second = session.model.in_flight.unwrap();
-    assert_eq!(second.1, 11);
+    assert_eq!(second.completed, 11);
     session.view.map = ModelMap::Deviation;
     fake.borrow_mut().replies.push(reply(&session, second));
     session.refresh_model(&ctx, &|| 0.0);
@@ -231,7 +231,9 @@ fn worker_poll_and_send_failures_resume_the_inline_path() {
 #[test]
 fn pure_job_refuses_missing_or_mismatched_pairs() {
     assert!(model_job::fit(ModelMap::Mean, 64, &[], &[]).is_none());
-    assert!(belief::Belief::from_training_data(&vec![vec![0.0, 0.0]; 3], &[1.0, 2.0]).is_none());
+    assert!(
+        belief::Belief::new_with_training_data(&vec![vec![0.0, 0.0]; 3], &[1.0, 2.0]).is_none()
+    );
     assert!(model_job::fit(ModelMap::Mean, 0, &[], &[]).is_none());
 }
 

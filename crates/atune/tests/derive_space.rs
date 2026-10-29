@@ -8,8 +8,12 @@
 //! actually drive an optimization — plus the failure modes (a hostile
 //! assignment decodes to a clean `Err`, never a panic).
 
-use atune::prelude::*;
-use atune::space::{Assignment, Distribution, ParamValue};
+use atune::Space;
+use atune::error::Error;
+use atune::sampler::Tpe;
+use atune::space::{Assignment, Distribution, ParamValue, Scale};
+use atune::study::{Budget, Study, StudyConfig};
+use std::sync::Arc;
 
 /// An enum expressed as a categorical via `choices` (v1 has no automatic
 /// variant enumeration; that is the companion `#[derive(Categorical)]`).
@@ -91,19 +95,19 @@ fn schema_keeps_declaration_order_and_lowers_each_kind() {
     assert_eq!(schema.len(), 4);
     assert_eq!(
         schema.distribution("learning_rate"),
-        Some(&Distribution::float_log(1e-5, 1e-2).unwrap())
+        Some(&Distribution::try_new_with_log_float(1e-5, 1e-2).unwrap())
     );
     assert_eq!(
         schema.distribution("gae_lambda"),
-        Some(&Distribution::float(0.9, 0.999).unwrap())
+        Some(&Distribution::try_new_with_float(0.9, 0.999).unwrap())
     );
     assert_eq!(
         schema.distribution("hidden"),
-        Some(&Distribution::cat_labels(["64", "128", "256"]).unwrap())
+        Some(&Distribution::try_new_with_categorical_labels(["64", "128", "256"]).unwrap())
     );
     assert_eq!(
         schema.distribution("epochs"),
-        Some(&Distribution::int(1, 16).unwrap())
+        Some(&Distribution::try_new_with_int(1, 16).unwrap())
     );
     assert!(
         schema.distribution("seed_base").is_none(),
@@ -121,25 +125,29 @@ fn mixed_kinds_lower_correctly() {
     );
     assert_eq!(
         schema.distribution("use_gae"),
-        Some(&Distribution::boolean())
+        Some(&Distribution::new_with_boolean())
     );
     assert_eq!(
         schema.distribution("clip"),
-        Some(&Distribution::float(0.0, 1.0).unwrap())
+        Some(&Distribution::try_new_with_float(0.0, 1.0).unwrap())
     );
     assert_eq!(
         schema.distribution("batch"),
-        Some(&Distribution::int_log(16, 512).unwrap())
+        Some(&Distribution::try_new_with_log_int(16, 512).unwrap())
     );
     assert_eq!(
         schema.distribution("warmup"),
-        Some(&Distribution::int_step(0, 100, 5).unwrap())
+        Some(&Distribution::try_new_with_stepped_int(0, 100, 5).unwrap())
     );
     assert_eq!(
         schema.distribution("opt"),
         Some(
-            &Distribution::cat_labels(["Optimizer::Adam", "Optimizer::Sgd", "Optimizer::RmsProp"])
-                .unwrap()
+            &Distribution::try_new_with_categorical_labels([
+                "Optimizer::Adam",
+                "Optimizer::Sgd",
+                "Optimizer::RmsProp"
+            ])
+            .unwrap()
         )
     );
 }
@@ -149,7 +157,7 @@ fn schema_preserves_whitespace_inside_derived_choice_labels() {
     let schema = WhitespaceChoices::schema().unwrap();
     assert_eq!(
         schema.distribution("choice"),
-        Some(&Distribution::cat_labels(["\"a b\"", "\"ab\""]).unwrap())
+        Some(&Distribution::try_new_with_categorical_labels(["\"a b\"", "\"ab\""]).unwrap())
     );
 }
 
@@ -318,7 +326,7 @@ fn a_study_optimizes_a_derived_space_with_tpe() {
     let schema = Rastrigin2::schema().unwrap();
     let study = Study::builder()
         .sampler(Arc::new(Tpe::new()))
-        .budget(Budget::trials(48))
+        .budget(Budget::new_with_trials(48))
         .create(
             StudyConfig::new("derived-rastrigin")
                 .with_seed(7)
@@ -353,6 +361,39 @@ fn a_study_optimizes_a_derived_space_with_tpe() {
     }
     assert_eq!(decoded, 48);
     assert!(study.best_trial().unwrap().is_some());
+}
+
+/// narrowing keeps a declared range's `f32` inside its bounds, and
+/// leaves a value an `open` range grew to untouched.
+#[derive(Space)]
+struct Narrowed {
+    #[space(range = 0.7..=0.999_999_99)]
+    closed: f32,
+    #[space(range = 1.0..=4.0, open = up)]
+    grown: f32,
+}
+
+#[test]
+fn f32_decode_stays_inside_declared_bounds_and_ignores_grown_values() {
+    let mut a = Narrowed {
+        closed: 0.8,
+        grown: 2.0,
+    }
+    .encode();
+    // 0.7_f64 narrows to 0.69999999f32 and 0.99999999_f64 to 1.0f32: both
+    // past their bound, so each steps one f32 back inside.
+    a.insert("closed", ParamValue::F64(0.7));
+    a.insert("grown", ParamValue::F64(6.0));
+    let low = Narrowed::decode(&a).unwrap();
+    assert!(f64::from(low.closed) >= 0.7, "{}", low.closed);
+    assert_eq!(
+        low.grown.to_bits(),
+        6.0_f32.to_bits(),
+        "a grown value outside the declared range narrows unchanged"
+    );
+    a.insert("closed", ParamValue::F64(0.999_999_99));
+    let high = Narrowed::decode(&a).unwrap();
+    assert!(f64::from(high.closed) <= 0.999_999_99, "{}", high.closed);
 }
 
 /// The `f32` precision caveat, both directions, pinned exactly (the
@@ -440,11 +481,11 @@ fn the_derive_declares_open_parameters_and_the_study_enforces_them() {
     let lr = policy.get("lr").expect("lr is open");
     assert_eq!(
         *lr,
-        Open::log(1e-5..=1e-2).up().limit(..=1.0),
+        Open::new_with_log(1e-5..=1e-2).up().limit(..=1.0),
         "the derive lowers to the same `Open` the Rust builder writes"
     );
     let gamma = policy.get("gamma").expect("around declares gamma open");
-    assert_eq!(*gamma, Open::around(0.99, Spread::Plus(0.009)));
+    assert_eq!(*gamma, Open::new_with_around(0.99, Spread::Plus(0.009)));
     assert!(policy.get("width").is_none(), "width stays closed");
 
     // `schema()` seeds the `around` field from the policy's own computed
@@ -453,7 +494,7 @@ fn the_derive_declares_open_parameters_and_the_study_enforces_them() {
     assert_eq!(
         schema.distribution("gamma"),
         Some(gamma.seed()),
-        "the declared seed IS `Open::around`'s seed"
+        "the declared seed IS `Open::new_with_around`'s seed"
     );
 
     // End to end: the policy is live on a real study.
@@ -476,7 +517,8 @@ fn the_derive_declares_open_parameters_and_the_study_enforces_them() {
 
     // The refusal bites: a caller-owned range on the derive-opened field.
     let mut ctx = study.ask().unwrap().unwrap();
-    ctx.suggest_f64("lr", 1e-5..=1e-2, Scale::Log)
+    let _ = ctx
+        .suggest_f64("lr", 1e-5..=1e-2, Scale::Log)
         .expect_err("a closed suggest on a derive-opened parameter must be refused");
     study.tell_failed(ctx, "refused as designed").unwrap();
 }

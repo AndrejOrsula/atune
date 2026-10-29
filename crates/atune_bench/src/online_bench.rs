@@ -26,7 +26,6 @@
 //! (`docs/concepts/determinism.md`). The `online_oracle` integration test
 //! turns these reports into the seed-sweep ablation.
 
-use crate::synthetic::splitmix64;
 use atune_core::online::{Mabc, OnlineTuner, PbtLite};
 use atune_core::study::Direction;
 
@@ -107,7 +106,7 @@ pub struct OnlineReport {
 pub fn run_online(window: u32, c: f64, noise_amp: f64, seed: u64) -> OnlineReport {
     let mut tuner = OnlineTuner::builder()
         .cluster("x", &ARMS)
-        .policy(Mabc::ucb(window).exploration(c))
+        .policy(Mabc::new_with_ucb(window).exploration(c))
         .direction(Direction::Maximize)
         .build()
         .expect("valid online tuner configuration");
@@ -229,7 +228,9 @@ pub fn ablation_row(seed: u64, noise_amp: f64, window: u32, c: f64, period: u32)
     reason = "only the top 53 bits are taken, which form an exact f64 mantissa"
 )]
 fn unit_noise(seed: u64, round: u64) -> f64 {
-    let hashed = splitmix64(seed ^ splitmix64(round.wrapping_add(0x9E37_79B9)));
+    let hashed = crate::synthetic::splitmix64(
+        seed ^ crate::synthetic::splitmix64(round.wrapping_add(0x9E37_79B9)),
+    );
     let unit = (hashed >> 11) as f64 / ((1_u64 << 53) as f64);
     2.0_f64.mul_add(unit, -1.0)
 }
@@ -237,34 +238,34 @@ fn unit_noise(seed: u64, round: u64) -> f64 {
 #[cfg(test)]
 #[allow(clippy::float_cmp, reason = "unit tests compare exact constants")]
 mod tests {
-    use super::{ARMS, optimal_arm, reward, run_online, run_static_best, x_star};
+    use super::ARMS;
 
     #[test]
     fn the_optimum_drifts_across_three_regimes() {
-        assert_eq!(optimal_arm(0), 0);
-        assert_eq!(optimal_arm(29), 0);
-        assert_eq!(optimal_arm(30), 1);
-        assert_eq!(optimal_arm(60), 2);
-        assert_eq!(x_star(0), ARMS[0]);
-        assert_eq!(x_star(45), ARMS[1]);
+        assert_eq!(super::optimal_arm(0), 0);
+        assert_eq!(super::optimal_arm(29), 0);
+        assert_eq!(super::optimal_arm(30), 1);
+        assert_eq!(super::optimal_arm(60), 2);
+        assert_eq!(super::x_star(0), ARMS[0]);
+        assert_eq!(super::x_star(45), ARMS[1]);
     }
 
     #[test]
     fn reward_peaks_at_the_moving_optimum() {
         // On the noise-free instance the best arm scores the full 1.0 each round.
         for round in [0, 15, 30, 59, 60, 89] {
-            let opt = ARMS[optimal_arm(round)];
-            assert_eq!(reward(round, opt, 0.0, 0), 1.0);
+            let opt = ARMS[super::optimal_arm(round)];
+            assert_eq!(super::reward(round, opt, 0.0, 0), 1.0);
             for &x in &ARMS {
-                assert!(reward(round, x, 0.0, 0) <= reward(round, opt, 0.0, 0));
+                assert!(super::reward(round, x, 0.0, 0) <= super::reward(round, opt, 0.0, 0));
             }
         }
     }
 
     #[test]
     fn noise_free_run_is_seed_independent() {
-        let a = run_online(10, 0.7, 0.0, 1);
-        let b = run_online(10, 0.7, 0.0, 999);
+        let a = super::run_online(10, 0.7, 0.0, 1);
+        let b = super::run_online(10, 0.7, 0.0, 999);
         assert_eq!(a, b, "no noise ⇒ the run does not depend on the seed");
     }
 
@@ -272,7 +273,7 @@ mod tests {
     fn static_best_is_the_middle_arm_on_the_symmetric_noise_free_problem() {
         // Arm 1 (x = 0.5) is closest on average to a symmetric drift, so it is the
         // hindsight-best fixed arm; assert the total is finite and it beats arm 0.
-        let (arm, total) = run_static_best(0.0, 0);
+        let (arm, total) = super::run_static_best(0.0, 0);
         assert_eq!(arm, 1, "the middle arm is the best fixed choice");
         assert!(
             total < 90.0,

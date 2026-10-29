@@ -4,8 +4,6 @@
 //! simulated training curve need, and the brush that draws valleys and hills
 //! into the formula.
 
-use core::fmt::Write as _;
-
 use crate::formula::{Formula, MAX_LEN};
 
 /// Lower bound of both axes.
@@ -152,7 +150,7 @@ impl Landscape {
         clippy::expect_used,
         reason = "the default formula is a constant that a test parses"
     )]
-    pub fn default_landscape() -> Self {
+    pub fn new() -> Self {
         Self::parse(DEFAULT_FORMULA).expect("the default formula parses")
     }
 
@@ -207,6 +205,8 @@ impl Landscape {
         size: BrushSize,
         points: &[[f64; 2]],
     ) -> Result<Self, String> {
+        use core::fmt::Write as _;
+
         if points.is_empty() {
             return Err("the stroke has no points".to_owned());
         }
@@ -234,6 +234,12 @@ impl Landscape {
             ));
         }
         Self::parse(&source)
+    }
+}
+
+impl Default for Landscape {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -296,7 +302,7 @@ mod tests {
 
     #[test]
     fn the_default_has_its_well_near_two_minus_one() {
-        let landscape = Landscape::default_landscape();
+        let landscape = Landscape::new();
         assert_eq!(landscape.source(), DEFAULT_FORMULA);
         let [[x, y]] = landscape.lowest() else {
             panic!("one lowest point")

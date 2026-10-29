@@ -15,7 +15,7 @@
 //! # The multi-fidelity problem
 //!
 //! [`MultiFidelity`] wraps one of the standard synthetic surfaces
-//! ([`Problem::sphere`], [`Problem::rastrigin`]) as its **full-fidelity truth**
+//! ([`Problem::new_with_sphere`], [`Problem::new_with_rastrigin`]) as its **full-fidelity truth**
 //! and adds the two things that make a problem multi-fidelity at all:
 //!
 //! - a **correlated cheap proxy**. A configuration evaluated at fidelity `b`
@@ -68,7 +68,7 @@
 //! | [`run_full_fidelity`] with [`SamplerKind::Random`] | plain random search — the claim "DEHB beats random at a matched **unit** budget" |
 //! | [`run_full_fidelity`] with [`SamplerKind::Tpe`] | a *strong* full-fidelity-only searcher — it is what keeps the claim honest about where DEHB does **not** win |
 //! | [`run_on_ladder`] | the identical DEHB fidelity schedule with **random** configurations instead of DE-bred ones — isolates what differential evolution adds on top of the multi-fidelity schedule |
-//! | [`run_dehb`] with [`DeKnobs::degenerate`] | DEHB whose DE is crippled (`F = 0`, `CR = 0`: the child is its own target) — the regression sentinel |
+//! | [`run_dehb`] with [`DeKnobs::new_with_degenerate`] | DEHB whose DE is crippled (`F = 0`, `CR = 0`: the child is its own target) — the regression sentinel |
 //!
 //! # Why DEHB is not a [`SamplerKind`]
 //!
@@ -92,7 +92,6 @@
 
 use crate::problem::Problem;
 use crate::sampler::SamplerKind;
-use crate::synthetic::splitmix64;
 use atune_core::Result;
 use atune_core::clock::ManualClock;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
@@ -122,9 +121,9 @@ pub struct DeKnobs {
 
 impl DeKnobs {
     /// The DEHB reference defaults (`F = CR = 0.5`) — what
-    /// [`Dehb::new`](atune_core::sampler::Dehb::new) builds.
+    /// [`Dehb::try_new`](atune_core::sampler::Dehb::try_new) builds.
     #[must_use]
-    pub const fn reference() -> Self {
+    pub const fn new() -> Self {
         Self { f: 0.5, cr: 0.5 }
     }
 
@@ -133,15 +132,15 @@ impl DeKnobs {
     /// `j_rand` forces — so a child is (all but one coordinate of) the individual
     /// it targeted, and the populations stop exploring.
     #[must_use]
-    pub const fn degenerate() -> Self {
+    pub const fn new_with_degenerate() -> Self {
         Self { f: 0.0, cr: 0.0 }
     }
 }
 
 impl Default for DeKnobs {
-    /// [`DeKnobs::reference`].
+    /// [`DeKnobs::new`].
     fn default() -> Self {
-        Self::reference()
+        Self::new()
     }
 }
 
@@ -150,7 +149,7 @@ impl Default for DeKnobs {
 /// A standard synthetic surface plus a cheap, correlated low-fidelity proxy.
 ///
 /// See the [module documentation](self) for the model. Build one with
-/// [`MultiFidelity::bowl`] (smooth, unimodal) or [`MultiFidelity::rugged`]
+/// [`MultiFidelity::try_new_with_bowl`] (smooth, unimodal) or [`MultiFidelity::try_new_with_rugged`]
 /// (multimodal), and read its ladder with
 /// [`fidelities`](MultiFidelity::fidelities).
 #[derive(Debug, Clone)]
@@ -184,7 +183,7 @@ impl MultiFidelity {
     /// [`Error::InvalidSpace`](atune_core::Error::InvalidSpace) if `base`'s
     /// schema is malformed (the built-in problems' never are) or the ladder is
     /// degenerate (`min_fidelity` zero, or not below `max_fidelity`).
-    pub fn new(
+    pub fn try_new(
         base: Problem,
         min_fidelity: u64,
         max_fidelity: u64,
@@ -217,7 +216,7 @@ impl MultiFidelity {
     /// The **smooth bowl** fixture: a 4-D sphere over the `1 → 9` ladder.
     ///
     /// The canonical separator — if a sampler cannot beat random here, nothing
-    /// else it does matters ([`Problem::sphere`]). The bias amplitude (`120`,
+    /// else it does matters ([`Problem::new_with_sphere`]). The bias amplitude (`120`,
     /// against a true range of ~`105`) is deliberately large: it puts the
     /// among-the-good-configs rank correlation near `0.67`, so the cheap
     /// evaluations are genuinely informative *and* genuinely misleading, and no
@@ -225,37 +224,37 @@ impl MultiFidelity {
     ///
     /// # Errors
     ///
-    /// As [`new`](MultiFidelity::new); never in practice.
-    pub fn bowl() -> Result<Self> {
-        Self::new(Problem::sphere(4), 1, 9, 120.0, 2.0)
+    /// As [`try_new`](MultiFidelity::try_new); never in practice.
+    pub fn try_new_with_bowl() -> Result<Self> {
+        Self::try_new(Problem::new_with_sphere(4), 1, 9, 120.0, 2.0)
     }
 
     /// The **multimodal** fixture: a 3-D Rastrigin over the `1 → 9` ladder.
     ///
-    /// A grid of local minima inside a smooth global bowl ([`Problem::rastrigin`]),
+    /// A grid of local minima inside a smooth global bowl ([`Problem::new_with_rastrigin`]),
     /// so the cheap proxy is not merely a shifted bowl but a shifted bowl over a
-    /// rugged surface — the honest counterpart to [`bowl`](MultiFidelity::bowl).
+    /// rugged surface — the honest counterpart to [`bowl`](MultiFidelity::try_new_with_bowl).
     ///
     /// # Errors
     ///
-    /// As [`new`](MultiFidelity::new); never in practice.
-    pub fn rugged() -> Result<Self> {
-        Self::new(Problem::rastrigin(3), 1, 9, 60.0, 1.0)
+    /// As [`try_new`](MultiFidelity::try_new); never in practice.
+    pub fn try_new_with_rugged() -> Result<Self> {
+        Self::try_new(Problem::new_with_rastrigin(3), 1, 9, 60.0, 1.0)
     }
 
     /// The **wide-ladder** fixture: the same 4-D sphere over `1 → 27`, so the
     /// cheapest rung costs a twenty-seventh of a full evaluation.
     ///
     /// Four fidelities instead of three — a full Hyperband cycle costs `405`
-    /// units here against `72` on [`bowl`](MultiFidelity::bowl), so the DE sees
+    /// units here against `72` on [`bowl`](MultiFidelity::try_new_with_bowl), so the DE sees
     /// far fewer generations per unit budget. It exists to show the result is not
     /// an artefact of one ladder shape.
     ///
     /// # Errors
     ///
-    /// As [`new`](MultiFidelity::new); never in practice.
-    pub fn wide_bowl() -> Result<Self> {
-        Self::new(Problem::sphere(4), 1, 27, 120.0, 2.0)
+    /// As [`try_new`](MultiFidelity::try_new); never in practice.
+    pub fn try_new_with_wide_bowl() -> Result<Self> {
+        Self::try_new(Problem::new_with_sphere(4), 1, 27, 120.0, 2.0)
     }
 
     /// The problem's label (the wrapped surface's).
@@ -286,9 +285,9 @@ impl MultiFidelity {
     ///
     /// # Errors
     ///
-    /// As [`Dehb::new`](atune_core::sampler::Dehb::new).
+    /// As [`Dehb::try_new`](atune_core::sampler::Dehb::try_new).
     pub fn fidelities(&self) -> Result<Vec<u64>> {
-        Ok(self.dehb(DeKnobs::reference())?.fidelities().to_vec())
+        Ok(self.dehb(DeKnobs::new())?.fidelities().to_vec())
     }
 
     /// The **true** (full-fidelity) objective at `point` — the ground truth every
@@ -444,11 +443,13 @@ impl MultiFidelity {
     ///
     /// # Errors
     ///
-    /// As [`Dehb::with_eta`](atune_core::sampler::Dehb::with_eta).
+    /// As [`Dehb::try_new_with_eta`](atune_core::sampler::Dehb::try_new_with_eta).
     pub fn dehb(&self, knobs: DeKnobs) -> Result<Dehb> {
-        Ok(Dehb::with_eta(self.min_fidelity, self.max_fidelity, ETA)?
-            .with_mutation_factor(knobs.f)
-            .with_crossover_prob(knobs.cr))
+        Ok(
+            Dehb::try_new_with_eta(self.min_fidelity, self.max_fidelity, ETA)?
+                .with_mutation_factor(knobs.f)
+                .with_crossover_prob(knobs.cr),
+        )
     }
 }
 
@@ -559,10 +560,10 @@ pub fn run_dehb(
     let top = problem.max_fidelity();
     study.optimize(move |ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
         let point = suggest_point(problem, ctx)?;
-        // A trial whose job the sampler did not record (only reachable if the
-        // space were empty) runs at the full budget — the conservative choice.
+        // A missing recorded job (only reachable for an empty space) runs at
+        // full fidelity; getter failures still propagate through the study.
         let fidelity = sampler
-            .target_fidelity(ctx.meta().number.get())
+            .target_fidelity(ctx.meta().number.get())?
             .unwrap_or(top);
         let observed = problem.observe(&point, fidelity, seed);
         ctx.report(fidelity, &[observed])?;
@@ -646,10 +647,10 @@ pub fn run_on_ladder(
 ///
 /// # Errors
 ///
-/// As [`Dehb::new`](atune_core::sampler::Dehb::new), plus whatever the sampler
+/// As [`Dehb::try_new`](atune_core::sampler::Dehb::try_new), plus whatever the sampler
 /// reports while breeding.
 pub fn fidelity_schedule(problem: &MultiFidelity, jobs: usize, seed: u64) -> Result<Vec<u64>> {
-    let dehb = problem.dehb(DeKnobs::reference())?;
+    let dehb = problem.dehb(DeKnobs::new())?;
     let view = StudyView::new(
         StudyId::new(0),
         vec![Direction::Minimize],
@@ -657,11 +658,11 @@ pub fn fidelity_schedule(problem: &MultiFidelity, jobs: usize, seed: u64) -> Res
     );
     let mut schedule = Vec::with_capacity(jobs);
     for n in 0..jobs as u64 {
-        let meta = TrialMeta::derive(TrialId::new(n + 1), TrialNumber::new(n), seed);
+        let meta = TrialMeta::new_with_study_seed(TrialId::new(n + 1), TrialNumber::new(n), seed);
         let space = dehb.infer_relative_space(&view)?;
         dehb.sample_relative(&view, &meta, &space)?;
         schedule.push(
-            dehb.target_fidelity(n)
+            dehb.target_fidelity(n)?
                 .unwrap_or_else(|| problem.max_fidelity()),
         );
     }
@@ -683,7 +684,7 @@ fn build_study(
     Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .sampler(sampler)
-        .budget(Budget::unbounded().with_fidelity_units(unit_budget))
+        .budget(Budget::new().with_fidelity_units(unit_budget))
         .create(config)
 }
 
@@ -817,7 +818,7 @@ fn config_key(units: &[f64]) -> u64 {
     let mut hash = 0x9E37_79B9_7F4A_7C15_u64;
     for &u in units {
         let bucket = (u.clamp(0.0, 1.0) * f64::from(1_u32 << 20)) as u64;
-        hash = splitmix64(hash ^ bucket.wrapping_mul(0x0000_0100_0000_01B3));
+        hash = crate::synthetic::splitmix64(hash ^ bucket.wrapping_mul(0x0000_0100_0000_01B3));
     }
     hash
 }
@@ -828,7 +829,9 @@ fn config_key(units: &[f64]) -> u64 {
     reason = "only the top 53 bits are taken, which form an exact f64 mantissa"
 )]
 fn unit_noise(config: u64, fidelity: u64, seed: u64) -> f64 {
-    let hashed = splitmix64(config ^ splitmix64(fidelity ^ splitmix64(seed)));
+    let hashed = crate::synthetic::splitmix64(
+        config ^ crate::synthetic::splitmix64(fidelity ^ crate::synthetic::splitmix64(seed)),
+    );
     2.0_f64.mul_add((hashed >> 11) as f64 / ((1_u64 << 53) as f64), -1.0)
 }
 
@@ -839,19 +842,21 @@ fn unit_noise(config: u64, fidelity: u64, seed: u64) -> f64 {
     reason = "only the top 53 bits are taken, which form an exact f64 mantissa"
 )]
 fn unit_draw(seed: u64, index: u64) -> f64 {
-    let hashed = splitmix64(seed ^ splitmix64(index.wrapping_add(0x9E37_79B9)));
+    let hashed = crate::synthetic::splitmix64(
+        seed ^ crate::synthetic::splitmix64(index.wrapping_add(0x9E37_79B9)),
+    );
     (hashed >> 11) as f64 / ((1_u64 << 53) as f64)
 }
 
 #[cfg(test)]
 #[allow(clippy::float_cmp, reason = "unit tests compare exact constants")]
 mod tests {
-    use super::{DeKnobs, MultiFidelity, fidelity_schedule, run_dehb, run_full_fidelity};
+    use super::{DeKnobs, MultiFidelity};
     use crate::sampler::SamplerKind;
 
     #[test]
     fn the_full_budget_observation_is_exact_and_cheaper_ones_are_not() {
-        let problem = MultiFidelity::bowl().unwrap();
+        let problem = MultiFidelity::try_new_with_bowl().unwrap();
         let mut point = atune_core::space::Assignment::new();
         for spec in problem.schema() {
             point.insert(spec.name(), spec.distribution().from_unit(0.3).unwrap());
@@ -876,9 +881,9 @@ mod tests {
 
     #[test]
     fn the_shadow_schedule_is_the_real_run_s_schedule() {
-        let problem = MultiFidelity::bowl().unwrap();
-        let report = run_dehb(&problem, DeKnobs::reference(), 200, 5).unwrap();
-        let schedule = fidelity_schedule(&problem, report.evaluations(), 5).unwrap();
+        let problem = MultiFidelity::try_new_with_bowl().unwrap();
+        let report = super::run_dehb(&problem, DeKnobs::new(), 200, 5).unwrap();
+        let schedule = super::fidelity_schedule(&problem, report.evaluations(), 5).unwrap();
         let spent: u64 = schedule.iter().take(report.evaluations()).sum();
         assert_eq!(
             spent, report.units_spent,
@@ -888,12 +893,12 @@ mod tests {
 
     #[test]
     fn a_run_is_reproducible() {
-        let problem = MultiFidelity::bowl().unwrap();
-        let a = run_dehb(&problem, DeKnobs::reference(), 300, 11).unwrap();
-        let b = run_dehb(&problem, DeKnobs::reference(), 300, 11).unwrap();
+        let problem = MultiFidelity::try_new_with_bowl().unwrap();
+        let a = super::run_dehb(&problem, DeKnobs::new(), 300, 11).unwrap();
+        let b = super::run_dehb(&problem, DeKnobs::new(), 300, 11).unwrap();
         assert_eq!(a, b);
-        let r1 = run_full_fidelity(&problem, SamplerKind::Random, 300, 11).unwrap();
-        let r2 = run_full_fidelity(&problem, SamplerKind::Random, 300, 11).unwrap();
+        let r1 = super::run_full_fidelity(&problem, SamplerKind::Random, 300, 11).unwrap();
+        let r2 = super::run_full_fidelity(&problem, SamplerKind::Random, 300, 11).unwrap();
         assert_eq!(r1, r2);
     }
 }

@@ -1,20 +1,22 @@
 //! Differential coverage of the compact marginal path against the general model.
 
-use super::*;
+use super::{Obs, Tpe};
 use crate::id::{StudyId, TrialId, TrialNumber};
 use crate::sampler::Sampler;
-use crate::trial::TrialState;
+use crate::space::{Distribution, ParamValue, SpaceSchema};
+use crate::study::{Direction, StudyView};
+use crate::trial::{FrozenTrial, TrialMeta, TrialState};
 
 #[test]
 fn compact_marginal_matches_general_model_for_every_setting_combination() {
     let distributions = [
-        Distribution::float(-1.0, 1.0).unwrap(),
-        Distribution::float_log(0.01, 100.0).unwrap(),
-        Distribution::float_step(-1.0, 1.0, 0.1).unwrap(),
-        Distribution::int(-10, 10).unwrap(),
-        Distribution::int_log(1, 100).unwrap(),
+        Distribution::try_new_with_float(-1.0, 1.0).unwrap(),
+        Distribution::try_new_with_log_float(0.01, 100.0).unwrap(),
+        Distribution::try_new_with_stepped_float(-1.0, 1.0, 0.1).unwrap(),
+        Distribution::try_new_with_int(-10, 10).unwrap(),
+        Distribution::try_new_with_log_int(1, 100).unwrap(),
         Distribution::Bool,
-        Distribution::cat_labels(["a", "b", "c"]).unwrap(),
+        Distribution::try_new_with_categorical_labels(["a", "b", "c"]).unwrap(),
     ];
     for dist in distributions {
         for direction in [Direction::Minimize, Direction::Maximize] {
@@ -54,7 +56,11 @@ fn compact_marginal_matches_general_model_for_every_setting_combination() {
                     .with_linear_split(flags & 32 != 0)
                     .with_optuna_bandwidth(flags & 64 != 0);
                 for seed in [0, 20_261_010] {
-                    let meta = TrialMeta::derive(TrialId::new(301), TrialNumber::new(300), seed);
+                    let meta = TrialMeta::new_with_study_seed(
+                        TrialId::new(301),
+                        TrialNumber::new(300),
+                        seed,
+                    );
                     let params = [("x", &dist)];
                     let observations = tpe
                         .gather(&view, direction, &params)
@@ -70,9 +76,9 @@ fn compact_marginal_matches_general_model_for_every_setting_combination() {
                     let actual = tpe.sample_independent(&view, &meta, "x", &dist).unwrap();
                     assert_same_value(&actual, &expected);
                     let space =
-                        SpaceSchema::new(
-                            [crate::space::ParamSpec::new("x", dist.clone()).unwrap()],
-                        )
+                        SpaceSchema::try_new([
+                            crate::space::ParamSpec::try_new("x", dist.clone()).unwrap()
+                        ])
                         .unwrap();
                     let relative = tpe.sample_relative(&view, &meta, &space).unwrap();
                     assert_same_value(relative.get("x").unwrap(), &expected);
@@ -93,12 +99,12 @@ fn assert_same_value(actual: &ParamValue, expected: &ParamValue) {
 
 #[test]
 fn compact_marginal_preserves_startup_and_filters_drifted_or_missing_values() {
-    let dist = Distribution::float(-1.0, 1.0).unwrap();
+    let dist = Distribution::try_new_with_float(-1.0, 1.0).unwrap();
     let mut view = StudyView::new(StudyId::new(1), vec![Direction::Minimize], None);
     for number in 0..14_u32 {
         for startup in [0, 1, 10] {
             let tpe = Tpe::new().with_startup_trials(startup);
-            let meta = TrialMeta::derive(TrialId::new(100), TrialNumber::new(99), 1);
+            let meta = TrialMeta::new_with_study_seed(TrialId::new(100), TrialNumber::new(99), 1);
             let observations: Vec<Obs> = tpe
                 .gather(&view, Direction::Minimize, &[("x", &dist)])
                 .into_iter()
@@ -151,7 +157,7 @@ fn compact_marginal_preserves_startup_and_filters_drifted_or_missing_values() {
 
 #[test]
 fn compact_marginal_preserves_duplicate_numbers_in_deserialized_views() {
-    let dist = Distribution::float(-1.0, 1.0).unwrap();
+    let dist = Distribution::try_new_with_float(-1.0, 1.0).unwrap();
     let mut view = StudyView::new(StudyId::new(1), vec![Direction::Minimize], None);
     for number in 0..50_u32 {
         let mut trial = FrozenTrial::new(
@@ -174,7 +180,7 @@ fn compact_marginal_preserves_duplicate_numbers_in_deserialized_views() {
     let view: StudyView = serde_json::from_value(encoded).unwrap();
     let tpe = Tpe::new();
     for seed in 0..32 {
-        let meta = TrialMeta::derive(TrialId::new(100), TrialNumber::new(99), seed);
+        let meta = TrialMeta::new_with_study_seed(TrialId::new(100), TrialNumber::new(99), seed);
         let observations = tpe.gather(&view, Direction::Minimize, &[("x", &dist)]);
         let expected = tpe
             .model_group(&[("x", &dist)], observations, &meta)

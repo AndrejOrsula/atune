@@ -4,9 +4,8 @@
 
 #[cfg(test)]
 use super::SqliteStorage;
-use super::encode::{from_json, no_study, scope_key, sql, to_i64, to_u64};
-use super::outbox::decode_outbox_record;
 use super::read;
+use super::{encode, outbox};
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::storage::{
@@ -63,7 +62,7 @@ pub(super) fn snapshot_states<C: Deref<Target = Connection>>(
     let requested = scopes
         .into_iter()
         .map(|scope| {
-            let (kind, owner, name) = scope_key(&scope);
+            let (kind, owner, name) = encode::scope_key(&scope);
             let name = name.to_owned();
             (scope, kind, owner, name)
         })
@@ -98,7 +97,7 @@ pub(super) fn snapshot_states<C: Deref<Target = Connection>>(
             .collect::<Vec<_>>();
         let mut statement = tx
             .prepare(&query)
-            .map_err(|err| sql("preparing snapshot state batch", &err))?;
+            .map_err(|err| encode::sql("preparing snapshot state batch", &err))?;
         observe(SnapshotStatement::StateBatch {
             scope_count: chunk.len(),
             bind_count: bindings.len(),
@@ -114,11 +113,11 @@ pub(super) fn snapshot_states<C: Deref<Target = Connection>>(
                     row.get::<_, String>(5)?,
                 ))
             })
-            .map_err(|err| sql("reading snapshot state batch", &err))?;
+            .map_err(|err| encode::sql("reading snapshot state batch", &err))?;
 
         for row in rows {
             let (scope_kind, owner, name, kind, raw_version, data) =
-                row.map_err(|err| sql("reading a snapshot state row", &err))?;
+                row.map_err(|err| encode::sql("reading a snapshot state row", &err))?;
             let scope = requested_by_key
                 .get(&(scope_kind.clone(), owner, name.clone()))
                 .cloned()
@@ -134,7 +133,7 @@ pub(super) fn snapshot_states<C: Deref<Target = Connection>>(
             })?;
             states.insert(
                 scope,
-                StateBlob::new(kind, version, from_json("snapshot state", &data)?),
+                StateBlob::new(kind, version, encode::from_json("snapshot state", &data)?),
             );
         }
     }
@@ -156,15 +155,15 @@ pub(super) fn snapshot_outboxes<C: Deref<Target = Connection>>(
              WHERE t.study = ?1
              ORDER BY o.trial ASC, o.worker ASC, o.epoch ASC",
         )
-        .map_err(|err| sql("preparing snapshot outbox payload", &err))?;
+        .map_err(|err| encode::sql("preparing snapshot outbox payload", &err))?;
     observe(SnapshotStatement::OutboxPayload);
     let rows = statement
-        .query_map([to_i64(study.get())], |row| {
+        .query_map([encode::to_i64(study.get())], |row| {
             Ok((
                 OutboxKey::new(
-                    TrialId::new(to_u64(row.get::<_, i64>(0)?)),
-                    WorkerId::new(to_u64(row.get::<_, i64>(1)?)),
-                    to_u64(row.get::<_, i64>(2)?),
+                    TrialId::new(encode::to_u64(row.get::<_, i64>(0)?)),
+                    WorkerId::new(encode::to_u64(row.get::<_, i64>(1)?)),
+                    encode::to_u64(row.get::<_, i64>(2)?),
                 ),
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
@@ -172,12 +171,12 @@ pub(super) fn snapshot_outboxes<C: Deref<Target = Connection>>(
                 row.get::<_, String>(6)?,
             ))
         })
-        .map_err(|err| sql("reading snapshot outbox payload", &err))?;
+        .map_err(|err| encode::sql("reading snapshot outbox payload", &err))?;
 
     rows.map(|row| {
         let (key, phase, terminal, intent, completed_effects) =
-            row.map_err(|err| sql("reading a snapshot outbox row", &err))?;
-        decode_outbox_record(key, &phase, &terminal, &intent, &completed_effects)
+            row.map_err(|err| encode::sql("reading a snapshot outbox row", &err))?;
+        outbox::decode_outbox_record(key, &phase, &terminal, &intent, &completed_effects)
     })
     .collect()
 }
@@ -194,12 +193,12 @@ where
     let head: Option<i64> = tx
         .query_row(
             "SELECT seq FROM study WHERE id = ?1",
-            [to_i64(request.study().get())],
+            [encode::to_i64(request.study().get())],
             |row| row.get(0),
         )
         .optional()
-        .map_err(|err| sql("reading a study head for a snapshot", &err))?;
-    let head = to_u64(head.ok_or_else(|| no_study(request.study()))?);
+        .map_err(|err| encode::sql("reading a study head for a snapshot", &err))?;
+    let head = encode::to_u64(head.ok_or_else(|| encode::no_study(request.study()))?);
     let deltas = read::load_deltas(tx, request.study(), request.cursor())?;
     let cursor = Cursor::new(head.max(request.cursor().get()));
 
@@ -213,14 +212,14 @@ where
                      WHERE scope = 'named' AND owner = ?1
                      ORDER BY name ASC",
                 )
-                .map_err(|err| sql("preparing named snapshot state enumeration", &err))?;
+                .map_err(|err| encode::sql("preparing named snapshot state enumeration", &err))?;
             statement
-                .query_map([to_i64(request.study().get())], |row| {
+                .query_map([encode::to_i64(request.study().get())], |row| {
                     row.get::<_, String>(0)
                 })
-                .map_err(|err| sql("enumerating named snapshot state", &err))?
+                .map_err(|err| encode::sql("enumerating named snapshot state", &err))?
                 .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|err| sql("reading named snapshot state", &err))?
+                .map_err(|err| encode::sql("reading named snapshot state", &err))?
         };
         for name in names {
             if named_prefixes.iter().any(|prefix| name.starts_with(prefix)) {

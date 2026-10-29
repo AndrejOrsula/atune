@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 
-use crate::errors::{AtuneError, err_to_py};
+use crate::errors::{self, AtuneError};
 
 /// An opaque, immutable handle to a configured core scheduler.
 ///
@@ -52,7 +52,8 @@ impl Scheduler {
 /// shared by the `Median` and `Percentile` factories.
 ///
 /// `percentile` is **not** a distinct type: `Some(p)` starts from
-/// `MedianPruner::percentile(p)?`, `None` from the plain `MedianPruner::new()`.
+/// `MedianPruner::try_new_with_percentile(p)?`, `None` from the plain
+/// `MedianPruner::new()`.
 /// `variance_aware` is applied with `with_dispersion(Std)` — a *builder* — rather
 /// than the `variance_aware()` *constructor*, which would reset the guards this
 /// chain just set.
@@ -67,7 +68,7 @@ fn build_median(
     use atune_facade::scheduler::{Dispersion, MedianPruner};
 
     let mut pruner = match percentile {
-        Some(p) => MedianPruner::percentile(p).map_err(err_to_py)?,
+        Some(p) => MedianPruner::try_new_with_percentile(p).map_err(errors::err_to_py)?,
         None => MedianPruner::new(),
     }
     .with_startup_trials(n_startup_trials)
@@ -183,8 +184,8 @@ pub(crate) fn asha(
     reduction_factor: u32,
 ) -> PyResult<Scheduler> {
     let pruner =
-        atune_facade::scheduler::AshaPruner::new(min_resource, max_resource, reduction_factor)
-            .map_err(err_to_py)?;
+        atune_facade::scheduler::AshaPruner::try_new(min_resource, max_resource, reduction_factor)
+            .map_err(errors::err_to_py)?;
     Ok(Scheduler {
         inner: Arc::new(pruner),
     })
@@ -202,9 +203,12 @@ pub(crate) fn hyperband(
     max_resource: u64,
     reduction_factor: u32,
 ) -> PyResult<Scheduler> {
-    let pruner =
-        atune_facade::scheduler::HyperbandPruner::new(min_resource, max_resource, reduction_factor)
-            .map_err(err_to_py)?;
+    let pruner = atune_facade::scheduler::HyperbandPruner::try_new(
+        min_resource,
+        max_resource,
+        reduction_factor,
+    )
+    .map_err(errors::err_to_py)?;
     Ok(Scheduler {
         inner: Arc::new(pruner),
     })
@@ -250,7 +254,7 @@ pub(crate) fn wilcoxon(
 ) -> PyResult<Scheduler> {
     let pruner = atune_facade::scheduler::WilcoxonPruner::new()
         .with_alpha(alpha)
-        .map_err(err_to_py)?
+        .map_err(errors::err_to_py)?
         .with_min_pairs(min_pairs);
     Ok(Scheduler {
         inner: Arc::new(pruner),
@@ -314,11 +318,11 @@ pub(crate) fn pbt(
     use atune_facade::scheduler::{Pbt, Perturb};
 
     let ties = tie_break_from(tie_break)?;
-    let mut scheduler = Pbt::new(interval)
-        .map_err(err_to_py)?
+    let mut scheduler = Pbt::try_new(interval)
+        .map_err(errors::err_to_py)?
         .with_bottom_fraction(bottom_fraction)
         .with_top_fraction(top_fraction)
-        .with_perturb(Perturb::factors(perturb_down, perturb_up))
+        .with_perturb(Perturb::new_with_factors(perturb_down, perturb_up))
         .with_tie_break(ties);
     if let Some(final_step) = horizon {
         if final_step == 0 {
@@ -430,8 +434,8 @@ pub(crate) fn pb2(
             "start_fitness=True needs segments=True",
         ));
     }
-    let mut scheduler = Pb2::new(interval)
-        .map_err(err_to_py)?
+    let mut scheduler = Pb2::try_new(interval)
+        .map_err(errors::err_to_py)?
         .with_bottom_fraction(bottom_fraction)
         .with_top_fraction(top_fraction)
         .with_tie_break(ties)
@@ -516,9 +520,9 @@ fn restart_mode(
                     "noise= must be finite and non-negative, got {noise}"
                 )));
             }
-            RestartMode::shrink_perturb(shrink, noise)
+            RestartMode::try_new_with_shrink_perturb(shrink, noise)
                 .map(Some)
-                .map_err(err_to_py)
+                .map_err(errors::err_to_py)
         }
         Some(other) if other != "fresh" => Err(AtuneError::new_err(format!(
             "restart= must be None, \"fresh\" or \"shrink_perturb\", got {other:?}"

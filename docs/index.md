@@ -73,7 +73,7 @@ The site is organised by what you are trying to do, not by module.
 | Look up a flag, a feature or an error | **[Reference](reference/cli.md)** — generated from the code, so it cannot describe something that no longer exists |
 | Know why atune is built the way it is | **[Explanation](explanation/why-atune.md)** — the reasoning, the evidence and the measurements |
 | Read the API, symbol by symbol | **[Python API](api/python.md)** and **[Rust API](api/rust.md)** |
-| Watch a study run without installing anything | **<a href="demo/">the live demo</a>** — atune tuning a real CartPole learner in your browser, each trial a full training run that schedulers can stop or fork, or any sampler and scheduler on a test function or your own |
+| Watch a study run without installing anything | **<a href="demo/">the live demo</a>** — atune tuning an Augmented Random Search learner on CartPole-v1 in your browser, each trial a full training run that schedulers can stop or fork, or any sampler and scheduler on a test function or your own |
 | Look at a study without installing anything | **<a href="demo/gallery/">the study viewer</a>** — the `atune_gui` views compiled to WebAssembly, over bundled deterministic fixture studies |
 | See how the samplers measure up | **<a href="bench/">the benchmark page</a>** — the kurobako suite's own interactive output, and [what it does and does not measure](explanation/benchmarks.md) |
 

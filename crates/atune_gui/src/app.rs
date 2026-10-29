@@ -10,7 +10,7 @@
 //! primitives — line segments, polylines, filled convex polygons, circles and
 //! text — so the crate carries no extra plotting dependency.
 
-use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
+use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke};
 
 use crate::data::StudyData;
 use crate::geometry::{P, bands, growth, history, importance, lineage, parallel, pareto, slice};
@@ -28,7 +28,7 @@ struct Palette {
 }
 
 impl Palette {
-    fn resolve(ui: &egui::Ui) -> Self {
+    fn new(ui: &egui::Ui) -> Self {
         let visuals = ui.visuals();
         Self {
             fg: visuals.text_color(),
@@ -87,7 +87,7 @@ impl GuiApp {
     /// [`egui::Context::run_ui`] in tests (no window, no GPU, no
     /// `eframe::Frame`).
     pub(crate) fn render(&mut self, ui: &mut egui::Ui) {
-        let palette = Palette::resolve(ui);
+        let palette = Palette::new(ui);
         egui::Panel::left("controls")
             .resizable(false)
             .default_size(214.0)
@@ -418,7 +418,7 @@ impl GuiApp {
 /// Paints the optimization-history chart for `data` into `rect`, with the same
 /// axis insets, palette and geometry the viewer's history view uses.
 pub(crate) fn paint_history(ui: &egui::Ui, rect: Rect, data: &StudyData) {
-    let palette = Palette::resolve(ui);
+    let palette = Palette::new(ui);
     let painter = ui.painter_at(rect);
     let plot = chart_plot_rect(rect);
     if plot.width() > 20.0 && plot.height() > 20.0 {
@@ -430,7 +430,7 @@ pub(crate) fn paint_history(ui: &egui::Ui, rect: Rect, data: &StudyData) {
 /// Paints the two-objective Pareto chart for `data` into `rect`, with the same
 /// axis insets, palette and geometry the viewer's Pareto view uses.
 pub(crate) fn paint_pareto(ui: &egui::Ui, rect: Rect, data: &StudyData) {
-    let palette = Palette::resolve(ui);
+    let palette = Palette::new(ui);
     let painter = ui.painter_at(rect);
     let plot = chart_plot_rect(rect);
     if plot.width() > 20.0 && plot.height() > 20.0 {
@@ -472,7 +472,7 @@ fn draw_findings(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &
         let height = galley.size().y.max(line_height);
         if y + height > plot.bottom() - 4.0 {
             text_painter.text(
-                pos2(plot.left() + 8.0, y),
+                egui::pos2(plot.left() + 8.0, y),
                 Align2::LEFT_TOP,
                 "…",
                 font,
@@ -480,7 +480,7 @@ fn draw_findings(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &
             );
             break;
         }
-        text_painter.galley(pos2(plot.left() + 8.0, y), galley, color);
+        text_painter.galley(egui::pos2(plot.left() + 8.0, y), galley, color);
         y += height + 2.0;
     }
 }
@@ -538,7 +538,7 @@ fn draw_parallel(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &
         let bottom = map(plot, P::new(x, 0.0));
         painter.line_segment([top, bottom], Stroke::new(1.0, palette.weak));
         painter.text(
-            bottom + vec2(0.0, 4.0),
+            bottom + egui::vec2(0.0, 4.0),
             Align2::CENTER_TOP,
             &axis.name,
             small(),
@@ -578,24 +578,24 @@ fn draw_importance(painter: &egui::Painter, plot: Rect, palette: &Palette, data:
         let left = plot.left();
         let right = left + xf(bar.frac) * plot.width();
         let quad = vec![
-            pos2(left, cy - half),
-            pos2(right, cy - half),
-            pos2(right, cy + half),
-            pos2(left, cy + half),
+            egui::pos2(left, cy - half),
+            egui::pos2(right, cy - half),
+            egui::pos2(right, cy + half),
+            egui::pos2(left, cy + half),
         ];
         painter.add(Shape::convex_polygon(quad, palette.accent, Stroke::NONE));
         // Above the bar, never on it: text over the accent fill is unreadable
         // in both themes.
         let label_y = cy - half - 2.0;
         painter.text(
-            pos2(left + 4.0, label_y),
+            egui::pos2(left + 4.0, label_y),
             Align2::LEFT_BOTTOM,
             &bar.name,
             small(),
             palette.fg,
         );
         painter.text(
-            pos2(plot.right(), label_y),
+            egui::pos2(plot.right(), label_y),
             Align2::RIGHT_BOTTOM,
             format!("{:.3}", bar.value),
             small(),
@@ -678,7 +678,7 @@ fn draw_lineage(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &S
 /// Maps a normalized plot point onto the screen rect (y flipped so `1` is the
 /// top).
 fn map(plot: Rect, p: P) -> Pos2 {
-    pos2(
+    egui::pos2(
         plot.left() + xf(p.x) * plot.width(),
         plot.bottom() - xf(p.y) * plot.height(),
     )
@@ -707,28 +707,28 @@ fn axis_labels(
     y: (f64, f64),
 ) {
     painter.text(
-        plot.left_bottom() + vec2(-4.0, 0.0),
+        plot.left_bottom() + egui::vec2(-4.0, 0.0),
         Align2::RIGHT_CENTER,
         format!("{:.2}", y.0),
         small(),
         palette.fg,
     );
     painter.text(
-        plot.left_top() + vec2(-4.0, 0.0),
+        plot.left_top() + egui::vec2(-4.0, 0.0),
         Align2::RIGHT_CENTER,
         format!("{:.2}", y.1),
         small(),
         palette.fg,
     );
     painter.text(
-        plot.left_bottom() + vec2(0.0, 14.0),
+        plot.left_bottom() + egui::vec2(0.0, 14.0),
         Align2::CENTER_CENTER,
         format!("{:.2}", x.0),
         small(),
         palette.fg,
     );
     painter.text(
-        plot.right_bottom() + vec2(0.0, 14.0),
+        plot.right_bottom() + egui::vec2(0.0, 14.0),
         Align2::CENTER_CENTER,
         format!("{:.2}", x.1),
         small(),
@@ -764,8 +764,8 @@ fn axis_titles(
 /// Reserves enough room around the plot for endpoint ticks and semantic titles.
 fn chart_plot_rect(rect: Rect) -> Rect {
     Rect::from_min_max(
-        pos2(rect.left() + 52.0, rect.top() + 24.0),
-        pos2(rect.right() - 14.0, rect.bottom() - 48.0),
+        egui::pos2(rect.left() + 52.0, rect.top() + 24.0),
+        egui::pos2(rect.right() - 14.0, rect.bottom() - 48.0),
     )
 }
 
@@ -773,8 +773,8 @@ fn chart_plot_rect(rect: Rect) -> Rect {
 /// above the plot, within the space reserved by [`chart_plot_rect`].
 fn axis_title_positions(plot: Rect) -> (Pos2, Pos2) {
     (
-        pos2(plot.center().x, plot.bottom() + 34.0),
-        pos2(plot.left() + 2.0, plot.top() - 12.0),
+        egui::pos2(plot.center().x, plot.bottom() + 34.0),
+        egui::pos2(plot.left() + 2.0, plot.top() - 12.0),
     )
 }
 
@@ -908,7 +908,7 @@ mod tests {
         OutboxRecord, SnapshotConsistency, TerminalOutcome,
     };
     use atune_core::study::{Direction, StudyView};
-    use egui::{Context, FullOutput, RawInput, Rect, pos2, vec2};
+    use egui::{Context, FullOutput, RawInput, Rect};
     use std::collections::BTreeMap;
 
     /// One headless pass over the viewer. No renderer consumes its texture
@@ -932,7 +932,10 @@ mod tests {
                 app.view = view;
                 let ctx = Context::default();
                 let input = RawInput {
-                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 640.0))),
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(900.0, 640.0),
+                    )),
                     ..Default::default()
                 };
                 let output = run_headless(&ctx, input, &mut app);
@@ -946,7 +949,7 @@ mod tests {
 
     #[test]
     fn chart_axis_titles_fit_the_reserved_margins() {
-        let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0));
+        let bounds = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
         let plot = chart_plot_rect(bounds);
         let (x_title, y_title) = axis_title_positions(plot);
         assert!(x_title.x > plot.left() && x_title.x < plot.right());
@@ -997,7 +1000,10 @@ mod tests {
         );
         let ctx = Context::default();
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 800.0),
+            )),
             ..Default::default()
         };
         let mut app = GuiApp::new(vec![data]);
@@ -1020,7 +1026,7 @@ mod tests {
             terminal: TerminalOutcome::Complete(vec![1.0]),
             phase: OutboxPhase::Scheduler,
             intent: FinalizationIntent::new()
-                .with_effect(OutboxEffectIntent::resume(0, TrialId::new(8))),
+                .with_effect(OutboxEffectIntent::new_with_resume(0, TrialId::new(8))),
             completed_effects: vec![OutboxEffectKey::new(key, 0)],
         });
         let lines = summary_status_lines(&data);
@@ -1029,7 +1035,10 @@ mod tests {
 
         let ctx = Context::default();
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 800.0),
+            )),
             ..Default::default()
         };
         let mut app = GuiApp::new(vec![data]);
@@ -1057,7 +1066,10 @@ mod tests {
         let mut app = GuiApp::new_with_selection(studies, selection);
         let ctx = Context::default();
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 800.0),
+            )),
             ..Default::default()
         };
         let output = run_headless(&ctx, input, &mut app);
@@ -1099,7 +1111,10 @@ mod tests {
             );
             let ctx = Context::default();
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 640.0))),
+                screen_rect: Some(Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(900.0, 640.0),
+                )),
                 ..Default::default()
             };
             let output = run_headless(&ctx, input, &mut app);
@@ -1113,7 +1128,8 @@ mod tests {
     #[cfg(all(feature = "system", not(target_arch = "wasm32")))]
     #[test]
     fn canonical_loaded_studies_render_constrained_views_headlessly() {
-        use crate::data::{StudyData, test_support::copy_fixture};
+        use crate::data::StudyData;
+        use crate::data::test_support::copy_fixture;
         use crate::geometry::{history, importance, pareto};
         use atune_core::id::TrialNumber;
 
@@ -1155,7 +1171,10 @@ mod tests {
 
         let ctx = Context::default();
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 800.0),
+            )),
             ..Default::default()
         };
         let mut app = GuiApp::new(vec![single, multi]);

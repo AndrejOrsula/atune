@@ -1,6 +1,6 @@
 [package]
 name = "atune_plugin_example"
-description = "An out-of-tree sampler, as a plugin author would write it: the standing check that atune_core's seams are implementable from outside"
+description = "An out-of-tree sampler and scheduler, as a plugin author would write them: the standing check that atune_core's seams are implementable from outside"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

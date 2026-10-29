@@ -1,7 +1,7 @@
 //! The optional atomic-import capability: its non-replayed control calls, the
 //! `AtomicImportStorage` forwarding, and source-order chunk planning.
 
-use super::{RemoteStorage, unexpected};
+use super::RemoteStorage;
 use crate::remote::wire::{
     ATOMIC_IMPORT_UNKNOWN_PREFIX, AtomicImportRequestEnvelope, AtomicImportToken,
     AtomicImportV1Request, AtomicImportV1Response, Payload, Request, RequestEnvelopeRef,
@@ -9,7 +9,6 @@ use crate::remote::wire::{
 };
 use atune_core::error::{Error, Result};
 use atune_core::storage::{AtomicImportStorage, ImportBatch, ImportBatchResult};
-use std::sync::PoisonError;
 
 impl RemoteStorage {
     /// Sends one atomic-import control request without replaying it. Begin and
@@ -27,39 +26,29 @@ impl RemoteStorage {
         }
         let method = request.method();
         let commit = matches!(&request, AtomicImportV1Request::Commit { .. });
-        let payload = match self.call(&Request::AtomicImport {
+        let payload = match self.call_tracked(&Request::AtomicImport {
             request: AtomicImportRequestEnvelope::AtomicImportV1(request),
         }) {
             Ok(payload) => payload,
-            Err(error) if commit => {
-                let poisoned = self
-                    .conn
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .poisoned;
+            Err(failure) if commit => {
                 let explicit_unknown = matches!(
-                    &error,
+                    &failure.error,
                     Error::Storage(message)
                         if message.starts_with(ATOMIC_IMPORT_UNKNOWN_PREFIX)
                 );
-                if poisoned || explicit_unknown {
-                    if explicit_unknown {
-                        return Err(error);
-                    }
-                    return Err(Error::Storage(format!(
-                        "{ATOMIC_IMPORT_UNKNOWN_PREFIX}{error}"
-                    )));
+                if failure.outcome_uncertain || explicit_unknown {
+                    return Err(Error::OutcomeUncertain(failure.error.to_string()));
                 }
-                return Err(error);
+                return Err(failure.error);
             }
-            Err(error) => return Err(error),
+            Err(failure) => return Err(failure.error),
         };
         match payload {
             Payload::AtomicImport(
                 crate::remote::wire::AtomicImportResponseEnvelope::AtomicImportV1(response),
             ) if !commit || matches!(&response, AtomicImportV1Response::Result(_)) => Ok(response),
             _ if commit => Err(unknown_atomic_import_commit(method)),
-            _ => Err(unexpected(method)),
+            _ => Err(super::unexpected(method)),
         }
     }
 
@@ -76,10 +65,7 @@ impl RemoteStorage {
 /// leaves publication unknown and must never be retried as an ordinary shape
 /// error.
 fn unknown_atomic_import_commit(method: &str) -> Error {
-    Error::Storage(format!(
-        "{ATOMIC_IMPORT_UNKNOWN_PREFIX}{}",
-        unexpected(method)
-    ))
+    Error::OutcomeUncertain(super::unexpected(method).to_string())
 }
 
 impl AtomicImportStorage for RemoteStorage {
@@ -95,7 +81,7 @@ impl AtomicImportStorage for RemoteStorage {
         let AtomicImportV1Response::Session(session) =
             self.atomic_import_call(AtomicImportV1Request::Begin { studies, trials })?
         else {
-            return Err(unexpected("atomic_import.begin"));
+            return Err(super::unexpected("atomic_import.begin"));
         };
 
         // Plan every chunk before sending one, so a single source item larger
@@ -122,6 +108,16 @@ impl AtomicImportStorage for RemoteStorage {
             AtomicImportV1Response::Result(result) => Ok(result),
             _ => Err(unknown_atomic_import_commit("atomic_import.commit")),
         }
+    }
+}
+
+#[cfg(test)]
+impl RemoteStorage {
+    pub(in crate::remote) fn atomic_import_test_call(
+        &self,
+        request: AtomicImportV1Request,
+    ) -> Result<AtomicImportV1Response> {
+        self.atomic_import_call(request)
     }
 }
 

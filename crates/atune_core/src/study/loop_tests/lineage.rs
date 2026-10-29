@@ -1,6 +1,20 @@
 //! Lineage: fork and restart steps, final-stage estimands and the resource ledger.
 
-use super::*;
+use super::support::ForkOnce;
+use crate::clock::ManualClock;
+use crate::error::{Error, Result};
+use crate::id::{StudyId, TrialId};
+use crate::objective::{Outcome, TrialCtx};
+#[cfg(feature = "system")]
+use crate::scheduler::NopScheduler;
+use crate::scheduler::{Decision, Scheduler};
+use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
+use crate::storage::{MemStorage, Storage, TrialLifecycleStorage};
+use crate::study::{Budget, Direction, Study, StudyConfig, StudyView};
+use crate::trial::{FrozenTrial, TrialMeta, TrialState, TrialTemplate};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Restarts the first reporting trial exactly once, with a fixed mutation.
 #[derive(Debug)]
@@ -59,8 +73,12 @@ fn segment_objective(
 }
 
 fn x_space() -> SpaceSchema {
-    SpaceSchema::new([ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap()])
-        .unwrap()
+    SpaceSchema::try_new([ParamSpec::try_new(
+        "x",
+        Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+    )
+    .unwrap()])
+    .unwrap()
 }
 
 /// A plain fork writes its `atune.lineage` record with the step of the
@@ -75,7 +93,7 @@ fn a_fork_records_its_fork_step() {
             forked: AtomicBool::new(false),
             mutation,
         }))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .create(
             StudyConfig::new("fork-step")
                 .with_seed(5)
@@ -127,7 +145,7 @@ fn a_fresh_restart_starts_cold_with_a_seeded_donor_edge() {
             fired: AtomicBool::new(false),
             mode: crate::scheduler::RestartMode::Fresh,
         }))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .create(StudyConfig::new("fresh").with_seed(5).with_space(x_space()))
         .unwrap();
     let inherited = Inherited::default();
@@ -164,14 +182,14 @@ fn a_fresh_restart_starts_cold_with_a_seeded_donor_edge() {
 /// and carries its mode and seed.
 #[test]
 fn a_shrink_perturb_restart_inherits_the_checkpoint() {
-    let mode = crate::scheduler::RestartMode::shrink_perturb(0.4, 0.1).unwrap();
+    let mode = crate::scheduler::RestartMode::try_new_with_shrink_perturb(0.4, 0.1).unwrap();
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .scheduler(Arc::new(RestartOnce {
             fired: AtomicBool::new(false),
             mode,
         }))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .create(
             StudyConfig::new("shrink")
                 .with_seed(5)
@@ -257,7 +275,7 @@ fn the_fidelity_budget_charges_a_fork_prefix_once_across_a_reopen() {
     let path = dir.join("study.atj");
     let builder = |limit: u64, scheduler: Arc<dyn Scheduler>| {
         Study::builder()
-            .storage(Arc::new(JournalStorage::open(&path).unwrap()) as Arc<dyn Storage>)
+            .storage(Arc::new(JournalStorage::try_new(&path).unwrap()) as Arc<dyn Storage>)
             .clock(Arc::new(ManualClock::new(0)))
             .scheduler(scheduler)
             .budget(Budget::default().with_fidelity_units(limit))
@@ -354,7 +372,7 @@ fn forked_estimand_study(storage: Arc<dyn Storage>, name: &str) -> Study {
             forked: AtomicBool::new(false),
             mutation,
         }))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .create(estimand_config(name))
         .unwrap();
     let inherited = Inherited::default();
@@ -387,7 +405,7 @@ fn the_checkpoint_estimand_evaluates_the_latest_checkpoint_without_training() {
 
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .create(estimand_config("checkpoint-estimand"))
         .unwrap();
     // Trial 0 checkpoints at 4 and 8; trial 1 never checkpoints.
@@ -639,7 +657,7 @@ fn the_recipe_estimand_refuses_a_legacy_fork() {
     let study = Study::builder()
         .storage(Arc::clone(&mem) as Arc<dyn Storage>)
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(estimand_config("legacy"))
         .unwrap();
     let inherited = Inherited::default();
@@ -649,7 +667,10 @@ fn the_recipe_estimand_refuses_a_legacy_fork() {
     let legacy = mem
         .create_trial(
             study.id(),
-            Some(TrialTemplate::fork(root, Assignment::new())),
+            Some(TrialTemplate::new_with_parent_and_mutation(
+                root,
+                Assignment::new(),
+            )),
         )
         .unwrap()
         .id;
@@ -685,7 +706,7 @@ fn estimates_persist_across_a_journal_reopen() {
 
     let dir = crate::test_support::TempDir::new("estimand");
     let path = dir.join("study.atj");
-    let open = || Arc::new(JournalStorage::open(&path).unwrap()) as Arc<dyn Storage>;
+    let open = || Arc::new(JournalStorage::try_new(&path).unwrap()) as Arc<dyn Storage>;
     let replays = Replays::default();
     let (id, child, reports) = {
         let study = forked_estimand_study(open(), "estimand");
@@ -832,14 +853,14 @@ fn the_resource_ledger_reports_charge_lineage_age_and_evaluations() {
         assert_eq!(stages(number), want, "trial {number}");
     }
 
-    let mode = crate::scheduler::RestartMode::shrink_perturb(0.5, 0.1).unwrap();
+    let mode = crate::scheduler::RestartMode::try_new_with_shrink_perturb(0.5, 0.1).unwrap();
     let restarted = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .scheduler(Arc::new(RestartOnce {
             fired: AtomicBool::new(false),
             mode,
         }))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .create(estimand_config("ledger-restart"))
         .unwrap();
     let inherited = Inherited::default();

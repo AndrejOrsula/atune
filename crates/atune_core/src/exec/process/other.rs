@@ -2,7 +2,7 @@
 //! pipe descriptors: only the direct child is killed, and readers are joined
 //! without cancellation.
 
-use super::Reader;
+use super::wait::Reader;
 use std::io::{self, Read};
 use std::process::{Child, Command};
 
@@ -23,16 +23,16 @@ pub(super) fn required_reader<R>(pipe: Option<R>, cap: usize, stream: &str) -> i
 where
     R: Read + Send + 'static,
 {
-    let pipe = super::required_pipe(pipe, stream)?;
+    let pipe = super::wait::required_pipe(pipe, stream)?;
     Reader::spawn(pipe, cap, |_: &R| Ok(true))
 }
 
 /// Off Unix only the direct child is killed (by
-/// [`kill_group`](super::kill_group)), the behaviour this path always had.
+/// [`kill_group`](super::wait::kill_group)), the behaviour this path always had.
 pub(super) fn kill_process_group(_child: &Child, _own_process_group: bool) {}
 
 /// The non-Unix poll. There is no process group to protect here —
-/// [`kill_group`](super::kill_group) signals only the child, and `std` refuses
+/// [`kill_group`](super::wait::kill_group) signals only the child, and `std` refuses
 /// that on an already-reaped one — so the ordinary reaping poll is correct.
 pub(super) fn has_exited(child: &mut Child) -> io::Result<bool> {
     Ok(child.try_wait()?.is_some())

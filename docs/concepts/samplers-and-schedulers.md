@@ -21,7 +21,7 @@ the thing to know about a sampler before you use it:
 |---|---|---|
 | **Stateless** | The draw is a pure function of the study seed, the trial number and the space. Nothing else. | `Random`, `Grid`, `Qmc` |
 | **History-dependent, no stored state** | Recomputes a model from the finished trials on every ask; keeps nothing between calls. | `Tpe`, `GpEi`, `Carbs` |
-| **Stateful** | Carries a population or a bracket across asks, persisted so a resumed study continues rather than restarts. | `Dehb`, `Nsga2`, `Cmaes` |
+| **Stateful** | Carries a population or a bracket across asks, persisted so a resumed study continues rather than restarts. | `Dehb`, `Nsga2`, `Nsga3`, `Cmaes` |
 
 What each one *is* — its own one-line description, and the cargo feature it needs
 if it needs one — is the
@@ -45,11 +45,16 @@ about a type:
 
 One constraint cuts across the grades: a study that declares an
 [open search space](search-spaces.md#open-search-spaces) refuses `Grid`,
-`Cmaes`, `Dehb` and `Nsga2` at `create` — `Grid` enumerates a snapshot of the
-space, the other three keep their model in coordinates relative to a fixed
+`Cmaes`, `Dehb`, `Nsga2` and `Nsga3` at `create` — `Grid` enumerates a snapshot of the
+space, the other four keep their model in coordinates relative to a fixed
 box, and neither can follow a bound that grows mid-study. The samplers that
 recompute from history each ask (`Random`, `Qmc`, `Tpe`, `GpEi`, `Carbs`)
 work unchanged.
+
+Growth itself is single-objective: its replay orders candidate trials by one
+scalar objective. A multi-objective study therefore refuses an open space,
+even though `Tpe`'s HSSP mode and `GpEi`'s LogEHVI acquisition rank fronts, and
+even though multi-objective diagnosis can inspect the study.
 
 There is also a helper that picks one for you from the space, the budget and the
 directions — multi-objective goes to `Nsga2`, a small finite space to `Grid`, a

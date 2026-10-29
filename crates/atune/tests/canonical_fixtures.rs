@@ -12,11 +12,10 @@
 )]
 
 use atune::diagnose::Diagnosis;
-use atune::importance::param_importances_snapshot;
 use atune::{Study, StudyReader};
 use atune_core::clock::ManualClock;
 use atune_core::id::{StudyId, TrialId, TrialNumber, WorkerId};
-use atune_core::pareto::constraint::{CONSTRAINT_BLOB_KIND, constraint_scope};
+use atune_core::pareto::constraint::CONSTRAINT_BLOB_KIND;
 use atune_core::storage::{JournalStorage, SnapshotRequest, Storage};
 use atune_core::trial::TrialState;
 use std::path::{Path, PathBuf};
@@ -128,9 +127,9 @@ fn read_only_fixture(name: &str) -> (TempDir, Arc<JournalStorage>, StudyReader) 
         "copied canonical fixture must retain identical bytes"
     );
     let storage = Arc::new(
-        JournalStorage::open_read_only(&copied).expect("open canonical fixture read-only"),
+        JournalStorage::try_new_read_only(&copied).expect("open canonical fixture read-only"),
     );
-    let reader = StudyReader::new(Arc::clone(&storage) as Arc<dyn Storage>, StudyId::new(0))
+    let reader = StudyReader::try_new(Arc::clone(&storage) as Arc<dyn Storage>, StudyId::new(0))
         .expect("hydrate canonical facade fixture");
     (temp, storage, reader)
 }
@@ -194,12 +193,18 @@ fn importance_and_diagnosis_use_the_same_hydrated_fixture_population() {
     );
     assert!(
         constraints
-            .state(&constraint_scope(StudyId::new(0), TrialId::new(42)))
+            .state(&atune_core::pareto::constraint::constraint_scope(
+                StudyId::new(0),
+                TrialId::new(42),
+            ))
             .is_some()
     );
     assert!(
         constraints
-            .state(&constraint_scope(StudyId::new(0), TrialId::new(43)))
+            .state(&atune_core::pareto::constraint::constraint_scope(
+                StudyId::new(0),
+                TrialId::new(43),
+            ))
             .is_none()
     );
 
@@ -218,8 +223,10 @@ fn importance_and_diagnosis_use_the_same_hydrated_fixture_population() {
             .all(|trial| trial.number != TrialNumber::new(44))
     );
 
-    let first_importance = param_importances_snapshot(first.snapshot(), 0).unwrap();
-    let second_importance = param_importances_snapshot(second.snapshot(), 0).unwrap();
+    let first_importance =
+        atune::importance::param_importances_snapshot(first.snapshot(), 0).unwrap();
+    let second_importance =
+        atune::importance::param_importances_snapshot(second.snapshot(), 0).unwrap();
     assert_eq!(first_importance, second_importance);
     let mut importance_names: Vec<_> = first_importance
         .iter()
@@ -252,7 +259,7 @@ fn reevaluation_writes_only_to_a_copy_and_preserves_canonical_tune_ranking() {
     std::fs::copy(&source, &copied).expect("copy canonical fixture before writable load");
     let source_before = std::fs::read(&source).expect("read canonical source before reevaluation");
 
-    let storage = Arc::new(JournalStorage::open(&copied).expect("open fixture copy writable"));
+    let storage = Arc::new(JournalStorage::try_new(&copied).expect("open fixture copy writable"));
     let study = Study::builder()
         .storage(Arc::clone(&storage) as Arc<dyn Storage>)
         .clock(Arc::new(ManualClock::new(1_000_000)))

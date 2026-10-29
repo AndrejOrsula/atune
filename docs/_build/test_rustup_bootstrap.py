@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 import subprocess
 from pathlib import Path
@@ -20,6 +21,14 @@ WORKFLOWS = (
     ROOT / ".github/workflows/wheels.yml",
 )
 HELPER = ROOT / ".github/release/bootstrap_rustup_path.sh"
+PINNED_URL = re.search(
+    r"^    rustup_init_url=(\S+)$", HELPER.read_text(encoding="utf-8"), re.MULTILINE
+)
+PINNED_SHA256 = re.search(
+    r"^    rustup_init_sha256=([0-9a-f]{64})$",
+    HELPER.read_text(encoding="utf-8"),
+    re.MULTILINE,
+)
 
 
 def workflow(path: Path) -> dict[str, Any]:
@@ -155,14 +164,26 @@ def test_present_unusable_cargo_proxy_fails_clearly_and_is_untouched(
 
 
 def _fake_rustup_installer(tmp_path: Path) -> Path:
-    """A fake `curl` whose installer records its arguments and creates the
-    proxy where rustup-init would, so the tests need no network."""
+    """Fake `curl`, `sha256sum` and `uname`, so the tests need no network.
+
+    `curl` records the URL and saves, at its `--output` path, a rustup-init
+    that records its arguments and creates the proxy where the real one
+    would. `sha256sum` records the line it was asked to check and passes
+    unless `$RUNNER_TEMP/sha256-mismatch` exists. `uname -m` prints
+    `$RUNNER_TEMP/fake-machine` if present, else `x86_64`."""
     fake_bin = tmp_path / "fake bin"
     fake_bin.mkdir()
     _write_executable(
         fake_bin / "curl",
         "#!/usr/bin/env bash\n"
-        "cat <<'INSTALLER'\n"
+        'output=""\n'
+        "while [[ $# -gt 1 ]]; do\n"
+        '    if [[ "$1" == --output ]]; then output="$2"; shift; fi\n'
+        "    shift\n"
+        "done\n"
+        'printf "%s\\n" "$1" > "$RUNNER_TEMP/curl-url"\n'
+        "cat > \"$output\" <<'INSTALLER'\n"
+        "#!/usr/bin/env bash\n"
         'printf "%s\\n" "$@" > "$RUNNER_TEMP/installer-args"\n'
         'printf "%s\\n" "$CARGO_HOME" "$RUSTUP_HOME" > "$RUNNER_TEMP/installer-env"\n'
         'mkdir -p "$CARGO_HOME/bin"\n'
@@ -170,7 +191,40 @@ def _fake_rustup_installer(tmp_path: Path) -> Path:
         'chmod +x "$CARGO_HOME/bin/rustup"\n'
         "INSTALLER\n",
     )
+    _write_executable(
+        fake_bin / "sha256sum",
+        "#!/usr/bin/env bash\n"
+        'printf "%s\\n" "$@" > "$RUNNER_TEMP/sha256-args"\n'
+        'cat > "$RUNNER_TEMP/sha256-check"\n'
+        '[[ ! -e "$RUNNER_TEMP/sha256-mismatch" ]]\n',
+    )
+    _write_executable(
+        fake_bin / "uname",
+        "#!/usr/bin/env bash\n"
+        'case "$1" in\n'
+        "    -s) echo Linux ;;\n"
+        '    -m) cat "$RUNNER_TEMP/fake-machine" 2>/dev/null || echo x86_64 ;;\n'
+        "esac\n",
+    )
     return fake_bin
+
+
+def _unusable_shared_proxy(tmp_path: Path) -> Path:
+    cargo_home = tmp_path / "shared cargo home"
+    (cargo_home / "bin").mkdir(parents=True)
+    (cargo_home / "bin" / "rustup").write_text("not executable", encoding="utf-8")
+    return cargo_home
+
+
+def test_the_pinned_rustup_init_is_an_x86_64_linux_archive_url_and_digest() -> None:
+    assert PINNED_URL is not None
+    assert PINNED_SHA256 is not None
+    assert re.fullmatch(
+        r"https://static\.rust-lang\.org/rustup/archive/\d+\.\d+\.\d+/"
+        r"x86_64-unknown-linux-gnu/rustup-init",
+        PINNED_URL.group(1),
+    )
+    assert "sh.rustup.rs" not in HELPER.read_text(encoding="utf-8")
 
 
 def test_unusable_cargo_proxy_on_a_runner_gets_a_job_local_rustup(
@@ -213,8 +267,67 @@ def test_unusable_cargo_proxy_on_a_runner_gets_a_job_local_rustup(
     assert (runner_temp / "installer-env").read_text(encoding="utf-8") == (
         f"{local_cargo}\n{local_rustup}\n"
     )
+    assert PINNED_URL is not None
+    assert PINNED_SHA256 is not None
+    assert (runner_temp / "curl-url").read_text(encoding="utf-8") == (
+        f"{PINNED_URL.group(1)}\n"
+    )
+    downloaded = runner_temp / "atune-rustup-init" / "rustup-init"
+    assert (runner_temp / "sha256-check").read_text(encoding="utf-8") == (
+        f"{PINNED_SHA256.group(1)}  {downloaded}\n"
+    )
+    assert (runner_temp / "sha256-args").read_text(encoding="utf-8").split() == [
+        "--check",
+        "--strict",
+    ]
+    assert not downloaded.parent.exists()
     assert candidate.read_bytes() == before
     assert sorted(path.name for path in home.iterdir()) == []
+
+
+def test_a_digest_mismatch_runs_and_publishes_nothing(tmp_path: Path) -> None:
+    runner_temp = tmp_path / "runner temp"
+    runner_temp.mkdir()
+    (runner_temp / "sha256-mismatch").write_text("", encoding="utf-8")
+    github_path = tmp_path / "github path"
+    github_env = tmp_path / "github env"
+
+    result = _run_helper(
+        path_entries=(_fake_rustup_installer(tmp_path), Path("/usr/bin"), Path("/bin")),
+        cargo_home=_unusable_shared_proxy(tmp_path),
+        github_path=github_path,
+        home=tmp_path,
+        runner_temp=runner_temp,
+        github_env=github_env,
+    )
+
+    assert result.returncode != 0
+    assert (runner_temp / "curl-url").exists()
+    assert not (runner_temp / "installer-args").exists()
+    assert not (runner_temp / "atune-cargo-home" / "bin" / "rustup").exists()
+    assert not github_path.exists()
+    assert not github_env.exists()
+
+
+def test_a_runner_that_is_not_x86_64_linux_downloads_nothing(tmp_path: Path) -> None:
+    runner_temp = tmp_path / "runner temp"
+    runner_temp.mkdir()
+    (runner_temp / "fake-machine").write_text("aarch64\n", encoding="utf-8")
+    github_path = tmp_path / "github path"
+
+    result = _run_helper(
+        path_entries=(_fake_rustup_installer(tmp_path), Path("/usr/bin"), Path("/bin")),
+        cargo_home=_unusable_shared_proxy(tmp_path),
+        github_path=github_path,
+        home=tmp_path,
+        runner_temp=runner_temp,
+        github_env=tmp_path / "github env",
+    )
+
+    assert result.returncode != 0
+    assert "x86_64 Linux only, not Linux-aarch64" in result.stderr
+    assert not (runner_temp / "curl-url").exists()
+    assert not github_path.exists()
 
 
 def test_job_local_rustup_starts_from_empty_homes(tmp_path: Path) -> None:

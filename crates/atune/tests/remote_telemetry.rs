@@ -8,13 +8,13 @@
 #![cfg(feature = "remote")]
 
 use atune::remote::RemoteStorage;
-use atune::remote::{ServeConfig, serve_with};
+use atune::remote::ServeConfig;
 use atune_core::storage::{MemStorage, Storage};
 use atune_core::study::StudyConfig;
 use atune_core::telemetry::{METRICS_TARGET, Metric};
 use std::collections::BTreeMap;
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// One captured metric event, as an exporter would see it: two label strings,
@@ -54,11 +54,11 @@ struct Capture {
 }
 
 impl Capture {
-    fn events(&self) -> Vec<Event> {
+    fn events(&self) -> Result<Vec<Event>, &'static str> {
         self.events
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .map(|events| events.clone())
+            .map_err(|_| "the test event capture mutex is poisoned")
     }
 }
 
@@ -78,10 +78,11 @@ impl tracing::Subscriber for Capture {
     fn event(&self, event: &tracing::Event<'_>) {
         let mut captured = Event::default();
         event.record(&mut captured);
-        self.events
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(captured);
+        // Subscriber callbacks cannot return poison errors; the tests surface
+        // this skipped capture through the fallible `events` accessor.
+        if let Ok(mut events) = self.events.lock() {
+            events.push(captured);
+        }
     }
 
     fn enter(&self, _span: &tracing::span::Id) {}
@@ -142,13 +143,13 @@ fn open_the_global_gates() {
 /// the same operation id so an operator can tell "waiting for the handle" from
 /// "waiting for the server" *for one call* rather than in aggregate.
 #[test]
-fn a_remote_call_emits_a_joinable_queue_time_and_latency() {
+fn a_remote_call_emits_a_joinable_queue_time_and_latency() -> Result<(), &'static str> {
     open_the_global_gates();
     let capture = Capture::default();
     let seen = capture.clone();
 
     tracing::subscriber::with_default(capture, || {
-        let remote = RemoteStorage::serve_embedded(Arc::new(MemStorage::new()))
+        let remote = RemoteStorage::try_new_embedded(Arc::new(MemStorage::new()))
             .expect("the embedded server must start");
         let study = remote
             .create_study(StudyConfig::new("telemetry"))
@@ -157,7 +158,7 @@ fn a_remote_call_emits_a_joinable_queue_time_and_latency() {
         remote.get_trial(trial.id).expect("get_trial");
     });
 
-    let events = seen.events();
+    let events = seen.events()?;
     assert!(!events.is_empty(), "no metric event reached the subscriber");
 
     let queue: Vec<&Event> = events
@@ -206,22 +207,23 @@ fn a_remote_call_emits_a_joinable_queue_time_and_latency() {
         );
         assert_eq!(event.get("outcome"), "ok");
     }
+    Ok(())
 }
 
 /// Lifecycle calls use the lazy control connection, but keep the same closed
 /// metric contract and one correlation value for queue plus end-to-end time.
 #[test]
-fn a_lifecycle_control_call_emits_joinable_remote_metrics() {
+fn a_lifecycle_control_call_emits_joinable_remote_metrics() -> Result<(), &'static str> {
     open_the_global_gates();
     let capture = Capture::default();
     let seen = capture.clone();
 
-    tracing::subscriber::with_default(capture, || {
-        let remote = RemoteStorage::serve_embedded(Arc::new(MemStorage::new())).unwrap();
+    tracing::subscriber::with_default(capture, || -> Result<(), &'static str> {
+        let remote = RemoteStorage::try_new_embedded(Arc::new(MemStorage::new())).unwrap();
         let study = remote
             .create_study(StudyConfig::new("lifecycle-telemetry"))
             .unwrap();
-        let before = seen.events().len();
+        let before = seen.events()?.len();
         remote
             .trial_lifecycle()
             .unwrap()
@@ -230,7 +232,7 @@ fn a_lifecycle_control_call_emits_joinable_remote_metrics() {
                 Some(1),
             ))
             .unwrap();
-        let events = seen.events();
+        let events = seen.events()?;
         let lifecycle_events = &events[before..];
         let queue: Vec<&Event> = lifecycle_events
             .iter()
@@ -259,7 +261,9 @@ fn a_lifecycle_control_call_emits_joinable_remote_metrics() {
                 "lifecycle metrics must not carry payload or identifier labels"
             );
         }
-    });
+        Ok(())
+    })?;
+    Ok(())
 }
 
 /// A remote observer hydrates through the same canonical snapshot seam as an
@@ -267,7 +271,7 @@ fn a_lifecycle_control_call_emits_joinable_remote_metrics() {
 /// closed names and counts across the transport rather than being replaced by
 /// a remote-specific approximation.
 #[test]
-fn a_remote_snapshot_keeps_structural_metric_parity() {
+fn a_remote_snapshot_keeps_structural_metric_parity() -> Result<(), &'static str> {
     open_the_global_gates();
     let capture = Capture::default();
     let seen = capture.clone();
@@ -279,11 +283,11 @@ fn a_remote_snapshot_keeps_structural_metric_parity() {
             .unwrap();
         backend.create_trial(study, None).unwrap();
         backend.create_trial(study, None).unwrap();
-        let remote = Arc::new(RemoteStorage::serve_embedded(backend).unwrap());
-        atune_core::study::StudyReader::new(remote, study).unwrap();
+        let remote = Arc::new(RemoteStorage::try_new_embedded(backend).unwrap());
+        atune_core::study::StudyReader::try_new(remote, study).unwrap();
     });
 
-    let events = seen.events();
+    let events = seen.events()?;
     let structural: Vec<(&str, &str)> = events
         .iter()
         .filter_map(|event| {
@@ -303,6 +307,7 @@ fn a_remote_snapshot_keeps_structural_metric_parity() {
             (Metric::SnapshotPendingOutbox.name(), "0"),
         ]
     );
+    Ok(())
 }
 
 /// A snapshot larger than one wire page still emits one exact structural
@@ -310,16 +315,15 @@ fn a_remote_snapshot_keeps_structural_metric_parity() {
 /// after the trial-page boundary so the server must carry them through the
 /// continuation page rather than dropping or double-counting them.
 #[test]
-fn a_remote_multi_page_snapshot_counts_trials_state_and_pending_outbox_exactly() {
+fn a_remote_multi_page_snapshot_counts_trials_state_and_pending_outbox_exactly()
+-> Result<(), &'static str> {
     open_the_global_gates();
     let capture = Capture::default();
     let seen = capture.clone();
 
     tracing::subscriber::with_default(capture, || {
         use atune_core::id::WorkerId;
-        use atune_core::pareto::constraint::{
-            CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, constraint_scope,
-        };
+        use atune_core::pareto::constraint::{CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION};
         use atune_core::storage::{
             ClaimRequest, ClaimTarget, FinalizationIntent, ReservationOutcome,
             ReserveAndCreateRequest, StateBlob, TerminalOutcome, TerminalRequest,
@@ -336,7 +340,7 @@ fn a_remote_multi_page_snapshot_counts_trials_state_and_pending_outbox_exactly()
         }
         backend
             .put_state(
-                constraint_scope(study, first.id),
+                atune_core::pareto::constraint::constraint_scope(study, first.id),
                 StateBlob::new(
                     CONSTRAINT_BLOB_KIND,
                     CONSTRAINT_BLOB_VERSION,
@@ -367,13 +371,13 @@ fn a_remote_multi_page_snapshot_counts_trials_state_and_pending_outbox_exactly()
             )
             .unwrap();
 
-        let remote = Arc::new(RemoteStorage::serve_embedded(backend).unwrap());
-        let reader = StudyReader::new(remote, study).unwrap();
+        let remote = Arc::new(RemoteStorage::try_new_embedded(backend).unwrap());
+        let reader = StudyReader::try_new(remote, study).unwrap();
         assert_eq!(reader.snapshot().view().len(), 514);
         assert_eq!(reader.snapshot().pending_finalizations().len(), 1);
     });
 
-    let events = seen.events();
+    let events = seen.events()?;
     let structural: Vec<(&str, &str)> = events
         .iter()
         .filter_map(|event| {
@@ -394,13 +398,14 @@ fn a_remote_multi_page_snapshot_counts_trials_state_and_pending_outbox_exactly()
         ],
         "multi-page remote hydration must preserve exact structural counts"
     );
+    Ok(())
 }
 
 /// An expired pinned page produces one explicit, bounded restart event. The
 /// event carries only its closed reason and a join value; study/trial payloads
 /// never enter the telemetry record.
 #[test]
-fn an_expired_page_emits_a_distinct_restart_event() {
+fn an_expired_page_emits_a_distinct_restart_event() -> Result<(), &'static str> {
     open_the_global_gates();
     let capture = Capture::default();
     let seen = capture.clone();
@@ -415,8 +420,9 @@ fn an_expired_page_emits_a_distinct_restart_event() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let config = ServeConfig::new().with_page_session_ttl(Duration::ZERO);
-        let _server = std::thread::spawn(move || serve_with(backend, listener, config));
-        let remote = RemoteStorage::connect(addr).unwrap();
+        let _server =
+            std::thread::spawn(move || atune::remote::serve_with(backend, listener, config));
+        let remote = RemoteStorage::try_new(addr).unwrap();
         let first = remote
             .sync_limited(study, atune_core::storage::Cursor::BEGIN, 1)
             .unwrap();
@@ -430,7 +436,7 @@ fn an_expired_page_emits_a_distinct_restart_event() {
         );
     });
 
-    let events = seen.events();
+    let events = seen.events()?;
     let restarts: Vec<&Event> = events
         .iter()
         .filter(|event| event.get("event") == "page_session_restart")
@@ -460,35 +466,36 @@ fn an_expired_page_emits_a_distinct_restart_event() {
         restart_metrics[0].get("operation"),
         restarts[0].get("operation")
     );
+    Ok(())
 }
 
 /// Telemetry-off equivalence: with no subscriber installed, the same calls
 /// return the same answers. A metric that could change a result would not be a
 /// measurement.
 #[test]
-fn the_same_calls_behave_identically_with_no_subscriber_installed() {
+fn the_same_calls_behave_identically_with_no_subscriber_installed() -> Result<(), &'static str> {
     open_the_global_gates();
     let observed = {
         let capture = Capture::default();
         let seen = capture.clone();
-        let trials = tracing::subscriber::with_default(capture, || {
-            let remote = RemoteStorage::serve_embedded(Arc::new(MemStorage::new())).unwrap();
+        let trials = tracing::subscriber::with_default(capture, || -> Result<_, &'static str> {
+            let remote = RemoteStorage::try_new_embedded(Arc::new(MemStorage::new())).unwrap();
             let study = remote
                 .create_study(StudyConfig::new("equivalence"))
                 .unwrap();
-            (0..4)
+            Ok((0..4)
                 .map(|_| remote.create_trial(study, None).unwrap().number.get())
-                .collect::<Vec<_>>()
-        });
+                .collect::<Vec<_>>())
+        })?;
         assert!(
-            !seen.events().is_empty(),
+            !seen.events()?.is_empty(),
             "the observed run must be observed"
         );
         trials
     };
 
     let unobserved = {
-        let remote = RemoteStorage::serve_embedded(Arc::new(MemStorage::new())).unwrap();
+        let remote = RemoteStorage::try_new_embedded(Arc::new(MemStorage::new())).unwrap();
         let study = remote
             .create_study(StudyConfig::new("equivalence"))
             .unwrap();
@@ -498,4 +505,5 @@ fn the_same_calls_behave_identically_with_no_subscriber_installed() {
     };
 
     assert_eq!(observed, unobserved, "telemetry changed a result");
+    Ok(())
 }

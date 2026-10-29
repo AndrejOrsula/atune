@@ -3,8 +3,8 @@
 
 use crate::error::{Error, Result};
 use crate::id::TrialId;
-use crate::sampler::tpe::math::erf;
-use crate::scheduler::rung::value_at_step;
+use crate::sampler::tpe::math;
+use crate::scheduler::rung;
 use crate::scheduler::{Command, Decision, Scheduler, SchedulerState};
 use crate::study::{Direction, StudyView};
 use crate::trial::{FrozenTrial, TrialMeta};
@@ -206,7 +206,7 @@ fn count(n: usize) -> f64 {
 /// The standard normal CDF via TPE's Abramowitz & Stegun 7.1.26 error function
 /// (absolute error < 1.5e-7 — ample for a `p`-value threshold).
 pub(super) fn normal_cdf(z: f64) -> f64 {
-    0.5 * (1.0 + erf(z / core::f64::consts::SQRT_2))
+    0.5 * (1.0 + math::erf(z / core::f64::consts::SQRT_2))
 }
 
 // ---------------------------------------------------------------- WilcoxonPruner
@@ -330,17 +330,18 @@ impl WilcoxonPruner {
 
     /// Selects which objective dimension to gate on (default `0`).
     #[must_use]
-    pub fn with_objective(mut self, obj: usize) -> Self {
-        self.obj = obj;
+    pub fn with_objective(mut self, objective_index: usize) -> Self {
+        self.obj = objective_index;
         self
     }
 
     /// Appends `(step, value)` to the trial's tracked history and returns the
-    /// whole history so far. A poisoned lock degrades to "just this report".
-    fn record(&self, trial: TrialId, step: u64, value: f64) -> Vec<(u64, f64)> {
-        let Ok(mut tracked) = self.tracked.lock() else {
-            return vec![(step, value)];
-        };
+    /// whole history so far.
+    fn record(&self, trial: TrialId, step: u64, value: f64) -> Result<Vec<(u64, f64)>> {
+        let mut tracked = self
+            .tracked
+            .lock()
+            .map_err(|_| Error::Scheduler("Wilcoxon history mutex is poisoned".into()))?;
         let history = tracked.entry(trial).or_default();
         // Reports are keyed by step: overwrite in place, matching storage.
         if let Some(slot) = history.iter_mut().find(|(s, _)| *s == step) {
@@ -348,7 +349,7 @@ impl WilcoxonPruner {
         } else {
             history.push((step, value));
         }
-        history.clone()
+        Ok(history.clone())
     }
 }
 
@@ -370,7 +371,7 @@ impl Scheduler for WilcoxonPruner {
         let [direction] = study.directions() else {
             return Ok(Decision::Continue); // multi-objective: nothing to rank by
         };
-        let history = self.record(trial.id, step, value);
+        let history = self.record(trial.id, step, value)?;
 
         // The incumbent: the best completed trial (a full curve to pair against).
         let Some(incumbent) = best_completed(study, *direction, self.obj) else {
@@ -381,7 +382,7 @@ impl Scheduler for WilcoxonPruner {
         let mut candidate_samples = Vec::new();
         let mut incumbent_samples = Vec::new();
         for &(reported_step, candidate_value) in &history {
-            if let Some(incumbent_value) = value_at_step(incumbent, reported_step, self.obj) {
+            if let Some(incumbent_value) = rung::value_at_step(incumbent, reported_step, self.obj) {
                 candidate_samples.push(candidate_value);
                 incumbent_samples.push(incumbent_value);
             }
@@ -433,4 +434,63 @@ fn best_completed(view: &StudyView, direction: Direction, obj: usize) -> Option<
         }
     }
     best.map(|(trial, _)| trial)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::id::{StudyId, TrialNumber};
+
+    #[test]
+    fn poisoned_history_refuses_reports_without_changing_no_op_paths() {
+        let pruner = WilcoxonPruner::new();
+        let reportable = StudyView::new(StudyId::new(1), vec![Direction::Minimize], None);
+        let multi_objective = StudyView::new(
+            StudyId::new(1),
+            vec![Direction::Minimize, Direction::Maximize],
+            None,
+        );
+        let trial = TrialMeta::new(TrialId::new(2), TrialNumber::new(0), 0);
+
+        std::thread::scope(|scope| {
+            let poisoner = scope.spawn(|| {
+                let _guard = pruner.tracked.lock().unwrap();
+                panic!("poison Wilcoxon history");
+            });
+            assert!(poisoner.join().is_err());
+        });
+
+        assert_eq!(
+            pruner.on_report(&reportable, &trial, 0, &[]).unwrap(),
+            Decision::Continue,
+            "a report with no selected value does not need history"
+        );
+        assert_eq!(
+            pruner
+                .on_report(&multi_objective, &trial, 0, &[1.0, 2.0])
+                .unwrap(),
+            Decision::Continue,
+            "a multi-objective report does not need history"
+        );
+        for _ in 0..2 {
+            assert!(matches!(
+                pruner.on_report(&reportable, &trial, 0, &[1.0]),
+                Err(Error::Scheduler(message)) if message == "Wilcoxon history mutex is poisoned"
+            ));
+        }
+
+        let healthy = WilcoxonPruner::new();
+        assert_eq!(
+            healthy.on_report(&reportable, &trial, 2, &[2.0]).unwrap(),
+            Decision::Continue
+        );
+        assert_eq!(
+            healthy.on_report(&reportable, &trial, 1, &[1.0]).unwrap(),
+            Decision::Continue
+        );
+        assert_eq!(
+            healthy.tracked.lock().unwrap().get(&trial.id),
+            Some(&vec![(2, 2.0), (1, 1.0)])
+        );
+    }
 }

@@ -107,10 +107,7 @@
     reason = "an integration test compares exact constants"
 )]
 
-use atune_bench::cmaes_bench::{
-    CONDITION, Landscape, RunReport, Searcher, rayleigh, run, run_cmaes,
-};
-use support::{mean, median};
+use atune_bench::cmaes_bench::{CONDITION, Landscape, RunReport, Searcher};
 
 mod support;
 
@@ -206,7 +203,11 @@ fn rate(a: &[f64], b: &[f64], factor: f64) -> f64 {
 /// The best value each searcher reached, one entry per seed of [`SEEDS`].
 fn bests(searcher: Searcher, landscape: &Landscape, budget: u64) -> Vec<f64> {
     SEEDS
-        .map(|seed| run(searcher, landscape, budget, seed).unwrap().best)
+        .map(|seed| {
+            atune_bench::cmaes_bench::run(searcher, landscape, budget, seed)
+                .unwrap()
+                .best
+        })
         .collect()
 }
 
@@ -232,7 +233,7 @@ fn assert_beats(a: &[f64], b: &[f64], min_rate: f64, claim: &str) {
 /// on this surface (60/64), which is *not* true of every surface below.
 #[test]
 fn cmaes_beats_random_search_on_a_smooth_bowl() {
-    let landscape = Landscape::sphere(5).unwrap();
+    let landscape = Landscape::try_new_with_sphere(5).unwrap();
     let cmaes = bests(Searcher::Cmaes, &landscape, SMOOTH_BUDGET);
     let random = bests(Searcher::Random, &landscape, SMOOTH_BUDGET);
     let tpe = bests(Searcher::Tpe, &landscape, SMOOTH_BUDGET);
@@ -250,10 +251,10 @@ fn cmaes_beats_random_search_on_a_smooth_bowl() {
         "…and by an order of magnitude on nearly every seed",
     );
     assert!(
-        mean(&cmaes) * 20.0 <= mean(&random),
+        support::mean(&cmaes) * 20.0 <= support::mean(&random),
         "sphere means: cmaes {:.4e} vs random {:.4e}",
-        mean(&cmaes),
-        mean(&random)
+        support::mean(&cmaes),
+        support::mean(&random)
     );
 
     // The smooth bowl is also the surface where CMA-ES outruns the strong
@@ -278,7 +279,7 @@ fn cmaes_beats_random_search_on_a_smooth_bowl() {
 /// the mean ratio, and only a *competitiveness* floor on the rate.
 #[test]
 fn cmaes_beats_random_search_on_rosenbrock() {
-    let landscape = Landscape::rosenbrock(4).unwrap();
+    let landscape = Landscape::try_new_with_rosenbrock(4).unwrap();
     let cmaes = bests(Searcher::Cmaes, &landscape, SMOOTH_BUDGET);
     let random = bests(Searcher::Random, &landscape, SMOOTH_BUDGET);
     let tpe = bests(Searcher::Tpe, &landscape, SMOOTH_BUDGET);
@@ -296,18 +297,18 @@ fn cmaes_beats_random_search_on_rosenbrock() {
         "…and by an order of magnitude on most seeds",
     );
     assert!(
-        mean(&cmaes) * 20.0 <= mean(&random),
+        support::mean(&cmaes) * 20.0 <= support::mean(&random),
         "rosenbrock means: cmaes {:.4e} vs random {:.4e}",
-        mean(&cmaes),
-        mean(&random)
+        support::mean(&cmaes),
+        support::mean(&random)
     );
 
     // Against TPE: the aggregate is a real win, the per-seed contest is not.
     assert!(
-        mean(&cmaes) * 1.5 <= mean(&tpe),
+        support::mean(&cmaes) * 1.5 <= support::mean(&tpe),
         "rosenbrock means: cmaes {:.4e} vs tpe {:.4e}",
-        mean(&cmaes),
-        mean(&tpe)
+        support::mean(&cmaes),
+        support::mean(&tpe)
     );
     assert_beats(
         &cmaes,
@@ -328,7 +329,7 @@ fn cmaes_beats_random_search_on_rosenbrock() {
 /// result is this one.)
 #[test]
 fn cmaes_beats_random_search_on_rastrigin_but_loses_to_tpe() {
-    let landscape = Landscape::rastrigin(4).unwrap();
+    let landscape = Landscape::try_new_with_rastrigin(4).unwrap();
     let cmaes = bests(Searcher::Cmaes, &landscape, SMOOTH_BUDGET);
     let random = bests(Searcher::Random, &landscape, SMOOTH_BUDGET);
     let tpe = bests(Searcher::Tpe, &landscape, SMOOTH_BUDGET);
@@ -346,10 +347,10 @@ fn cmaes_beats_random_search_on_rastrigin_but_loses_to_tpe() {
         "…and clearly (≥1.5×) on most seeds",
     );
     assert!(
-        mean(&cmaes) * 1.6 <= mean(&random),
+        support::mean(&cmaes) * 1.6 <= support::mean(&random),
         "rastrigin means: cmaes {:.4e} vs random {:.4e}",
-        mean(&cmaes),
-        mean(&random)
+        support::mean(&cmaes),
+        support::mean(&random)
     );
 
     // The honest half, asserted so it cannot quietly be dropped from the story.
@@ -374,7 +375,7 @@ fn cmaes_beats_random_search_on_rastrigin_but_loses_to_tpe() {
 /// rotated sliver.)
 #[test]
 fn cmaes_beats_random_search_on_a_rotated_ill_conditioned_ellipsoid() {
-    let landscape = Landscape::rotated_ellipsoid(DIM, CONDITION).unwrap();
+    let landscape = Landscape::try_new_with_rotated_ellipsoid(DIM, CONDITION).unwrap();
     let cmaes = bests(Searcher::Cmaes, &landscape, ELLIPSOID_BUDGET);
     let random = bests(Searcher::Random, &landscape, ELLIPSOID_BUDGET);
     let sobol = bests(Searcher::Sobol, &landscape, ELLIPSOID_BUDGET);
@@ -392,10 +393,10 @@ fn cmaes_beats_random_search_on_a_rotated_ill_conditioned_ellipsoid() {
         "…and clearly (≥1.5×)",
     );
     assert!(
-        mean(&cmaes) * 5.0 <= mean(&random),
+        support::mean(&cmaes) * 5.0 <= support::mean(&random),
         "rotated ellipsoid means: cmaes {:.4e} vs random {:.4e}",
-        mean(&cmaes),
-        mean(&random)
+        support::mean(&cmaes),
+        support::mean(&random)
     );
     assert_beats(
         &cmaes,
@@ -423,7 +424,7 @@ fn cmaes_beats_random_search_on_a_rotated_ill_conditioned_ellipsoid() {
 /// is known to be capable of going red, not merely asserted to be.
 #[test]
 fn cmaes_beats_tpe_on_a_rotated_ill_conditioned_ellipsoid() {
-    let landscape = Landscape::rotated_ellipsoid(DIM, CONDITION).unwrap();
+    let landscape = Landscape::try_new_with_rotated_ellipsoid(DIM, CONDITION).unwrap();
     assert_eq!(landscape.condition(), CONDITION);
     assert!(landscape.rotation().is_some());
     // What the contest is *about*, asserted rather than left to the prose: one
@@ -448,17 +449,17 @@ fn cmaes_beats_tpe_on_a_rotated_ill_conditioned_ellipsoid() {
         "…and clearly (≥1.5×) on most seeds",
     );
     assert!(
-        mean(&cmaes) * HEADLINE_MEAN_RATIO <= mean(&tpe),
+        support::mean(&cmaes) * HEADLINE_MEAN_RATIO <= support::mean(&tpe),
         "rotated ellipsoid means: cmaes {:.4e} vs tpe {:.4e} (ratio {:.2}, floor {HEADLINE_MEAN_RATIO})",
-        mean(&cmaes),
-        mean(&tpe),
-        mean(&tpe) / mean(&cmaes)
+        support::mean(&cmaes),
+        support::mean(&tpe),
+        support::mean(&tpe) / support::mean(&cmaes)
     );
     assert!(
-        median(&cmaes) * 1.5 <= median(&tpe),
+        support::median(&cmaes) * 1.5 <= support::median(&tpe),
         "…and the medians: {:.4e} vs {:.4e}",
-        median(&cmaes),
-        median(&tpe)
+        support::median(&cmaes),
+        support::median(&tpe)
     );
 }
 
@@ -481,7 +482,7 @@ fn cmaes_beats_tpe_on_a_rotated_ill_conditioned_ellipsoid() {
 /// still beats random search 64/64 there, means `294` against `3618`.
 #[test]
 fn tpe_wins_when_the_same_ellipsoid_is_axis_aligned() {
-    let landscape = Landscape::ellipsoid(DIM, CONDITION).unwrap();
+    let landscape = Landscape::try_new_with_ellipsoid(DIM, CONDITION).unwrap();
     assert_eq!(landscape.condition(), CONDITION);
     assert!(landscape.rotation().is_none());
 
@@ -502,10 +503,10 @@ fn tpe_wins_when_the_same_ellipsoid_is_axis_aligned() {
          would not be evidence about the frame"
     );
     assert!(
-        mean(&tpe) * 1.5 <= mean(&cmaes),
+        support::mean(&tpe) * 1.5 <= support::mean(&cmaes),
         "axis-aligned means: tpe {:.4e} vs cmaes {:.4e}",
-        mean(&tpe),
-        mean(&cmaes)
+        support::mean(&tpe),
+        support::mean(&cmaes)
     );
 }
 
@@ -534,7 +535,7 @@ fn tpe_wins_when_the_same_ellipsoid_is_axis_aligned() {
 /// the headline as "the covariance is the whole story" is contradicted here.
 #[test]
 fn the_covariance_update_earns_the_ill_conditioned_margin() {
-    let landscape = Landscape::rotated_ellipsoid(DIM, CONDITION).unwrap();
+    let landscape = Landscape::try_new_with_rotated_ellipsoid(DIM, CONDITION).unwrap();
     let cmaes = bests(Searcher::Cmaes, &landscape, ELLIPSOID_BUDGET);
     let isotropic = bests(Searcher::IsotropicEs, &landscape, ELLIPSOID_BUDGET);
     let random = bests(Searcher::Random, &landscape, ELLIPSOID_BUDGET);
@@ -546,12 +547,12 @@ fn the_covariance_update_earns_the_ill_conditioned_margin() {
         "the full covariance must beat the C = I ablation on the rotated ellipsoid",
     );
     assert!(
-        mean(&cmaes) * 1.5 <= mean(&isotropic),
+        support::mean(&cmaes) * 1.5 <= support::mean(&isotropic),
         "rotated ellipsoid means: cmaes {:.4e} vs isotropic {:.4e} (ratio {:.2}; measured \
          2.28 over 0..32, 1.95 over 0..64, 1.66 over 0..512, worst prefix 1.63)",
-        mean(&cmaes),
-        mean(&isotropic),
-        mean(&isotropic) / mean(&cmaes)
+        support::mean(&cmaes),
+        support::mean(&isotropic),
+        support::mean(&isotropic) / support::mean(&cmaes)
     );
 
     assert_beats(
@@ -599,7 +600,7 @@ fn the_covariance_update_earns_the_ill_conditioned_margin() {
 /// covariance regression on quality alone.
 #[test]
 fn the_covariance_free_ablation_fails_the_headline_bar() {
-    let landscape = Landscape::rotated_ellipsoid(DIM, CONDITION).unwrap();
+    let landscape = Landscape::try_new_with_rotated_ellipsoid(DIM, CONDITION).unwrap();
     let isotropic = bests(Searcher::IsotropicEs, &landscape, ELLIPSOID_BUDGET);
     let tpe = bests(Searcher::Tpe, &landscape, ELLIPSOID_BUDGET);
 
@@ -610,7 +611,7 @@ fn the_covariance_free_ablation_fails_the_headline_bar() {
          beat TPE on {ablation_rate:.3} of seeds against the {HEADLINE_RATE:.2} gate — \
          the headline would then pass with a dead covariance update"
     );
-    let ablation_ratio = mean(&tpe) / mean(&isotropic);
+    let ablation_ratio = support::mean(&tpe) / support::mean(&isotropic);
     assert!(
         ablation_ratio < HEADLINE_MEAN_RATIO,
         "…and the mean-ratio bar: the ablation reached {ablation_ratio:.2} against the \
@@ -636,8 +637,8 @@ fn the_covariance_free_ablation_fails_the_headline_bar() {
 #[test]
 fn the_covariance_learns_the_landscapes_geometry() {
     for landscape in [
-        Landscape::rotated_ellipsoid(DIM, CONDITION).unwrap(),
-        Landscape::ellipsoid(DIM, CONDITION).unwrap(),
+        Landscape::try_new_with_rotated_ellipsoid(DIM, CONDITION).unwrap(),
+        Landscape::try_new_with_ellipsoid(DIM, CONDITION).unwrap(),
     ] {
         let flat = landscape.flat_direction().unwrap();
         let steep = landscape.steep_direction().unwrap();
@@ -646,15 +647,20 @@ fn the_covariance_learns_the_landscapes_geometry() {
         // Half the seed set: this is a structural property, not a contest, and a
         // covariance run costs the same as any other.
         for seed in 0..16u64 {
-            let (_, cmaes) = run_cmaes(&landscape, ELLIPSOID_BUDGET, seed).unwrap();
+            let (_, cmaes) =
+                atune_bench::cmaes_bench::run_cmaes(&landscape, ELLIPSOID_BUDGET, seed).unwrap();
             assert_eq!(
-                cmaes.covariance_resets(),
+                cmaes.covariance_resets().unwrap(),
                 0,
                 "{}: a healthy search must never need the degeneracy reset",
                 landscape.name()
             );
-            let covariance = cmaes.covariance().unwrap();
-            let ratio = rayleigh(&covariance, &flat) / rayleigh(&covariance, &steep);
+            let covariance = cmaes
+                .covariance()
+                .unwrap()
+                .expect("a completed CMA-ES run has covariance state");
+            let ratio = atune_bench::cmaes_bench::rayleigh(&covariance, &flat)
+                / atune_bench::cmaes_bench::rayleigh(&covariance, &steep);
             anisotropic += usize::from(ratio >= 1.5);
             ratios.push(ratio);
         }
@@ -668,10 +674,10 @@ fn the_covariance_learns_the_landscapes_geometry() {
             ),
         );
         assert!(
-            median(&ratios) >= 2.0,
+            support::median(&ratios) >= 2.0,
             "{}: median flat/steep variance ratio {:.2} is too close to isotropic",
             landscape.name(),
-            median(&ratios)
+            support::median(&ratios)
         );
     }
 }
@@ -682,9 +688,9 @@ fn the_covariance_learns_the_landscapes_geometry() {
 /// can quietly make the distinguishing problem easy.
 #[test]
 fn the_fixtures_are_ill_conditioned_rotated_and_off_centre() {
-    let rotated = Landscape::rotated_ellipsoid(DIM, CONDITION).unwrap();
-    let aligned = Landscape::ellipsoid(DIM, CONDITION).unwrap();
-    let sphere = Landscape::sphere(DIM).unwrap();
+    let rotated = Landscape::try_new_with_rotated_ellipsoid(DIM, CONDITION).unwrap();
+    let aligned = Landscape::try_new_with_ellipsoid(DIM, CONDITION).unwrap();
+    let sphere = Landscape::try_new_with_sphere(DIM).unwrap();
 
     // 1. The conditioning is real, and the rotation does not change it (an
     //    orthogonal change of basis preserves the spectrum) — which is what makes
@@ -748,31 +754,46 @@ fn the_fixtures_are_ill_conditioned_rotated_and_off_centre() {
 /// (`crates/atune/tests/cmaes_state_seam.rs`).
 #[test]
 fn the_same_seed_reproduces_the_whole_run() {
-    let landscape = Landscape::rotated_ellipsoid(DIM, CONDITION).unwrap();
+    let landscape = Landscape::try_new_with_rotated_ellipsoid(DIM, CONDITION).unwrap();
 
-    let a: RunReport = run(Searcher::Cmaes, &landscape, 80, 4).unwrap();
-    let b: RunReport = run(Searcher::Cmaes, &landscape, 80, 4).unwrap();
+    let a: RunReport = atune_bench::cmaes_bench::run(Searcher::Cmaes, &landscape, 80, 4).unwrap();
+    let b: RunReport = atune_bench::cmaes_bench::run(Searcher::Cmaes, &landscape, 80, 4).unwrap();
     assert_eq!(a, b, "same seed must reproduce the whole CMA-ES run");
 
-    let c = run(Searcher::Cmaes, &landscape, 80, 5).unwrap();
+    let c = atune_bench::cmaes_bench::run(Searcher::Cmaes, &landscape, 80, 5).unwrap();
     assert_ne!(a.curve, c.curve, "a different study seed must move the run");
 
     // The learned distribution is reproduced too, not only the trace it produced.
-    let (report_a, cmaes_a) = run_cmaes(&landscape, 80, 4).unwrap();
-    let (report_b, cmaes_b) = run_cmaes(&landscape, 80, 4).unwrap();
+    let (report_a, cmaes_a) = atune_bench::cmaes_bench::run_cmaes(&landscape, 80, 4).unwrap();
+    let (report_b, cmaes_b) = atune_bench::cmaes_bench::run_cmaes(&landscape, 80, 4).unwrap();
     assert_eq!(report_a, report_b);
     assert_eq!(report_a.points, a.points, "both drivers must agree");
-    assert_eq!(cmaes_a.mean(), cmaes_b.mean());
-    assert_eq!(cmaes_a.sigma(), cmaes_b.sigma());
-    assert_eq!(cmaes_a.covariance(), cmaes_b.covariance());
-    assert_eq!(cmaes_a.generation(), cmaes_b.generation());
-    assert!(
-        cmaes_a.generation() >= 6,
-        "the pinned run must cover several generations, got {}",
-        cmaes_a.generation()
+    assert_eq!(
+        cmaes_a.mean().unwrap().expect("mean initialized"),
+        cmaes_b.mean().unwrap().expect("mean initialized")
     );
     assert_eq!(
-        cmaes_a.driven().len(),
+        cmaes_a.sigma().unwrap().expect("sigma initialized"),
+        cmaes_b.sigma().unwrap().expect("sigma initialized")
+    );
+    assert_eq!(
+        cmaes_a
+            .covariance()
+            .unwrap()
+            .expect("covariance initialized"),
+        cmaes_b
+            .covariance()
+            .unwrap()
+            .expect("covariance initialized")
+    );
+    assert_eq!(cmaes_a.generation().unwrap(), cmaes_b.generation().unwrap());
+    assert!(
+        cmaes_a.generation().unwrap() >= 6,
+        "the pinned run must cover several generations, got {}",
+        cmaes_a.generation().unwrap()
+    );
+    assert_eq!(
+        cmaes_a.driven().unwrap().len(),
         DIM,
         "every declared dimension must be CMA-ES-driven on these fixtures"
     );

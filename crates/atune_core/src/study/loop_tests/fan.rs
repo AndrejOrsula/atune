@@ -1,6 +1,16 @@
 //! Fan visibility: reading per-seed fans and executing aligned fan reports.
 
-use super::*;
+use super::support;
+use crate::clock::ManualClock;
+use crate::error::{Error, Result};
+use crate::objective::{Outcome, TrialCtx};
+use crate::scheduler::{Command, Decision, Scheduler};
+use crate::seed_protocol::{FAN_BLOB_KIND, FAN_BLOB_VERSION, ReplicateFan, ReplicateResult};
+use crate::storage::{MemStorage, StateBlob, Storage};
+use crate::study::{Budget, Study, StudyConfig, StudyView};
+use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[test]
 fn study_reads_a_fan_from_its_independent_typed_scope() {
@@ -11,10 +21,10 @@ fn study_reads_a_fan_from_its_independent_typed_scope() {
         .create(StudyConfig::new("typed-fan"))
         .unwrap();
     let trial = storage.create_trial(study.id(), None).unwrap().id;
-    let fan = ReplicateFan::from_tune(vec![ReplicateResult::new(0, 7, vec![1.0])]);
+    let fan = ReplicateFan::new_with_tune(vec![ReplicateResult::new(0, 7, vec![1.0])]);
     storage
         .put_state(
-            fan_scope(study.id(), trial),
+            crate::seed_protocol::fan_scope(study.id(), trial),
             StateBlob::encode(FAN_BLOB_KIND, FAN_BLOB_VERSION, &fan).unwrap(),
         )
         .unwrap();
@@ -66,18 +76,18 @@ fn a_scheduler_reads_the_finishing_trials_fan_at_trial_end() {
         .scheduler(Arc::new(FanWatcher {
             seen: Arc::clone(&seen),
         }))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .seed_protocol(SeedProtocol::new().with_tune_seeds(3))
         .create(
             StudyConfig::new("fan-visible")
                 .with_seed(11)
-                .with_space(counter_space()),
+                .with_space(support::counter_space()),
         )
         .unwrap();
 
     study
         .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
-            let value = ctx.suggest("x", &dist_x())?.as_f64().unwrap();
+            let value = ctx.suggest("x", &support::dist_x())?.as_f64().unwrap();
             Ok(value.into())
         })
         .unwrap();
@@ -147,7 +157,7 @@ fn patient_preserves_both_positive_and_rejected_fan_capabilities() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .scheduler(Arc::new(scheduler))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .seed_protocol(SeedProtocol::new().with_tune_seeds(2))
         .create(StudyConfig::new("patient-fan-aligned"))
         .unwrap();
@@ -205,7 +215,7 @@ fn aligned_fan_reports_are_aggregated_and_one_decision_prunes_the_whole_fan() {
         .scheduler(Arc::new(AggregateFanPruner {
             seen: Arc::clone(&seen),
         }))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .seed_protocol(SeedProtocol::new().with_tune_seeds(3))
         .create(StudyConfig::new("fan-aggregate"))
         .unwrap();
@@ -233,7 +243,7 @@ fn a_cut_short_pruned_fan_still_consumes_the_durable_fidelity_budget() {
 
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(3).with_fidelity_units(3))
+        .budget(Budget::new_with_trials(3).with_fidelity_units(3))
         .seed_protocol(SeedProtocol::new().with_tune_seeds(2))
         .create(StudyConfig::new("pruned-fan-fidelity"))
         .unwrap();
@@ -270,22 +280,22 @@ fn every_core_builtin_executes_an_aligned_two_seed_report() {
 
     let schedulers: Vec<(&str, Arc<dyn Scheduler>)> = vec![
         ("nop", Arc::new(NopScheduler::new())),
-        ("asha", Arc::new(AshaPruner::new(10, 90, 3).unwrap())),
+        ("asha", Arc::new(AshaPruner::try_new(10, 90, 3).unwrap())),
         (
             "hyperband",
-            Arc::new(HyperbandPruner::new(10, 90, 3).unwrap()),
+            Arc::new(HyperbandPruner::try_new(10, 90, 3).unwrap()),
         ),
         ("median", Arc::new(MedianPruner::new())),
         ("wilcoxon", Arc::new(WilcoxonPruner::new())),
-        ("freeze-thaw", Arc::new(FreezeThaw::new(100).unwrap())),
-        ("pbt", Arc::new(Pbt::new(100).unwrap())),
+        ("freeze-thaw", Arc::new(FreezeThaw::try_new(100).unwrap())),
+        ("pbt", Arc::new(Pbt::try_new(100).unwrap())),
     ];
 
     for (name, scheduler) in schedulers {
         let study = Study::builder()
             .clock(Arc::new(ManualClock::new(0)))
             .scheduler(scheduler)
-            .budget(Budget::trials(1))
+            .budget(Budget::new_with_trials(1))
             .seed_protocol(SeedProtocol::new().with_tune_seeds(2))
             .create(StudyConfig::new(format!("fan-{name}")))
             .unwrap_or_else(|error| panic!("{name} rejected fan creation: {error}"));
@@ -318,7 +328,7 @@ fn misaligned_fan_steps_fail_loudly() {
     let calls = AtomicUsize::new(0);
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .seed_protocol(SeedProtocol::new().with_tune_seeds(2))
         .create(StudyConfig::new("fan-misaligned"))
         .unwrap();

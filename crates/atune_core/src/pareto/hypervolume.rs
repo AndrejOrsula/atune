@@ -160,7 +160,8 @@ pub fn nadir_point(points: &[Vec<f64>], directions: &[Direction]) -> Option<Vec<
         match nadir.as_mut() {
             None => nadir = Some(point.clone()),
             Some(worst) => {
-                for ((slot, value), direction) in worst.iter_mut().zip(point).zip(directions) {
+                let objective_values = worst.iter_mut().zip(point).zip(directions);
+                for ((slot, value), direction) in objective_values {
                     let is_worse = match direction {
                         Direction::Minimize => *value > *slot,
                         Direction::Maximize => *value < *slot,

@@ -130,4 +130,4 @@ cargo run --release -p atune_bench --bin atune-mo-suite -- --problems zdt1,zdt2,
 ```
 
 Use `NAME:DIM` to override a dimension. Output schema and metric definitions
-are in `src/bin/atune_mo_suite.rs` and `src/nsga2_bench.rs`.
+are in `src/nsga2_bench/mo_report.rs` and `src/nsga2_bench/mo_problem.rs`.

@@ -1,9 +1,10 @@
 //! Pareto dominance and Deb's fast non-dominated sort.
 
-use crate::pareto::Point;
-use crate::pareto::constraint::{is_feasible, total_violation};
+use crate::pareto::constraint;
+use crate::pareto::{Point, ViolationRank};
 use crate::study::Direction;
 use core::cmp::Ordering;
+use std::collections::BTreeMap;
 
 /// Whether `values` can take part in a comparison at all.
 ///
@@ -60,7 +61,8 @@ pub fn dominates(a: &[f64], b: &[f64], directions: &[Direction]) -> bool {
         return true;
     }
     let mut strictly_better = false;
-    for ((x, y), direction) in a.iter().zip(b).zip(directions) {
+    let objective_pairs = a.iter().zip(b).zip(directions);
+    for ((x, y), direction) in objective_pairs {
         match direction {
             Direction::Minimize => {
                 if x > y {
@@ -89,12 +91,16 @@ pub fn dominates(a: &[f64], b: &[f64], directions: &[Direction]) -> bool {
 /// `a` constrained-dominates `b` iff any of:
 ///
 /// 1. `a` is feasible and `b` is not;
-/// 2. both are infeasible and `a`'s **total violation** is strictly smaller;
+/// 2. both are infeasible and `a`'s positive-sum violation rank is strictly
+///    smaller ([`compare_violations`](crate::pareto::compare_violations));
 /// 3. both are feasible and `a` [`dominates`] `b`.
 ///
 /// A constraint value is satisfied at `≤ 0` and violated above it
-/// ([`is_feasible`], [`total_violation`]); a `NaN` constraint counts as
-/// infinitely violated, so it can never look satisfied.
+/// ([`is_feasible`](crate::pareto::is_feasible),
+/// [`total_violation`](crate::pareto::total_violation)); a `NaN` constraint
+/// counts as infinitely violated, so it can never look satisfied. The scalar
+/// total may overflow for finite inputs; the comparison keeps those finite
+/// sums ordered.
 ///
 /// Objective comparability is checked before any constraint branch. A `NaN` or
 /// wrong-arity objective therefore never wins by being feasible or by having a
@@ -155,11 +161,13 @@ pub fn constrained_dominates(a: Point<'_>, b: Point<'_>, directions: &[Direction
         (None, None) => dominates(a.values, b.values, directions),
         (Some(_), None) => true,
         (None, Some(_)) => false,
-        (Some(ca), Some(cb)) => match (is_feasible(ca), is_feasible(cb)) {
+        (Some(ca), Some(cb)) => match (constraint::is_feasible(ca), constraint::is_feasible(cb)) {
             (true, true) => dominates(a.values, b.values, directions),
             (true, false) => true,
             (false, true) => false,
-            (false, false) => total_violation(ca) < total_violation(cb),
+            (false, false) => {
+                ViolationRank::from_constraints(ca) < ViolationRank::from_constraints(cb)
+            }
         },
     }
 }
@@ -171,7 +179,8 @@ pub fn constrained_dominates(a: Point<'_>, b: Point<'_>, directions: &[Direction
 ///
 /// 1. a declared constraint vector outranks an undeclared candidate;
 /// 2. feasible declared candidates outrank infeasible ones;
-/// 3. two infeasible declared candidates compare by total positive violation;
+/// 3. two infeasible declared candidates compare by positive-sum violation
+///    rank, preserving the order of finite sums if their scalar totals overflow;
 /// 4. objective direction compares candidates that are otherwise tied; and
 /// 5. trial number is the deterministic final tie-break.
 ///
@@ -206,11 +215,14 @@ pub(crate) fn quality_cmp(
             if a_constraints.len() != b_constraints.len() {
                 return a_trial.cmp(&b_trial);
             }
-            match (is_feasible(a_constraints), is_feasible(b_constraints)) {
+            match (
+                constraint::is_feasible(a_constraints),
+                constraint::is_feasible(b_constraints),
+            ) {
                 (true, false) => Ordering::Less,
                 (false, true) => Ordering::Greater,
-                (false, false) => total_violation(a_constraints)
-                    .total_cmp(&total_violation(b_constraints))
+                (false, false) => ViolationRank::from_constraints(a_constraints)
+                    .cmp(&ViolationRank::from_constraints(b_constraints))
                     .then(a_trial.cmp(&b_trial)),
                 (true, true) => {
                     objective_cmp(a.values, b.values, directions).then(a_trial.cmp(&b_trial))
@@ -274,9 +286,9 @@ fn objective_cmp(a: &[f64], b: &[f64], directions: &[Direction]) -> Ordering {
 /// let b = [1.0, 3.0];
 /// let c = [2.0, 2.0];
 /// let points = [
-///     Point::unconstrained(&a),
-///     Point::unconstrained(&b),
-///     Point::unconstrained(&c),
+///     Point::new_with_unconstrained(&a),
+///     Point::new_with_unconstrained(&b),
+///     Point::new_with_unconstrained(&c),
 /// ];
 /// let fronts = fast_non_dominated_sort(&points, &[Minimize, Minimize]);
 /// assert_eq!(fronts, vec![vec![0], vec![1, 2]]);
@@ -379,15 +391,75 @@ pub fn pareto_front_indices(points: &[Point<'_>], directions: &[Direction]) -> V
 ///
 /// This is the constraint layer of [`constrained_dominates`]: declared results
 /// outrank undeclared ones, feasible results outrank infeasible ones, and when
-/// feasibility is absent the least total violation survives. Equal-status
+/// feasibility is absent the least positive-sum violation rank survives
+/// ([`compare_violations`](crate::pareto::compare_violations)). Equal-status
 /// candidates remain together so their real objectives can rank them later.
 /// Different declared widths remain incomparable, exactly as in the canonical
 /// relation.
+///
+/// The result is front `0` of [`fast_non_dominated_sort`] under a neutral
+/// objective, ascending, computed in one pass that finds each declared
+/// width's best standing and one that keeps the candidates reaching it:
+/// linear in the candidates where the pairwise sort is quadratic. A
+/// property test holds the two equal.
 pub(crate) fn constraint_front_indices(constraints: &[&[f64]]) -> Vec<usize> {
-    let neutral_objective = [0.0];
-    let points: Vec<Point<'_>> = constraints
+    let standings: Vec<Standing> = constraints
         .iter()
-        .map(|values| Point::new(&neutral_objective, values))
+        .map(|values| match Point::new(&[], values).constraints {
+            None => Standing::Undeclared,
+            Some(declared) if constraint::is_feasible(declared) => {
+                Standing::Feasible(declared.len())
+            }
+            Some(declared) => {
+                Standing::Infeasible(declared.len(), ViolationRank::from_constraints(declared))
+            }
+        })
         .collect();
-    pareto_front_indices(&points, &[Direction::Minimize])
+
+    // Each declared width's best standing: `None` once a member is feasible,
+    // else the least violation rank among its members.
+    let mut best: BTreeMap<usize, Option<&ViolationRank>> = BTreeMap::new();
+    for standing in &standings {
+        match standing {
+            Standing::Undeclared => {}
+            Standing::Feasible(width) => {
+                best.insert(*width, None);
+            }
+            Standing::Infeasible(width, rank) => {
+                let slot = best.entry(*width).or_insert(Some(rank));
+                if let Some(least) = slot.as_mut()
+                    && rank < *least
+                {
+                    *least = rank;
+                }
+            }
+        }
+    }
+
+    standings
+        .iter()
+        .enumerate()
+        .filter(|(_, standing)| match standing {
+            // Any declared result dominates an undeclared one.
+            Standing::Undeclared => best.is_empty(),
+            // Nothing of the same width dominates a feasible result.
+            Standing::Feasible(_) => true,
+            // A feasible member of the same width, or a lesser violation,
+            // dominates an infeasible one.
+            Standing::Infeasible(width, rank) => {
+                matches!(best.get(width), Some(Some(least)) if *least == rank)
+            }
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// A candidate's standing in the constraint layer of [`constrained_dominates`].
+enum Standing {
+    /// No constraint vector declared.
+    Undeclared,
+    /// A declared vector of this width with every value satisfied.
+    Feasible(usize),
+    /// A declared vector of this width with this violation rank.
+    Infeasible(usize, ViolationRank),
 }

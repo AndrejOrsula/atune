@@ -1,9 +1,14 @@
 //! The CLI half: every command in clap's tree, pointed at its `toc` slug.
 
-use super::{CLI_PAGE, SYNTHETIC_SUBCOMMAND, unclassifiable};
 use crate::error::Result;
 use clap::{Command, CommandFactory};
 use std::collections::BTreeMap;
+
+/// The mkdocs page carrying the CLI reference.
+const CLI_PAGE: &str = "reference/cli.md";
+
+/// The clap-synthesised subcommand, which is not part of atune's surface.
+const SYNTHETIC_SUBCOMMAND: &str = "help";
 
 /// Every documented command, as its spelling → `page.md#anchor`.
 ///
@@ -36,7 +41,7 @@ fn collect_commands(
         .chars()
         .all(|character| character.is_ascii_lowercase() || character == '-' || character == ' ')
     {
-        return Err(unclassifiable(format!(
+        return Err(super::unclassifiable(format!(
             "the command `{full_name}` carries a character this generator cannot slug; the anchor \
              on {CLI_PAGE} is the heading's `toc` slug, and only `[a-z-]` and spaces round-trip \
              through it unchanged"

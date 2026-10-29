@@ -22,19 +22,21 @@
     reason = "test helpers may unwrap and cast small counts"
 )]
 
+use atune::error::Error;
 use atune::id::StudyId;
-use atune::prelude::*;
-use atune::space::Distribution;
+use atune::space::{Distribution, ParamValue};
 use atune::storage::{
     ClaimRequest, ClaimTarget, Cursor, FailoverPolicy, ReservationOutcome, ReserveAndCreateRequest,
     Scope, SqliteOptions, SqliteStorage, StateBlob, Storage,
 };
+use atune::study::StudyConfig;
+use atune::trial::TrialState;
 use atune_core::storage::StudyCreateOutcome;
 use atune_core::study::StudyLocator;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 mod support;
 use support::TempDir;
@@ -131,7 +133,7 @@ mod conformance {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = conformance_root().join(format!("study-{n}.db"));
-        Box::new(SqliteStorage::open(path).expect("open a fresh database")) as Box<dyn Storage>
+        Box::new(SqliteStorage::try_new(path).expect("open a fresh database")) as Box<dyn Storage>
     }
 
     atune_core::storage_conformance_tests!(fresh);
@@ -149,7 +151,7 @@ mod lifecycle_conformance {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         Box::new(
-            SqliteStorage::open(conformance_root().join(format!("lifecycle-{n}.db")))
+            SqliteStorage::try_new(conformance_root().join(format!("lifecycle-{n}.db")))
                 .expect("open a fresh lifecycle database"),
         ) as Box<dyn Storage>
     }
@@ -164,7 +166,7 @@ fn the_aggregate_conformance_runner_is_green() {
     let counter = AtomicU64::new(0);
     let factory = || {
         let n = counter.fetch_add(1, Ordering::Relaxed);
-        Box::new(SqliteStorage::open(conformance_root().join(format!("agg-{n}.db"))).unwrap())
+        Box::new(SqliteStorage::try_new(conformance_root().join(format!("agg-{n}.db"))).unwrap())
             as Box<dyn Storage>
     };
     atune_core::storage::conformance::run_all(&factory);
@@ -207,7 +209,7 @@ fn the_gated_build_really_runs_the_concurrent_checks() {
 
 #[test]
 fn generic_lifecycle_failover_requeues_through_the_durable_outbox() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage
         .create_study(StudyConfig::new("sqlite-failover"))
         .unwrap();
@@ -285,7 +287,7 @@ fn sqlite_catalog_worker_child() {
     }
 
     let storage =
-        SqliteStorage::with_options(path, SqliteOptions::new().busy_timeout_millis(30_000))
+        SqliteStorage::try_new_with_options(path, SqliteOptions::new().busy_timeout_millis(30_000))
             .unwrap();
     let outcome = StudyLocator::new(&storage)
         .create_if_empty(StudyConfig::new("process-catalog"))
@@ -360,7 +362,7 @@ fn independent_processes_create_exactly_one_catalog_study() {
         "outcomes: {outcomes:?}"
     );
 
-    let storage = SqliteStorage::open(&path).unwrap();
+    let storage = SqliteStorage::try_new(&path).unwrap();
     let catalog = storage
         .study_catalog()
         .expect("SQLite exposes StudyCatalog");
@@ -374,7 +376,7 @@ fn independent_processes_create_exactly_one_catalog_study() {
     );
     drop(storage);
 
-    let reopened = SqliteStorage::open(&path).unwrap();
+    let reopened = SqliteStorage::try_new(&path).unwrap();
     let listed = reopened
         .study_catalog()
         .expect("SQLite exposes StudyCatalog")
@@ -400,7 +402,7 @@ fn sqlite_budget_worker_child() {
         .unwrap()
         .parse::<u64>()
         .unwrap();
-    let storage = SqliteStorage::with_options(
+    let storage = SqliteStorage::try_new_with_options(
         path,
         SqliteOptions::new()
             .worker(atune::id::WorkerId::new(worker))
@@ -425,7 +427,7 @@ fn sqlite_budget_worker_child() {
 fn independent_processes_cannot_overshoot_the_sqlite_trial_budget() {
     let dir = TempDir::new("process-budget");
     let path = dir.join("study.db");
-    let storage = SqliteStorage::open(&path).unwrap();
+    let storage = SqliteStorage::try_new(&path).unwrap();
     let study = storage
         .create_study(StudyConfig::new("process-budget"))
         .unwrap();
@@ -448,7 +450,7 @@ fn independent_processes_cannot_overshoot_the_sqlite_trial_budget() {
         assert!(child.wait().unwrap().success());
     }
 
-    let storage = SqliteStorage::open(&path).unwrap();
+    let storage = SqliteStorage::try_new(&path).unwrap();
     let (trials, _) = storage.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(trials.len() as u64, PROCESS_BUDGET);
     assert_eq!(
@@ -477,7 +479,7 @@ fn separate_handles_on_one_file_number_trials_contiguously() {
     let dir = TempDir::new("contention");
     let path = dir.join("study.db");
     let study = {
-        let creator = SqliteStorage::open(&path).unwrap();
+        let creator = SqliteStorage::try_new(&path).unwrap();
         assert_eq!(
             creator.journal_mode().unwrap(),
             "wal",
@@ -496,7 +498,7 @@ fn separate_handles_on_one_file_number_trials_contiguously() {
         handles.push(std::thread::spawn(move || {
             // A separate handle means a separate connection: the coordination
             // below happens in SQLite, not in a shared `Mutex`.
-            let storage = SqliteStorage::with_options(
+            let storage = SqliteStorage::try_new_with_options(
                 &path,
                 SqliteOptions::new()
                     .worker(atune::id::WorkerId::new(worker))
@@ -538,7 +540,7 @@ fn separate_handles_on_one_file_number_trials_contiguously() {
     );
 
     // A seventh handle reads the whole study back through `sync`.
-    let reader = SqliteStorage::open(&path).unwrap();
+    let reader = SqliteStorage::try_new(&path).unwrap();
     let (deltas, _) = reader.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(deltas.len(), HANDLES * PER_HANDLE as usize);
     assert!(
@@ -588,7 +590,7 @@ fn many_handles_may_open_one_fresh_file_at_once() {
             let barrier = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
-                SqliteStorage::open(&path).map(|storage| storage.journal_mode())
+                SqliteStorage::try_new(&path).map(|storage| storage.journal_mode())
             }));
         }
         for handle in handles {
@@ -609,7 +611,7 @@ fn many_handles_may_open_one_fresh_file_at_once() {
     );
 
     // …and the file every one of them raced to build is a usable study.
-    let storage = SqliteStorage::open(dir.join("fresh-0.db")).unwrap();
+    let storage = SqliteStorage::try_new(dir.join("fresh-0.db")).unwrap();
     let study = storage.create_study(StudyConfig::new("raced")).unwrap();
     assert_eq!(storage.create_trial(study, None).unwrap().number.get(), 0);
 }
@@ -624,7 +626,7 @@ fn exactly_one_handle_wins_a_transition() {
 
     let dir = TempDir::new("one-winner");
     let path = dir.join("study.db");
-    let owner = SqliteStorage::open(&path).unwrap();
+    let owner = SqliteStorage::try_new(&path).unwrap();
     let study = owner.create_study(StudyConfig::new("racy")).unwrap();
 
     for round in 0..ROUNDS {
@@ -635,7 +637,7 @@ fn exactly_one_handle_wins_a_transition() {
             let path = path.clone();
             let barrier = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
-                let storage = SqliteStorage::with_options(
+                let storage = SqliteStorage::try_new_with_options(
                     &path,
                     SqliteOptions::new().busy_timeout_millis(30_000),
                 )
@@ -671,7 +673,7 @@ fn a_dropped_database_reopens_to_the_same_state() {
     let path = dir.join("study.db");
 
     let (study, trial) = {
-        let storage = SqliteStorage::open(&path).unwrap();
+        let storage = SqliteStorage::try_new(&path).unwrap();
         let study = storage
             .create_study(StudyConfig::new("resume").with_seed(11))
             .unwrap();
@@ -685,12 +687,12 @@ fn a_dropped_database_reopens_to_the_same_state() {
                 &[
                     (
                         "lr".into(),
-                        Distribution::float(0.0, 1.0).unwrap(),
+                        Distribution::try_new_with_float(0.0, 1.0).unwrap(),
                         ParamValue::F64(0.5),
                     ),
                     (
                         "opt".into(),
-                        Distribution::cat_labels(["adam", "sgd"]).unwrap(),
+                        Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap(),
                         ParamValue::Cat(1),
                     ),
                 ],
@@ -712,7 +714,7 @@ fn a_dropped_database_reopens_to_the_same_state() {
         (study, trial.id)
     };
 
-    let resumed = SqliteStorage::open(&path).unwrap();
+    let resumed = SqliteStorage::try_new(&path).unwrap();
     let cfg = resumed.study_config(study).unwrap();
     assert_eq!(cfg.seed(), 11);
     assert_eq!(cfg.name(), "resume");
@@ -723,7 +725,7 @@ fn a_dropped_database_reopens_to_the_same_state() {
     assert_eq!(frozen.params.get("opt"), Some(&ParamValue::Cat(1)));
     assert_eq!(
         frozen.distributions.get("lr"),
-        Some(&Distribution::float(0.0, 1.0).unwrap())
+        Some(&Distribution::try_new_with_float(0.0, 1.0).unwrap())
     );
     assert_eq!(frozen.intermediates, vec![(1, vec![0.9]), (2, vec![0.7])]);
     assert_eq!(frozen.heartbeat_millis, Some(4_242));
@@ -746,7 +748,7 @@ fn a_dropped_database_reopens_to_the_same_state() {
 /// every trial would then wake every reader for nothing.
 #[test]
 fn a_state_write_produces_no_delta() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage.create_study(StudyConfig::new("quiet")).unwrap();
     let trial = storage.create_trial(study, None).unwrap();
 
@@ -776,7 +778,7 @@ fn a_state_write_produces_no_delta() {
 /// cursor movement that nothing in the tree would catch.
 #[test]
 fn a_lost_race_does_not_move_the_cursor() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage.create_study(StudyConfig::new("races")).unwrap();
     let trial = storage.create_trial(study, None).unwrap().id;
     assert!(
@@ -811,7 +813,7 @@ fn failing_a_trial_over_does_not_steal_its_ownership() {
     let dir = TempDir::new("ownership");
     let path = dir.join("study.db");
 
-    let owner = SqliteStorage::with_options(
+    let owner = SqliteStorage::try_new_with_options(
         &path,
         SqliteOptions::new().worker(atune::id::WorkerId::new(1)),
     )
@@ -827,7 +829,7 @@ fn failing_a_trial_over_does_not_steal_its_ownership() {
     );
 
     // A second worker notices the silence and fails the trial over.
-    let rescuer = SqliteStorage::with_options(
+    let rescuer = SqliteStorage::try_new_with_options(
         &path,
         SqliteOptions::new().worker(atune::id::WorkerId::new(2)),
     )
@@ -884,7 +886,7 @@ fn floats_round_trip_bit_for_bit_through_the_file() {
     ];
 
     let (study, trial) = {
-        let storage = SqliteStorage::open(&path).unwrap();
+        let storage = SqliteStorage::try_new(&path).unwrap();
         let study = storage.create_study(StudyConfig::new("floats")).unwrap();
         let trial = storage.create_trial(study, None).unwrap();
         storage
@@ -901,7 +903,7 @@ fn floats_round_trip_bit_for_bit_through_the_file() {
                 trial.id,
                 &[(
                     "x".into(),
-                    Distribution::float(-1e308, 1e308).unwrap(),
+                    Distribution::try_new_with_float(-1e308, 1e308).unwrap(),
                     ParamValue::F64(-0.0),
                 )],
             )
@@ -909,7 +911,7 @@ fn floats_round_trip_bit_for_bit_through_the_file() {
         (study, trial.id)
     };
 
-    let reopened = SqliteStorage::open(&path).unwrap();
+    let reopened = SqliteStorage::try_new(&path).unwrap();
     let frozen = reopened.get_trial(trial).unwrap();
     for (index, expected) in values.iter().enumerate() {
         let (step, got) = &frozen.intermediates[index];
@@ -951,7 +953,7 @@ fn a_newer_schema_version_is_a_clean_error_not_a_misparse() {
     assert_eq!(SqliteStorage::schema_version(&path).unwrap(), None);
 
     {
-        let storage = SqliteStorage::open(&path).unwrap();
+        let storage = SqliteStorage::try_new(&path).unwrap();
         storage.create_study(StudyConfig::new("v1")).unwrap();
     }
     assert_eq!(
@@ -959,14 +961,14 @@ fn a_newer_schema_version_is_a_clean_error_not_a_misparse() {
         Some(atune::storage::SCHEMA_VERSION)
     );
     // Reopening at the current version is fine, and does not re-create anything.
-    SqliteStorage::open(&path).unwrap();
+    SqliteStorage::try_new(&path).unwrap();
 
     // Pretend a newer atune wrote the file.
     let future = atune::storage::SCHEMA_VERSION + 7;
     bump_user_version(&path, future);
     assert_eq!(SqliteStorage::schema_version(&path).unwrap(), Some(future));
 
-    let err = SqliteStorage::open(&path).unwrap_err();
+    let err = SqliteStorage::try_new(&path).unwrap_err();
     let message = err.to_string();
     assert!(
         matches!(err, Error::Storage(_)),
@@ -984,7 +986,7 @@ fn a_v3_database_migrates_to_the_outbox_schema_without_losing_records() {
     let dir = TempDir::new("v3-migration");
     let path = dir.join("study.db");
     let (study, trial) = {
-        let storage = SqliteStorage::open(&path).unwrap();
+        let storage = SqliteStorage::try_new(&path).unwrap();
         let study = storage
             .create_study(StudyConfig::new("before-outbox"))
             .unwrap();
@@ -1005,7 +1007,7 @@ fn a_v3_database_migrates_to_the_outbox_schema_without_losing_records() {
     drop(conn);
 
     assert_eq!(SqliteStorage::schema_version(&path).unwrap(), Some(3));
-    let reopened = SqliteStorage::open(&path).unwrap();
+    let reopened = SqliteStorage::try_new(&path).unwrap();
     assert_eq!(
         SqliteStorage::schema_version(&path).unwrap(),
         Some(atune::storage::SCHEMA_VERSION)
@@ -1044,7 +1046,7 @@ fn bump_user_version(path: &Path, version: u32) {
 fn a_study_is_queryable_as_ordinary_sql() {
     let dir = TempDir::new("queries");
     let path = dir.join("study.db");
-    let storage = SqliteStorage::open(&path).unwrap();
+    let storage = SqliteStorage::try_new(&path).unwrap();
     let study = storage
         .create_study(StudyConfig::new("queryable").with_seed(3))
         .unwrap();
@@ -1063,12 +1065,12 @@ fn a_study_is_queryable_as_ordinary_sql() {
                 &[
                     (
                         "lr".into(),
-                        Distribution::float_log(1e-5, 1e-1).unwrap(),
+                        Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
                         ParamValue::F64(0.001 * (index as f64 + 1.0)),
                     ),
                     (
                         "opt".into(),
-                        Distribution::cat_labels(["adam", "sgd"]).unwrap(),
+                        Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap(),
                         ParamValue::Cat(u32::from(index % 2 == 0)),
                     ),
                 ],
@@ -1087,7 +1089,7 @@ fn a_study_is_queryable_as_ordinary_sql() {
             .unwrap()
             .query_map([], |row| row.get(0))
             .unwrap()
-            .map(std::result::Result::unwrap)
+            .map(Result::unwrap)
             .collect()
     };
 
@@ -1101,7 +1103,7 @@ fn a_study_is_queryable_as_ordinary_sql() {
         .unwrap()
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
         .unwrap()
-        .map(std::result::Result::unwrap)
+        .map(Result::unwrap)
         .collect();
     assert_eq!(best, vec![(1, 1.0), (2, 2.0)]);
 
@@ -1124,7 +1126,7 @@ fn a_study_is_queryable_as_ordinary_sql() {
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
-        .map(std::result::Result::unwrap)
+        .map(Result::unwrap)
         .collect();
     assert_eq!(tags, vec![Some("NaN".to_owned())]);
     // `+inf` is an ordinary REAL, so it sorts last rather than hiding in a tag.
@@ -1143,7 +1145,7 @@ fn a_study_is_queryable_as_ordinary_sql() {
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
-        .map(std::result::Result::unwrap)
+        .map(Result::unwrap)
         .collect();
     assert_eq!(labels, vec!["sgd", "adam", "sgd", "adam", "sgd"]);
 
@@ -1153,7 +1155,7 @@ fn a_study_is_queryable_as_ordinary_sql() {
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
-        .map(std::result::Result::unwrap)
+        .map(Result::unwrap)
         .collect();
     assert_eq!(types, vec!["real"]);
 }
@@ -1168,7 +1170,7 @@ fn a_study_is_queryable_as_ordinary_sql() {
 /// one that diverged, so every query meets the tagged-value case rather than
 /// only the happy one. Returns the trials' row ids.
 fn build_documented_study(path: &Path) -> Vec<i64> {
-    let storage = SqliteStorage::open(path).unwrap();
+    let storage = SqliteStorage::try_new(path).unwrap();
     let study = storage
         .create_study(StudyConfig::new("my-study").with_seed(1))
         .unwrap();
@@ -1185,17 +1187,17 @@ fn build_documented_study(path: &Path) -> Vec<i64> {
                 &[
                     (
                         "lr".into(),
-                        Distribution::float_log(1e-5, 1e-1).unwrap(),
+                        Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
                         ParamValue::F64(0.01),
                     ),
                     (
                         "layers".into(),
-                        Distribution::int(1, 8).unwrap(),
+                        Distribution::try_new_with_int(1, 8).unwrap(),
                         ParamValue::I64(4),
                     ),
                     (
                         "opt".into(),
-                        Distribution::cat_labels(["adam", "sgd"]).unwrap(),
+                        Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap(),
                         ParamValue::Cat(0),
                     ),
                 ],
@@ -1233,7 +1235,7 @@ fn every_documented_example_query_is_correct() {
         .unwrap()
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
         .unwrap()
-        .map(std::result::Result::unwrap)
+        .map(Result::unwrap)
         .collect();
     assert_eq!(best, vec![(1, 0.25), (0, 0.75)]);
 
@@ -1254,7 +1256,7 @@ fn every_documented_example_query_is_correct() {
             ))
         })
         .unwrap()
-        .map(std::result::Result::unwrap)
+        .map(Result::unwrap)
         .collect();
     assert_eq!(
         params,
@@ -1297,7 +1299,7 @@ fn every_documented_example_query_is_correct() {
             ))
         })
         .unwrap()
-        .map(std::result::Result::unwrap)
+        .map(Result::unwrap)
         .collect();
     assert_eq!(
         curve,
@@ -1337,7 +1339,7 @@ fn a_read_only_study_file_can_still_be_read() {
     let path = dir.join("study.db");
 
     let (study, trial) = {
-        let storage = SqliteStorage::open(&path).unwrap();
+        let storage = SqliteStorage::try_new(&path).unwrap();
         let study = storage
             .create_study(StudyConfig::new("archived").with_seed(4))
             .unwrap();
@@ -1357,7 +1359,7 @@ fn a_read_only_study_file_can_still_be_read() {
     let previous = set_mode(&path, 0o444);
 
     // 1. the explicit read-only door…
-    let reader = SqliteStorage::open_read_only(&path).unwrap();
+    let reader = SqliteStorage::try_new_read_only(&path).unwrap();
     assert!(reader.is_read_only());
     assert_eq!(reader.study_config(study).unwrap().name(), "archived");
     let frozen = reader.get_trial(trial).unwrap();
@@ -1382,7 +1384,7 @@ fn a_read_only_study_file_can_still_be_read() {
     // 4. and the ordinary door opens it too, because an up-to-date database is
     //    migrated with no write at all. THIS is the call that used to fail with
     //    "attempt to write a readonly database".
-    let ordinary = SqliteStorage::open(&path).unwrap();
+    let ordinary = SqliteStorage::try_new(&path).unwrap();
     assert_eq!(ordinary.get_trial(trial).unwrap().values, Some(vec![0.25]));
     drop(ordinary);
 
@@ -1405,14 +1407,14 @@ fn an_unwritable_directory_is_a_named_limit_not_a_mystery() {
     let dir = TempDir::new("readonly-dir");
     let path = dir.join("study.db");
     {
-        let storage = SqliteStorage::open(&path).unwrap();
+        let storage = SqliteStorage::try_new(&path).unwrap();
         storage
             .create_study(StudyConfig::new("locked-away"))
             .unwrap();
     }
     let previous = set_mode(dir.path(), 0o555);
 
-    let outcome = SqliteStorage::open_read_only(&path);
+    let outcome = SqliteStorage::try_new_read_only(&path);
     // Restore before asserting, so a failed assertion still leaves a removable
     // temp directory behind.
     set_mode(dir.path(), previous);
@@ -1438,20 +1440,20 @@ fn a_read_only_handle_refuses_a_file_it_would_have_to_migrate() {
     // An empty file is "version 0": the ladder's own name for "nothing built".
     let older = dir.join("older.db");
     rusqlite::Connection::open(&older).unwrap();
-    let err = SqliteStorage::open_read_only(&older).unwrap_err();
+    let err = SqliteStorage::try_new_read_only(&older).unwrap_err();
     assert!(
         matches!(err, Error::Storage(_))
             && err.to_string().contains("must be migrated")
-            && err.to_string().contains("SqliteStorage::open"),
+            && err.to_string().contains("SqliteStorage::try_new"),
         "{err:?}"
     );
 
     // …and a file from the future is refused by both doors, naming both versions.
     let newer = dir.join("newer.db");
-    SqliteStorage::open(&newer).unwrap();
+    SqliteStorage::try_new(&newer).unwrap();
     let future = atune::storage::SCHEMA_VERSION + 3;
     bump_user_version(&newer, future);
-    let err = SqliteStorage::open_read_only(&newer).unwrap_err();
+    let err = SqliteStorage::try_new_read_only(&newer).unwrap_err();
     assert!(
         err.to_string().contains(&future.to_string())
             && err
@@ -1462,7 +1464,8 @@ fn a_read_only_handle_refuses_a_file_it_would_have_to_migrate() {
 
     // A path that is not there is reported, never created.
     let missing = dir.join("nope.db");
-    SqliteStorage::open_read_only(&missing).expect_err("read-only open must reject a missing file");
+    let _ = SqliteStorage::try_new_read_only(&missing)
+        .expect_err("read-only open must reject a missing file");
     assert!(
         !missing.exists(),
         "a read-only open must not create the file"
@@ -1490,7 +1493,7 @@ fn an_unconvertible_read_only_file_fails_at_once_and_says_why() {
     let previous = set_mode(&path, 0o444);
 
     let start = std::time::Instant::now();
-    let outcome = SqliteStorage::with_options(
+    let outcome = SqliteStorage::try_new_with_options(
         &path,
         // A budget long enough that spinning it out would be unmistakable.
         SqliteOptions::new().busy_timeout_millis(30_000),
@@ -1500,7 +1503,7 @@ fn an_unconvertible_read_only_file_fails_at_once_and_says_why() {
 
     let err = outcome.expect_err("a read-only rollback database cannot be opened for writing");
     assert!(
-        err.to_string().contains("open_read_only"),
+        err.to_string().contains("SqliteStorage::try_new_read_only"),
         "the failure must point at the door that works: {err}"
     );
     assert!(

@@ -9,7 +9,7 @@ use core::cmp::Ordering;
 use std::collections::VecDeque;
 
 use super::arithmetic::Volume;
-use super::hypervolume::{MAX_EXACT_HYPERVOLUME_DIM, hv_1d, hv_2d, hv_3d, hypervolume, minimise};
+use super::hypervolume::{self, MAX_EXACT_HYPERVOLUME_DIM};
 use crate::error::{Error, Result};
 use crate::study::Direction;
 
@@ -17,11 +17,12 @@ use crate::study::Direction;
 /// exactly by the WFG algorithm.
 ///
 /// The same quantity, reference-point contract and point-skipping rules as
-/// [`hypervolume`]: a point that is malformed, non-finite, or that does not
+/// [`hypervolume`](fn@crate::pareto::hypervolume): a point that is malformed,
+/// non-finite, or that does not
 /// strictly beat `reference` in every objective encloses no volume and is
 /// skipped; duplicates and dominated points add nothing. The difference is the
 /// dimension: up to [`MAX_EXACT_HYPERVOLUME_DIM`] objectives this **delegates**
-/// to [`hypervolume`] and returns exactly its result, and above that it runs
+/// to [`hypervolume`](fn@crate::pareto::hypervolume) and returns exactly its result, and above that it runs
 /// WFG instead of refusing.
 ///
 /// # Algorithm and cost
@@ -41,7 +42,7 @@ use crate::study::Direction;
 /// for the population sizes a sampler works with (tens to a few hundred points
 /// in 4–6 objectives); it is not a tool for scoring ten thousand points in ten
 /// objectives. That is why this is a separate entry point rather than a change
-/// to [`hypervolume`].
+/// to [`hypervolume`](fn@crate::pareto::hypervolume).
 ///
 /// Near the exponent limits, volume arithmetic uses scaled exponents with
 /// `f64` precision. A final result that overflows `f64` is reported as `+∞`;
@@ -77,7 +78,7 @@ pub fn hypervolume_wfg(
     let dim = directions.len();
     if dim <= MAX_EXACT_HYPERVOLUME_DIM {
         // Includes `dim == 0`, which `hypervolume` rejects.
-        return hypervolume(points, reference, directions);
+        return hypervolume::hypervolume(points, reference, directions);
     }
     if reference.len() != dim {
         return Err(Error::InvalidSpace(format!(
@@ -90,7 +91,7 @@ pub fn hypervolume_wfg(
             "hypervolume reference point must be finite".into(),
         ));
     }
-    let (reference, minimised) = minimise(points, reference, directions);
+    let (reference, minimised) = hypervolume::minimise(points, reference, directions);
     let rows = minimised.iter().map(Vec::as_slice);
     if super::arithmetic::needs_scaling(&rows, &reference) {
         Ok(wfg_scaled(minimised, &reference).to_f64())
@@ -111,9 +112,9 @@ pub(super) fn hv_minimised<V: Volume>(rows: &[Vec<f64>], reference: &[f64]) -> V
     }
     match reference.len() {
         0 => V::zero(),
-        1 => hv_1d::<V>(rows, reference),
-        2 => hv_2d::<V>(rows, reference),
-        3 => hv_3d::<V>(rows, reference),
+        1 => hypervolume::hv_1d::<V>(rows, reference),
+        2 => hypervolume::hv_2d::<V>(rows, reference),
+        3 => hypervolume::hv_3d::<V>(rows, reference),
         _ => {
             let volume = wfg_with::<V>(rows.to_vec(), reference);
             if volume.is_finite() {

@@ -31,7 +31,7 @@ const GRID_TOLERANCE: f64 = 1e-9;
 /// `2^20` points — roughly 16 MiB of [`ParamValue`] — is far more than a
 /// `Grid` sampler could plausibly exhaust, and bounding it is what keeps
 /// `grid_values` a *total* function: a distribution such as
-/// `Distribution::int(0, i64::MAX)` reports its true
+/// `Distribution::try_new_with_int(0, i64::MAX)` reports its true
 /// [`cardinality`](Distribution::cardinality) but declines to enumerate it,
 /// instead of aborting the process on a capacity overflow.
 pub const MAX_GRID_POINTS: u64 = 1 << 20;
@@ -161,6 +161,12 @@ impl Scale {
     }
 }
 
+impl From<bool> for Scale {
+    fn from(log: bool) -> Self {
+        Self::from_log(log)
+    }
+}
+
 /// The support of one parameter.
 ///
 /// # Validity
@@ -171,7 +177,7 @@ impl Scale {
 /// on this type therefore tolerates an invalid value: transforms return
 /// [`Error::InvalidSpace`], and the predicate-style methods return `false` /
 /// `None`. Nothing panics. Prefer the fallible constructors
-/// ([`Distribution::float`], [`Distribution::int`], …), which validate up
+/// ([`Distribution::try_new_with_float`], [`Distribution::try_new_with_int`], …), which validate up
 /// front; deserialization validates too.
 ///
 /// # Stepped ranges are normalized
@@ -180,11 +186,11 @@ impl Scale {
 /// onto the step grid**, because a `high` that is not reachable from `low` in
 /// whole steps has no consistent meaning: `contains`, `cardinality`,
 /// `grid_values` and `from_unit` would each have to guess. So
-/// `Distribution::float_step(0.0, 11.0, 3.0)` stores `high == 9.0`, and the
+/// `Distribution::try_new_with_stepped_float(0.0, 11.0, 3.0)` stores `high == 9.0`, and the
 /// *effective* bounds are always the ones the distribution reports. A `high`
 /// that reconstructs to the nearest grid point within the bounded
 /// float-rounding allowance is kept bit-for-bit:
-/// `Distribution::float_step(0.0, 0.7, 0.1)` keeps `0.7` and has eight grid
+/// `Distribution::try_new_with_stepped_float(0.0, 0.7, 0.1)` keeps `0.7` and has eight grid
 /// points, even though `0.7 / 0.1` is not exact in binary.
 ///
 /// A hand-built variant skips that normalization, so its `high` may sit off
@@ -238,43 +244,43 @@ impl Distribution {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`] if a bound is not finite or `low > high`.
-    pub fn float(low: f64, high: f64) -> Result<Self> {
-        Self::new_float(low, high, false, None)
+    pub fn try_new_with_float(low: f64, high: f64) -> Result<Self> {
+        Self::try_new_with_float_options(low, high, Scale::Linear, None)
     }
 
     /// A continuous logarithmic float range.
     ///
     /// # Errors
     ///
-    /// As [`Distribution::float`], plus `low` must be strictly positive.
-    pub fn float_log(low: f64, high: f64) -> Result<Self> {
-        Self::new_float(low, high, true, None)
+    /// As [`Distribution::try_new_with_float`], plus `low` must be strictly positive.
+    pub fn try_new_with_log_float(low: f64, high: f64) -> Result<Self> {
+        Self::try_new_with_float_options(low, high, Scale::Log, None)
     }
 
     /// A linear float range discretized to a step grid anchored at `low`.
     ///
     /// ⚠️ **`high` is snapped down onto the grid** when it is not reachable
-    /// from `low` in whole steps — see [`Distribution::new_float`].
+    /// from `low` in whole steps — see [`Distribution::try_new_with_float_options`].
     ///
     /// ```
     /// use atune_core::space::Distribution;
     ///
     /// // 11.0 is not 0.0 + k * 3.0 for any whole k: the bound moves to 9.0.
-    /// let d = Distribution::float_step(0.0, 11.0, 3.0).unwrap();
+    /// let d = Distribution::try_new_with_stepped_float(0.0, 11.0, 3.0).unwrap();
     /// assert!(matches!(d, Distribution::Float { high, .. } if high == 9.0));
     /// assert_eq!(d.cardinality(), Some(4)); // 0, 3, 6, 9
     ///
     /// // 0.7 reconstructs to the nearest grid point, so it is kept.
-    /// let e = Distribution::float_step(0.0, 0.7, 0.1).unwrap();
+    /// let e = Distribution::try_new_with_stepped_float(0.0, 0.7, 0.1).unwrap();
     /// assert!(matches!(e, Distribution::Float { high, .. } if high == 0.7));
     /// assert_eq!(e.cardinality(), Some(8));
     /// ```
     ///
     /// # Errors
     ///
-    /// As [`Distribution::float`], plus `step` must be finite and positive.
-    pub fn float_step(low: f64, high: f64, step: f64) -> Result<Self> {
-        Self::new_float(low, high, false, Some(step))
+    /// As [`Distribution::try_new_with_float`], plus `step` must be finite and positive.
+    pub fn try_new_with_stepped_float(low: f64, high: f64, step: f64) -> Result<Self> {
+        Self::try_new_with_float_options(low, high, Scale::Linear, Some(step))
     }
 
     /// The general float constructor.
@@ -297,14 +303,19 @@ impl Distribution {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`] if a bound or the step is not finite,
-    /// `low > high`, `step <= 0`, `log` with `low <= 0`, or `log` combined
+    /// `low > high`, `step <= 0`, `Scale::Log` with `low <= 0`, or logarithmic scale combined
     /// with a step (a logarithmic *and* uniformly stepped grid is
     /// ill-defined; Optuna rejects it too).
-    pub fn new_float(low: f64, high: f64, log: bool, step: Option<f64>) -> Result<Self> {
+    pub fn try_new_with_float_options(
+        low: f64,
+        high: f64,
+        scale: Scale,
+        step: Option<f64>,
+    ) -> Result<Self> {
         let dist = Self::Float {
             low,
             high,
-            log,
+            log: scale.is_log(),
             step,
         };
         dist.validate()?;
@@ -316,57 +327,57 @@ impl Distribution {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`] if `low > high`.
-    pub fn int(low: i64, high: i64) -> Result<Self> {
-        Self::new_int(low, high, false, 1)
+    pub fn try_new_with_int(low: i64, high: i64) -> Result<Self> {
+        Self::try_new_with_int_options(low, high, Scale::Linear, 1)
     }
 
     /// A logarithmic integer range (implies unit step).
     ///
     /// # Errors
     ///
-    /// As [`Distribution::int`], plus `low` must be strictly positive.
-    pub fn int_log(low: i64, high: i64) -> Result<Self> {
-        Self::new_int(low, high, true, 1)
+    /// As [`Distribution::try_new_with_int`], plus `low` must be strictly positive.
+    pub fn try_new_with_log_int(low: i64, high: i64) -> Result<Self> {
+        Self::try_new_with_int_options(low, high, Scale::Log, 1)
     }
 
     /// A linear integer range discretized to a step grid anchored at `low`.
     ///
     /// ⚠️ **`high` is snapped down onto the grid** when it is not reachable
-    /// from `low` in whole steps — see [`Distribution::new_int`].
+    /// from `low` in whole steps — see [`Distribution::try_new_with_int_options`].
     ///
     /// ```
     /// use atune_core::space::Distribution;
     ///
-    /// let d = Distribution::int_step(0, 10, 3).unwrap();
+    /// let d = Distribution::try_new_with_stepped_int(0, 10, 3).unwrap();
     /// assert!(matches!(d, Distribution::Int { high, .. } if high == 9));
     /// assert_eq!(d.cardinality(), Some(4)); // 0, 3, 6, 9
     /// ```
     ///
     /// # Errors
     ///
-    /// As [`Distribution::int`], plus `step` must be at least `1`.
-    pub fn int_step(low: i64, high: i64, step: i64) -> Result<Self> {
-        Self::new_int(low, high, false, step)
+    /// As [`Distribution::try_new_with_int`], plus `step` must be at least `1`.
+    pub fn try_new_with_stepped_int(low: i64, high: i64, step: i64) -> Result<Self> {
+        Self::try_new_with_int_options(low, high, Scale::Linear, step)
     }
 
     /// The general integer constructor.
     ///
     /// # Normalization
     ///
-    /// As [`Distribution::new_float`]: with `step > 1` the stored `high`
+    /// As [`Distribution::try_new_with_float_options`]: with `step > 1` the stored `high`
     /// becomes `low + n * step` where `n = (high - low) / step` (integer
     /// division), so the reported upper bound is always attainable. Integer
     /// arithmetic is exact, so no tolerance is involved.
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidSpace`] if `low > high`, `step < 1`, `log` with
-    /// `low <= 0`, or `log` with `step != 1`.
-    pub fn new_int(low: i64, high: i64, log: bool, step: i64) -> Result<Self> {
+    /// [`Error::InvalidSpace`] if `low > high`, `step < 1`, logarithmic scale with
+    /// `low <= 0`, or logarithmic scale with `step != 1`.
+    pub fn try_new_with_int_options(low: i64, high: i64, scale: Scale, step: i64) -> Result<Self> {
         let dist = Self::Int {
             low,
             high,
-            log,
+            log: scale.is_log(),
             step,
         };
         dist.validate()?;
@@ -375,7 +386,7 @@ impl Distribution {
 
     /// A categorical distribution over an already-validated choice set.
     #[must_use]
-    pub const fn cat(choices: CatChoices) -> Self {
+    pub const fn new_with_categorical_choices(choices: CatChoices) -> Self {
         Self::Cat { choices }
     }
 
@@ -384,19 +395,19 @@ impl Distribution {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`] if the labels are empty or contain duplicates.
-    pub fn cat_labels<I, S>(labels: I) -> Result<Self>
+    pub fn try_new_with_categorical_labels<I, S>(labels: I) -> Result<Self>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
         Ok(Self::Cat {
-            choices: CatChoices::new(labels)?,
+            choices: CatChoices::try_new(labels)?,
         })
     }
 
     /// A boolean distribution.
     #[must_use]
-    pub const fn boolean() -> Self {
+    pub const fn new_with_boolean() -> Self {
         Self::Bool
     }
 
@@ -405,7 +416,7 @@ impl Distribution {
     /// Called by every constructor and by deserialization, always *after*
     /// [`validate`](Distribution::validate) — it assumes `low <= high` and a
     /// positive step. Continuous, categorical and unit-step distributions pass
-    /// through untouched. See [`Distribution::new_float`] for the contract.
+    /// through untouched. See [`Distribution::try_new_with_float_options`] for the contract.
     fn normalized(self) -> Self {
         match self {
             Self::Float {
@@ -460,8 +471,10 @@ impl Distribution {
     /// superset, and (for a stepped support) a grid still anchored so that
     /// every point `seed` supported remains supported.
     ///
-    /// A *predicate*, deliberately kept off the suggest hot path: the
-    /// monotonicity property test and `atune doctor` are its consumers.
+    /// A *predicate*, deliberately kept off the suggest hot path: the growth
+    /// tests are its consumers, the monotonicity property test
+    /// `growth_keeps_every_seed_value_supported` (`space/growth/tests.rs`)
+    /// among them.
     #[must_use]
     #[expect(
         clippy::similar_names,
@@ -753,7 +766,7 @@ impl Distribution {
     ///
     /// The returned vector has [`cardinality`](Distribution::cardinality)
     /// elements, which is why the [`MAX_GRID_POINTS`] ceiling exists: an
-    /// unbounded range such as `Distribution::int(0, i64::MAX)` returns `None`
+    /// unbounded range such as `Distribution::try_new_with_int(0, i64::MAX)` returns `None`
     /// rather than attempting — and failing — to allocate its grid. Nothing
     /// here can panic or exhaust memory.
     #[must_use]
@@ -818,13 +831,13 @@ impl Distribution {
     /// ```
     /// use atune_core::space::Distribution;
     ///
-    /// let a = Distribution::float(0.0, 1.0).unwrap();
-    /// let b = Distribution::float(0.0, 2.0).unwrap();
+    /// let a = Distribution::try_new_with_float(0.0, 1.0).unwrap();
+    /// let b = Distribution::try_new_with_float(0.0, 2.0).unwrap();
     /// assert!(a.is_compatible_with(&b));                       // bounds may drift
-    /// assert!(!a.is_compatible_with(&Distribution::float_log(1.0, 2.0).unwrap()));
+    /// assert!(!a.is_compatible_with(&Distribution::try_new_with_log_float(1.0, 2.0).unwrap()));
     ///
-    /// let x = Distribution::cat_labels(["adam", "sgd"]).unwrap();
-    /// let y = Distribution::cat_labels(["adam", "sgd", "rmsprop"]).unwrap();
+    /// let x = Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap();
+    /// let y = Distribution::try_new_with_categorical_labels(["adam", "sgd", "rmsprop"]).unwrap();
     /// assert!(!x.is_compatible_with(&y));                      // choice sets may not
     /// ```
     #[must_use]
@@ -1318,61 +1331,61 @@ mod tests {
     #[test]
     fn constructors_reject_malformed_spaces() {
         assert!(matches!(
-            Distribution::float(1.0, 0.0),
+            Distribution::try_new_with_float(1.0, 0.0),
             Err(Error::InvalidSpace(_))
         ));
         assert!(matches!(
-            Distribution::float(f64::NAN, 1.0),
+            Distribution::try_new_with_float(f64::NAN, 1.0),
             Err(Error::InvalidSpace(_))
         ));
         assert!(matches!(
-            Distribution::float(0.0, f64::INFINITY),
+            Distribution::try_new_with_float(0.0, f64::INFINITY),
             Err(Error::InvalidSpace(_))
         ));
         assert!(matches!(
-            Distribution::float_log(0.0, 1.0),
+            Distribution::try_new_with_log_float(0.0, 1.0),
             Err(Error::InvalidSpace(_))
         ));
         assert!(matches!(
-            Distribution::float_log(-1.0, 1.0),
+            Distribution::try_new_with_log_float(-1.0, 1.0),
             Err(Error::InvalidSpace(_))
         ));
         assert!(matches!(
-            Distribution::float_step(0.0, 1.0, 0.0),
+            Distribution::try_new_with_stepped_float(0.0, 1.0, 0.0),
             Err(Error::InvalidSpace(_))
         ));
         assert!(matches!(
-            Distribution::new_float(1.0, 10.0, true, Some(1.0)),
+            Distribution::try_new_with_float_options(1.0, 10.0, Scale::Log, Some(1.0)),
             Err(Error::InvalidSpace(_))
         ));
         assert!(matches!(
-            Distribution::int(5, 4),
+            Distribution::try_new_with_int(5, 4),
             Err(Error::InvalidSpace(_))
         ));
         assert!(matches!(
-            Distribution::int_step(0, 10, 0),
+            Distribution::try_new_with_stepped_int(0, 10, 0),
             Err(Error::InvalidSpace(_))
         ));
         assert!(matches!(
-            Distribution::new_int(0, 10, true, 1),
+            Distribution::try_new_with_int_options(0, 10, Scale::Log, 1),
             Err(Error::InvalidSpace(_))
         ));
         assert!(matches!(
-            Distribution::new_int(1, 10, true, 2),
+            Distribution::try_new_with_int_options(1, 10, Scale::Log, 2),
             Err(Error::InvalidSpace(_))
         ));
     }
 
     #[test]
     fn constructors_accept_the_well_formed_cases() {
-        Distribution::float(0.0, 1.0).unwrap();
-        Distribution::float(1.0, 1.0).expect("degenerate is legal");
-        Distribution::float_log(1e-5, 1e-2).unwrap();
-        Distribution::float_step(0.0, 1.0, 0.25).unwrap();
-        Distribution::int(-5, 5).unwrap();
-        Distribution::int_log(1, 1024).unwrap();
-        Distribution::int_step(0, 10, 5).unwrap();
-        Distribution::cat_labels(["a"]).unwrap();
+        Distribution::try_new_with_float(0.0, 1.0).unwrap();
+        Distribution::try_new_with_float(1.0, 1.0).expect("degenerate is legal");
+        Distribution::try_new_with_log_float(1e-5, 1e-2).unwrap();
+        Distribution::try_new_with_stepped_float(0.0, 1.0, 0.25).unwrap();
+        Distribution::try_new_with_int(-5, 5).unwrap();
+        Distribution::try_new_with_log_int(1, 1024).unwrap();
+        Distribution::try_new_with_stepped_int(0, 10, 5).unwrap();
+        Distribution::try_new_with_categorical_labels(["a"]).unwrap();
     }
 
     /// Methods must tolerate a hand-built invalid distribution, not panic.
@@ -1395,7 +1408,7 @@ mod tests {
 
     #[test]
     fn linear_float_transform_matches_the_formula() {
-        let d = Distribution::float(-2.0, 6.0).unwrap();
+        let d = Distribution::try_new_with_float(-2.0, 6.0).unwrap();
         assert_eq!(d.to_unit(&f(-2.0)).unwrap(), 0.0);
         assert_eq!(d.to_unit(&f(6.0)).unwrap(), 1.0);
         assert_eq!(d.to_unit(&f(2.0)).unwrap(), 0.5);
@@ -1406,7 +1419,7 @@ mod tests {
 
     #[test]
     fn extreme_float_transforms_remain_finite() {
-        let d = Distribution::float(-f64::MAX, f64::MAX).unwrap();
+        let d = Distribution::try_new_with_float(-f64::MAX, f64::MAX).unwrap();
         for (value, expected) in [(-f64::MAX, 0.0), (0.0, 0.5), (f64::MAX, 1.0)] {
             let unit = d.to_unit(&f(value)).unwrap();
             assert!(unit.is_finite());
@@ -1418,7 +1431,7 @@ mod tests {
             assert!((-f64::MAX..=f64::MAX).contains(&value));
         }
 
-        let log = Distribution::float_log(1.0, f64::MAX).unwrap();
+        let log = Distribution::try_new_with_log_float(1.0, f64::MAX).unwrap();
         for unit in [0.0, 0.5, 1.0] {
             let value = log.from_unit(unit).unwrap().as_f64().unwrap();
             assert!(value.is_finite(), "unit {unit} produced {value}");
@@ -1427,7 +1440,7 @@ mod tests {
 
     #[test]
     fn log_float_transform_matches_the_formula() {
-        let d = Distribution::float_log(1e-5, 1e-1).unwrap();
+        let d = Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap();
         // Geometric midpoint of [1e-5, 1e-1] is 1e-3.
         let mid = d.from_unit(0.5).unwrap().as_f64().unwrap();
         assert!((mid - 1e-3).abs() < 1e-12, "got {mid}");
@@ -1440,7 +1453,7 @@ mod tests {
 
     #[test]
     fn categorical_uses_cell_centres_and_floor() {
-        let d = Distribution::cat_labels(["a", "b", "c", "d"]).unwrap();
+        let d = Distribution::try_new_with_categorical_labels(["a", "b", "c", "d"]).unwrap();
         for index in 0..4_u32 {
             let u = d.to_unit(&ParamValue::Cat(index)).unwrap();
             assert_eq!(u, (f64::from(index) + 0.5) / 4.0);
@@ -1455,7 +1468,7 @@ mod tests {
 
     #[test]
     fn bool_behaves_as_a_two_choice_categorical() {
-        let d = Distribution::boolean();
+        let d = Distribution::new_with_boolean();
         assert_eq!(d.to_unit(&ParamValue::Bool(false)).unwrap(), 0.25);
         assert_eq!(d.to_unit(&ParamValue::Bool(true)).unwrap(), 0.75);
         assert_eq!(d.from_unit(0.0).unwrap(), ParamValue::Bool(false));
@@ -1467,17 +1480,17 @@ mod tests {
 
     #[test]
     fn transform_rejects_the_wrong_value_kind() {
-        let d = Distribution::float(0.0, 1.0).unwrap();
+        let d = Distribution::try_new_with_float(0.0, 1.0).unwrap();
         assert!(matches!(d.to_unit(&i(0)), Err(Error::OutOfRange { .. })));
         assert!(matches!(
-            Distribution::boolean().to_unit(&f(0.0)),
+            Distribution::new_with_boolean().to_unit(&f(0.0)),
             Err(Error::OutOfRange { .. })
         ));
     }
 
     #[test]
     fn transform_rejects_out_of_range_values_but_clamps_unit_input() {
-        let d = Distribution::float(0.0, 1.0).unwrap();
+        let d = Distribution::try_new_with_float(0.0, 1.0).unwrap();
         assert!(matches!(d.to_unit(&f(1.5)), Err(Error::OutOfRange { .. })));
         assert!(matches!(
             d.to_unit(&f(f64::NAN)),
@@ -1495,7 +1508,7 @@ mod tests {
 
     #[test]
     fn round_trip_continuous_float() {
-        let d = Distribution::float(-3.5, 11.25).unwrap();
+        let d = Distribution::try_new_with_float(-3.5, 11.25).unwrap();
         for step in 0..=100 {
             let v = f64::from(step).mul_add(0.1475, -3.5);
             let u = d.to_unit(&f(v)).unwrap();
@@ -1507,7 +1520,7 @@ mod tests {
 
     #[test]
     fn round_trip_log_float() {
-        let d = Distribution::float_log(1e-6, 1e3).unwrap();
+        let d = Distribution::try_new_with_log_float(1e-6, 1e3).unwrap();
         for exponent in -6..=3 {
             let v = 10_f64.powi(exponent);
             let u = d.to_unit(&f(v)).unwrap();
@@ -1531,7 +1544,7 @@ mod tests {
             (1e-300, 1e300),
             (3.0, 3.0),
         ] {
-            let d = Distribution::float_log(low, high).unwrap();
+            let d = Distribution::try_new_with_log_float(low, high).unwrap();
             assert_eq!(d.from_unit(0.0).unwrap(), f(low), "{d:?} at u = 0");
             assert_eq!(d.from_unit(1.0).unwrap(), f(high), "{d:?} at u = 1");
             assert_eq!(d.from_unit(-0.5).unwrap(), f(low), "{d:?} below 0");
@@ -1557,8 +1570,8 @@ mod tests {
     fn log_int_round_trips_are_exact_below_the_documented_limit() {
         let two_to_53 = 1_i64 << 53;
         for d in [
-            Distribution::int_log(1, two_to_53).unwrap(),
-            Distribution::int_log(3, 1 << 46).unwrap(),
+            Distribution::try_new_with_log_int(1, two_to_53).unwrap(),
+            Distribution::try_new_with_log_int(3, 1 << 46).unwrap(),
         ] {
             for exponent in 1..=46_u32 {
                 let top = 1_i64 << exponent;
@@ -1572,7 +1585,7 @@ mod tests {
             }
         }
         // Past the limit: still on the support and close, not exact.
-        let d = Distribution::int_log(1, two_to_53).unwrap();
+        let d = Distribution::try_new_with_log_int(1, two_to_53).unwrap();
         for v in [(1_i64 << 50) + 12_345, (1_i64 << 52) + 7] {
             let back = d.from_unit(d.to_unit(&i(v)).unwrap()).unwrap();
             assert!(d.contains(&back), "{back:?}");
@@ -1583,7 +1596,7 @@ mod tests {
 
     #[test]
     fn round_trip_stepped_float_is_exact_on_the_grid() {
-        let d = Distribution::float_step(0.0, 1.0, 0.25).unwrap();
+        let d = Distribution::try_new_with_stepped_float(0.0, 1.0, 0.25).unwrap();
         for grid in d.grid_values().unwrap() {
             let u = d.to_unit(&grid).unwrap();
             assert_eq!(d.from_unit(u).unwrap(), grid, "grid point {grid:?}");
@@ -1597,11 +1610,11 @@ mod tests {
     #[test]
     fn round_trip_int_kinds() {
         let cases = [
-            Distribution::int(0, 10).unwrap(),
-            Distribution::int(-7, 7).unwrap(),
-            Distribution::int_step(0, 10, 3).unwrap(),
-            Distribution::int_log(1, 1024).unwrap(),
-            Distribution::int(4, 4).unwrap(),
+            Distribution::try_new_with_int(0, 10).unwrap(),
+            Distribution::try_new_with_int(-7, 7).unwrap(),
+            Distribution::try_new_with_stepped_int(0, 10, 3).unwrap(),
+            Distribution::try_new_with_log_int(1, 1024).unwrap(),
+            Distribution::try_new_with_int(4, 4).unwrap(),
         ];
         for d in cases {
             for grid in d.grid_values().unwrap() {
@@ -1615,9 +1628,9 @@ mod tests {
     #[test]
     fn round_trip_categoricals_and_bools() {
         for d in [
-            Distribution::cat_labels(["only"]).unwrap(),
-            Distribution::cat_labels(["a", "b", "c"]).unwrap(),
-            Distribution::boolean(),
+            Distribution::try_new_with_categorical_labels(["only"]).unwrap(),
+            Distribution::try_new_with_categorical_labels(["a", "b", "c"]).unwrap(),
+            Distribution::new_with_boolean(),
         ] {
             for grid in d.grid_values().unwrap() {
                 let u = d.to_unit(&grid).unwrap();
@@ -1630,12 +1643,15 @@ mod tests {
     #[test]
     fn unit_round_trip_stays_within_one_grid_step() {
         let cases: [(Distribution, f64); 5] = [
-            (Distribution::float(0.0, 1.0).unwrap(), 1e-9),
-            (Distribution::float_step(0.0, 1.0, 0.25).unwrap(), 0.25),
-            (Distribution::int(0, 10).unwrap(), 0.1),
-            (Distribution::int_log(1, 1000).unwrap(), 0.5),
+            (Distribution::try_new_with_float(0.0, 1.0).unwrap(), 1e-9),
             (
-                Distribution::cat_labels(["a", "b", "c"]).unwrap(),
+                Distribution::try_new_with_stepped_float(0.0, 1.0, 0.25).unwrap(),
+                0.25,
+            ),
+            (Distribution::try_new_with_int(0, 10).unwrap(), 0.1),
+            (Distribution::try_new_with_log_int(1, 1000).unwrap(), 0.5),
+            (
+                Distribution::try_new_with_categorical_labels(["a", "b", "c"]).unwrap(),
                 1.0 / 3.0,
             ),
         ];
@@ -1654,23 +1670,23 @@ mod tests {
     /// The degenerate single-valued support must not divide by zero.
     #[test]
     fn degenerate_supports_are_single_valued() {
-        let float = Distribution::float(2.5, 2.5).unwrap();
+        let float = Distribution::try_new_with_float(2.5, 2.5).unwrap();
         assert_eq!(float.to_unit(&f(2.5)).unwrap(), 0.0);
         assert_eq!(float.from_unit(0.0).unwrap(), f(2.5));
         assert_eq!(float.from_unit(1.0).unwrap(), f(2.5));
         assert_eq!(float.cardinality(), None, "still continuous: no step given");
 
-        let stepped = Distribution::float_step(2.5, 2.5, 0.1).unwrap();
+        let stepped = Distribution::try_new_with_stepped_float(2.5, 2.5, 0.1).unwrap();
         assert_eq!(stepped.cardinality(), Some(1));
         assert!(stepped.is_single_valued());
         assert_eq!(stepped.from_unit(0.7).unwrap(), f(2.5));
 
-        let int = Distribution::int(4, 4).unwrap();
+        let int = Distribution::try_new_with_int(4, 4).unwrap();
         assert_eq!(int.to_unit(&i(4)).unwrap(), 0.0);
         assert_eq!(int.from_unit(0.9).unwrap(), i(4));
         assert!(int.is_single_valued());
 
-        let one = Distribution::cat_labels(["only"]).unwrap();
+        let one = Distribution::try_new_with_categorical_labels(["only"]).unwrap();
         assert_eq!(one.to_unit(&ParamValue::Cat(0)).unwrap(), 0.5);
         assert_eq!(one.from_unit(1.0).unwrap(), ParamValue::Cat(0));
         assert!(one.is_single_valued());
@@ -1679,7 +1695,7 @@ mod tests {
     /// Integer boundaries must round to the endpoints, not one short of them.
     #[test]
     fn int_boundaries_round_correctly() {
-        let d = Distribution::int(0, 3).unwrap();
+        let d = Distribution::try_new_with_int(0, 3).unwrap();
         assert_eq!(d.from_unit(0.0).unwrap(), i(0));
         assert_eq!(d.from_unit(0.16).unwrap(), i(0));
         assert_eq!(d.from_unit(0.17).unwrap(), i(1));
@@ -1689,7 +1705,7 @@ mod tests {
 
         // A step grid that does not divide the span exactly: the top cell is
         // 9, never 10, and never a value off the grid.
-        let stepped = Distribution::int_step(0, 10, 3).unwrap();
+        let stepped = Distribution::try_new_with_stepped_int(0, 10, 3).unwrap();
         assert_eq!(stepped.cardinality(), Some(4));
         assert_eq!(stepped.from_unit(1.0).unwrap(), i(9));
         assert_eq!(stepped.grid_values().unwrap().last().copied(), Some(i(9)));
@@ -1698,7 +1714,7 @@ mod tests {
     /// Extreme bounds must saturate rather than overflow or panic.
     #[test]
     fn extreme_int_bounds_do_not_panic() {
-        let d = Distribution::int(i64::MIN, i64::MAX).unwrap();
+        let d = Distribution::try_new_with_int(i64::MIN, i64::MAX).unwrap();
         assert_eq!(d.cardinality(), Some(u64::MAX));
         for u in [0.0, 0.25, 0.5, 0.75, 1.0] {
             let v = d.from_unit(u).unwrap().as_i64().unwrap();
@@ -1710,13 +1726,13 @@ mod tests {
         // enumerating an astronomically large grid must return
         // `None`, not abort the process on a capacity overflow.
         assert!(
-            Distribution::int(0, i64::MAX)
+            Distribution::try_new_with_int(0, i64::MAX)
                 .unwrap()
                 .grid_values()
                 .is_none()
         );
         assert!(
-            Distribution::float_step(0.0, 1.0, 1e-9)
+            Distribution::try_new_with_stepped_float(0.0, 1.0, 1e-9)
                 .unwrap()
                 .grid_values()
                 .is_none(),
@@ -1732,8 +1748,8 @@ mod tests {
     fn integer_transforms_preserve_exact_support_above_two_to_the_53() {
         let two_to_53 = 9_007_199_254_740_992_i64;
         for d in [
-            Distribution::int(two_to_53, two_to_53 + 1).unwrap(),
-            Distribution::int(-two_to_53 - 1, -two_to_53).unwrap(),
+            Distribution::try_new_with_int(two_to_53, two_to_53 + 1).unwrap(),
+            Distribution::try_new_with_int(-two_to_53 - 1, -two_to_53).unwrap(),
         ] {
             let Distribution::Int { low, high, .. } = &d else {
                 panic!("expected an integer distribution, got {d:?}");
@@ -1746,7 +1762,7 @@ mod tests {
 
         // Integer step normalization is exact even when neighboring values
         // collapse to the same `f64`.
-        let stepped = Distribution::int_step(two_to_53, two_to_53 + 5, 2).unwrap();
+        let stepped = Distribution::try_new_with_stepped_int(two_to_53, two_to_53 + 5, 2).unwrap();
         assert!(matches!(
             stepped,
             Distribution::Int { low, high, step: 2, .. }
@@ -1756,13 +1772,13 @@ mod tests {
         assert_eq!(stepped.from_unit(1.0).unwrap(), i(two_to_53 + 4));
         assert_eq!(stepped.to_unit(&i(two_to_53 + 4)).unwrap(), 1.0);
 
-        let full = Distribution::int(i64::MIN, i64::MAX).unwrap();
+        let full = Distribution::try_new_with_int(i64::MIN, i64::MAX).unwrap();
         assert_eq!(full.to_unit(&i(i64::MIN)).unwrap(), 0.0);
         assert_eq!(full.to_unit(&i(i64::MAX)).unwrap(), 1.0);
         assert_eq!(full.from_unit(0.0).unwrap(), i(i64::MIN));
         assert_eq!(full.from_unit(1.0).unwrap(), i(i64::MAX));
 
-        let log = Distribution::int_log(two_to_53, two_to_53 + 1).unwrap();
+        let log = Distribution::try_new_with_log_int(two_to_53, two_to_53 + 1).unwrap();
         assert_eq!(log.to_unit(&i(two_to_53)).unwrap(), 0.0);
         assert_eq!(log.to_unit(&i(two_to_53 + 1)).unwrap(), 1.0);
         assert_eq!(log.from_unit(0.0).unwrap(), i(two_to_53));
@@ -1771,12 +1787,12 @@ mod tests {
         // Positive log interiors stay distinguishable when absolute integer
         // logs collapse or lose precision. The narrow case's endpoints are
         // adjacent at a magnitude where both convert to the same `f64`.
-        let narrow_log = Distribution::int_log(two_to_53, two_to_53 + 8).unwrap();
+        let narrow_log = Distribution::try_new_with_log_int(two_to_53, two_to_53 + 8).unwrap();
         let narrow_mid = two_to_53 + 4;
         assert!((narrow_log.to_unit(&i(narrow_mid)).unwrap() - 0.5).abs() < 1e-12);
         assert_eq!(narrow_log.from_unit(0.5).unwrap(), i(narrow_mid));
 
-        let broad_log = Distribution::int_log(1, i64::MAX).unwrap();
+        let broad_log = Distribution::try_new_with_log_int(1, i64::MAX).unwrap();
         let broad_interior = 1_000_000_000;
         let broad_unit = broad_log.to_unit(&i(broad_interior)).unwrap();
         assert!(broad_unit.is_finite() && (0.0..1.0).contains(&broad_unit));
@@ -1785,7 +1801,7 @@ mod tests {
         assert!((broad_log.to_unit(&broad_round_trip).unwrap() - broad_unit).abs() < 1e-8);
 
         // Ordinary ranges retain their familiar transform values.
-        let ordinary = Distribution::int(-10, 10).unwrap();
+        let ordinary = Distribution::try_new_with_int(-10, 10).unwrap();
         assert_eq!(ordinary.from_unit(0.0).unwrap(), i(-10));
         assert_eq!(ordinary.from_unit(0.5).unwrap(), i(0));
         assert_eq!(ordinary.from_unit(1.0).unwrap(), i(10));
@@ -1849,7 +1865,7 @@ mod tests {
         )]
         let last = (MAX_GRID_POINTS - 1) as f64;
 
-        let at_limit = Distribution::float_step(0.0, last, 1.0).unwrap();
+        let at_limit = Distribution::try_new_with_stepped_float(0.0, last, 1.0).unwrap();
         assert_eq!(at_limit.cardinality(), Some(MAX_GRID_POINTS));
         assert_eq!(
             at_limit.grid_values().map(|v| v.len() as u64),
@@ -1857,7 +1873,7 @@ mod tests {
             "exactly at the ceiling is still enumerable"
         );
 
-        let over_limit = Distribution::float_step(0.0, last + 1.0, 1.0).unwrap();
+        let over_limit = Distribution::try_new_with_stepped_float(0.0, last + 1.0, 1.0).unwrap();
         assert_eq!(over_limit.cardinality(), Some(MAX_GRID_POINTS + 1));
         assert_eq!(over_limit.grid_values(), None, "one point over declines");
     }
@@ -1866,7 +1882,7 @@ mod tests {
     /// count must saturate — collapsing to 1 would pin the parameter to `low`.
     #[test]
     fn cardinality_saturates_instead_of_collapsing() {
-        let d = Distribution::float_step(0.0, 1.0, 1e-320).unwrap();
+        let d = Distribution::try_new_with_stepped_float(0.0, 1.0, 1e-320).unwrap();
         assert_eq!(d.cardinality(), Some(u64::MAX));
         assert!(
             !d.is_single_valued(),
@@ -1884,34 +1900,44 @@ mod tests {
 
     #[test]
     fn cardinality_counts_grid_points() {
-        assert_eq!(Distribution::float(0.0, 1.0).unwrap().cardinality(), None);
         assert_eq!(
-            Distribution::float_step(0.0, 1.0, 0.25)
+            Distribution::try_new_with_float(0.0, 1.0)
+                .unwrap()
+                .cardinality(),
+            None
+        );
+        assert_eq!(
+            Distribution::try_new_with_stepped_float(0.0, 1.0, 0.25)
                 .unwrap()
                 .cardinality(),
             Some(5)
         );
-        assert_eq!(Distribution::int(0, 9).unwrap().cardinality(), Some(10));
         assert_eq!(
-            Distribution::int_step(0, 9, 2).unwrap().cardinality(),
+            Distribution::try_new_with_int(0, 9).unwrap().cardinality(),
+            Some(10)
+        );
+        assert_eq!(
+            Distribution::try_new_with_stepped_int(0, 9, 2)
+                .unwrap()
+                .cardinality(),
             Some(5)
         );
         assert_eq!(
-            Distribution::cat_labels(["a", "b", "c"])
+            Distribution::try_new_with_categorical_labels(["a", "b", "c"])
                 .unwrap()
                 .cardinality(),
             Some(3)
         );
-        assert_eq!(Distribution::boolean().cardinality(), Some(2));
+        assert_eq!(Distribution::new_with_boolean().cardinality(), Some(2));
     }
 
     #[test]
     fn grid_values_are_ascending_in_support_and_complete() {
         let cases = [
-            Distribution::float_step(0.0, 1.0, 0.25).unwrap(),
-            Distribution::int_step(-4, 5, 3).unwrap(),
-            Distribution::cat_labels(["a", "b"]).unwrap(),
-            Distribution::boolean(),
+            Distribution::try_new_with_stepped_float(0.0, 1.0, 0.25).unwrap(),
+            Distribution::try_new_with_stepped_int(-4, 5, 3).unwrap(),
+            Distribution::try_new_with_categorical_labels(["a", "b"]).unwrap(),
+            Distribution::new_with_boolean(),
         ];
         for d in cases {
             let values = d.grid_values().unwrap();
@@ -1930,7 +1956,12 @@ mod tests {
                 );
             }
         }
-        assert_eq!(Distribution::float(0.0, 1.0).unwrap().grid_values(), None);
+        assert_eq!(
+            Distribution::try_new_with_float(0.0, 1.0)
+                .unwrap()
+                .grid_values(),
+            None
+        );
     }
 
     /// The constructors move `high` onto the grid — or keep it, when it is
@@ -1938,7 +1969,7 @@ mod tests {
     #[test]
     fn stepped_constructors_snap_high_onto_the_grid() {
         // Span is not a whole number of steps: `high` moves down.
-        let d = Distribution::float_step(0.0, 11.0, 3.0).unwrap();
+        let d = Distribution::try_new_with_stepped_float(0.0, 11.0, 3.0).unwrap();
         assert!(
             matches!(d, Distribution::Float { low, high, .. } if low == 0.0 && high == 9.0),
             "{d:?}"
@@ -1948,7 +1979,7 @@ mod tests {
         // Span *is* a whole number of steps, but reconstruction differs by
         // one float ULP
         // (0.7 / 0.1 == 6.999999999999999 in binary): `high` is kept verbatim.
-        let e = Distribution::float_step(0.0, 0.7, 0.1).unwrap();
+        let e = Distribution::try_new_with_stepped_float(0.0, 0.7, 0.1).unwrap();
         assert!(
             matches!(e, Distribution::Float { high, .. } if high == 0.7),
             "{e:?}"
@@ -1957,15 +1988,15 @@ mod tests {
         assert!(e.contains(&f(0.7)));
 
         // Integers get the same treatment; the arithmetic is exact.
-        let ints = Distribution::int_step(0, 10, 3).unwrap();
+        let ints = Distribution::try_new_with_stepped_int(0, 10, 3).unwrap();
         assert!(matches!(ints, Distribution::Int { high: 9, .. }));
         // Unit-step and continuous ranges are untouched.
         assert!(matches!(
-            Distribution::int(0, 10).unwrap(),
+            Distribution::try_new_with_int(0, 10).unwrap(),
             Distribution::Int { high: 10, .. }
         ));
         assert!(matches!(
-            Distribution::float(0.0, 11.0).unwrap(),
+            Distribution::try_new_with_float(0.0, 11.0).unwrap(),
             Distribution::Float { high, .. } if high == 11.0
         ));
 
@@ -1973,10 +2004,16 @@ mod tests {
         // a journal would change the support.
         let raw = r#"{"Float":{"low":0.0,"high":11.0,"log":false,"step":3.0}}"#;
         let parsed: Distribution = serde_json::from_str(raw).unwrap();
-        assert_eq!(parsed, Distribution::float_step(0.0, 11.0, 3.0).unwrap());
+        assert_eq!(
+            parsed,
+            Distribution::try_new_with_stepped_float(0.0, 11.0, 3.0).unwrap()
+        );
         let raw_int = r#"{"Int":{"low":0,"high":10,"log":false,"step":3}}"#;
         let parsed_int: Distribution = serde_json::from_str(raw_int).unwrap();
-        assert_eq!(parsed_int, Distribution::int_step(0, 10, 3).unwrap());
+        assert_eq!(
+            parsed_int,
+            Distribution::try_new_with_stepped_int(0, 10, 3).unwrap()
+        );
     }
 
     /// Float grid tolerance must not grow with the cell index until it accepts
@@ -1985,7 +2022,7 @@ mod tests {
     /// point differs by one float ULP and remains within the bounded allowance.
     #[test]
     fn large_float_grid_indices_reject_half_cells_and_normalize_high() {
-        let grid = Distribution::float_step(0.0, 1_000_000_000.0, 1.0).unwrap();
+        let grid = Distribution::try_new_with_stepped_float(0.0, 1_000_000_000.0, 1.0).unwrap();
         assert!(!grid.contains(&f(999_999_999.5)));
         assert_eq!(grid.cardinality(), Some(1_000_000_001));
         for u in [0.0, 0.5, 0.999_999_999_5, 1.0] {
@@ -1993,7 +2030,8 @@ mod tests {
             assert!(grid.contains(&value), "u={u} produced {value:?}");
         }
 
-        let normalized = Distribution::float_step(0.0, 1_000_000_000.5, 1.0).unwrap();
+        let normalized =
+            Distribution::try_new_with_stepped_float(0.0, 1_000_000_000.5, 1.0).unwrap();
         assert!(matches!(
             normalized,
             Distribution::Float { high, .. } if high == 1_000_000_000.0
@@ -2001,7 +2039,7 @@ mod tests {
         assert_eq!(normalized.cardinality(), Some(1_000_000_001));
         assert_eq!(normalized.from_unit(1.0).unwrap(), f(1_000_000_000.0));
 
-        let decimal = Distribution::float_step(0.0, 0.7, 0.1).unwrap();
+        let decimal = Distribution::try_new_with_stepped_float(0.0, 0.7, 0.1).unwrap();
         assert!(matches!(
             decimal,
             Distribution::Float { high, .. } if high == 0.7
@@ -2010,7 +2048,7 @@ mod tests {
         assert!(decimal.contains(&f(0.7)));
 
         // Preserve ordinary linear grid values and their unit mapping.
-        let ordinary = Distribution::float_step(0.0, 1.0, 0.25).unwrap();
+        let ordinary = Distribution::try_new_with_stepped_float(0.0, 1.0, 0.25).unwrap();
         assert_eq!(ordinary.from_unit(0.0).unwrap(), f(0.0));
         assert_eq!(ordinary.from_unit(0.5).unwrap(), f(0.5));
         assert_eq!(ordinary.from_unit(1.0).unwrap(), f(1.0));
@@ -2020,7 +2058,8 @@ mod tests {
         // representable and must remain off-grid rather than being admitted
         // by an allowance that grows with the cell index or value magnitude.
         let origin = 9_007_199_254_740_992.0; // 2^53
-        let large_origin = Distribution::float_step(origin, origin + 40.0, 4.0).unwrap();
+        let large_origin =
+            Distribution::try_new_with_stepped_float(origin, origin + 40.0, 4.0).unwrap();
         assert!(!large_origin.contains(&f(origin + 2.0)));
         for u in [0.0, 0.25, 0.5, 0.75, 1.0] {
             let value = large_origin.from_unit(u).unwrap();
@@ -2034,14 +2073,14 @@ mod tests {
     #[test]
     fn stepped_grids_are_closed_under_from_unit() {
         let cases = [
-            Distribution::float_step(0.0, 11.0, 3.0).unwrap(),
-            Distribution::float_step(0.0, 5.5, 2.0).unwrap(),
-            Distribution::float_step(0.0, 0.7, 0.1).unwrap(),
-            Distribution::float_step(0.0, 0.9, 0.3).unwrap(),
-            Distribution::float_step(-3.25, 4.0, 0.75).unwrap(),
-            Distribution::float_step(1.0, 1.0, 0.1).unwrap(),
-            Distribution::int_step(0, 10, 3).unwrap(),
-            Distribution::int_step(-7, 8, 4).unwrap(),
+            Distribution::try_new_with_stepped_float(0.0, 11.0, 3.0).unwrap(),
+            Distribution::try_new_with_stepped_float(0.0, 5.5, 2.0).unwrap(),
+            Distribution::try_new_with_stepped_float(0.0, 0.7, 0.1).unwrap(),
+            Distribution::try_new_with_stepped_float(0.0, 0.9, 0.3).unwrap(),
+            Distribution::try_new_with_stepped_float(-3.25, 4.0, 0.75).unwrap(),
+            Distribution::try_new_with_stepped_float(1.0, 1.0, 0.1).unwrap(),
+            Distribution::try_new_with_stepped_int(0, 10, 3).unwrap(),
+            Distribution::try_new_with_stepped_int(-7, 8, 4).unwrap(),
         ];
         for d in cases {
             let values = d.grid_values().unwrap();
@@ -2098,7 +2137,7 @@ mod tests {
         // `MemStorage::write_params` reject every trial of such a study. It
         // must agree with `cardinality` (which saturates) and `from_unit`
         // (which skips the snap): the whole range is on the grid.
-        let unindexable = Distribution::float_step(0.0, 1.0, 1e-320).unwrap();
+        let unindexable = Distribution::try_new_with_stepped_float(0.0, 1.0, 1e-320).unwrap();
         assert_eq!(unindexable.cardinality(), Some(u64::MAX));
         assert_eq!(unindexable.grid_values(), None, "too fine to enumerate");
         for k in 0..=1000_u32 {
@@ -2145,7 +2184,7 @@ mod tests {
             (f64::MIN, f64::MAX, 1e300),
             (f64::MIN, 1e300, f64::MAX),
         ] {
-            let d = Distribution::float_step(low, high, step).unwrap();
+            let d = Distribution::try_new_with_stepped_float(low, high, step).unwrap();
             let count = d
                 .cardinality()
                 .expect("a stepped float always reports a count");
@@ -2181,18 +2220,18 @@ mod tests {
 
     #[test]
     fn contains_checks_bounds_and_the_grid() {
-        let d = Distribution::float_step(0.0, 1.0, 0.25).unwrap();
+        let d = Distribution::try_new_with_stepped_float(0.0, 1.0, 0.25).unwrap();
         assert!(d.contains(&f(0.5)));
         assert!(!d.contains(&f(0.3)), "off-grid value");
         assert!(!d.contains(&f(1.5)), "out of range");
         assert!(!d.contains(&i(0)), "wrong kind");
 
-        let ints = Distribution::int_step(0, 10, 3).unwrap();
+        let ints = Distribution::try_new_with_stepped_int(0, 10, 3).unwrap();
         assert!(ints.contains(&i(9)));
         assert!(!ints.contains(&i(10)));
         assert!(!ints.contains(&i(-3)));
 
-        let cat = Distribution::cat_labels(["a", "b"]).unwrap();
+        let cat = Distribution::try_new_with_categorical_labels(["a", "b"]).unwrap();
         assert!(cat.contains(&ParamValue::Cat(1)));
         assert!(!cat.contains(&ParamValue::Cat(2)));
         assert!(!cat.contains(&ParamValue::Bool(true)));
@@ -2203,41 +2242,55 @@ mod tests {
     /// The Optuna gate, asserted in both directions.
     #[test]
     fn compatibility_allows_numeric_drift_and_rejects_choice_changes() {
-        let base = Distribution::float(0.0, 1.0).unwrap();
-        assert!(base.is_compatible_with(&Distribution::float(-10.0, 10.0).unwrap()));
-        assert!(base.is_compatible_with(&Distribution::float_step(0.0, 1.0, 0.1).unwrap()));
-        assert!(!base.is_compatible_with(&Distribution::float_log(0.1, 1.0).unwrap()));
-        assert!(!base.is_compatible_with(&Distribution::int(0, 1).unwrap()));
-        assert!(!base.is_compatible_with(&Distribution::boolean()));
-
-        let ints = Distribution::int(0, 10).unwrap();
-        assert!(ints.is_compatible_with(&Distribution::int(0, 100).unwrap()));
-        assert!(ints.is_compatible_with(&Distribution::int_step(0, 10, 2).unwrap()));
-        assert!(!ints.is_compatible_with(&Distribution::int_log(1, 10).unwrap()));
-
-        let cat = Distribution::cat_labels(["adam", "sgd"]).unwrap();
-        assert!(cat.is_compatible_with(&Distribution::cat_labels(["adam", "sgd"]).unwrap()));
+        let base = Distribution::try_new_with_float(0.0, 1.0).unwrap();
+        assert!(base.is_compatible_with(&Distribution::try_new_with_float(-10.0, 10.0).unwrap()));
         assert!(
-            !cat.is_compatible_with(&Distribution::cat_labels(["adam", "sgd", "rmsprop"]).unwrap()),
+            base.is_compatible_with(
+                &Distribution::try_new_with_stepped_float(0.0, 1.0, 0.1).unwrap()
+            )
+        );
+        assert!(!base.is_compatible_with(&Distribution::try_new_with_log_float(0.1, 1.0).unwrap()));
+        assert!(!base.is_compatible_with(&Distribution::try_new_with_int(0, 1).unwrap()));
+        assert!(!base.is_compatible_with(&Distribution::new_with_boolean()));
+
+        let ints = Distribution::try_new_with_int(0, 10).unwrap();
+        assert!(ints.is_compatible_with(&Distribution::try_new_with_int(0, 100).unwrap()));
+        assert!(
+            ints.is_compatible_with(&Distribution::try_new_with_stepped_int(0, 10, 2).unwrap())
+        );
+        assert!(!ints.is_compatible_with(&Distribution::try_new_with_log_int(1, 10).unwrap()));
+
+        let cat = Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap();
+        assert!(cat.is_compatible_with(
+            &Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap()
+        ));
+        assert!(
+            !cat.is_compatible_with(
+                &Distribution::try_new_with_categorical_labels(["adam", "sgd", "rmsprop"]).unwrap()
+            ),
             "adding a choice must be rejected"
         );
         assert!(
-            !cat.is_compatible_with(&Distribution::cat_labels(["sgd", "adam"]).unwrap()),
+            !cat.is_compatible_with(
+                &Distribution::try_new_with_categorical_labels(["sgd", "adam"]).unwrap()
+            ),
             "reordering changes what every stored index means"
         );
-        assert!(!cat.is_compatible_with(&Distribution::boolean()));
-        assert!(Distribution::boolean().is_compatible_with(&Distribution::boolean()));
+        assert!(!cat.is_compatible_with(&Distribution::new_with_boolean()));
+        assert!(
+            Distribution::new_with_boolean().is_compatible_with(&Distribution::new_with_boolean())
+        );
     }
 
     /// Expansion checks accept ordinary exact grids and refuse a genuinely
     /// half-cell anchor.
     #[test]
     fn stepped_expansion_uses_strict_lattice_alignment() {
-        let seed = Distribution::float_step(0.0, 0.75, 0.25).unwrap();
-        let expanded = Distribution::float_step(-0.5, 1.0, 0.25).unwrap();
+        let seed = Distribution::try_new_with_stepped_float(0.0, 0.75, 0.25).unwrap();
+        let expanded = Distribution::try_new_with_stepped_float(-0.5, 1.0, 0.25).unwrap();
         assert!(expanded.is_expansion_of(&seed));
 
-        let misaligned = Distribution::float_step(-0.125, 1.0, 0.25).unwrap();
+        let misaligned = Distribution::try_new_with_stepped_float(-0.125, 1.0, 0.25).unwrap();
         assert!(!misaligned.is_expansion_of(&seed));
 
         // At 2^51 a magnitude-growing tolerance of `2 * EPSILON * cells`
@@ -2260,8 +2313,8 @@ mod tests {
 
         // A shift far below one coarse step has a cell fraction under
         // `f64::EPSILON`, yet the live grid no longer holds the seed's anchor.
-        let seed = Distribution::float_step(0.0, 1e20, 1e20).unwrap();
-        let shifted = Distribution::float_step(-1000.0, 1e20, 1e20).unwrap();
+        let seed = Distribution::try_new_with_stepped_float(0.0, 1e20, 1e20).unwrap();
+        let shifted = Distribution::try_new_with_stepped_float(-1000.0, 1e20, 1e20).unwrap();
         assert!(!shifted.contains(&ParamValue::F64(0.0)));
         assert!(!shifted.is_expansion_of(&seed));
     }
@@ -2320,7 +2373,7 @@ mod tests {
         };
         assert!(!too_fine.is_expansion_of(&seed));
 
-        let valid = Distribution::float(0.0, 1.0).unwrap();
+        let valid = Distribution::try_new_with_float(0.0, 1.0).unwrap();
         let reversed = Distribution::Float {
             low: 1.0,
             high: 0.0,
@@ -2343,11 +2396,11 @@ mod tests {
     #[test]
     fn serde_round_trips_and_validates() {
         let cases = [
-            Distribution::float_log(1e-5, 1e-2).unwrap(),
-            Distribution::float_step(0.0, 1.0, 0.1).unwrap(),
-            Distribution::int_step(-2, 8, 2).unwrap(),
-            Distribution::cat(CatChoices::new(["a", "b"]).unwrap()),
-            Distribution::boolean(),
+            Distribution::try_new_with_log_float(1e-5, 1e-2).unwrap(),
+            Distribution::try_new_with_stepped_float(0.0, 1.0, 0.1).unwrap(),
+            Distribution::try_new_with_stepped_int(-2, 8, 2).unwrap(),
+            Distribution::new_with_categorical_choices(CatChoices::try_new(["a", "b"]).unwrap()),
+            Distribution::new_with_boolean(),
         ];
         for d in cases {
             let json = serde_json::to_string(&d).unwrap();

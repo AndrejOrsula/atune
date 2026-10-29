@@ -1,6 +1,7 @@
 //! The time-varying GP proposal model and its copula target transform.
 
-use super::{TrainingRow, TvGp, count_as_f64};
+use super::super::TvGp;
+use super::controller::TrainingRow;
 use crate::gp::std_normal_cdf;
 
 #[derive(Debug)]
@@ -11,7 +12,7 @@ pub(super) struct ProposalModel {
 }
 
 impl ProposalModel {
-    pub(super) fn fit(
+    pub(super) fn new(
         data: &[TrainingRow],
         context: f64,
         time: f64,
@@ -50,10 +51,10 @@ impl ProposalModel {
             })
             .collect();
         let copula = copula_standardize(&data.iter().map(|r| r.y).collect::<Vec<_>>());
-        let gp = TvGp::fit_noisy(&times, &inputs, &copula).ok()?;
-        let mean = copula.iter().sum::<f64>() / count_as_f64(copula.len());
+        let gp = TvGp::try_new_with_noise(&times, &inputs, &copula).ok()?;
+        let mean = copula.iter().sum::<f64>() / crate::gp::linalg::count_as_f64(copula.len());
         let std = (copula.iter().map(|v| (v - mean).powi(2)).sum::<f64>()
-            / count_as_f64(copula.len()))
+            / crate::gp::linalg::count_as_f64(copula.len()))
         .sqrt();
         let std = if std > 1e-12 { std } else { 1.0 };
         let mut targets: Vec<f64> = copula.iter().map(|v| (v - mean) / std).collect();
@@ -64,7 +65,7 @@ impl ProposalModel {
             inputs.push(theta);
             times.push(query_time);
         }
-        let gp = TvGp::with_hyperparameters(
+        let gp = TvGp::try_new_with_hyperparameters(
             &times,
             &inputs,
             &targets,
@@ -95,7 +96,10 @@ pub(super) fn copula_standardize(values: &[f64]) -> Vec<f64> {
         .iter()
         .map(|&v| {
             let rank = values.iter().filter(|&&other| other <= v).count();
-            normal_quantile(count_as_f64(rank) / (count_as_f64(values.len()) + 1.0))
+            normal_quantile(
+                crate::gp::linalg::count_as_f64(rank)
+                    / (crate::gp::linalg::count_as_f64(values.len()) + 1.0),
+            )
         })
         .collect()
 }

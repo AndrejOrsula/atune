@@ -7,7 +7,7 @@
 //! spaces discovered through `suggest_*` calls.
 //!
 //! [`Grid`](grid) accepts its space directly because
-//! [`Grid::new`](atune_facade::Grid) needs the whole space up front to enumerate
+//! [`Grid::try_new`](atune_facade::Grid) needs the whole space up front to enumerate
 //! it — so, exactly as Optuna's `GridSampler(search_space)` does, it takes the
 //! space as an argument instead of discovering it.
 //!
@@ -30,7 +30,7 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::errors::{AtuneError, err_to_py};
+use crate::errors::{self, AtuneError};
 
 /// An opaque, immutable handle to a configured core sampler.
 ///
@@ -197,15 +197,16 @@ pub(crate) fn grid(search_space: &Bound<'_, PyDict>) -> PyResult<Sampler> {
                 "Grid search space entry `{name}` has no choices to enumerate"
             )));
         }
-        let choices = atune_facade::space::CatChoices::from_typed(typed).map_err(err_to_py)?;
-        let dist = atune_facade::space::Distribution::cat(choices);
-        specs.push(atune_facade::space::ParamSpec::new(name, dist).map_err(err_to_py)?);
+        let choices = atune_facade::space::CatChoices::try_new_with_typed_choices(typed)
+            .map_err(errors::err_to_py)?;
+        let dist = atune_facade::space::Distribution::new_with_categorical_choices(choices);
+        specs.push(atune_facade::space::ParamSpec::try_new(name, dist).map_err(errors::err_to_py)?);
     }
-    let space = atune_facade::space::SpaceSchema::new(specs).map_err(err_to_py)?;
+    let space = atune_facade::space::SpaceSchema::try_new(specs).map_err(errors::err_to_py)?;
     Ok(Sampler {
         declared_space: None,
         directions: None,
-        inner: Arc::new(atune_facade::Grid::new(space).map_err(err_to_py)?),
+        inner: Arc::new(atune_facade::Grid::try_new(space).map_err(errors::err_to_py)?),
     })
 }
 
@@ -369,14 +370,14 @@ pub(crate) fn dehb(
     mutation_factor: f64,
     crossover_prob: f64,
 ) -> PyResult<Sampler> {
-    // `eta == 3` is the default reduction factor, so `new` and `with_eta(.., 3)`
+    // `eta == 3` is the default reduction factor, so `try_new` and `try_new_with_eta(.., 3)`
     // are equivalent; the brief prefers `new` for the default path.
     let dehb = if eta == 3 {
-        atune_facade::Dehb::new(min_fidelity, max_fidelity)
+        atune_facade::Dehb::try_new(min_fidelity, max_fidelity)
     } else {
-        atune_facade::Dehb::with_eta(min_fidelity, max_fidelity, eta)
+        atune_facade::Dehb::try_new_with_eta(min_fidelity, max_fidelity, eta)
     }
-    .map_err(err_to_py)?
+    .map_err(errors::err_to_py)?
     .with_mutation_factor(mutation_factor)
     .with_crossover_prob(crossover_prob);
     Ok(Sampler {
@@ -422,8 +423,8 @@ pub(crate) fn nsga2(
     swapping_prob: f64,
     mutation_prob: Option<f64>,
 ) -> PyResult<Sampler> {
-    let mut nsga2 = atune_facade::Nsga2::with_population_size(population_size)
-        .map_err(err_to_py)?
+    let mut nsga2 = atune_facade::Nsga2::try_new_with_population_size(population_size)
+        .map_err(errors::err_to_py)?
         .with_crossover_eta(crossover_eta)
         .with_mutation_eta(mutation_eta)
         .with_swapping_prob(swapping_prob);
@@ -469,15 +470,17 @@ pub(crate) fn nsga3(
     swapping_prob: f64,
     mutation_prob: Option<f64>,
 ) -> PyResult<Sampler> {
-    let mut nsga3 = atune_facade::Nsga3::with_population_size(population_size)
-        .map_err(err_to_py)?
+    let mut nsga3 = atune_facade::Nsga3::try_new_with_population_size(population_size)
+        .map_err(errors::err_to_py)?
         .with_dividing_parameter(dividing_parameter)
-        .map_err(err_to_py)?
+        .map_err(errors::err_to_py)?
         .with_crossover_eta(crossover_eta)
         .with_mutation_eta(mutation_eta)
         .with_swapping_prob(swapping_prob);
     if let Some(points) = reference_points {
-        nsga3 = nsga3.with_reference_points(points).map_err(err_to_py)?;
+        nsga3 = nsga3
+            .with_reference_points(points)
+            .map_err(errors::err_to_py)?;
     }
     if let Some(rate) = mutation_prob {
         nsga3 = nsga3.with_mutation_rate(rate);
@@ -538,9 +541,9 @@ pub(crate) fn cmaes(
     let mut cmaes = atune_facade::cmaes::Cmaes::new()
         .with_active(active)
         .with_separable(use_separable_cma)
-        .map_err(err_to_py)?
+        .map_err(errors::err_to_py)?
         .with_margin(with_margin)
-        .map_err(err_to_py)?
+        .map_err(errors::err_to_py)?
         .with_optuna_init(optuna_init);
     if let Some(sigma0) = sigma0 {
         cmaes = cmaes.with_initial_sigma(sigma0);
@@ -551,7 +554,7 @@ pub(crate) fn cmaes(
     if let Some(trials) = source_trials {
         cmaes = cmaes
             .with_warm_start(trials.iter().map(|trial| trial.get().inner.clone()))
-            .map_err(err_to_py)?;
+            .map_err(errors::err_to_py)?;
     }
     Ok(Sampler {
         declared_space: None,
@@ -703,8 +706,8 @@ pub(crate) fn auto(
         return Err(AtuneError::new_err("directions must not be empty"));
     }
     let budget = n_trials.map_or_else(
-        atune_facade::Budget::unbounded,
-        atune_facade::Budget::trials,
+        atune_facade::Budget::new,
+        atune_facade::Budget::new_with_trials,
     );
     let mut settings = atune_facade::auto_sampler::AutoSamplerSettings::new();
     if let Some(cost_budget) = gp_cost_budget {
@@ -718,7 +721,7 @@ pub(crate) fn auto(
             &atune_facade::space::SpacePolicy::new(),
             &settings,
         )
-        .map_err(err_to_py)?,
+        .map_err(errors::err_to_py)?,
         declared_space: Some(space),
         directions: Some(directions),
     })

@@ -6,7 +6,6 @@
 )]
 
 use atune_core::clock::ManualClock;
-use atune_core::pareto::constraint_scope;
 use atune_core::storage::{MemStorage, Storage};
 use atune_core::study::{Budget, Study, StudyConfig};
 use std::sync::Arc;
@@ -17,13 +16,13 @@ fn empty_then_nonempty_and_objective_only(storage: &Arc<dyn Storage>, name: &str
     let study = Study::builder()
         .storage(Arc::clone(storage))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .create(StudyConfig::new(name))
         .expect("create study");
 
     let mut ctx = study.ask().expect("ask first trial").expect("trial exists");
     let trial = ctx.meta().id;
-    let scope = constraint_scope(study.id(), trial);
+    let scope = atune_core::pareto::constraint_scope(study.id(), trial);
     assert_eq!(storage.get_state(scope.clone()).expect("read state"), None);
 
     ctx.record_constraints(&[])
@@ -54,7 +53,7 @@ fn empty_then_nonempty_and_objective_only(storage: &Arc<dyn Storage>, name: &str
     let objective_only = Study::builder()
         .storage(Arc::clone(storage))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .create(StudyConfig::new(format!("{name}-objective-only")))
         .expect("create objective-only study");
     objective_only
@@ -100,7 +99,7 @@ fn memory_empty_constraints_are_undeclared_and_later_declaration_works() {
 fn journal_empty_constraints_are_undeclared_and_later_declaration_works() {
     let dir = support::TempDir::new("empty-constraints");
     let storage: Arc<dyn Storage> = Arc::new(
-        atune_core::storage::JournalStorage::open(dir.join("study.atj")).expect("open journal"),
+        atune_core::storage::JournalStorage::try_new(dir.join("study.atj")).expect("open journal"),
     );
     empty_then_nonempty_and_objective_only(&storage, "journal-constraints");
 }

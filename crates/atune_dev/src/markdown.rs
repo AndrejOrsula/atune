@@ -633,7 +633,7 @@ mod tests {
         SITE_PAGE_PREFIX, code_span, demote_headings, one_line, paragraphs,
         resolve_reference_links, sections, site_links_page_relative, strip_intra_doc_links,
     };
-    use crate::generators::api_links::site_base;
+    use crate::generators::api_links::yaml::site_base;
 
     /// The site's address is written down twice, and this is what keeps the two
     /// honest.

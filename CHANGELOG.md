@@ -42,22 +42,48 @@ full.
 - **Tools**: the `atune` CLI (`run`, `ask`/`tell`, `top`, `report`, `doctor`,
   `importance`, `recipe`, `serve`, and more), PED-ANOVA importance, a study
   viewer, a live browser demo, and a spacedeck executor.
-- **Python**: the `atune` package with Optuna-style verbs, typed stubs, and the
-  population controllers.
+- **Python**: the `atune` package with Optuna-style verbs, typed stubs, the
+  population controllers, and `AtuneError` subclasses that keep a retryable
+  error (`RetryableError`) apart from an uncertain commit
+  (`OutcomeUncertainError`).
 - **Determinism**: seeded, bit-reproducible decisions, asserted between Rust
   and Python by the parity gate.
 
 ### Changed
 
+- **Rust API migration:** fallible constructors use
+  `try_new` names. `ParamWrite` now has named `name`, `distribution`, and
+  `value` fields; migrate tuple construction to a struct literal. Its serde
+  representation remains the same three-element tuple, and
+  `Storage::write_params` still accepts tuples. The options constructors now
+  take `Scale` in place of `log: bool`; `Distribution` still serializes its
+  `log: bool` field. `FencedMutation` is non-exhaustive, and future operations
+  must yield `Error::Unsupported` before mutation or send; fallible external
+  conversion uses `TryFrom`. Existing mutation wire variants are unchanged.
+  The version 1 fixture remains as a historical compatibility fixture.
+  No old-name compatibility shims are provided. The next
+  compatible minor release containing this break must be `0.2.0`; this entry
+  is Unreleased and does not bump workspace crate versions. Infallible static
+  factories also use `new` or descriptive `new_with_*` names, including
+  `Budget::new_with_trials` and `Qmc::new_with_halton`.
 - The native journal is format v6: an append writes one immutable
   extent to the writer's own data file under `<journal>.d/` plus a bounded
   head, instead of rewriting the whole file, so append cost no longer grows
   with history. A writable open migrates a v1–v5 journal once; stop every
   older handle first. Read-only opens of older journals do not migrate.
+- The native journal compacts online at format v7: when the next
+  record would pass `max_records` or `max_journal_bytes`, a writer replaces
+  the published history with one `base` record of its replayed state and
+  deletes the superseded data files, so the lease renewals of long-running
+  trials no longer exhaust those caps. `JournalStorage::compact` compacts on
+  demand; `JournalOptions::compaction(false)` turns the automatic one off.
+  New journals are v7, a v6 journal stays v6 until its first compaction, and
+  a build that predates v7 refuses a v7 journal.
 - Sampler defaults: `Tpe::new()` is multivariate, with discrete
   kernels, log-space scoring, the linear good-set split, Optuna's bandwidths,
-  and sharpening on (it stands aside once an open range grows); `Qmc::new()` and `Qmc::halton()` assign dimensions in
-  definition order; `GpEi::new()` uses Optuna's startup and acquisition search;
+  and sharpening on (it stands aside once an open range grows);
+  `Qmc::new()` and `Qmc::new_with_halton()` assign dimensions in definition
+  order; `GpEi::new()` uses Optuna's startup and acquisition search;
   `Cmaes::new()` uses Optuna initialization and saves snapshot v2. Seeded
   output of these constructors, of `auto` and the CLI that build on them, and
   of the matching Python keyword defaults (now `True`) changes. Each earlier

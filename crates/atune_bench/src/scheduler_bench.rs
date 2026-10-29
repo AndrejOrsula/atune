@@ -31,7 +31,7 @@
 //! competitor set a scheduler sees at each decision point knowable, and the
 //! whole scenario hand-verifiable.
 
-use crate::synthetic::{LabeledCurve, noise_seed};
+use crate::synthetic::LabeledCurve;
 use atune_core::objective::{Outcome, TrialCtx};
 use atune_core::scheduler::Scheduler;
 use atune_core::study::{Budget, Direction, Study, StudyConfig};
@@ -115,14 +115,20 @@ impl BenchReport {
     /// `true` when no trial carrying `label` was pruned.
     #[must_use]
     pub fn none_pruned(&self, label: &str) -> bool {
-        self.with_label(label).iter().all(|o| !o.pruned)
+        self.outcomes
+            .iter()
+            .filter(|outcome| outcome.label == label)
+            .all(|outcome| !outcome.pruned)
     }
 
     /// `true` when **every** trial carrying `label` was pruned.
     #[must_use]
     pub fn all_pruned(&self, label: &str) -> bool {
-        let matching = self.with_label(label);
-        !matching.is_empty() && matching.iter().all(|o| o.pruned)
+        let mut matching = self
+            .outcomes
+            .iter()
+            .filter(|outcome| outcome.label == label);
+        matching.clone().next().is_some() && matching.all(|outcome| outcome.pruned)
     }
 }
 
@@ -136,7 +142,7 @@ impl BenchReport {
 /// from storage.
 ///
 /// `seed` is the study seed; it also derives each trial's independent noise
-/// realization ([`noise_seed`]), so the whole run is reproducible from it.
+/// realization ([`crate::synthetic::noise_seed`]), so the whole run is reproducible from it.
 ///
 /// # Errors
 ///
@@ -158,13 +164,13 @@ pub fn run(
     let study = Study::builder()
         .clock(Arc::new(atune_core::clock::ManualClock::new(0)))
         .scheduler(scheduler)
-        .budget(Budget::trials(count))
+        .budget(Budget::new_with_trials(count))
         .create(config)?;
 
     study.optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
         let number = ctx.meta().number.get();
         let curve = &curve_at(curves, number)?.curve;
-        let trial_seed = noise_seed(seed, number);
+        let trial_seed = crate::synthetic::noise_seed(seed, number);
         for &step in report_steps {
             // `?` propagates the scheduler's prune (an `Error::TrialPruned`),
             // which the loop turns into a pruned trial — the whole mechanism
@@ -189,7 +195,7 @@ pub fn run(
         let (label, would_be_final) = curve_at(curves, number).map_or_else(
             |_| (String::new(), f64::NAN),
             |labeled| {
-                let trial_seed = noise_seed(seed, number);
+                let trial_seed = crate::synthetic::noise_seed(seed, number);
                 (
                     labeled.label.clone(),
                     labeled.curve.value_at(final_step, trial_seed),
@@ -232,7 +238,7 @@ fn curve_at(curves: &[LabeledCurve], number: u64) -> Result<&LabeledCurve> {
 
 #[cfg(test)]
 mod tests {
-    use super::run;
+
     use crate::synthetic::{LabeledCurve, LearningCurve};
     use atune_core::scheduler::NopScheduler;
     use atune_core::study::Direction;
@@ -243,10 +249,16 @@ mod tests {
     #[test]
     fn nop_scheduler_prunes_nothing_and_spends_the_full_budget() {
         let curves = vec![
-            LabeledCurve::new("a", LearningCurve::table([(1, 10.0), (3, 20.0), (9, 30.0)])),
-            LabeledCurve::new("b", LearningCurve::table([(1, 40.0), (3, 50.0), (9, 60.0)])),
+            LabeledCurve::new(
+                "a",
+                LearningCurve::new_with_table([(1, 10.0), (3, 20.0), (9, 30.0)]),
+            ),
+            LabeledCurve::new(
+                "b",
+                LearningCurve::new_with_table([(1, 40.0), (3, 50.0), (9, 60.0)]),
+            ),
         ];
-        let report = run(
+        let report = super::run(
             Arc::new(NopScheduler::new()),
             &curves,
             Direction::Maximize,
@@ -266,8 +278,9 @@ mod tests {
     /// The driver is a pure function of the seed: same seed, identical report.
     #[test]
     fn a_run_is_reproducible() {
-        let curves = LabeledCurve::repeated("noise", &LearningCurve::noisy_flat(50.0, 8.0), 12);
-        let once = run(
+        let curves =
+            LabeledCurve::repeated("noise", &LearningCurve::new_with_noisy_flat(50.0, 8.0), 12);
+        let once = super::run(
             Arc::new(NopScheduler::new()),
             &curves,
             Direction::Maximize,
@@ -276,7 +289,7 @@ mod tests {
             99,
         )
         .unwrap();
-        let twice = run(
+        let twice = super::run(
             Arc::new(NopScheduler::new()),
             &curves,
             Direction::Maximize,

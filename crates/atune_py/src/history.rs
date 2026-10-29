@@ -2,19 +2,18 @@
 
 use std::collections::BTreeMap;
 
-use atune_facade::clock::{Clock, SystemClock};
+use atune_facade::clock::SystemClock;
 use atune_facade::id::{StudyId, TrialId, TrialNumber};
-use atune_facade::space::{CatChoices, Distribution, ParamValue};
+use atune_facade::space::{CatChoices, Distribution, ParamValue, Scale};
 use atune_facade::storage::Storage;
-use atune_facade::storage::append_terminal_trial;
 use atune_facade::trial::TrialState;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::constraints::{KEYS_ATTR, from_dict, ordered};
-use crate::convert::{categorical_choice, state_from_str};
-use crate::dto::json_from_py;
-use crate::errors::{AtuneError, err_to_py};
+use crate::constraints::{self, KEYS_ATTR};
+use crate::convert;
+use crate::dto;
+use crate::errors::{self, AtuneError};
 use crate::frozen::FrozenTrial;
 
 fn required<'py>(dict: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
@@ -51,19 +50,19 @@ pub(crate) fn distribution_from_py(value: &Bound<'_, PyAny>) -> PyResult<Distrib
         .transpose()?
         .unwrap_or(false);
     let result = match kind.as_str() {
-        "float" => Distribution::new_float(
+        "float" => Distribution::try_new_with_float_options(
             required(dict, "low")?.extract()?,
             required(dict, "high")?.extract()?,
-            log,
+            if log { Scale::Log } else { Scale::Linear },
             dict.get_item("step")?
                 .map(|v| v.extract::<Option<f64>>())
                 .transpose()?
                 .flatten(),
         ),
-        "int" => Distribution::new_int(
+        "int" => Distribution::try_new_with_int_options(
             required(dict, "low")?.extract()?,
             required(dict, "high")?.extract()?,
-            log,
+            if log { Scale::Log } else { Scale::Linear },
             dict.get_item("step")?
                 .map(|v| v.extract::<i64>())
                 .transpose()?
@@ -72,14 +71,15 @@ pub(crate) fn distribution_from_py(value: &Bound<'_, PyAny>) -> PyResult<Distrib
         "categorical" => {
             let choices = required(dict, "choices")?
                 .try_iter()?
-                .map(|choice| categorical_choice(&choice?))
+                .map(|choice| convert::categorical_choice(&choice?))
                 .collect::<PyResult<Vec<_>>>()?;
-            CatChoices::from_typed(choices).map(Distribution::cat)
+            CatChoices::try_new_with_typed_choices(choices)
+                .map(Distribution::new_with_categorical_choices)
         }
         "bool" => Ok(Distribution::Bool),
         _ => return Err(AtuneError::new_err("invalid distribution kind")),
     };
-    result.map_err(err_to_py)
+    result.map_err(errors::err_to_py)
 }
 
 /// An insertion-ordered description dict as a fixed core space.
@@ -89,14 +89,14 @@ pub(crate) fn space_from_py(
     let mut specs = Vec::with_capacity(search_space.len());
     for (name, description) in search_space {
         specs.push(
-            atune_facade::space::ParamSpec::new(
+            atune_facade::space::ParamSpec::try_new(
                 name.extract::<String>()?,
                 distribution_from_py(&description)?,
             )
-            .map_err(err_to_py)?,
+            .map_err(errors::err_to_py)?,
         );
     }
-    atune_facade::space::SpaceSchema::new(specs).map_err(err_to_py)
+    atune_facade::space::SpaceSchema::try_new(specs).map_err(errors::err_to_py)
 }
 
 pub(crate) fn parameter_from_py(
@@ -108,7 +108,7 @@ pub(crate) fn parameter_from_py(
         Distribution::Int { .. } => ParamValue::I64(value.extract()?),
         Distribution::Bool => ParamValue::Bool(value.extract()?),
         Distribution::Cat { choices } => {
-            let (label, payload) = categorical_choice(value)?;
+            let (label, payload) = convert::categorical_choice(value)?;
             ParamValue::Cat(choices.index_of_typed(&label, &payload).ok_or_else(|| {
                 AtuneError::new_err("parameter is not in its categorical choices")
             })?)
@@ -147,7 +147,9 @@ pub(crate) fn create_trial(
     intermediate_values: Option<&Bound<'_, PyDict>>,
     constraints: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<FrozenTrial> {
-    let state = state_from_str(state)?;
+    use atune_facade::clock::Clock;
+
+    let state = convert::state_from_str(state)?;
     if !matches!(
         state,
         TrialState::Complete | TrialState::Pruned | TrialState::Failed
@@ -212,13 +214,14 @@ pub(crate) fn create_trial(
     if let Some(attrs) = user_attrs {
         for (key, value) in attrs {
             let key: String = key.extract()?;
-            atune_facade::atune_core::attrs::validate_user_attr_key(&key).map_err(err_to_py)?;
+            atune_facade::atune_core::attrs::validate_user_attr_key(&key)
+                .map_err(errors::err_to_py)?;
             if key == KEYS_ATTR {
                 return Err(AtuneError::new_err(
                     "atune_py.constraint_keys is binding-owned metadata",
                 ));
             }
-            trial.user_attrs.insert(key, json_from_py(&value)?);
+            trial.user_attrs.insert(key, dto::json_from_py(&value)?);
         }
     }
     if let Some(intermediates) = intermediate_values {
@@ -228,14 +231,14 @@ pub(crate) fn create_trial(
         }
         trial.intermediates = sorted.into_iter().collect();
     }
-    let (keys, values) = ordered(&from_dict(constraints)?);
+    let (keys, values) = constraints::ordered(&constraints::from_dict(constraints)?);
     if !keys.is_empty() {
         trial
             .user_attrs
             .insert(KEYS_ATTR.to_owned(), serde_json::json!(keys));
         trial.constraints = values;
     }
-    Ok(FrozenTrial::detached(trial))
+    Ok(FrozenTrial::new_with_detached_trial(trial))
 }
 
 /// Named schema retained on a copied Python trial, or positional decimal keys
@@ -264,7 +267,7 @@ pub(crate) fn append(
     study: StudyId,
     trial: &atune_facade::trial::FrozenTrial,
 ) -> atune_facade::Result<()> {
-    append_terminal_trial(storage, study, trial, &SystemClock::new())
+    atune_facade::storage::append_terminal_trial(storage, study, trial, &SystemClock::new())
 }
 
 #[cfg(test)]

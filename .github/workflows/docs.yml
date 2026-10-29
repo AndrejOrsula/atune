@@ -25,6 +25,9 @@ on:
   push:
     branches:
       - main
+      # The gates here (11, 13, 14, 15, API links) verify every `dev` push;
+      # `deploy` below never publishes from a push.
+      - dev
   pull_request:
   release:
     types:
@@ -621,9 +624,12 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # The optional newer-interpreter leg. The `build` job tests the wheel
-  # on the abi3 floor; this one installs the same abi3-py310 wheel into
-  # CPython 3.12 and reruns the installed-wheel regressions there. Gate 11 is
-  # not repeated: the CPU torch lock describes CPython 3.10 only.
+  # on the abi3 floor; this one builds the abi3-py310 wheel again from the same
+  # commit with CPython 3.12 as the interpreter, installs it there and reruns
+  # the installed-wheel regressions. It is a wheel with the same tag, not the
+  # `build` job's artifact: handing that over would need Actions storage, which
+  # this project rules out. Gate 11 is not repeated: the CPU torch lock describes
+  # CPython 3.10 only.
   #
   # Job-level `continue-on-error` is what makes the leg optional: a failure
   # leaves this job red in the run's job list and on the pull request, while

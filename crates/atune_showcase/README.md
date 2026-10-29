@@ -80,7 +80,8 @@ with Augmented Random Search. Each trial varies log10 step size (`x`) and
 log10 noise (`y`), and minimizes mean episode shortfall over nine training
 epochs. Zero is a lower bound: it requires all evaluation episodes to balance
 for all 500 steps from the first epoch. The implementation details and
-determinism constraints live in [`cartpole.rs`](src/cartpole.rs).
+determinism constraints live in [`environment.rs`](src/cartpole/environment.rs)
+and [`training.rs`](src/cartpole/training.rs).
 
 The `atune_showcase` binary is the page entry point (`data-bin` in
 `index.html`); `atune_showcase_model` is its dedicated browser worker, with a

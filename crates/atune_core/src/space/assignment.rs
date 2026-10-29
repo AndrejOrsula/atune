@@ -3,7 +3,7 @@
 use crate::space::value::ParamValue;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::collections::btree_map::{Iter, Keys, Values};
+use std::collections::btree_map::{IntoIter, Iter, Keys, Values};
 
 /// The parameters of one trial: names to typed values.
 ///
@@ -119,7 +119,7 @@ impl<'a> IntoIterator for &'a Assignment {
 
 impl IntoIterator for Assignment {
     type Item = (String, ParamValue);
-    type IntoIter = std::collections::btree_map::IntoIter<String, ParamValue>;
+    type IntoIter = IntoIter<String, ParamValue>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()

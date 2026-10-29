@@ -1,10 +1,12 @@
 //! The acquisition maximizer: Sobol candidates, roulette local starts and the
 //! bounded L-BFGS local search with discrete moves.
 
-use super::{Axes, AxisKind, MAX_EXHAUSTIVE, OPTUNA_CANDIDATES, OPTUNA_LOCAL_STARTS, Result, dot};
+use super::extended_path::{Axes, AxisKind, MAX_EXHAUSTIVE};
+use crate::gp::linalg;
+use crate::gp::{OPTUNA_CANDIDATES, OPTUNA_LOCAL_STARTS, Result};
 use atune_core::id::{TrialId, TrialNumber};
 use atune_core::sampler::{Qmc, Sampler};
-use atune_core::seed::seed_for_name;
+use atune_core::seed;
 use atune_core::space::{Distribution, ParamSpec, SpaceSchema};
 use atune_core::study::StudyView;
 use atune_core::trial::TrialMeta;
@@ -65,19 +67,24 @@ fn lbfgs_direction(gradient: &[f64], history: &[(Vec<f64>, Vec<f64>, f64)]) -> V
     let mut q = gradient.to_vec();
     let mut alphas = Vec::with_capacity(history.len());
     for (s, y, rho) in history.iter().rev() {
-        let alpha = rho * dot(s, &q);
+        let alpha = rho * linalg::dot(s, &q);
         alphas.push(alpha);
         for (qv, yv) in q.iter_mut().zip(y) {
             *qv -= alpha * yv;
         }
     }
     let scale = history.last().map_or(1.0, |(s, y, _)| {
-        let yy = dot(y, y);
-        if yy > 0.0 { dot(s, y) / yy } else { 1.0 }
+        let yy = linalg::dot(y, y);
+        if yy > 0.0 {
+            linalg::dot(s, y) / yy
+        } else {
+            1.0
+        }
     });
     let mut r: Vec<f64> = q.into_iter().map(|v| v * scale).collect();
-    for ((s, y, rho), alpha) in history.iter().zip(alphas.into_iter().rev()) {
-        let beta = rho * dot(y, &r);
+    let history_with_reverse_alphas = history.iter().zip(alphas.into_iter().rev());
+    for ((s, y, rho), alpha) in history_with_reverse_alphas {
+        let beta = rho * linalg::dot(y, &r);
         for (rv, sv) in r.iter_mut().zip(s) {
             *rv += sv * (alpha - beta);
         }
@@ -98,14 +105,16 @@ struct SearchHessian {
 
 impl SearchHessian {
     fn new(history: &[(Vec<f64>, Vec<f64>, f64)]) -> Self {
-        let scale = history.last().map_or(1.0, |(_, y, rho)| dot(y, y) * rho);
+        let scale = history
+            .last()
+            .map_or(1.0, |(_, y, rho)| linalg::dot(y, y) * rho);
         let mut hessian = Self {
             scale,
             updates: Vec::new(),
         };
         for (s, y, rho) in history {
             let bs = hessian.product(s);
-            let sbs = dot(s, &bs);
+            let sbs = linalg::dot(s, &bs);
             if sbs > 1e-12 {
                 hessian.updates.push((bs, y.clone(), 1.0 / sbs, *rho));
             }
@@ -116,9 +125,10 @@ impl SearchHessian {
     fn product(&self, vector: &[f64]) -> Vec<f64> {
         let mut result: Vec<f64> = vector.iter().map(|v| self.scale * v).collect();
         for (bs, y, inverse_sbs, inverse_sy) in &self.updates {
-            let positive = dot(y, vector) * inverse_sy;
-            let negative = dot(bs, vector) * inverse_sbs;
-            for ((slot, yi), bsi) in result.iter_mut().zip(y).zip(bs) {
+            let positive = linalg::dot(y, vector) * inverse_sy;
+            let negative = linalg::dot(bs, vector) * inverse_sbs;
+            let result_with_update_vectors = result.iter_mut().zip(y).zip(bs);
+            for ((slot, yi), bsi) in result_with_update_vectors {
                 *slot += positive * yi - negative * bsi;
             }
         }
@@ -150,11 +160,11 @@ impl SearchHessian {
         for (time, axis) in breaks {
             let displacement: Vec<f64> = point.iter().zip(x).map(|(a, b)| a - b).collect();
             let correction = self.product(&displacement);
-            let derivative = dot(gradient, &path) + dot(&correction, &path);
+            let derivative = linalg::dot(gradient, &path) + linalg::dot(&correction, &path);
             if derivative >= 0.0 {
                 break;
             }
-            let curvature = dot(&path, &self.product(&path));
+            let curvature = linalg::dot(&path, &self.product(&path));
             let optimum = if curvature > 0.0 {
                 -derivative / curvature
             } else {
@@ -165,7 +175,8 @@ impl SearchHessian {
             if !step.is_finite() {
                 break;
             }
-            for ((slot, delta), bound) in point.iter_mut().zip(&path).zip(upper) {
+            let point_path_bounds = point.iter_mut().zip(&path).zip(upper);
+            for ((slot, delta), bound) in point_path_bounds {
                 *slot = (*slot + step * delta).clamp(0.0, *bound);
             }
             if optimum <= interval {
@@ -325,11 +336,11 @@ fn projected_lbfgs(
                 *delta = 0.0;
             }
         }
-        if dot(&gradient, &direction) >= 0.0 {
+        if linalg::dot(&gradient, &direction) >= 0.0 {
             history.clear();
             direction = projected.iter().map(|g| -g).collect();
         }
-        let directional = dot(&gradient, &direction);
+        let directional = linalg::dot(&gradient, &direction);
         if !directional.is_finite() || directional >= -1e-12 {
             break;
         }
@@ -352,7 +363,7 @@ fn projected_lbfgs(
             .zip(&gradient)
             .map(|(a, b)| a - b)
             .collect();
-        let sy = dot(&s, &y);
+        let sy = linalg::dot(&s, &y);
         if sy > 1e-12 {
             if history.len() == OPTUNA_LBFGS_HISTORY {
                 history.remove(0);
@@ -386,7 +397,7 @@ fn acquisition_line_search(
     direction: &[f64],
 ) -> Option<(Vec<f64>, f64, Vec<f64>)> {
     let (loss, gradient, first_iteration) = value_gradient;
-    let slope = dot(gradient, direction);
+    let slope = linalg::dot(gradient, direction);
     let maximum = x
         .iter()
         .zip(direction)
@@ -428,7 +439,7 @@ fn acquisition_line_search(
         } else {
             let (_, candidate_gradient) =
                 acquisition_loss_gradient(eval, analytic, axes, upper, &candidate);
-            let next_slope = dot(&candidate_gradient, direction);
+            let next_slope = linalg::dot(&candidate_gradient, direction);
             let converged =
                 next_slope.abs() <= -0.9 * slope || (step >= maximum && next_slope < 0.0);
             best = Some((candidate, candidate_loss, candidate_gradient));
@@ -592,21 +603,25 @@ pub(crate) fn optuna_candidates(
     // Generate in the unit box: mapping through the original distribution and
     // back would quantize stepped axes even when mixed-space search is off,
     // and introduce avoidable roundoff on log and wide continuous ranges.
-    let unit = Distribution::float(0.0, 1.0)?;
+    let unit = Distribution::try_new_with_float(0.0, 1.0)?;
     let specs: Result<Vec<_>> = space
         .iter()
-        .map(|spec| ParamSpec::new(spec.name(), unit.clone()))
+        .map(|spec| ParamSpec::try_new(spec.name(), unit.clone()))
         .collect();
-    let unit_space = SpaceSchema::new(specs?)?;
+    let unit_space = SpaceSchema::try_new(specs?)?;
     let qmc = Qmc::new()
         .with_schema_order(true)
-        .with_scramble(seed_for_name(seed, "gp-ei-optuna-sobol"));
+        .with_scramble(seed::seed_for_name(seed, "gp-ei-optuna-sobol"));
     (0..OPTUNA_CANDIDATES)
         .map(|index| {
             let number = u64::try_from(index).unwrap_or(u64::MAX);
             // Per-point derived seeds keep QMC's fallback axes varied beyond the
             // embedded Sobol table; the scramble itself stays fixed for the design.
-            let meta = TrialMeta::derive(TrialId::new(number + 1), TrialNumber::new(number), seed);
+            let meta = TrialMeta::new_with_study_seed(
+                TrialId::new(number + 1),
+                TrialNumber::new(number),
+                seed,
+            );
             let sampled = qmc.sample_relative(study, &meta, &unit_space)?;
             let mut point = Vec::with_capacity(dim);
             for spec in &unit_space {
@@ -646,9 +661,9 @@ mod tests {
 
     #[test]
     fn local_search_refines_free_axis_when_another_axis_is_at_its_bound() {
-        let space = SpaceSchema::new([
-            ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
-            ParamSpec::new("y", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+        let space = SpaceSchema::try_new([
+            ParamSpec::try_new("x", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
+            ParamSpec::try_new("y", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
         ])
         .unwrap();
         let axes = Axes::new(&space, false);
@@ -666,9 +681,9 @@ mod tests {
 
     #[test]
     fn local_search_combines_discrete_moves_with_continuous_refinement() {
-        let space = SpaceSchema::new([
-            ParamSpec::new("x", Distribution::int(0, 1000).unwrap()).unwrap(),
-            ParamSpec::new("y", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+        let space = SpaceSchema::try_new([
+            ParamSpec::try_new("x", Distribution::try_new_with_int(0, 1000).unwrap()).unwrap(),
+            ParamSpec::try_new("y", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
         ])
         .unwrap();
         let axes = Axes::new(&space, true);
@@ -680,12 +695,12 @@ mod tests {
     }
     #[test]
     fn lengthscale_preconditioning_refines_anisotropic_and_boundary_starts() {
-        let space = SpaceSchema::new([
-            ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
-            ParamSpec::new("y", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+        let space = SpaceSchema::try_new([
+            ParamSpec::try_new("x", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
+            ParamSpec::try_new("y", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
         ])
         .unwrap();
-        let mut axes = Axes::optuna(&space);
+        let mut axes = Axes::new_with_optuna(&space);
         axes.lengthscales = vec![0.0001, 10.0];
         let eval = |x: &[f64]| -((x[0] - 0.371) / 0.0001).powi(2) - ((x[1] - 1.2) / 10.0).powi(2);
         let (point, value) = bounded_lbfgs(&eval, &axes, vec![0.7, 0.2]);
@@ -695,12 +710,13 @@ mod tests {
     }
     #[test]
     fn stationary_start_keeps_exact_coordinates_after_preconditioning() {
-        let space =
-            SpaceSchema::new(
-                [ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap()],
-            )
-            .unwrap();
-        let mut axes = Axes::optuna(&space);
+        let space = SpaceSchema::try_new([ParamSpec::try_new(
+            "x",
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+        )
+        .unwrap()])
+        .unwrap();
+        let mut axes = Axes::new_with_optuna(&space);
         axes.lengthscales = vec![0.03];
         let start = vec![0.1];
         let eval = |x: &[f64]| -(x[0] - 0.1).powi(2);
@@ -731,12 +747,13 @@ mod tests {
     }
     #[test]
     fn bounded_line_search_caps_only_the_first_iteration() {
-        let space =
-            SpaceSchema::new(
-                [ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap()],
-            )
-            .unwrap();
-        let axes = Axes::optuna(&space);
+        let space = SpaceSchema::try_new([ParamSpec::try_new(
+            "x",
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+        )
+        .unwrap()])
+        .unwrap();
+        let axes = Axes::new_with_optuna(&space);
         let eval = |x: &[f64]| -0.001 * (x[0] - 0.9).powi(2);
         let gradient = |x: &[f64]| Some(vec![-0.002 * (x[0] - 0.9)]);
         let start = [0.2];

@@ -83,7 +83,8 @@ fields they belong to. When a study is given a declared space up front, the
 sampler works from the exact space rather than from an inference over history.
 
 **A string form** exists for spaces that come from configuration rather than from
-code — a TOML file, a command-line flag. One line of text per parameter, which is
+code — a command-line flag, or a string your program reads from its own
+configuration file (atune ships no file loader). One line of text per parameter, which is
 what the CLI's [`--param`](../reference/cli.md#atune-run) flag and
 [Tune any program](../howto/tune-any-program.md) take; its
 [grammar](../reference/space-dsl.md#the-string-dsl) is generated from the parser
@@ -176,8 +177,11 @@ an open space safe to hand to an overnight run:
   `atune doctor` explains after the fact why a side stopped.
 
 An open space refuses the fixed-box and snapshot samplers listed under
-[Samplers and schedulers](samplers-and-schedulers.md), and therefore any
-multi-objective study, because `Nsga2` is the only front-ranking built-in.
+[Samplers and schedulers](samplers-and-schedulers.md). It also refuses every
+multi-objective study, whatever the sampler: growth replay orders candidate
+trials by a single objective, which is undefined for multiple objectives. That
+holds even though `Nsga2`, `Nsga3`, `Tpe`'s HSSP mode and `GpEi`'s LogEHVI
+acquisition all rank fronts.
 One honest caveat: a bound only grows when the *best*
 trials crowd it, and a pure `Random` sampler rarely concentrates its best
 trials anywhere — under `Random` an open declaration is mostly dormant, and

@@ -37,7 +37,8 @@ pub fn virtual_bytes(path: &Path) -> Vec<u8> {
     let canonical = std::fs::read(path).unwrap();
     let header_end = canonical.iter().position(|byte| *byte == b'\n').unwrap() + 1;
     let header: Value = serde_json::from_slice(&canonical[..header_end]).unwrap();
-    if header["format"] != 6 {
+    // v6 and v7 store extents behind a bounded head; v1-v5 are the stream.
+    if header["format"].as_u64() < Some(6) {
         return canonical;
     }
     let head: Value = serde_json::from_slice(&canonical[header_end..]).unwrap();
@@ -63,6 +64,7 @@ pub fn virtual_bytes(path: &Path) -> Vec<u8> {
 pub fn legacy_bytes(path: &Path) -> Vec<u8> {
     String::from_utf8(virtual_bytes(path))
         .unwrap()
+        .replacen("\"format\":7", "\"format\":5", 1)
         .replacen("\"format\":6", "\"format\":5", 1)
         .into_bytes()
 }
@@ -123,17 +125,23 @@ pub fn copy_data(source: &Path, destination: &Path) {
 /// Fault injection that extends the published chain without altering already
 /// applied extents. A reader reaches malformed records through the real head.
 pub fn append_committed_payload(path: &Path, payload: &[u8]) {
+    append_committed_records(path, payload, 1);
+}
+
+/// [`append_committed_payload`] for an extent of `records` records.
+pub fn append_committed_records(path: &Path, payload: &[u8], records: u64) {
     let previous = head(path);
     let first = previous["ops"].as_u64().unwrap() + 1;
+    let last = first + records - 1;
     let start = previous["bytes"].as_u64().unwrap();
     let metadata = json!({"magic":"atune.extent/6", "previous":previous["tip"],
-        "first":first, "last":first, "start":start, "payload_len":payload.len(), "checksum":checksum(payload)});
+        "first":first, "last":last, "start":start, "payload_len":payload.len(), "checksum":checksum(payload)});
     let mut extent = serde_json::to_vec(&metadata).unwrap();
     extent.push(b'\n');
     extent.extend(payload);
     std::fs::write(data_dir(path).join("data-fixture-next"), &extent).unwrap();
     let new_head = json!({"tip":{"file":"data-fixture-next", "offset":0, "len":extent.len()},
-        "ops":first, "bytes":start + payload.len() as u64});
+        "ops":last, "bytes":start + payload.len() as u64});
     let mut canonical = std::fs::read(path).unwrap();
     let end = canonical.iter().position(|byte| *byte == b'\n').unwrap() + 1;
     canonical.truncate(end);

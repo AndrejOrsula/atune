@@ -11,7 +11,6 @@
 #![expect(clippy::unwrap_used, reason = "tests may panic")]
 
 use atune_core::clock::ManualClock;
-use atune_core::pareto::{dominates, is_feasible};
 use atune_core::sampler::Nsga2;
 use atune_core::space::{Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
 use atune_core::storage::{MemStorage, Storage};
@@ -23,9 +22,9 @@ use std::sync::Arc;
 /// working NSGA-II should populate a spread of trade-offs rather than collapse
 /// onto one corner.
 fn schaffer_space() -> SpaceSchema {
-    SpaceSchema::new([
-        ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
-        ParamSpec::new("y", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+    SpaceSchema::try_new([
+        ParamSpec::try_new("x", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
+        ParamSpec::try_new("y", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
     ])
     .unwrap()
 }
@@ -50,8 +49,8 @@ fn multi_objective_config(name: &str) -> StudyConfig {
 fn a_multi_objective_study_reports_a_pareto_front() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .sampler(Arc::new(Nsga2::with_population_size(8).unwrap()))
-        .budget(Budget::trials(48))
+        .sampler(Arc::new(Nsga2::try_new_with_population_size(8).unwrap()))
+        .budget(Budget::new_with_trials(48))
         .create(multi_objective_config("schaffer"))
         .unwrap();
 
@@ -91,7 +90,7 @@ fn a_multi_objective_study_reports_a_pareto_front() {
         let values = member.values.clone().unwrap();
         assert!(
             !all.iter()
-                .any(|other| dominates(other, &values, &directions)),
+                .any(|other| atune_core::pareto::dominates(other, &values, &directions)),
             "trial {} is on the front but is dominated",
             member.number.get()
         );
@@ -162,7 +161,7 @@ fn nsga2_drives_the_population_onto_the_true_pareto_set() {
             let study = Study::builder()
                 .clock(Arc::new(ManualClock::new(0)))
                 .sampler(sampler)
-                .budget(Budget::trials(192))
+                .budget(Budget::new_with_trials(192))
                 .create(zdt1_config(seed))
                 .unwrap();
             study
@@ -195,7 +194,7 @@ fn nsga2_drives_the_population_onto_the_true_pareto_set() {
                 .sum::<f64>()
                 / count
         };
-        let evolved = converged(Arc::new(Nsga2::with_population_size(24).unwrap()));
+        let evolved = converged(Arc::new(Nsga2::try_new_with_population_size(24).unwrap()));
         let random = converged(Arc::new(atune_core::sampler::Random::new()));
         if evolved < random {
             wins += 1;
@@ -211,8 +210,12 @@ fn nsga2_drives_the_population_onto_the_true_pareto_set() {
 const ZDT1_DIM: usize = 6;
 
 fn zdt1_config(seed: u64) -> StudyConfig {
-    let space = SpaceSchema::new((0..ZDT1_DIM).map(|index| {
-        ParamSpec::new(format!("x{index}"), Distribution::float(0.0, 1.0).unwrap()).unwrap()
+    let space = SpaceSchema::try_new((0..ZDT1_DIM).map(|index| {
+        ParamSpec::try_new(
+            format!("x{index}"),
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+        )
+        .unwrap()
     }))
     .unwrap();
     StudyConfig::new("zdt1")
@@ -236,8 +239,8 @@ fn a_recorded_constraint_drives_the_feasible_front() {
     let study = Study::builder()
         .storage(Arc::clone(&storage))
         .clock(Arc::new(ManualClock::new(0)))
-        .sampler(Arc::new(Nsga2::with_population_size(8).unwrap()))
-        .budget(Budget::trials(40))
+        .sampler(Arc::new(Nsga2::try_new_with_population_size(8).unwrap()))
+        .budget(Budget::new_with_trials(40))
         .create(multi_objective_config("constrained"))
         .unwrap();
 
@@ -266,7 +269,7 @@ fn a_recorded_constraint_drives_the_feasible_front() {
             study
                 .trial_constraints(trial.id)
                 .unwrap()
-                .is_some_and(|values| !is_feasible(&values))
+                .is_some_and(|values| !atune_core::pareto::is_feasible(&values))
         })
         .count();
     // The denominator is what makes the failure readable: `0 of 20` means the
@@ -284,7 +287,7 @@ fn a_recorded_constraint_drives_the_feasible_front() {
     assert_ne!(front, [] as [atune_core::trial::FrozenTrial; 0]);
     for member in &front {
         assert!(
-            is_feasible(&member.constraints),
+            atune_core::pareto::is_feasible(&member.constraints),
             "trial {} is infeasible ({:?}) but reached the front",
             member.number.get(),
             member.constraints
@@ -298,7 +301,7 @@ fn a_recorded_constraint_drives_the_feasible_front() {
     let reopened = Study::builder()
         .storage(Arc::clone(&storage))
         .clock(Arc::new(ManualClock::new(0)))
-        .sampler(Arc::new(Nsga2::with_population_size(8).unwrap()))
+        .sampler(Arc::new(Nsga2::try_new_with_population_size(8).unwrap()))
         .load(study.id())
         .unwrap();
     let reopened_front = reopened.pareto_front().unwrap();
@@ -314,20 +317,20 @@ fn a_recorded_constraint_drives_the_feasible_front() {
         "a reopened study must report the same feasible front"
     );
     for member in &reopened_front {
-        assert!(is_feasible(&member.constraints));
+        assert!(atune_core::pareto::is_feasible(&member.constraints));
     }
 
     // A non-finite constraint is refused at the source rather than silently
     // round-tripping through JSON as `null`.
     let refusing = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new("nan-constraint"))
         .unwrap();
     let ctx = refusing.ask().unwrap();
     let mut ctx = ctx.unwrap();
-    ctx.record_constraints(&[f64::NAN]).unwrap_err();
-    ctx.record_constraints(&[f64::INFINITY]).unwrap_err();
+    let _ = ctx.record_constraints(&[f64::NAN]).unwrap_err();
+    let _ = ctx.record_constraints(&[f64::INFINITY]).unwrap_err();
     ctx.record_constraints(&[-1.0, 0.0]).unwrap();
     refusing.tell(ctx, 1.0.into()).unwrap();
 }
@@ -368,8 +371,8 @@ fn a_reopened_study_continues_the_same_population() {
     let reference = Study::builder()
         .storage(Arc::clone(&storage))
         .clock(Arc::new(ManualClock::new(0)))
-        .sampler(Arc::new(Nsga2::with_population_size(8).unwrap()))
-        .budget(Budget::trials(32))
+        .sampler(Arc::new(Nsga2::try_new_with_population_size(8).unwrap()))
+        .budget(Budget::new_with_trials(32))
         .create(multi_objective_config("reference"))
         .unwrap();
     run(&reference);
@@ -381,8 +384,8 @@ fn a_reopened_study_continues_the_same_population() {
         let first = Study::builder()
             .storage(Arc::clone(&storage))
             .clock(Arc::new(ManualClock::new(0)))
-            .sampler(Arc::new(Nsga2::with_population_size(8).unwrap()))
-            .budget(Budget::trials(16))
+            .sampler(Arc::new(Nsga2::try_new_with_population_size(8).unwrap()))
+            .budget(Budget::new_with_trials(16))
             .create(multi_objective_config("reference"))
             .unwrap();
         run(&first);
@@ -391,8 +394,8 @@ fn a_reopened_study_continues_the_same_population() {
     let resumed = Study::builder()
         .storage(Arc::clone(&storage))
         .clock(Arc::new(ManualClock::new(0)))
-        .sampler(Arc::new(Nsga2::with_population_size(8).unwrap()))
-        .budget(Budget::trials(32))
+        .sampler(Arc::new(Nsga2::try_new_with_population_size(8).unwrap()))
+        .budget(Budget::new_with_trials(32))
         .load(id)
         .unwrap();
     run(&resumed);
@@ -418,19 +421,27 @@ fn a_reopened_study_continues_the_same_population() {
 /// still produces legal values through the loop.
 #[test]
 fn a_mixed_space_runs_and_a_degenerate_population_is_refused() {
-    Nsga2::with_population_size(1).unwrap_err();
+    let _ = Nsga2::try_new_with_population_size(1).unwrap_err();
 
-    let space = SpaceSchema::new([
-        ParamSpec::new("lr", Distribution::float_log(1e-5, 1e-1).unwrap()).unwrap(),
-        ParamSpec::new("layers", Distribution::int(1, 8).unwrap()).unwrap(),
-        ParamSpec::new("opt", Distribution::cat_labels(["adam", "sgd"]).unwrap()).unwrap(),
-        ParamSpec::new("amp", Distribution::boolean()).unwrap(),
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new(
+            "lr",
+            Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("layers", Distribution::try_new_with_int(1, 8).unwrap()).unwrap(),
+        ParamSpec::try_new(
+            "opt",
+            Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("amp", Distribution::new_with_boolean()).unwrap(),
     ])
     .unwrap();
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .sampler(Arc::new(Nsga2::with_population_size(6).unwrap()))
-        .budget(Budget::trials(24))
+        .sampler(Arc::new(Nsga2::try_new_with_population_size(6).unwrap()))
+        .budget(Budget::new_with_trials(24))
         .create(
             StudyConfig::new("mixed")
                 .with_seed(7)
@@ -505,9 +516,9 @@ fn a_mixed_space_runs_and_a_degenerate_population_is_refused() {
 /// same quantity is `0.98` — the opposite edge.
 #[test]
 fn a_maximized_objective_reaches_the_population() {
-    let space = SpaceSchema::new([
-        ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
-        ParamSpec::new("y", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new("x", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
+        ParamSpec::try_new("y", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
     ])
     .unwrap();
 
@@ -517,7 +528,7 @@ fn a_maximized_objective_reaches_the_population() {
         let study = Study::builder()
             .clock(Arc::new(ManualClock::new(0)))
             .sampler(sampler)
-            .budget(Budget::trials(480))
+            .budget(Budget::new_with_trials(480))
             .create(
                 StudyConfig::new("maximize-mixed")
                     .with_seed(seed)
@@ -553,7 +564,10 @@ fn a_maximized_objective_reaches_the_population() {
     };
 
     for seed in 0..16_u64 {
-        let evolved = tail_distance(Arc::new(Nsga2::with_population_size(20).unwrap()), seed);
+        let evolved = tail_distance(
+            Arc::new(Nsga2::try_new_with_population_size(20).unwrap()),
+            seed,
+        );
         assert!(
             evolved < 0.10,
             "seed {seed}: the population must converge onto the maximising edge x = 1, \
@@ -569,8 +583,8 @@ fn a_maximized_objective_reaches_the_population() {
     // …and the front it reports really is the maximising one: `f₁ = 1 − f₂`.
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .sampler(Arc::new(Nsga2::with_population_size(20).unwrap()))
-        .budget(Budget::trials(480))
+        .sampler(Arc::new(Nsga2::try_new_with_population_size(20).unwrap()))
+        .budget(Budget::new_with_trials(480))
         .create(
             StudyConfig::new("maximize-front")
                 .with_seed(1)
@@ -614,7 +628,7 @@ fn a_maximized_objective_reaches_the_population() {
 fn best_trial_prefers_a_feasible_configuration() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(3))
+        .budget(Budget::new_with_trials(3))
         .create(StudyConfig::new("constrained-best").with_seed(11))
         .unwrap();
 
@@ -624,7 +638,9 @@ fn best_trial_prefers_a_feasible_configuration() {
         let mut fixed = atune_core::space::Assignment::new();
         fixed.insert("c", ParamValue::I64(c));
         study
-            .enqueue(atune_core::trial::TrialTemplate::fixed(fixed))
+            .enqueue(atune_core::trial::TrialTemplate::new_with_fixed_params(
+                fixed,
+            ))
             .unwrap();
     }
     study
@@ -649,7 +665,7 @@ fn best_trial_prefers_a_feasible_configuration() {
         Some(7.0),
         "the best feasible trial wins, not the illegal minimum"
     );
-    assert!(is_feasible(&best.constraints));
+    assert!(atune_core::pareto::is_feasible(&best.constraints));
     // …and it agrees with the front, which is the whole point.
     let front = study.pareto_front().unwrap();
     assert_eq!(
@@ -663,14 +679,16 @@ fn best_trial_prefers_a_feasible_configuration() {
     // best-looking illegal one.
     let hopeless = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .create(StudyConfig::new("all-infeasible").with_seed(12))
         .unwrap();
     for c in 0..2_i64 {
         let mut fixed = atune_core::space::Assignment::new();
         fixed.insert("c", ParamValue::I64(c));
         hopeless
-            .enqueue(atune_core::trial::TrialTemplate::fixed(fixed))
+            .enqueue(atune_core::trial::TrialTemplate::new_with_fixed_params(
+                fixed,
+            ))
             .unwrap();
     }
     hopeless
@@ -694,7 +712,7 @@ fn best_trial_prefers_a_feasible_configuration() {
     // An unconstrained study is untouched: the plain objective ranking.
     let plain = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(6))
+        .budget(Budget::new_with_trials(6))
         .create(StudyConfig::new("unconstrained-best").with_seed(13))
         .unwrap();
     plain
@@ -739,7 +757,7 @@ fn a_fan_carries_the_worst_replicates_constraints() {
 
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .seed_protocol(protocol)
         .create(StudyConfig::new("fan-constraints").with_seed(5))
         .unwrap();
@@ -751,7 +769,9 @@ fn a_fan_carries_the_worst_replicates_constraints() {
         let mut fixed = atune_core::space::Assignment::new();
         fixed.insert("c", ParamValue::I64(c));
         study
-            .enqueue(atune_core::trial::TrialTemplate::fixed(fixed))
+            .enqueue(atune_core::trial::TrialTemplate::new_with_fixed_params(
+                fixed,
+            ))
             .unwrap();
     }
     study
@@ -778,16 +798,16 @@ fn a_fan_carries_the_worst_replicates_constraints() {
         Some(vec![5.0]),
         "the worst replicate's violation is the trial's"
     );
-    assert!(!is_feasible(
-        &study.trial_constraints(numbered(0)).unwrap().unwrap()
+    assert!(!atune_core::pareto::is_feasible(
+        study.trial_constraints(numbered(0)).unwrap().unwrap()
     ));
     assert_eq!(
         study.trial_constraints(numbered(1)).unwrap(),
         Some(vec![-2.0]),
         "feasible on every replicate stays feasible, at the tightest margin"
     );
-    assert!(is_feasible(
-        &study.trial_constraints(numbered(1)).unwrap().unwrap()
+    assert!(atune_core::pareto::is_feasible(
+        study.trial_constraints(numbered(1)).unwrap().unwrap()
     ));
 
     // The per-replicate evidence is kept, exactly as the per-seed values are —
@@ -850,7 +870,7 @@ fn the_test_stage_does_not_overwrite_the_tune_stage_constraints() {
 
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(3))
+        .budget(Budget::new_with_trials(3))
         .seed_protocol(protocol)
         .create(StudyConfig::new("test-stage-constraints").with_seed(21))
         .unwrap();
@@ -952,7 +972,7 @@ fn the_test_stage_ranks_test_infeasible_candidates_last() {
 
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(8))
+        .budget(Budget::new_with_trials(8))
         .seed_protocol(protocol)
         .create(StudyConfig::new("test-stage-feasibility").with_seed(5))
         .unwrap();

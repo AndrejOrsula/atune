@@ -1,9 +1,10 @@
 //! Point-of-use security contract checks for the generated CLI help.
 
 use atune_cli::Cli;
-use clap::CommandFactory;
 
 fn help_for(name: &str) -> String {
+    use clap::CommandFactory;
+
     let mut command = Cli::command();
     let subcommand = command.find_subcommand_mut(name);
     assert!(subcommand.is_some(), "missing `{name}` subcommand");

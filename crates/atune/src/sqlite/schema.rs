@@ -16,7 +16,7 @@
 //! path. Adding a version means appending one entry — never editing an existing
 //! one, because an existing entry has already run on somebody's file.
 
-use super::encode::{to_i64, to_u64};
+use super::encode;
 use atune_core::error::{Error, Result};
 use atune_core::id::{TrialId, WorkerId};
 use atune_core::storage::{FinalizationIntent, OutboxEffect, OutboxEffectKey, OutboxKey};
@@ -26,7 +26,7 @@ use serde_json::Value;
 /// The schema version this build writes and understands.
 ///
 /// A database stamped with a **higher** version is refused by
-/// [`SqliteStorage::open`](super::SqliteStorage::open) rather than misread; a
+/// [`SqliteStorage::try_new`](super::SqliteStorage::try_new) rather than misread; a
 /// lower one is migrated forward in place.
 pub const SCHEMA_VERSION: u32 = 7;
 
@@ -362,8 +362,8 @@ fn require_legacy_replacement_row(
                  WHERE trial = ?1 AND epoch = ?2 AND effect = ?3
              )",
             rusqlite::params![
-                to_i64(key.trial_id().get()),
-                to_i64(key.epoch()),
+                encode::to_i64(key.trial_id().get()),
+                encode::to_i64(key.epoch()),
                 i64::from(effect_id),
             ],
             |row| row.get(0),
@@ -521,9 +521,9 @@ fn normalize_v5_completed_effects(tx: &Transaction<'_>) -> Result<()> {
             continue;
         };
         let key = OutboxKey::new(
-            TrialId::new(to_u64(trial)),
-            WorkerId::new(to_u64(worker)),
-            to_u64(epoch),
+            TrialId::new(encode::to_u64(trial)),
+            WorkerId::new(encode::to_u64(worker)),
+            encode::to_u64(epoch),
         );
         updates.push((
             trial,
@@ -734,7 +734,7 @@ pub(super) fn check_readable(conn: &Connection) -> Result<()> {
         return Err(Error::Storage(format!(
             "sqlite: this database is at schema version {found} and must be migrated to \
              {SCHEMA_VERSION} before it can be read, which a read-only handle may not do; \
-             open it with `SqliteStorage::open` (write access required)"
+             open it with `SqliteStorage::try_new` (write access required)"
         )));
     }
     Ok(())

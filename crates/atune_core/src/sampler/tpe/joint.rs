@@ -35,9 +35,9 @@
 //! support with the support's full width as its sigma, which on the unit
 //! interval is exactly the default prior.
 
-use crate::sampler::tpe::Draw;
-use crate::sampler::tpe::math::{ln_norm_pdf, log_gauss_mass, log_sum_exp, norm_cdf, norm_ppf};
-use crate::sampler::tpe::parzen::{Bandwidth, DENSITY_FLOOR, optuna_sigmas, sharpened_sigmas};
+use crate::sampler::tpe::math;
+use crate::sampler::tpe::model::Draw;
+use crate::sampler::tpe::parzen::{self, Bandwidth, DENSITY_FLOOR};
 use crate::space::{Distribution, ParamValue};
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
@@ -273,14 +273,14 @@ impl Dim {
                     return f64::NEG_INFINITY;
                 };
                 match query {
-                    Query::Unit(x) => ln_norm_pdf((x - mu) / sigma) - ln_sigma - mass,
+                    Query::Unit(x) => math::ln_norm_pdf((x - mu) / sigma) - ln_sigma - mass,
                     // The cell mass over the cell width: the mean density
                     // across the cell. The width is shared by `l` and `g` at
                     // a point, so `log l − log g` is Optuna's mass ratio
                     // exactly, while the value stays on the scale of a
                     // continuous density for the linear floor.
                     Query::Cell { a, b, ln_width } => {
-                        log_gauss_mass((a - mu) / sigma, (b - mu) / sigma) - mass - ln_width
+                        math::log_gauss_mass((a - mu) / sigma, (b - mu) / sigma) - mass - ln_width
                     }
                     _ => f64::NEG_INFINITY,
                 }
@@ -324,9 +324,9 @@ impl Dim {
                 let (lo, hi) = grid.as_ref().map_or((0.0, 1.0), |g| (g.lo, g.hi));
                 // Inverse-transform sampling of the truncated normal; the
                 // support contains `mu`, so the CDF window contains `1/2`.
-                let a = norm_cdf((lo - mu) / sigma);
-                let b = norm_cdf((hi - mu) / sigma);
-                let x = norm_ppf(draw.mul_add(b - a, a))
+                let a = math::norm_cdf((lo - mu) / sigma);
+                let b = math::norm_cdf((hi - mu) / sigma);
+                let x = math::norm_ppf(draw.mul_add(b - a, a))
                     .mul_add(sigma, mu)
                     .clamp(lo, hi);
                 match grid {
@@ -408,7 +408,7 @@ impl JointParzen {
     /// unnormalized weight; `prior_weight` is the prior component's. A draw of
     /// the wrong kind for its dimension falls back to the prior's mean (or
     /// the uniform prior, for a categorical), which keeps the function total.
-    pub(crate) fn build(
+    pub(crate) fn new(
         specs: &[DimSpec],
         observations: &[(Vec<Draw>, f64)],
         prior_weight: f64,
@@ -479,8 +479,10 @@ impl JointParzen {
                             Bandwidth::Floor(floor) => {
                                 adaptive_sigmas(&mus, prior_mu, floor, width)
                             }
-                            Bandwidth::Optuna => optuna_sigmas(&mus, lo, hi),
-                            Bandwidth::Sharpened(dims) => sharpened_sigmas(&mus, lo, hi, dims),
+                            Bandwidth::Optuna => parzen::optuna_sigmas(&mus, lo, hi),
+                            Bandwidth::Sharpened(dims) => {
+                                parzen::sharpened_sigmas(&mus, lo, hi, dims)
+                            }
                         };
                         mus.push(prior_mu);
                         sigmas.push(width);
@@ -488,7 +490,7 @@ impl JointParzen {
                             .iter()
                             .zip(&sigmas)
                             .map(|(&mu, &sigma)| {
-                                log_gauss_mass((lo - mu) / sigma, (hi - mu) / sigma)
+                                math::log_gauss_mass((lo - mu) / sigma, (hi - mu) / sigma)
                             })
                             .collect();
                         let ln_sigmas = sigmas.iter().map(|sigma| sigma.ln()).collect();
@@ -544,7 +546,7 @@ impl JointParzen {
                 })
         });
         if log_space {
-            log_sum_exp(terms).max(f64::MIN)
+            math::log_sum_exp(terms).max(f64::MIN)
         } else {
             terms.map(f64::exp).sum::<f64>().max(DENSITY_FLOOR).ln()
         }
@@ -567,7 +569,7 @@ impl JointParzen {
 
 /// The adaptive bandwidth of each observation, in observation order.
 ///
-/// The rule of [`NumericParzen::build`](super::parzen::NumericParzen::build):
+/// The rule of [`NumericParzen::new`](super::parzen::NumericParzen::new):
 /// the means and the prior's mean sorted together, each observation's sigma
 /// the larger gap to its neighbours (an endpoint's its single gap), clamped
 /// into `[sigma_min, sigma_max]`.
@@ -611,7 +613,7 @@ fn adaptive_sigmas(mus: &[f64], prior_mu: f64, sigma_min: f64, sigma_max: f64) -
 #[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::{DimSpec, Draw, JointParzen};
-    use crate::sampler::tpe::math::ln_norm_pdf;
+    use crate::sampler::tpe::math;
     use crate::sampler::tpe::parzen::NumericParzen;
     use crate::space::Distribution;
     use rand_chacha::ChaCha8Rng;
@@ -630,9 +632,9 @@ mod tests {
     #[test]
     fn a_one_dimensional_continuous_mixture_is_the_default_estimator() {
         let obs = [(0.1, 1.0), (0.35, 2.0), (0.8, 1.0)];
-        let default = NumericParzen::build(&obs, 1.0, 0.05);
+        let default = NumericParzen::new(&obs, 1.0, 0.05);
         let rows: Vec<(Vec<Draw>, f64)> = obs.iter().map(|&(u, w)| (vec![unit(u)], w)).collect();
-        let joint = JointParzen::build(&[DimSpec::Continuous], &rows, 1.0, 0.05);
+        let joint = JointParzen::new(&[DimSpec::Continuous], &rows, 1.0, 0.05);
         for k in 0..=20 {
             let x = f64::from(k) / 20.0;
             let a = default.log_density(x);
@@ -651,14 +653,11 @@ mod tests {
             (vec![unit(0.2), unit(0.2)], 1.0),
             (vec![unit(0.8), unit(0.8)], 1.0),
         ];
-        let joint =
-            JointParzen::build(&[DimSpec::Continuous, DimSpec::Continuous], &rows, 1.0, 0.1);
+        let joint = JointParzen::new(&[DimSpec::Continuous, DimSpec::Continuous], &rows, 1.0, 0.1);
         // Sorted means per dimension: 0.2, 0.5 (prior), 0.8 — every gap 0.3.
-        let mass = |mu: f64, sigma: f64| {
-            crate::sampler::tpe::math::log_gauss_mass(-mu / sigma, (1.0 - mu) / sigma)
-        };
+        let mass = |mu: f64, sigma: f64| math::log_gauss_mass(-mu / sigma, (1.0 - mu) / sigma);
         let kernel = |x: f64, mu: f64, sigma: f64| {
-            ln_norm_pdf((x - mu) / sigma) - sigma.ln() - mass(mu, sigma)
+            math::ln_norm_pdf((x - mu) / sigma) - sigma.ln() - mass(mu, sigma)
         };
         let (x, y) = (0.25, 0.7);
         let third = (1.0_f64 / 3.0).ln();
@@ -682,9 +681,9 @@ mod tests {
     #[test]
     fn discrete_kernels_are_probability_masses_on_the_grid() {
         for dist in [
-            Distribution::int(-3, 4).unwrap(),
-            Distribution::int_log(1, 20).unwrap(),
-            Distribution::float_step(0.0, 1.0, 0.25).unwrap(),
+            Distribution::try_new_with_int(-3, 4).unwrap(),
+            Distribution::try_new_with_log_int(1, 20).unwrap(),
+            Distribution::try_new_with_stepped_float(0.0, 1.0, 0.25).unwrap(),
         ] {
             let points: Vec<f64> = dist
                 .grid_values()
@@ -693,7 +692,7 @@ mod tests {
                 .map(|v| dist.to_unit(v).unwrap())
                 .collect();
             let rows = vec![(vec![unit(points[1])], 1.0), (vec![unit(points[2])], 1.0)];
-            let joint = JointParzen::build(&[DimSpec::Discrete(dist.clone())], &rows, 1.0, 0.05);
+            let joint = JointParzen::new(&[DimSpec::Discrete(dist.clone())], &rows, 1.0, 0.05);
             // Reconstruct each point's mass from the mean density times its
             // cell width; together they exhaust the distribution.
             let grid = super::Grid::new(&dist).unwrap();
@@ -720,7 +719,7 @@ mod tests {
     #[test]
     fn categorical_kernels_follow_optuna() {
         let rows = vec![(vec![Draw::Cat(0)], 1.0), (vec![Draw::Cat(0)], 1.0)];
-        let aa = JointParzen::build(
+        let aa = JointParzen::new(
             &[DimSpec::Categorical {
                 count: 3,
                 aitchison_aitken: true,
@@ -739,7 +738,7 @@ mod tests {
         assert!((aa.log_density(&[Draw::Cat(0)], true) - want0.ln()).abs() < 1e-12);
         assert!((aa.log_density(&[Draw::Cat(1)], true) - want1.ln()).abs() < 1e-12);
 
-        let indicator = JointParzen::build(
+        let indicator = JointParzen::new(
             &[DimSpec::Categorical {
                 count: 3,
                 aitchison_aitken: false,
@@ -769,7 +768,7 @@ mod tests {
         const DIMS: usize = 800;
         let specs = vec![DimSpec::Continuous; DIMS];
         let rows = vec![(vec![unit(0.0); DIMS], 1.0), (vec![unit(0.0); DIMS], 1.0)];
-        let joint = JointParzen::build(&specs, &rows, 1e-300, 0.005);
+        let joint = JointParzen::new(&specs, &rows, 1e-300, 0.005);
         let far = vec![unit(1.0); DIMS];
         let nearer: Vec<Draw> = (0..DIMS)
             .map(|d| unit(if d == 0 { 0.5 } else { 1.0 }))

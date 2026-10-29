@@ -17,7 +17,7 @@
 //! positive, the truncation mass is floored, and densities are floored before
 //! the logarithm — so no value a TPE decision rests on is ever NaN or `±∞`.
 
-use crate::sampler::tpe::math::{ln_norm_pdf, log_sum_exp, norm_cdf, norm_ppf};
+use crate::sampler::tpe::math;
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
 
@@ -149,7 +149,7 @@ struct Component {
 /// A mixture of truncated Gaussians on `[0, 1]`.
 ///
 /// This is the adaptive-Parzen estimator of Hyperopt and Optuna, reimplemented
-/// in-house. The construction is documented on [`NumericParzen::build`].
+/// in-house. The construction is documented on [`NumericParzen::new`].
 #[derive(Debug, Clone)]
 pub(crate) struct NumericParzen {
     /// The mixture components, in ascending `mu` order.
@@ -180,7 +180,7 @@ impl NumericParzen {
     ///
     /// An empty observation set yields the prior alone — a broad bump at `0.5`,
     /// which is the honest "we know nothing yet" density.
-    pub(crate) fn build(
+    pub(crate) fn new(
         observations: &[(f64, f64)],
         prior_weight: f64,
         bandwidth: impl Into<Bandwidth>,
@@ -207,7 +207,8 @@ impl NumericParzen {
         // usize::MAX identifies the prior; every observation index is smaller.
         // A plain index avoids Option's extra word in these sorted rows.
         let mut means: Vec<(f64, f64, usize)> = Vec::with_capacity(observations.len() + 1);
-        for (index, (&coord, &(_, weight))) in coords.iter().zip(observations).enumerate() {
+        let coordinate_weights = coords.iter().zip(observations).enumerate();
+        for (index, (&coord, &(_, weight))) in coordinate_weights {
             means.push((coord, weight.max(0.0), index));
         }
         means.push((0.5, prior_weight.max(0.0), usize::MAX));
@@ -239,7 +240,8 @@ impl NumericParzen {
                     left.max(right).clamp(sigma_min, PRIOR_SIGMA)
                 }
             };
-            let mass = (norm_cdf((1.0 - mu) / sigma) - norm_cdf(-mu / sigma)).max(DENSITY_FLOOR);
+            let mass = (math::norm_cdf((1.0 - mu) / sigma) - math::norm_cdf(-mu / sigma))
+                .max(DENSITY_FLOOR);
             weight_sum += weight;
             components.push(Component {
                 mu,
@@ -277,7 +279,7 @@ impl NumericParzen {
             // A truncated-normal density: the untruncated density divided by
             // the mass inside `[0, 1]`.
             let ln_component =
-                ln_norm_pdf(z) - component.ln_sigma - component.ln_mass + component.ln_weight;
+                math::ln_norm_pdf(z) - component.ln_sigma - component.ln_mass + component.ln_weight;
             density += ln_component.exp();
         }
         density.max(DENSITY_FLOOR).ln()
@@ -294,9 +296,9 @@ impl NumericParzen {
     /// linear sum collapses to the floor, and with it the `l/g` ratio to `1`.
     pub(crate) fn log_density_log_space(&self, x: f64) -> f64 {
         let x = x.clamp(0.0, 1.0);
-        log_sum_exp(self.components.iter().map(|component| {
+        math::log_sum_exp(self.components.iter().map(|component| {
             let z = (x - component.mu) / component.sigma;
-            ln_norm_pdf(z) - component.ln_sigma - component.ln_mass + component.ln_weight
+            math::ln_norm_pdf(z) - component.ln_sigma - component.ln_mass + component.ln_weight
         }))
     }
 
@@ -307,13 +309,13 @@ impl NumericParzen {
     pub(crate) fn sample(&self, rng: &mut ChaCha8Rng) -> f64 {
         let component = self.pick(rng);
         // The truncation bounds in CDF space, then inverse-transform sample.
-        let lo = norm_cdf(-component.mu / component.sigma);
-        let hi = norm_cdf((1.0 - component.mu) / component.sigma);
+        let lo = math::norm_cdf(-component.mu / component.sigma);
+        let hi = math::norm_cdf((1.0 - component.mu) / component.sigma);
         let draw = rng.random::<f64>();
         // `p` lies strictly inside `(lo, hi) ⊆ (0, 1)` up to the floors, so
         // `norm_ppf` (itself clamped) returns a finite standardized quantile.
         let p = draw.mul_add(hi - lo, lo);
-        let quantile = norm_ppf(p);
+        let quantile = math::norm_ppf(p);
         quantile
             .mul_add(component.sigma, component.mu)
             .clamp(0.0, 1.0)
@@ -364,7 +366,7 @@ impl CategoricalParzen {
     /// `observations` are `(category index, weight)` pairs; out-of-range
     /// indices are ignored. `prior_weight` is the total prior mass, spread
     /// uniformly across the categories.
-    pub(crate) fn build(observations: &[(u32, f64)], categories: u32, prior_weight: f64) -> Self {
+    pub(crate) fn new(observations: &[(u32, f64)], categories: u32, prior_weight: f64) -> Self {
         let k = (categories as usize).max(1);
         // Start every category at the uniform share of the prior mass.
         // `categories` is a `u32`, so the conversion is lossless. A positive
@@ -454,7 +456,7 @@ mod tests {
     fn a_subnormal_prior_weight_keeps_log_probabilities_finite() {
         let observations = [(0_u32, 1.0), (0, 0.5)];
         for prior_weight in [f64::from_bits(1), 1e-310, f64::MIN_POSITIVE] {
-            let parzen = CategoricalParzen::build(&observations, 3, prior_weight);
+            let parzen = CategoricalParzen::new(&observations, 3, prior_weight);
             for (index, &log_p) in parzen.log_probabilities.iter().enumerate() {
                 assert!(
                     log_p.is_finite() && log_p > f64::MIN,
@@ -467,7 +469,7 @@ mod tests {
             }
         }
         // An ordinary prior keeps the unfloored counts bit for bit.
-        let parzen = CategoricalParzen::build(&observations, 3, 1.0);
+        let parzen = CategoricalParzen::new(&observations, 3, 1.0);
         let prior_each = 1.0 / 3.0;
         let counts = [prior_each + 1.0 + 0.5, prior_each, prior_each];
         let total: f64 = counts.iter().sum();
@@ -483,7 +485,7 @@ mod tests {
     /// Samples from a numeric estimator must land in `[0, 1]`, always.
     #[test]
     fn numeric_samples_are_in_the_unit_interval() {
-        let parzen = NumericParzen::build(&[(0.1, 1.0), (0.9, 1.0), (0.5, 2.0)], 1.0, 0.01);
+        let parzen = NumericParzen::new(&[(0.1, 1.0), (0.9, 1.0), (0.5, 2.0)], 1.0, 0.01);
         let mut rng = rng(1);
         for _ in 0..10_000 {
             let x = parzen.sample(&mut rng);
@@ -497,7 +499,7 @@ mod tests {
     fn numeric_density_peaks_where_the_data_is() {
         // Everything clustered tightly near 0.2.
         let obs: Vec<(f64, f64)> = (0..20).map(|_| (0.2, 1.0)).collect();
-        let parzen = NumericParzen::build(&obs, 1.0, 0.01);
+        let parzen = NumericParzen::new(&obs, 1.0, 0.01);
         let near = parzen.log_density(0.2);
         let far = parzen.log_density(0.8);
         assert!(near > far, "near = {near}, far = {far}");
@@ -506,7 +508,7 @@ mod tests {
     /// An empty estimator is the prior alone: a broad, finite bump at 0.5.
     #[test]
     fn empty_numeric_estimator_is_the_prior() {
-        let parzen = NumericParzen::build(&[], 1.0, 0.01);
+        let parzen = NumericParzen::new(&[], 1.0, 0.01);
         let at_centre = parzen.log_density(0.5);
         let at_edge = parzen.log_density(0.02);
         assert!(at_centre.is_finite() && at_edge.is_finite());
@@ -522,7 +524,7 @@ mod tests {
     #[test]
     fn numeric_sampling_concentrates_on_the_cluster() {
         let obs: Vec<(f64, f64)> = (0..30).map(|_| (0.15, 1.0)).collect();
-        let parzen = NumericParzen::build(&obs, 1.0, 0.01);
+        let parzen = NumericParzen::new(&obs, 1.0, 0.01);
         let mut rng = rng(99);
         let mut near = 0;
         for _ in 0..5_000 {
@@ -538,7 +540,7 @@ mod tests {
     #[test]
     fn categorical_reflects_counts_with_a_positive_prior() {
         let obs = [(1_u32, 3.0), (1, 2.0), (2, 1.0)];
-        let parzen = CategoricalParzen::build(&obs, 3, 1.0);
+        let parzen = CategoricalParzen::new(&obs, 3, 1.0);
         // Category 1 dominates; 0 was never seen but still has positive mass.
         assert!(parzen.log_density(1) > parzen.log_density(2));
         assert!(parzen.log_density(2) > parzen.log_density(0));
@@ -559,7 +561,7 @@ mod tests {
     /// An out-of-range category is finite and unattractive, not a panic.
     #[test]
     fn categorical_tolerates_out_of_range_indices() {
-        let parzen = CategoricalParzen::build(&[(0_u32, 1.0)], 2, 1.0);
+        let parzen = CategoricalParzen::new(&[(0_u32, 1.0)], 2, 1.0);
         assert!(parzen.log_density(99).is_finite());
         assert!(parzen.log_density(99) <= parzen.log_density(0));
     }
@@ -599,8 +601,8 @@ mod tests {
         assert_eq!(sharpened_sigmas(&[], 0.0, 1.0, 3), Vec::<f64>::new());
         // The 1-D estimator takes the same sigmas.
         let obs = [(0.5, 1.0), (0.51, 1.0), (0.52, 1.0)];
-        let sharp = NumericParzen::build(&obs, 1.0, Bandwidth::Sharpened(1));
-        let optuna = NumericParzen::build(&obs, 1.0, Bandwidth::Optuna);
+        let sharp = NumericParzen::new(&obs, 1.0, Bandwidth::Sharpened(1));
+        let optuna = NumericParzen::new(&obs, 1.0, Bandwidth::Optuna);
         assert!(sharp.log_density(0.51) > optuna.log_density(0.51));
     }
 
@@ -635,11 +637,11 @@ mod tests {
     #[test]
     fn optuna_bandwidth_changes_the_numeric_estimator_only_when_chosen() {
         let obs = [(0.1, 1.0), (0.2, 1.0)];
-        let floor = NumericParzen::build(&obs, 1.0, 0.01);
-        let optuna = NumericParzen::build(&obs, 1.0, Bandwidth::Optuna);
+        let floor = NumericParzen::new(&obs, 1.0, 0.01);
+        let optuna = NumericParzen::new(&obs, 1.0, Bandwidth::Optuna);
         assert_eq!(
             floor.log_density(0.15).to_bits(),
-            NumericParzen::build(&obs, 1.0, Bandwidth::Floor(0.01))
+            NumericParzen::new(&obs, 1.0, Bandwidth::Floor(0.01))
                 .log_density(0.15)
                 .to_bits()
         );

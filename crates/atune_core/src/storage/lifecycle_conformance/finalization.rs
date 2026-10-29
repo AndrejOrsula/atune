@@ -1,7 +1,7 @@
 //! Finalization conformance checks: terminal atomicity, the durable outbox,
 //! finalized state, and stale-owner failure atomicity.
 
-use super::{claim, lifecycle, make_reservation, make_study};
+use super::support;
 use crate::error::Error;
 use crate::id::TrialId;
 use crate::storage::lifecycle::{
@@ -17,18 +17,18 @@ use crate::trial::TrialState;
 /// Checks terminal arity validation, atomicity, and all supported outcomes.
 pub fn check_terminal_atomicity(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     let storage = new_storage();
-    let study = make_study(
+    let study = support::make_study(
         &*storage,
         "lifecycle-terminal",
         &[Direction::Minimize, Direction::Maximize],
     );
-    let reservation = make_reservation(&*storage, study, Some(3));
-    let token = claim(&*storage, reservation, 1, 1);
+    let reservation = support::make_reservation(&*storage, study, Some(3));
+    let token = support::claim(&*storage, reservation, 1, 1);
     let before = storage
         .get_trial(reservation.trial_id())
         .expect("before bad terminal");
     assert!(matches!(
-        lifecycle(&*storage).terminal(TerminalRequest::new(
+        support::lifecycle(&*storage).terminal(TerminalRequest::new(
             token,
             TerminalOutcome::Complete(vec![1.0]),
         )),
@@ -40,7 +40,7 @@ pub fn check_terminal_atomicity(new_storage: &dyn Fn() -> Box<dyn Storage>) {
             .expect("after bad terminal"),
         before
     );
-    lifecycle(&*storage)
+    support::lifecycle(&*storage)
         .terminal(TerminalRequest::new(
             token,
             TerminalOutcome::Complete(vec![1.0, 2.0]),
@@ -59,9 +59,9 @@ pub fn check_terminal_atomicity(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     .into_iter()
     .enumerate()
     {
-        let reservation = make_reservation(&*storage, study, Some(3));
-        let token = claim(&*storage, reservation, u64::try_from(index + 2).unwrap(), 1);
-        lifecycle(&*storage)
+        let reservation = support::make_reservation(&*storage, study, Some(3));
+        let token = support::claim(&*storage, reservation, u64::try_from(index + 2).unwrap(), 1);
+        support::lifecycle(&*storage)
             .terminal(TerminalRequest::new(token, outcome))
             .expect("terminal outcome");
         let trial = storage
@@ -80,15 +80,15 @@ pub fn check_terminal_atomicity(new_storage: &dyn Fn() -> Box<dyn Storage>) {
 /// including callback state and replacement metadata.
 pub fn check_outbox_atomic_intent(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     let storage = new_storage();
-    let study = make_study(&*storage, "outbox-atomic", &[Direction::Minimize]);
-    let reservation = make_reservation(&*storage, study, Some(2));
-    let token = claim(&*storage, reservation, 1, 1);
+    let study = support::make_study(&*storage, "outbox-atomic", &[Direction::Minimize]);
+    let reservation = support::make_reservation(&*storage, study, Some(2));
+    let token = support::claim(&*storage, reservation, 1, 1);
     let replacement = ReplacementSpec::new(
         crate::trial::TrialTemplate::default(),
         1,
         Some(reservation.trial_id()),
     );
-    let effect = OutboxEffectIntent::replacement(7, replacement);
+    let effect = OutboxEffectIntent::new_with_replacement(7, replacement);
     let intent = FinalizationIntent::new()
         .with_sampler_state(StateBlob::new(
             "sampler",
@@ -102,7 +102,7 @@ pub fn check_outbox_atomic_intent(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         ))
         .with_effect(effect);
 
-    let key = lifecycle(&*storage)
+    let key = support::lifecycle(&*storage)
         .terminal_with_intent(
             TerminalRequest::new(token, TerminalOutcome::Complete(vec![0.5])),
             intent.clone(),
@@ -110,7 +110,7 @@ pub fn check_outbox_atomic_intent(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         .expect("terminal and initial outbox intent");
     assert_eq!(key.trial_id(), reservation.trial_id());
     assert_eq!(key.epoch(), token.epoch());
-    let record = lifecycle(&*storage)
+    let record = support::lifecycle(&*storage)
         .get_outbox(key)
         .expect("outbox read")
         .expect("initial outbox");
@@ -136,7 +136,7 @@ pub fn check_outbox_atomic_intent(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     // The terminal token is no longer live, and a second terminal call cannot
     // create a second initial intent.
     assert!(matches!(
-        lifecycle(&*storage).terminal(TerminalRequest::new(
+        support::lifecycle(&*storage).terminal(TerminalRequest::new(
             token,
             TerminalOutcome::Complete(vec![0.5]),
         )),
@@ -162,12 +162,12 @@ pub fn check_outbox_atomic_intent(new_storage: &dyn Fn() -> Box<dyn Storage>) {
 )]
 pub fn check_outbox_fault_order_and_replay(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     let storage = new_storage();
-    let study = make_study(&*storage, "outbox-replay", &[Direction::Minimize]);
-    let reservation = make_reservation(&*storage, study, Some(2));
-    let token = claim(&*storage, reservation, 1, 1);
+    let study = support::make_study(&*storage, "outbox-replay", &[Direction::Minimize]);
+    let reservation = support::make_reservation(&*storage, study, Some(2));
+    let token = support::claim(&*storage, reservation, 1, 1);
     let baseline_sampler = StateBlob::new("sampler", 1, serde_json::json!({"generation": 5}));
     let baseline_scheduler = StateBlob::new("scheduler", 1, serde_json::json!({"rung": 3}));
-    let key = lifecycle(&*storage)
+    let key = support::lifecycle(&*storage)
         .terminal_with_intent(
             TerminalRequest::new(token, TerminalOutcome::Complete(vec![0.5])),
             FinalizationIntent::new()
@@ -193,16 +193,16 @@ pub fn check_outbox_fault_order_and_replay(new_storage: &dyn Fn() -> Box<dyn Sto
         Some(reservation.trial_id()),
     )
     .with_max_trials(Some(2));
-    let effect = OutboxEffectIntent::replacement(11, replacement);
+    let effect = OutboxEffectIntent::new_with_replacement(11, replacement);
     let initial = OutboxAdvanceRequest::new(key, OutboxPhase::Initial).with_effect(effect.clone());
     assert_eq!(
-        lifecycle(&*storage)
+        support::lifecycle(&*storage)
             .advance_outbox(initial.clone())
             .expect("initial phase"),
         OutboxPhase::Sampler
     );
     assert_eq!(
-        lifecycle(&*storage)
+        support::lifecycle(&*storage)
             .advance_outbox(initial)
             .expect("replay initial phase"),
         OutboxPhase::Sampler
@@ -222,19 +222,19 @@ pub fn check_outbox_fault_order_and_replay(new_storage: &dyn Fn() -> Box<dyn Sto
             ),
             _ => OutboxAdvanceRequest::new(key, phase),
         };
-        let next = lifecycle(&*storage)
+        let next = support::lifecycle(&*storage)
             .advance_outbox(request.clone())
             .expect("callback phase");
         assert_eq!(next, phase.next().expect("nonterminal phase"));
         assert_eq!(
-            lifecycle(&*storage)
+            support::lifecycle(&*storage)
                 .advance_outbox(request)
                 .expect("replay callback phase"),
             next
         );
     }
     assert_eq!(
-        lifecycle(&*storage)
+        support::lifecycle(&*storage)
             .advance_outbox(
                 OutboxAdvanceRequest::new(key, OutboxPhase::Sampler).with_sampler_state(
                     StateBlob::new("sampler", 99, serde_json::json!({"generation": 999})),
@@ -259,7 +259,7 @@ pub fn check_outbox_fault_order_and_replay(new_storage: &dyn Fn() -> Box<dyn Sto
             .data,
         serde_json::json!({"rung": 4})
     );
-    let callback_record = lifecycle(&*storage)
+    let callback_record = support::lifecycle(&*storage)
         .get_outbox(key)
         .expect("post-callback outbox read")
         .expect("post-callback outbox");
@@ -282,21 +282,21 @@ pub fn check_outbox_fault_order_and_replay(new_storage: &dyn Fn() -> Box<dyn Sto
 
     let effects = OutboxAdvanceRequest::new(key, OutboxPhase::Effects).with_effect(effect.clone());
     assert_eq!(
-        lifecycle(&*storage)
+        support::lifecycle(&*storage)
             .advance_outbox(effects.clone())
             .expect("effects before execution"),
         OutboxPhase::Effects,
         "pending effects keep the cursor recoverable"
     );
     let effect_key = effect.key(key);
-    let created = match lifecycle(&*storage)
+    let created = match support::lifecycle(&*storage)
         .create_replacement(effect_key)
         .expect("replacement creation")
     {
         ReplacementOutcome::Created(reservation) => reservation,
         other => panic!("first replacement call returned {other:?}"),
     };
-    let replayed = lifecycle(&*storage)
+    let replayed = support::lifecycle(&*storage)
         .create_replacement(effect_key)
         .expect("replacement replay");
     assert_eq!(
@@ -320,24 +320,24 @@ pub fn check_outbox_fault_order_and_replay(new_storage: &dyn Fn() -> Box<dyn Sto
     assert_eq!(lineage.data["attempt"], serde_json::json!(1));
 
     assert_eq!(
-        lifecycle(&*storage)
+        support::lifecycle(&*storage)
             .advance_outbox(effects.clone())
             .expect("effects after execution"),
         OutboxPhase::Done
     );
     assert_eq!(
-        lifecycle(&*storage)
+        support::lifecycle(&*storage)
             .advance_outbox(effects)
             .expect("replay effects after done"),
         OutboxPhase::Done
     );
     assert_eq!(
-        lifecycle(&*storage)
+        support::lifecycle(&*storage)
             .advance_outbox(OutboxAdvanceRequest::new(key, OutboxPhase::Done))
             .expect("fully done no-op"),
         OutboxPhase::Done
     );
-    let record = lifecycle(&*storage)
+    let record = support::lifecycle(&*storage)
         .get_outbox(key)
         .expect("final outbox read")
         .expect("final outbox");
@@ -345,7 +345,7 @@ pub fn check_outbox_fault_order_and_replay(new_storage: &dyn Fn() -> Box<dyn Sto
     assert_eq!(record.intent.effects, vec![effect]);
     assert_eq!(record.completed_effects, vec![effect_key]);
     assert_eq!(
-        lifecycle(&*storage)
+        support::lifecycle(&*storage)
             .list_outbox()
             .expect("outbox list")
             .len(),
@@ -356,13 +356,13 @@ pub fn check_outbox_fault_order_and_replay(new_storage: &dyn Fn() -> Box<dyn Sto
 /// Checks the post-terminal finalized-state operation and its raw-state fence.
 pub fn check_finalized_state(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     let storage = new_storage();
-    let study = make_study(&*storage, "finalized-state", &[Direction::Minimize]);
-    let reservation = make_reservation(&*storage, study, Some(1));
+    let study = support::make_study(&*storage, "finalized-state", &[Direction::Minimize]);
+    let reservation = support::make_reservation(&*storage, study, Some(1));
     let trial = reservation.trial_id();
     let blob = StateBlob::new("fan", 1, serde_json::json!({"held_out": [0.25]}));
 
     assert!(matches!(
-        lifecycle(&*storage).put_finalized_state(FinalizedStateRequest::new(
+        support::lifecycle(&*storage).put_finalized_state(FinalizedStateRequest::new(
             trial,
             Scope::Trial(trial),
             blob.clone(),
@@ -370,7 +370,7 @@ pub fn check_finalized_state(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         Err(Error::Conflict(_))
     ));
     assert!(matches!(
-        lifecycle(&*storage).put_finalized_state(FinalizedStateRequest::new(
+        support::lifecycle(&*storage).put_finalized_state(FinalizedStateRequest::new(
             TrialId::new(u64::MAX),
             Scope::Trial(trial),
             blob.clone(),
@@ -378,22 +378,22 @@ pub fn check_finalized_state(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         Err(Error::NotFound(_))
     ));
 
-    let token = claim(&*storage, reservation, 1, 1);
-    lifecycle(&*storage)
+    let token = support::claim(&*storage, reservation, 1, 1);
+    support::lifecycle(&*storage)
         .terminal(TerminalRequest::new(
             token,
             TerminalOutcome::Complete(vec![0.25]),
         ))
         .expect("terminal");
     let finalized = FinalizedStateRequest::new(trial, Scope::Trial(trial), blob.clone());
-    lifecycle(&*storage)
+    support::lifecycle(&*storage)
         .put_finalized_state(finalized.clone())
         .expect("finalized state");
-    lifecycle(&*storage)
+    support::lifecycle(&*storage)
         .put_finalized_state(finalized)
         .expect("idempotent finalized state");
     let replacement = StateBlob::new("fan", 1, serde_json::json!({"held_out": [0.5]}));
-    lifecycle(&*storage)
+    support::lifecycle(&*storage)
         .put_finalized_state(FinalizedStateRequest::new(
             trial,
             Scope::Trial(trial),
@@ -410,13 +410,13 @@ pub fn check_finalized_state(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         (TerminalOutcome::Pruned, "pruned"),
         (TerminalOutcome::Failed("failed".into()), "failed"),
     ] {
-        let terminal_reservation = make_reservation(&*storage, study, Some(3));
+        let terminal_reservation = support::make_reservation(&*storage, study, Some(3));
         let terminal_trial = terminal_reservation.trial_id();
-        let terminal_token = claim(&*storage, terminal_reservation, 2, 1);
-        lifecycle(&*storage)
+        let terminal_token = support::claim(&*storage, terminal_reservation, 2, 1);
+        support::lifecycle(&*storage)
             .terminal(TerminalRequest::new(terminal_token, outcome))
             .expect("other terminal state");
-        lifecycle(&*storage)
+        support::lifecycle(&*storage)
             .put_finalized_state(FinalizedStateRequest::new(
                 terminal_trial,
                 Scope::Trial(terminal_trial),
@@ -426,7 +426,7 @@ pub fn check_finalized_state(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     }
 
     assert!(matches!(
-        lifecycle(&*storage).put_finalized_state(FinalizedStateRequest::new(
+        support::lifecycle(&*storage).put_finalized_state(FinalizedStateRequest::new(
             trial,
             crate::pareto::constraint_scope(study, trial),
             StateBlob::new("constraints", 1, serde_json::json!([0.0])),
@@ -434,7 +434,7 @@ pub fn check_finalized_state(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         Err(Error::Conflict(_))
     ));
     assert!(matches!(
-        lifecycle(&*storage).put_finalized_state(FinalizedStateRequest::new(
+        support::lifecycle(&*storage).put_finalized_state(FinalizedStateRequest::new(
             trial,
             Scope::Study(study),
             StateBlob::new("bad", 1, serde_json::json!(true)),
@@ -449,10 +449,10 @@ pub fn check_finalized_state(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         Err(Error::Unsupported(_))
     ));
 
-    let other = make_study(&*storage, "finalized-state-other", &[Direction::Minimize]);
-    let other_reservation = make_reservation(&*storage, other, Some(1));
+    let other = support::make_study(&*storage, "finalized-state-other", &[Direction::Minimize]);
+    let other_reservation = support::make_reservation(&*storage, other, Some(1));
     assert!(matches!(
-        lifecycle(&*storage).put_finalized_state(FinalizedStateRequest::new(
+        support::lifecycle(&*storage).put_finalized_state(FinalizedStateRequest::new(
             trial,
             Scope::Trial(other_reservation.trial_id()),
             blob,
@@ -464,11 +464,11 @@ pub fn check_finalized_state(new_storage: &dyn Fn() -> Box<dyn Storage>) {
 /// Checks stale-failure winner atomicity and loser no-op behavior.
 pub fn check_fail_stale_outbox_atomicity(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     let storage = new_storage();
-    let study = make_study(&*storage, "fail-stale-outbox", &[Direction::Minimize]);
-    let reservation = make_reservation(&*storage, study, Some(3));
+    let study = support::make_study(&*storage, "fail-stale-outbox", &[Direction::Minimize]);
+    let reservation = support::make_reservation(&*storage, study, Some(3));
     let trial = reservation.trial_id();
-    let token = claim(&*storage, reservation, 1, 10);
-    let observation = lifecycle(&*storage)
+    let token = support::claim(&*storage, reservation, 1, 10);
+    let observation = support::lifecycle(&*storage)
         .observe(trial)
         .expect("stale observation");
     let intent = FinalizationIntent::new()
@@ -482,13 +482,13 @@ pub fn check_fail_stale_outbox_atomicity(new_storage: &dyn Fn() -> Box<dyn Stora
             1,
             serde_json::json!({"rung": 1}),
         ))
-        .with_effect(OutboxEffectIntent::replacement(
+        .with_effect(OutboxEffectIntent::new_with_replacement(
             4,
             ReplacementSpec::new(crate::trial::TrialTemplate::default(), 1, Some(trial))
                 .with_max_trials(Some(3)),
         ));
     assert!(
-        lifecycle(&*storage)
+        support::lifecycle(&*storage)
             .fail_stale(
                 FailStaleRequest::new(observation, 100, 1, "stale owner")
                     .with_intent(intent.clone()),
@@ -496,7 +496,7 @@ pub fn check_fail_stale_outbox_atomicity(new_storage: &dyn Fn() -> Box<dyn Stora
             .expect("stale winner")
     );
     let key = OutboxKey::new(trial, token.worker(), token.epoch());
-    let record = lifecycle(&*storage)
+    let record = support::lifecycle(&*storage)
         .get_outbox(key)
         .expect("stale outbox read")
         .expect("stale outbox");
@@ -511,7 +511,7 @@ pub fn check_fail_stale_outbox_atomicity(new_storage: &dyn Fn() -> Box<dyn Stora
         TrialState::Failed
     );
     assert!(matches!(
-        lifecycle(&*storage).fail_stale(
+        support::lifecycle(&*storage).fail_stale(
             FailStaleRequest::new(observation, 100, 1, "duplicate").with_intent(
                 FinalizationIntent::new().with_sampler_state(StateBlob::new(
                     "sampler",
@@ -523,24 +523,24 @@ pub fn check_fail_stale_outbox_atomicity(new_storage: &dyn Fn() -> Box<dyn Stora
         Ok(false)
     ));
     assert_eq!(
-        lifecycle(&*storage)
+        support::lifecycle(&*storage)
             .get_outbox(key)
             .expect("replayed stale outbox read")
             .expect("replayed stale outbox"),
         record
     );
 
-    let losing_reservation = make_reservation(&*storage, study, Some(3));
+    let losing_reservation = support::make_reservation(&*storage, study, Some(3));
     let losing_trial = losing_reservation.trial_id();
-    let losing_token = claim(&*storage, losing_reservation, 2, 10);
-    let losing_observation = lifecycle(&*storage)
+    let losing_token = support::claim(&*storage, losing_reservation, 2, 10);
+    let losing_observation = support::lifecycle(&*storage)
         .observe(losing_trial)
         .expect("losing observation");
-    lifecycle(&*storage)
+    support::lifecycle(&*storage)
         .renew(RenewRequest::new(losing_token, 20))
         .expect("renew before stale loss");
     assert!(matches!(
-        lifecycle(&*storage).fail_stale(
+        support::lifecycle(&*storage).fail_stale(
             FailStaleRequest::new(losing_observation, 100, 1, "lost race")
                 .with_intent(FinalizationIntent::default()),
         ),
@@ -551,7 +551,7 @@ pub fn check_fail_stale_outbox_atomicity(new_storage: &dyn Fn() -> Box<dyn Stora
         TrialState::Running
     );
     assert!(
-        lifecycle(&*storage)
+        support::lifecycle(&*storage)
             .get_outbox(OutboxKey::new(
                 losing_trial,
                 losing_observation.owner().expect("losing owner"),

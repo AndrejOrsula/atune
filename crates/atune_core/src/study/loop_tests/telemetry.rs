@@ -1,6 +1,7 @@
 //! Lifecycle telemetry: an optimize run emits its claim and outbox measurements.
 
-use super::*;
+use crate::objective::TrialCtx;
+use crate::study::{Budget, Study, StudyConfig};
 
 /// A whole optimize run emits the lifecycle measurements, with honest outcomes.
 ///
@@ -53,7 +54,7 @@ fn an_optimize_run_records_its_claim_and_outbox_measurements() {
             event.record(&mut row);
             self.metrics
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .expect("test metric capture mutex poisoned")
                 .push((row.metric, row.outcome));
         }
 
@@ -66,7 +67,7 @@ fn an_optimize_run_records_its_claim_and_outbox_measurements() {
     let rows = StdArc::clone(&seen.metrics);
     tracing::subscriber::with_default(seen, || {
         let study = Study::builder()
-            .budget(Budget::trials(3))
+            .budget(Budget::new_with_trials(3))
             .create(StudyConfig::new("measured"))
             .unwrap();
         study

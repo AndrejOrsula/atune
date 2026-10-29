@@ -39,9 +39,10 @@ The pinned adapter gate serializes all three figures.
 
 Trials retain their order, numbers, per-trial distributions, directions,
 values, user attributes and constraints. Categorical choices use string
-labels, matching the file converters; boolean distributions keep `False` and
-`True`. Paused trials map to `RUNNING`; multi-objective intermediate reports
-retain objective zero. The copy has fresh timestamps and omits worker, retry,
+labels, matching the file converters: an imported numeric choice such as `32`
+becomes the label `"32"`, and an export writes labels as strings. Boolean
+distributions keep `False` and `True`. Paused trials map to `RUNNING`;
+multi-objective intermediate reports retain objective zero. The copy has fresh timestamps and omits worker, retry,
 checkpoint, lineage and per-seed payloads. NaN objectives map to `FAIL` with
 `atune:original_state` and `atune:objective_not_finite` attributes.
 

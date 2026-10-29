@@ -43,7 +43,9 @@
 //! **Constraints are feasibility-first**
 //! ([Constraints](https://andrejorsula.github.io/atune/latest/howto/multi-objective-and-constraints/)):
 //! a feasible solution beats an infeasible one whatever
-//! their objectives say, and two infeasible ones are ranked by total violation.
+//! their objectives say, and two infeasible ones are ranked by positive-sum
+//! violation. [`compare_violations`] preserves finite ordering if the scalar
+//! [`total_violation`] overflows.
 //! The sign convention is Optuna's — **`≤ 0` is satisfied, `> 0` is violated** —
 //! and a constraint value is recorded as typed state on the trial
 //! ([`constraint`], [`TrialCtx::record_constraints`](crate::objective::TrialCtx::record_constraints)),
@@ -57,6 +59,8 @@ mod crowding;
 mod dominance;
 mod hssp;
 mod hypervolume;
+mod point;
+mod violation;
 mod wfg;
 
 #[cfg(test)]
@@ -76,76 +80,7 @@ pub use dominance::{
 pub(crate) use dominance::{constraint_front_indices, quality_cmp};
 pub use hssp::hssp;
 pub use hypervolume::{MAX_EXACT_HYPERVOLUME_DIM, hypervolume, nadir_point};
+pub use point::Point;
+pub(crate) use violation::ViolationRank;
+pub use violation::compare_violations;
 pub use wfg::hypervolume_wfg;
-
-/// One solution as the comparison layer sees it: its objectives and, if it
-/// declared any, its constraint values.
-///
-/// A borrowed view rather than an owned struct, so a caller ranking trials
-/// borrows straight out of the [`FrozenTrial`](crate::trial::FrozenTrial)s it
-/// already holds and copies nothing.
-///
-/// An **empty** constraint slice means "this solution declared no constraints"
-/// and is normalised to `None` by [`Point::new`]: an empty list carries no
-/// feasibility information, so treating it as a declaration would make every
-/// such point beat every point that genuinely declared none
-/// (see [`constrained_dominates`]).
-///
-/// ```
-/// use atune_core::pareto::Point;
-///
-/// let plain = Point::new(&[1.0, 2.0], &[]);
-/// assert_eq!(plain.constraints, None, "an empty list is not a declaration");
-///
-/// let constrained = Point::new(&[1.0, 2.0], &[-0.5]);
-/// assert!(constrained.is_feasible());
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Point<'a> {
-    /// The objective values, one per study
-    /// [`Direction`](crate::study::Direction).
-    pub values: &'a [f64],
-    /// The constraint values, if the solution declared any. `≤ 0` is satisfied.
-    pub constraints: Option<&'a [f64]>,
-}
-
-impl<'a> Point<'a> {
-    /// A point with objectives and constraints; an empty constraint slice
-    /// becomes `None`.
-    #[must_use]
-    pub const fn new(values: &'a [f64], constraints: &'a [f64]) -> Self {
-        Self {
-            values,
-            constraints: if constraints.is_empty() {
-                None
-            } else {
-                Some(constraints)
-            },
-        }
-    }
-
-    /// A point that declares no constraints.
-    #[must_use]
-    pub const fn unconstrained(values: &'a [f64]) -> Self {
-        Self {
-            values,
-            constraints: None,
-        }
-    }
-
-    /// `true` if the point declared no constraints, or declared only satisfied
-    /// ones.
-    ///
-    /// A solution that declared nothing is *not* infeasible — it simply said
-    /// nothing about feasibility.
-    #[must_use]
-    pub fn is_feasible(&self) -> bool {
-        self.constraints.is_none_or(is_feasible)
-    }
-
-    /// The point's total constraint violation; `0` when it declared none.
-    #[must_use]
-    pub fn violation(&self) -> f64 {
-        self.constraints.map_or(0.0, total_violation)
-    }
-}

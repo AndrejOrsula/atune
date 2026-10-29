@@ -85,11 +85,11 @@ mod tests {
             let n = dim as f64;
             let at = assignment(&x);
             assert_eq!(
-                Problem::sphere(dim).eval(&at).to_bits(),
+                Problem::new_with_sphere(dim).eval(&at).to_bits(),
                 sphere(&x).to_bits()
             );
             assert_eq!(
-                Problem::rastrigin(dim).eval(&at).to_bits(),
+                Problem::new_with_rastrigin(dim).eval(&at).to_bits(),
                 rastrigin(n, &x).to_bits()
             );
             // The landscapes shift their minimizer: evaluate at `shift + x`, so
@@ -100,10 +100,10 @@ mod tests {
                 let frame = moved.iter().zip(shift).map(|(m, c)| m - c).collect();
                 (assignment(&moved), frame)
             };
-            let landscape = Landscape::sphere(dim).unwrap();
+            let landscape = Landscape::try_new_with_sphere(dim).unwrap();
             let (at, y) = frame(&landscape);
             assert_eq!(landscape.eval(&at).to_bits(), sphere(&y).to_bits());
-            let landscape = Landscape::rastrigin(dim).unwrap();
+            let landscape = Landscape::try_new_with_rastrigin(dim).unwrap();
             let (at, y) = frame(&landscape);
             assert_eq!(landscape.eval(&at).to_bits(), rastrigin(n, &y).to_bits());
         }

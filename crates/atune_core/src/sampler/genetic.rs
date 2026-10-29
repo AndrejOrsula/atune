@@ -14,19 +14,21 @@
 use crate::error::{Error, Result};
 use crate::id::TrialNumber;
 use crate::pareto::Point;
-use crate::sampler::nsga2::variation::{GeneKind, binary_tournament, crossover, mutate};
+use crate::sampler::nsga2::variation;
+use crate::sampler::nsga2::variation::GeneKind;
 use crate::space::{Assignment, Distribution, SpaceSchema};
 use crate::study::{Direction, StudyView};
 use crate::trial::TrialState;
-use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
 
 /// A fresh uniform-random unit vector in `[0, 1]^d`, drawing exactly one `f64`
 /// per dimension.
 pub(super) fn random_unit_vector(rng: &mut ChaCha8Rng, dim: usize) -> Vec<f64> {
+    use rand::RngExt;
+
     (0..dim).map(|_| rng.random::<f64>()).collect()
 }
 
@@ -170,22 +172,13 @@ struct Fitness {
 }
 
 impl FitnessCache {
-    /// Locks the cache. A poisoned lock is recovered with the cache emptied: a
-    /// panic inside the fitness function happens before any field is written,
-    /// but nothing a poisoned guard holds is trusted.
-    fn lock(&self) -> MutexGuard<'_, Fitness> {
-        self.0.lock().unwrap_or_else(|poisoned| {
-            let mut fitness = poisoned.into_inner();
-            *fitness = Fitness::default();
-            self.0.clear_poison();
-            fitness
-        })
-    }
-
     /// How many times the vectors were computed.
     #[cfg(test)]
     pub(super) fn computed(&self) -> usize {
-        self.lock().computed
+        self.0
+            .lock()
+            .expect("fitness cache is not poisoned")
+            .computed
     }
 }
 
@@ -242,10 +235,11 @@ fn fitness_key<'a>(
 ///
 /// `fitness` turns the elite's points and `directions` into the tournament's
 /// `(rank, crowding)` vectors, indexed like `elite`. It runs only when `cache`
-/// holds no vectors for this elite and these directions. It draws no
-/// randomness, so the RNG stream is the documented one — `d` draws for an
-/// initial individual; for a bred one, two `random_range` per parent (four in
-/// all), then `d` crossover draws, then `2d` mutation draws.
+/// holds no vectors for this elite and these directions, or the cache mutex is
+/// poisoned (in which case the contents are ignored and vectors recomputed
+/// locally). It draws no randomness, so the RNG stream is the documented one —
+/// `d` draws for an initial individual; for a bred one, two `random_range` per
+/// parent (four in all), then `d` crossover draws, then `2d` mutation draws.
 pub(super) fn breed(
     elite: &[Individual],
     space: &SpaceSchema,
@@ -259,11 +253,16 @@ pub(super) fn breed(
     if elite.is_empty() {
         return random_unit_vector(rng, dim);
     }
-    let (first, second) = {
-        let mut cached = cache.lock();
+    let (first, second) = if let Ok(mut cached) = cache.0.lock() {
         cached.refresh(elite, directions, fitness);
-        let first = binary_tournament(&cached.ranks, &cached.crowding, rng);
-        let second = binary_tournament(&cached.ranks, &cached.crowding, rng);
+        let first = variation::binary_tournament(&cached.ranks, &cached.crowding, rng);
+        let second = variation::binary_tournament(&cached.ranks, &cached.crowding, rng);
+        (first, second)
+    } else {
+        let mut recomputed = Fitness::default();
+        recomputed.refresh(elite, directions, fitness);
+        let first = variation::binary_tournament(&recomputed.ranks, &recomputed.crowding, rng);
+        let second = variation::binary_tournament(&recomputed.ranks, &recomputed.crowding, rng);
         (first, second)
     };
     let kinds = gene_kinds(space);
@@ -275,7 +274,7 @@ pub(super) fn breed(
         .and_then(|index| elite.get(index))
         .map_or_else(|| parent_a.clone(), |individual| individual.genes.clone());
 
-    let mut child = crossover(
+    let mut child = variation::crossover(
         &parent_a,
         &parent_b,
         &kinds,
@@ -283,8 +282,112 @@ pub(super) fn breed(
         operators.swapping_prob,
         rng,
     );
-    mutate(&mut child, &kinds, operators.mutation_eta, rate, rng);
+    variation::mutate(&mut child, &kinds, operators.mutation_eta, rate, rng);
     child
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FitnessCache, Individual, Operators, breed};
+    use crate::space::{Distribution, ParamSpec, SpaceSchema};
+    use crate::study::Direction;
+    use rand::{RngExt, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn poisoned_fitness_cache_recomputes_without_changing_child_or_rng() {
+        let elite = [
+            Individual {
+                genes: vec![0.1, 0.9],
+                values: vec![0.0, 10.0],
+                constraints: vec![],
+            },
+            Individual {
+                genes: vec![0.4, 0.6],
+                values: vec![5.0, 5.0],
+                constraints: vec![],
+            },
+            Individual {
+                genes: vec![0.8, 0.2],
+                values: vec![10.0, 0.0],
+                constraints: vec![],
+            },
+        ];
+        let space = SpaceSchema::try_new([
+            ParamSpec::try_new("x", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
+            ParamSpec::try_new("y", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
+        ])
+        .unwrap();
+        let operators = Operators {
+            crossover_eta: 20.0,
+            mutation_eta: 20.0,
+            swapping_prob: 0.5,
+            mutation_rate: None,
+        };
+        let directions = [Direction::Minimize, Direction::Minimize];
+        let poisonable = Arc::new(FitnessCache::default());
+        let poisoner = Arc::clone(&poisonable);
+        assert!(
+            std::thread::spawn(move || {
+                let mut fitness = poisoner.0.lock().expect("fresh cache lock");
+                fitness.ranks = vec![99, 0, 99];
+                fitness.crowding = vec![0.0, f64::INFINITY, 0.0];
+                panic!("poison the deliberately wrong cache contents");
+            })
+            .join()
+            .is_err()
+        );
+        assert!(poisonable.0.is_poisoned());
+
+        let recomputed = AtomicBool::new(false);
+        let fitness = |points: &[crate::pareto::Point<'_>], directions: &[Direction]| {
+            recomputed.store(true, Ordering::Relaxed);
+            let ranks = crate::pareto::non_domination_ranks(points, directions);
+            let crowding = vec![0.0; ranks.len()];
+            (ranks, crowding)
+        };
+        let mut poisoned_rng = ChaCha8Rng::seed_from_u64(4711);
+        let poisoned_child = breed(
+            &elite,
+            &space,
+            operators,
+            &directions,
+            &poisonable,
+            &mut poisoned_rng,
+            fitness,
+        );
+        assert!(recomputed.load(Ordering::Relaxed));
+        assert!(poisonable.0.is_poisoned());
+
+        let healthy = FitnessCache::default();
+        let mut healthy_rng = ChaCha8Rng::seed_from_u64(4711);
+        let healthy_child = breed(
+            &elite,
+            &space,
+            operators,
+            &directions,
+            &healthy,
+            &mut healthy_rng,
+            |points, directions| {
+                let ranks = crate::pareto::non_domination_ranks(points, directions);
+                let crowding = vec![0.0; ranks.len()];
+                (ranks, crowding)
+            },
+        );
+        assert_eq!(
+            poisoned_child
+                .iter()
+                .map(|gene| gene.to_bits())
+                .collect::<Vec<_>>(),
+            healthy_child
+                .iter()
+                .map(|gene| gene.to_bits())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(poisoned_rng.random::<u64>(), healthy_rng.random::<u64>());
+    }
 }
 
 // =========================================================================
@@ -309,7 +412,7 @@ pub(super) struct Individual {
 
 /// A borrowed view of a restored NSGA population, for validation against the
 /// live sampler and against itself.
-pub(super) struct RestoredPopulation<'a> {
+pub(super) struct RestoredPopulation<'population> {
     /// The sampler's state kind, which prefixes every error message.
     pub(super) kind: &'static str,
     /// The generation length the blob was saved for.
@@ -319,11 +422,11 @@ pub(super) struct RestoredPopulation<'a> {
     /// The objective count; `0` before the first admission.
     pub(super) n_objectives: usize,
     /// The parent population.
-    pub(super) elite: &'a [Individual],
+    pub(super) elite: &'population [Individual],
     /// Children evaluated since the last generation closed.
-    pub(super) offspring: &'a [Individual],
+    pub(super) offspring: &'population [Individual],
     /// The still-in-flight jobs, `trial number → genome`.
-    pub(super) pending: &'a BTreeMap<u64, Vec<f64>>,
+    pub(super) pending: &'population BTreeMap<u64, Vec<f64>>,
     /// The sampler's in-flight job cap.
     pub(super) max_pending: usize,
     /// The full error message for a non-finite objective or constraint value.

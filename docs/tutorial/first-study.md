@@ -42,9 +42,9 @@ Reading it piece by piece:
   the only seed either program sets. Every random choice the run makes descends
   from it.
 - **The budget.** 256 trials. In Rust a budget is a property of the study —
-  `Budget::trials(256)` — because a study may also be bounded by wall clock or
-  by total fidelity; in Python it is `n_trials`, passed to the loop, alongside
-  `optimize(timeout=…)` for the wall-clock bound and `Study.stop()` for the
+  `Budget::new_with_trials(256)` — because a study may also be bounded by wall
+  clock or by total fidelity; in Python it is `n_trials`, passed to the loop,
+  alongside `optimize(timeout=…)` for the wall-clock bound and `Study.stop()` for the
   decision to end a run from inside it.
 - **The parallelism.** Four workers, which change only the wall clock
   ([Determinism](../concepts/determinism.md)).

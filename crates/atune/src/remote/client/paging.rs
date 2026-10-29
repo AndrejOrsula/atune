@@ -2,7 +2,7 @@
 //! fetches that reassemble truncated trials, and the bounded continuation
 //! tokens kept for `sync_limited`.
 
-use super::{RemoteStorage, unexpected};
+use super::RemoteStorage;
 use crate::remote::server::DEFAULT_MAX_PAGE_SESSION_BYTES;
 use crate::remote::wire::{
     PageLimit, PageToken, Payload, Request, SnapshotRequestRepr, TrialChunkRepr, WireF64,
@@ -16,7 +16,7 @@ use atune_core::storage::{Cursor, OutboxRecord, Scope, SnapshotConsistency, Stat
 use atune_core::telemetry::OperationId;
 use atune_core::trial::{FrozenTrial, TrialDelta};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
 /// A handle may have several callers walking different cursors, but retaining
 /// unbounded server tokens would simply move the resource leak to the client.
@@ -65,17 +65,16 @@ impl PageWalkKey {
 /// request. The token itself stays in `page_sessions` between calls; this
 /// guard only prevents concurrent calls from consuming that token out of
 /// order.
-pub(super) struct ActivePageWalk<'a> {
-    pub(super) active: &'a Mutex<BTreeSet<PageWalkKey>>,
+pub(super) struct ActivePageWalk<'active_walks> {
+    pub(super) active: &'active_walks Mutex<BTreeSet<PageWalkKey>>,
     pub(super) key: PageWalkKey,
 }
 
 impl Drop for ActivePageWalk<'_> {
     fn drop(&mut self) {
-        self.active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.key);
+        if let Ok(mut active) = self.active.lock() {
+            active.remove(&self.key);
+        }
     }
 }
 
@@ -87,8 +86,8 @@ impl Drop for ActivePageWalk<'_> {
 /// order, and a page that carries deltas reports the last one as its cursor,
 /// so such a page must move the cursor past every earlier page. A page with no
 /// delta (snapshot side state and outbox records, which report the walk's
-/// starting cursor) must carry at least one item or advance the cursor. Either
-/// way the walk reads at most [`MAX_WALK_PAGES`] pages.
+/// starting cursor) must carry at least one previously unseen item or advance
+/// the cursor. Either way the walk reads at most [`MAX_WALK_PAGES`] pages.
 #[derive(Debug)]
 pub(super) struct WalkProgress {
     walk: &'static str,
@@ -107,7 +106,8 @@ impl WalkProgress {
     }
 
     /// Admits one page that announced `more`, positioned at `cursor` and
-    /// carrying `deltas` trial deltas plus `others` side-state and outbox items.
+    /// carrying `deltas` trial deltas plus `others` previously unseen
+    /// side-state and outbox items.
     pub(super) fn admit(&mut self, cursor: Cursor, deltas: usize, others: usize) -> Result<()> {
         self.pages = self.pages.saturating_add(1);
         if self.pages >= MAX_WALK_PAGES {
@@ -196,7 +196,7 @@ impl RemoteStorage {
             session,
         })?
         else {
-            return Err(unexpected("sync"));
+            return Err(super::unexpected("sync"));
         };
 
         if more && session.is_none() {
@@ -241,7 +241,7 @@ impl RemoteStorage {
             session,
         })?
         else {
-            return Err(unexpected("read_snapshot"));
+            return Err(super::unexpected("read_snapshot"));
         };
         if page.more && page.session.is_none() {
             return Err(Error::Storage(
@@ -336,7 +336,7 @@ impl RemoteStorage {
                 session: Some(token),
             })?
             else {
-                return Err(unexpected("get_trial"));
+                return Err(super::unexpected("get_trial"));
             };
             if next.from != from {
                 return Err(Error::Storage(format!(
@@ -397,7 +397,7 @@ impl RemoteStorage {
         let sessions = self
             .page_sessions
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+            .map_err(|_| super::poisoned_lock("page sessions"))?;
         if let Some(token) = sessions.get(&key).copied() {
             return Ok(Some(token));
         }
@@ -425,7 +425,7 @@ impl RemoteStorage {
         let mut sessions = self
             .page_sessions
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+            .map_err(|_| super::poisoned_lock("page sessions"))?;
         if sessions
             .keys()
             .any(|candidate| candidate.study == key.study && candidate.cursor == key.cursor)

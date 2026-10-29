@@ -34,8 +34,9 @@
     reason = "an integration test compares exact constants"
 )]
 
-use atune_bench::pbt_bench::{Member, ScheduleProblem, random_search_best, run_pbt, tuned_pbt};
+use atune_bench::pbt_bench::{Member, ScheduleProblem};
 use atune_core::scheduler::Pbt;
+use std::collections::HashMap;
 
 /// The study seed the oracle is pinned to. Single-worker + this seed fixes the
 /// whole trajectory; a different seed is a different (still valid) run.
@@ -53,7 +54,7 @@ fn problem() -> ScheduleProblem {
 
 /// The tuned PBT scheduler.
 fn pbt() -> Pbt {
-    tuned_pbt().unwrap()
+    atune_bench::pbt_bench::tuned_pbt().unwrap()
 }
 
 // ======================================= 1. PBT beats the best fixed hyperparam
@@ -65,7 +66,7 @@ fn pbt() -> Pbt {
 #[test]
 fn pbt_discovers_a_schedule_and_beats_the_best_fixed_hyperparameter() {
     let problem = problem();
-    let report = run_pbt(&problem, &pbt(), BUDGET, SEED).unwrap();
+    let report = atune_bench::pbt_bench::run_pbt(&problem, &pbt(), BUDGET, SEED).unwrap();
 
     // The strong fixed baseline: the best of 400 log-spaced fixed learning rates,
     // each run over the whole schedule. And the ceiling a perfect schedule hits.
@@ -146,8 +147,8 @@ const PBT_BEST_HIGH: f64 = 60.5;
 #[test]
 fn pbt_beats_random_search_at_matched_budget() {
     let problem = problem();
-    let report = run_pbt(&problem, &pbt(), BUDGET, SEED).unwrap();
-    let random = random_search_best(&problem, BUDGET, SEED);
+    let report = atune_bench::pbt_bench::run_pbt(&problem, &pbt(), BUDGET, SEED).unwrap();
+    let random = atune_bench::pbt_bench::random_search_best(&problem, BUDGET, SEED);
 
     // Random search over schedules does beat the best *fixed* value (a lucky
     // schedule can), so this is a genuine, harder-than-fixed baseline...
@@ -175,7 +176,7 @@ fn pbt_beats_random_search_at_matched_budget() {
 #[test]
 fn the_winning_lineage_shows_the_discovered_schedule() {
     let problem = problem();
-    let report = run_pbt(&problem, &pbt(), BUDGET, SEED).unwrap();
+    let report = atune_bench::pbt_bench::run_pbt(&problem, &pbt(), BUDGET, SEED).unwrap();
 
     // The lineage is non-trivial: the winner is a fork of a chain that trained the
     // whole schedule (at least one exploit happened along it).
@@ -186,8 +187,7 @@ fn the_winning_lineage_shows_the_discovered_schedule() {
         chain.len(),
         problem.segments
     );
-    let by_number: std::collections::HashMap<u64, &Member> =
-        report.members.iter().map(|m| (m.number, m)).collect();
+    let by_number: HashMap<u64, &Member> = report.members.iter().map(|m| (m.number, m)).collect();
     // The chain's root is a genuine root (no parent); the winner is a fork.
     assert!(
         by_number[&chain[0]].parent.is_none(),
@@ -268,8 +268,8 @@ fn the_winning_lineage_shows_the_discovered_schedule() {
 #[test]
 fn pbt_is_deterministic_same_seed_same_population() {
     let problem = problem();
-    let first = run_pbt(&problem, &pbt(), BUDGET, SEED).unwrap();
-    let second = run_pbt(&problem, &pbt(), BUDGET, SEED).unwrap();
+    let first = atune_bench::pbt_bench::run_pbt(&problem, &pbt(), BUDGET, SEED).unwrap();
+    let second = atune_bench::pbt_bench::run_pbt(&problem, &pbt(), BUDGET, SEED).unwrap();
     assert_eq!(first, second, "single-worker PBT must be reproducible");
     // Spell out the load-bearing pieces, so a regression names itself.
     assert_eq!(first.best_number, second.best_number, "same winner");
@@ -302,8 +302,8 @@ fn without_exploit_pbt_cannot_assemble_a_schedule() {
 
     // `bottom_fraction = 0` disables the exploit quantile — PBT answers `Continue`
     // to every report, so it never forks.
-    let no_exploit = Pbt::new(1).unwrap().with_bottom_fraction(0.0);
-    let starved = run_pbt(&problem, &no_exploit, BUDGET, SEED).unwrap();
+    let no_exploit = Pbt::try_new(1).unwrap().with_bottom_fraction(0.0);
+    let starved = atune_bench::pbt_bench::run_pbt(&problem, &no_exploit, BUDGET, SEED).unwrap();
 
     assert_eq!(
         starved.forks, 0,
@@ -323,7 +323,7 @@ fn without_exploit_pbt_cannot_assemble_a_schedule() {
 
     // And exploit turned back on wins by a wide margin over the starved run — the
     // whole value of the fork machinery, quantified.
-    let exploited = run_pbt(&problem, &pbt(), BUDGET, SEED).unwrap();
+    let exploited = atune_bench::pbt_bench::run_pbt(&problem, &pbt(), BUDGET, SEED).unwrap();
     assert!(
         exploited.best_progress > starved.best_progress + 30.0,
         "exploit-and-explore ({:.2}) must dominate the no-exploit run ({:.2})",
@@ -339,7 +339,7 @@ fn without_exploit_pbt_cannot_assemble_a_schedule() {
 #[test]
 fn report_accessors_agree_with_the_members() {
     let problem = problem();
-    let report = run_pbt(&problem, &pbt(), BUDGET, SEED).unwrap();
+    let report = atune_bench::pbt_bench::run_pbt(&problem, &pbt(), BUDGET, SEED).unwrap();
 
     // The best member is the one with the highest progress.
     let best = report.members.iter().max_by(|a, b| {
@@ -352,8 +352,7 @@ fn report_accessors_agree_with_the_members() {
     // The winning chain ends at the winner and its links are consistent parents.
     let chain = report.winning_chain();
     assert_eq!(*chain.last().unwrap(), report.best_number);
-    let by_number: std::collections::HashMap<u64, &Member> =
-        report.members.iter().map(|m| (m.number, m)).collect();
+    let by_number: HashMap<u64, &Member> = report.members.iter().map(|m| (m.number, m)).collect();
     for pair in chain.windows(2) {
         assert_eq!(
             by_number[&pair[1]].parent,
@@ -383,7 +382,7 @@ fn pbt_beats_the_best_fixed_hyperparameter_on_most_seeds() {
     let n: u64 = 12;
     let mut wins = 0_u64;
     for seed in 1..=n {
-        let report = run_pbt(&problem, &pbt, BUDGET, seed).unwrap();
+        let report = atune_bench::pbt_bench::run_pbt(&problem, &pbt, BUDGET, seed).unwrap();
         let (_, best_fixed) = problem.best_fixed(400, seed);
         if report.best_progress > best_fixed {
             wins += 1;

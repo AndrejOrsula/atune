@@ -67,6 +67,7 @@ internal = [
     "ATUNE_NFS_WORKER",
     "ATUNE_OPTUNA_PYTHON",
     "ATUNE_PY_PARKED_CLOSE_CHILD",
+    "ATUNE_PY_PARKED_UNWIND_CHILD",
     "ATUNE_SQLITE_BUDGET_PATH",
     "ATUNE_SQLITE_BUDGET_WORKER",
     "ATUNE_SQLITE_CATALOG_PATH",
@@ -89,6 +90,10 @@ internal = [
     "CHILD_STDERR",
     "CHILD_STDOUT",
     "CHILD_SURVIVED",
+    # The marker CI runners set; golden tests refuse to bless under it.
+    "CI",
+    # Fixed child-test fixture key proving arbitrary custom entries survive executor setup.
+    "CUSTOM_CONTROL",
     "KEEP_ME",
     "PYTHON",
     "RUSTC",
@@ -121,9 +126,9 @@ the scan sees the `env::var` key as a local variable rather than a literal. The
 table is intentionally internal to the non-published GUI harness."""
 
 [[opaque]]
-path = "crates/atune_cli/src/handshake.rs"
+path = "crates/atune_cli/src/handshake/pending_session.rs"
 reason = """
-`read_env` receives each key through `names.map(read_env)`; `names` is the fixed \
+`read_env` receives each key through `names.into_iter().map(read_env)`; `names` is the fixed \
 array of the five public handshake constants immediately above the call, all of \
 which the scan already classifies by their declarations."""
 

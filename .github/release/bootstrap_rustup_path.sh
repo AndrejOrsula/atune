@@ -10,7 +10,12 @@
 # executable for the runner account) gets a job-local rustup instead: fresh
 # CARGO_HOME and RUSTUP_HOME under RUNNER_TEMP, installed with
 # --no-modify-path so no shell profile changes, and published through
-# GITHUB_ENV and GITHUB_PATH. The shared install stays untouched. Outside a
+# GITHUB_ENV and GITHUB_PATH. The installer is a pinned rustup-init whose
+# SHA-256 is checked before it runs, never a piped script; the pin is
+# x86_64 Linux, the only runner shape that takes this branch. To move it,
+# take the version from static.rust-lang.org/rustup/release-stable.toml and
+# the digest from that version's rustup-init.sha256. The shared install
+# stays untouched. Outside a
 # runner (no RUNNER_TEMP) the unusable proxy is still an error. One runner kept
 # RUNNER_TEMP between jobs, and a later job found a toolchain without rustc
 # that rustup reported "unchanged", so the job-local homes start empty.
@@ -48,9 +53,23 @@ if [[ -e "${candidate}" || -L "${candidate}" ]]; then
     export RUSTUP_HOME="${RUNNER_TEMP}/atune-rustup-home"
     rm -rf -- "${CARGO_HOME}" "${RUSTUP_HOME}"
     mkdir -p "${CARGO_HOME}" "${RUSTUP_HOME}"
-    curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused --location \
-        --silent --show-error --fail https://sh.rustup.rs |
-    sh -s -- --default-toolchain none --no-modify-path -y
+    if [[ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]]; then
+        printf 'error: the pinned rustup-init is x86_64 Linux only, not %s-%s\n' "$(uname -s)" "$(uname -m)" >&2
+        exit 1
+    fi
+    rustup_init_url=https://static.rust-lang.org/rustup/archive/1.29.2/x86_64-unknown-linux-gnu/rustup-init
+    rustup_init_sha256=5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4
+    # rustup picks its role from the file name: keep `rustup-init`.
+    rustup_init_dir="${RUNNER_TEMP}/atune-rustup-init"
+    rm -rf -- "${rustup_init_dir}"
+    mkdir -p "${rustup_init_dir}"
+    rustup_init="${rustup_init_dir}/rustup-init"
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 10 --retry-connrefused \
+        --location --silent --show-error --fail --output "${rustup_init}" "${rustup_init_url}"
+    printf '%s  %s\n' "${rustup_init_sha256}" "${rustup_init}" | sha256sum --check --strict
+    chmod u+x -- "${rustup_init}"
+    "${rustup_init}" --default-toolchain none --no-modify-path -y
+    rm -rf -- "${rustup_init_dir}"
     local_rustup="${CARGO_HOME}/bin/rustup"
     if [[ ! -f "${local_rustup}" || ! -x "${local_rustup}" ]]; then
         printf 'error: job-local rustup install produced no executable: %s\n' "${local_rustup}" >&2

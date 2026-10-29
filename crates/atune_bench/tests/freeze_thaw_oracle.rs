@@ -28,7 +28,7 @@
     reason = "an integration oracle may unwrap, casts tiny step counts, and prints margins"
 )]
 
-use atune_bench::freeze_thaw_bench::{FreezeThawReport, run};
+use atune_bench::freeze_thaw_bench::FreezeThawReport;
 use atune_bench::synthetic::{LabeledCurve, LearningCurve};
 use atune_core::scheduler::{FreezeThaw, NopScheduler};
 use atune_core::study::Direction;
@@ -48,17 +48,17 @@ use std::sync::Arc;
 ///   — freeze-thaw does not spend a slot on a trial behind on its best case.
 fn seam_curves() -> Vec<LabeledCurve> {
     vec![
-        LabeledCurve::new("mid", LearningCurve::deceptive(0.75)),
-        LabeledCurve::new("slow_win", LearningCurve::noisy(0.98, 0.10, 0.15)),
-        LabeledCurve::new("deceptive", LearningCurve::deceptive(0.50)),
-        LabeledCurve::new("mid", LearningCurve::deceptive(0.75)),
-        LabeledCurve::new("deceptive", LearningCurve::deceptive(0.50)),
+        LabeledCurve::new("mid", LearningCurve::new_with_deceptive(0.75)),
+        LabeledCurve::new("slow_win", LearningCurve::new_with_noisy(0.98, 0.10, 0.15)),
+        LabeledCurve::new("deceptive", LearningCurve::new_with_deceptive(0.50)),
+        LabeledCurve::new("mid", LearningCurve::new_with_deceptive(0.75)),
+        LabeledCurve::new("deceptive", LearningCurve::new_with_deceptive(0.50)),
     ]
 }
 
 fn run_seam() -> FreezeThawReport {
-    run(
-        Arc::new(FreezeThaw::new(1).unwrap().with_kappa(4.0)),
+    atune_bench::freeze_thaw_bench::run(
+        Arc::new(FreezeThaw::try_new(1).unwrap().with_kappa(4.0)),
         &seam_curves(),
         Direction::Maximize,
         12,
@@ -142,7 +142,7 @@ fn freeze_thaw_freezes_and_thaws_the_exact_sets() {
 /// froze nothing (the no-op) fails it, so the test is not vacuously green.
 #[test]
 fn a_scheduler_that_freezes_nothing_fails_the_exact_set() {
-    let report = run(
+    let report = atune_bench::freeze_thaw_bench::run(
         Arc::new(NopScheduler::new()),
         &seam_curves(),
         Direction::Maximize,
@@ -181,7 +181,7 @@ fn sweep_curves() -> Vec<LabeledCurve> {
     pattern
         .into_iter()
         .map(|(label, asymptote, rate)| {
-            LabeledCurve::new(label, LearningCurve::noisy(asymptote, rate, 0.05))
+            LabeledCurve::new(label, LearningCurve::new_with_noisy(asymptote, rate, 0.05))
         })
         .collect()
 }
@@ -207,15 +207,15 @@ fn freeze_thaw_saves_budget_over_a_seed_sweep() {
     let mut worst_quality_gap = f64::NEG_INFINITY;
 
     for seed in 0..n_seeds {
-        let ft = run(
-            Arc::new(FreezeThaw::new(1).unwrap().with_kappa(2.0)),
+        let ft = atune_bench::freeze_thaw_bench::run(
+            Arc::new(FreezeThaw::try_new(1).unwrap().with_kappa(2.0)),
             &curves,
             Direction::Maximize,
             12,
             seed,
         )
         .unwrap();
-        let nop = run(
+        let nop = atune_bench::freeze_thaw_bench::run(
             Arc::new(NopScheduler::new()),
             &curves,
             Direction::Maximize,
@@ -294,7 +294,7 @@ fn freeze_thaw_saves_budget_over_a_seed_sweep() {
 fn freeze_thaw_resumes_a_stranded_winner_on_a_freed_slot() {
     // Frozen by the pessimistic 4-point fit (ĉ ≈ 0.64 < 0.75), resumable by its
     // uncertainty (σ̂ ≈ 0.075, so ĉ + 4σ̂ ≈ 0.94 > 0.75), then a clear rise to 0.95.
-    let winner = LearningCurve::table([
+    let winner = LearningCurve::new_with_table([
         (1, 0.40),
         (2, 0.66),
         (3, 0.58),
@@ -309,14 +309,14 @@ fn freeze_thaw_resumes_a_stranded_winner_on_a_freed_slot() {
         (12, 0.95),
     ]);
     let curves = vec![
-        LabeledCurve::new("mid", LearningCurve::deceptive(0.75)),
-        LabeledCurve::new("mid", LearningCurve::deceptive(0.75)),
+        LabeledCurve::new("mid", LearningCurve::new_with_deceptive(0.75)),
+        LabeledCurve::new("mid", LearningCurve::new_with_deceptive(0.75)),
         LabeledCurve::new("winner", winner),
-        LabeledCurve::new("deceptive", LearningCurve::deceptive(0.50)),
-        LabeledCurve::new("deceptive", LearningCurve::deceptive(0.50)),
+        LabeledCurve::new("deceptive", LearningCurve::new_with_deceptive(0.50)),
+        LabeledCurve::new("deceptive", LearningCurve::new_with_deceptive(0.50)),
     ];
-    let report = run(
-        Arc::new(FreezeThaw::new(1).unwrap().with_kappa(4.0)),
+    let report = atune_bench::freeze_thaw_bench::run(
+        Arc::new(FreezeThaw::try_new(1).unwrap().with_kappa(4.0)),
         &curves,
         Direction::Maximize,
         12,
@@ -383,16 +383,16 @@ fn freeze_thaw_is_deterministic() {
 
     let curves = sweep_curves();
     for seed in [0_u64, 13, 64] {
-        let once = run(
-            Arc::new(FreezeThaw::new(1).unwrap().with_kappa(2.0)),
+        let once = atune_bench::freeze_thaw_bench::run(
+            Arc::new(FreezeThaw::try_new(1).unwrap().with_kappa(2.0)),
             &curves,
             Direction::Maximize,
             12,
             seed,
         )
         .unwrap();
-        let twice = run(
-            Arc::new(FreezeThaw::new(1).unwrap().with_kappa(2.0)),
+        let twice = atune_bench::freeze_thaw_bench::run(
+            Arc::new(FreezeThaw::try_new(1).unwrap().with_kappa(2.0)),
             &curves,
             Direction::Maximize,
             12,

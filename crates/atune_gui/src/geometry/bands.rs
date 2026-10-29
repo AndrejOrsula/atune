@@ -10,7 +10,7 @@
 //! [`Study::trial_with_fan`](atune_core::study::Study::trial_with_fan) for a
 //! loaded study and the demo sets directly.
 
-use super::{P, norm};
+use super::shared::P;
 use atune_core::trial::FrozenTrial;
 
 /// One seed's learning curve for objective `obj`.
@@ -118,32 +118,31 @@ pub(crate) fn band_envelope(curves: &[SeedCurve]) -> Vec<BandStat> {
     let mut cursors = vec![0_usize; sorted.len()];
     let mut values: Vec<f64> = Vec::with_capacity(sorted.len());
 
-    steps
-        .into_iter()
-        .filter_map(|step| {
-            if step.is_nan() {
-                return None;
+    let mut envelope = Vec::with_capacity(steps.len());
+    for step in steps {
+        if step.is_nan() {
+            continue;
+        }
+        // The seeds' current values in curve order: the same values, summed
+        // in the same order, as a per-step rescan, so every float is too.
+        values.clear();
+        for (points, cursor) in sorted.iter().zip(&mut cursors) {
+            while points.get(*cursor).is_some_and(|(s, _)| *s <= step) {
+                *cursor += 1;
             }
-            // The seeds' current values in curve order: the same values, summed
-            // in the same order, as a per-step rescan, so every float is too.
-            values.clear();
-            for (points, cursor) in sorted.iter().zip(&mut cursors) {
-                while points.get(*cursor).is_some_and(|(s, _)| *s <= step) {
-                    *cursor += 1;
-                }
-                if let Some((_, value)) = cursor.checked_sub(1).and_then(|last| points.get(last)) {
-                    values.push(*value);
-                }
+            if let Some((_, value)) = cursor.checked_sub(1).and_then(|last| points.get(last)) {
+                values.push(*value);
             }
-            if values.is_empty() {
-                return None;
-            }
-            let lo = values.iter().copied().fold(f64::INFINITY, f64::min);
-            let hi = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let mean = values.iter().sum::<f64>() / as_f64_len(values.len());
-            Some(BandStat { step, lo, hi, mean })
-        })
-        .collect()
+        }
+        if values.is_empty() {
+            continue;
+        }
+        let lo = values.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mean = values.iter().sum::<f64>() / as_f64_len(values.len());
+        envelope.push(BandStat { step, lo, hi, mean });
+    }
+    envelope
 }
 
 /// The screen-independent geometry of the band view.
@@ -170,9 +169,16 @@ pub(crate) struct BandsGeometry {
 /// Maps seed curves and their envelope into the normalized plot box.
 pub(crate) fn bands_geometry(curves: &[SeedCurve]) -> BandsGeometry {
     let envelope = band_envelope(curves);
-    let (x_lo, x_hi) = super::bounds(curves.iter().flat_map(|c| c.points.iter().map(|(s, _)| *s)));
-    let (y_lo, y_hi) = super::bounds(curves.iter().flat_map(|c| c.points.iter().map(|(_, v)| *v)));
-    let map = |step: f64, value: f64| P::new(norm(step, x_lo, x_hi), norm(value, y_lo, y_hi));
+    let (x_lo, x_hi) =
+        super::shared::bounds(curves.iter().flat_map(|c| c.points.iter().map(|(s, _)| *s)));
+    let (y_lo, y_hi) =
+        super::shared::bounds(curves.iter().flat_map(|c| c.points.iter().map(|(_, v)| *v)));
+    let map = |step: f64, value: f64| {
+        P::new(
+            super::shared::norm(step, x_lo, x_hi),
+            super::shared::norm(value, y_lo, y_hi),
+        )
+    };
 
     let curve_lines = curves
         .iter()

@@ -12,9 +12,11 @@
 //! same `atune-parity/1` block, growth trajectory included, compared bit for
 //! bit by `cargo dev check-parity`.
 
-use atune::prelude::*;
+use std::sync::Arc;
+
 use atune::space::{Distribution, Open, ParamValue};
 use atune::trial::FrozenTrial;
+use atune::{Budget, Error, Result, Study, StudyConfig, Tpe};
 
 const STUDY: &str = "open-range";
 const SEED: u64 = 7;
@@ -65,7 +67,7 @@ fn main() -> Result<()> {
         // there — uniform draws leave the outer band at ~2% forever (the
         // benchmark's own `Random`-detection finding).
         .sampler(Arc::new(Tpe::new()))
-        .budget(Budget::trials(TRIALS))
+        .budget(Budget::new_with_trials(TRIALS))
         .create(StudyConfig::new(STUDY).with_seed(SEED))?;
 
     study.optimize(|ctx| {
@@ -73,7 +75,8 @@ fn main() -> Result<()> {
         // `[0, 10]`, only the upper bound may move, and it may never pass
         // `200`. The returned value may exceed the seed — the method's name
         // says so.
-        let x = ctx.suggest_open_f64("x", Open::linear(0.0..=10.0).up().limit(..=200.0))?;
+        let x =
+            ctx.suggest_open_f64("x", Open::new_with_linear(0.0..=10.0).up().limit(..=200.0))?;
         Ok(objective(x).into())
     })?;
     // --8<-- [end:study]

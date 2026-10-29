@@ -1,7 +1,8 @@
 //! The crate-wide error type.
 //!
-//! `atune` never panics on library paths: every fallible operation returns
-//! [`Result`], and every failure mode that a caller might reasonably want to
+//! `atune` reports library failures through [`Result`]. User-provided Rust
+//! objectives and callbacks may unwind through library calls. Every failure
+//! mode that a caller might reasonably want to
 //! *distinguish* gets its own variant rather than being flattened into a
 //! string.
 //!
@@ -31,6 +32,7 @@ pub type Result<T> = core::result::Result<T, Error>;
 /// can cross thread and process boundaries, be stored in a trial record, and
 /// be boxed into a foreign error chain.
 #[derive(Debug, thiserror::Error)]
+#[must_use]
 #[non_exhaustive]
 pub enum Error {
     /// The trial was pruned by the scheduler; the objective should stop.
@@ -117,13 +119,16 @@ pub enum Error {
     #[error("lost a race against a concurrent worker")]
     LostRace,
 
-    /// A bounded internal buffer is full, so the operation was refused.
+    /// Capacity is occupied or another active owner must finish first.
     ///
     /// This is deliberately *not* silence: the alternative — dropping the
     /// oldest entry to make room — loses the record that lets a finished trial
     /// be matched back to the work that produced it, and a search that has
     /// quietly stopped learning looks exactly like one that is working.
-    /// Retrying after outstanding work drains is the intended response.
+    /// Recovery also reports this when a read-back confirms that a different
+    /// held finalization claim won an acquisition race. Retrying after the
+    /// outstanding work drains or the active owner finishes is the intended
+    /// response; recovery itself does not retry a failed acquisition.
     #[error("backpressure: {0}")]
     Backpressure(String),
 
@@ -220,7 +225,6 @@ impl Error {
     /// let err = Error::objective(io);
     /// assert!(matches!(err, Error::Objective(_)));
     /// ```
-    #[must_use]
     pub fn objective<E>(source: E) -> Self
     where
         E: core::error::Error + Send + Sync + 'static,

@@ -6,7 +6,6 @@
 //! mistyped field, and a record that names a different journal path.
 
 use atune::id::{StudyId, TrialId, WorkerId};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -33,7 +32,7 @@ pub(super) struct ScriptSession {
 impl ScriptSession {
     /// Reconstructs the opaque owner token; the backend revalidates every part.
     pub(super) const fn token(&self) -> atune::storage::TrialOwnerToken {
-        atune::storage::TrialOwnerToken::from_parts(self.trial, self.worker, self.epoch)
+        atune::storage::TrialOwnerToken::new(self.trial, self.worker, self.epoch)
     }
 }
 
@@ -118,10 +117,19 @@ pub(super) fn read_session(study: &Path) -> CliResult<Option<ScriptSession>> {
 
 /// Records the trial a scripted `ask` just created, for the matching `tell`.
 ///
+/// The pointer is published without replacing an existing one. Two
+/// standalone `ask`s that both found no pointer race to publish here; the
+/// loser fails, and its caller retires the trial it claimed, instead of
+/// silently orphaning the winner's running trial. On a filesystem
+/// without hard links, publication falls back to the replacing `rename`.
+///
 /// # Errors
 ///
+/// [`CliError::Runtime`] if another `ask` published a pointer first;
 /// [`CliError::Io`] if the pointer file cannot be written.
 pub(super) fn write_session(study: &Path, session: &ScriptSession) -> CliResult<()> {
+    use std::io::Write as _;
+
     if session.storage != canonical_storage_identity(study)? {
         return Err(CliError::usage(
             "refusing to write a session for a different journal path",
@@ -153,17 +161,31 @@ pub(super) fn write_session(study: &Path, session: &ScriptSession) -> CliResult<
             .open(&temp)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
-        if std::env::var_os("ATUNE_SESSION_WRITE_FAIL").is_some() {
+        // The CLI tests' fault hook; release builds never read it.
+        if cfg!(debug_assertions) && std::env::var_os("ATUNE_SESSION_WRITE_FAIL").is_some() {
             return Err(std::io::Error::other(
                 "injected scripted-session publish failure",
             ));
         }
-        std::fs::rename(&temp, &target)?;
+        match std::fs::hard_link(&temp, &target) {
+            // The pointer is published; the temporary name is only a leftover.
+            Ok(()) => drop(std::fs::remove_file(&temp)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(error);
+            }
+            Err(_) => std::fs::rename(&temp, &target)?,
+        }
         std::fs::File::open(parent_directory(&target))?.sync_all()?;
         Ok(())
     })();
     if let Err(error) = write_result {
         let _ = std::fs::remove_file(&temp);
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(CliError::Runtime(
+                "another `atune ask` published a current trial for this study first; rerun to join it"
+                    .to_owned(),
+            ));
+        }
         return Err(error.into());
     }
     Ok(())
@@ -179,9 +201,17 @@ fn parent_directory(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-/// Clears the current-trial pointer (best effort — a stale pointer is harmless).
-pub(super) fn clear_session(study: &Path) {
-    let _ = std::fs::remove_file(session_path(study));
+/// Clears the current-trial pointer if it still names `session`.
+///
+/// Best effort: a stale pointer is harmless, because the next `ask` finds its
+/// trial finished and clears it. A pointer that names another operation, or
+/// no longer reads back, belongs to another `ask` and stays. The check
+/// and the removal are two steps, so a pointer that another `ask` clears and
+/// republishes between them is still removed.
+pub(super) fn clear_session(study: &Path, session: &ScriptSession) {
+    if matches!(read_session(study), Ok(Some(current)) if current == *session) {
+        let _ = std::fs::remove_file(session_path(study));
+    }
 }
 
 /// Stable journal identity recorded in the scripted session.
@@ -192,6 +222,51 @@ pub(super) fn canonical_storage_identity(study: &Path) -> CliResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session_for(study: &Path, trial: u64) -> ScriptSession {
+        ScriptSession {
+            storage: canonical_storage_identity(study).unwrap(),
+            study: StudyId::new(0),
+            trial: TrialId::new(trial),
+            worker: WorkerId::new(7),
+            epoch: 1,
+            sampler: SamplerKind::Random,
+        }
+    }
+
+    #[test]
+    fn a_published_pointer_is_never_replaced() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let study = dir.path().join("study.atj");
+        std::fs::write(&study, b"").unwrap();
+        let first = session_for(&study, 1);
+
+        write_session(&study, &first).unwrap();
+        let error = write_session(&study, &session_for(&study, 2)).unwrap_err();
+
+        assert!(error.to_string().contains("rerun to join it"), "{error}");
+        assert_eq!(read_session(&study).unwrap(), Some(first));
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "no temporary is left behind: {names:?}");
+    }
+
+    #[test]
+    fn clearing_keeps_a_pointer_that_names_another_operation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let study = dir.path().join("study.atj");
+        std::fs::write(&study, b"").unwrap();
+        let current = session_for(&study, 2);
+        write_session(&study, &current).unwrap();
+
+        clear_session(&study, &session_for(&study, 1));
+        assert_eq!(read_session(&study).unwrap(), Some(current.clone()));
+
+        clear_session(&study, &current);
+        assert_eq!(read_session(&study).unwrap(), None);
+    }
 
     #[test]
     fn a_bare_session_filename_syncs_the_current_directory() {

@@ -12,8 +12,11 @@ Everything here is runnable locally. There is no gate that only exists in CI.
 1. **No new unreviewed `unsafe`.** Workspace crates forbid it except for the
    reviewed operations in `atune_py`.
    Any widening needs a soundness argument and focused tests.
-1. **No panics on library paths.** `Result` and `thiserror`; `unwrap`/`expect`
-   only in tests or provably-infallible spots that carry a comment saying why.
+1. **Do not panic to report a library failure.** Return `Result` and use
+   `thiserror`; `unwrap`/`expect` only in tests or provably-infallible spots
+   that carry a comment saying why. User-provided Rust callbacks may unwind
+   through library calls; do not catch them unless a specific boundary requires
+   it.
 1. **`atune_core` stays browser-clean.** No clock, no filesystem, no threads in
    what compiles for `wasm32`; everything that needs an operating system sits
    behind the `system` feature.
@@ -63,7 +66,7 @@ order that fails fastest.
 | 4 | Doctests | `cargo test --workspace --doc` |
 | 5 | The core without its default features | `cargo test -p atune_core --all-targets --no-default-features` |
 | 6 | The storage conformance guide's own examples | `cargo test -p atune_core --features conformance --doc` |
-| 7 | The browser target | `cargo check -p atune_core --target wasm32-unknown-unknown --no-default-features` |
+| 7 | The browser target | `cargo check -p atune_core --target wasm32-unknown-unknown --no-default-features`, then the same with `--all-features`, then `cargo check -p atune --target wasm32-unknown-unknown --no-default-features --features remote` |
 | 8 | Rustdoc, both feature sets | `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps`, then the same with `--all-features` |
 | 9 | Generated reference pages are current | `cargo dev generate-all --mode check` |
 | 10 | Every Rust example runs | `cargo dev run-examples` |
@@ -78,10 +81,37 @@ The Rust workflow also runs these checks, which are not numbered local gates:
 - `cargo test --locked -p atune_core --doc --no-default-features`
 - `cargo clippy --locked -p atune_core --all-targets --no-default-features -- -D warnings`
 - `cargo check --locked -p atune --all-targets --no-default-features`
+- `cargo clippy --locked -p atune_core --all-targets --target x86_64-pc-windows-msvc -- -D warnings`
+  and the same for `-p atune`, then the same two with
+  `--target aarch64-apple-darwin`: default features, so the `system` platform
+  `cfg` paths, tests included, compile and lint clean for Windows and macOS
+  (neither crate enables `sqlite` by default)
+- `cargo audit --deny warnings --ignore RUSTSEC-2024-0436`, over every package
+  in `Cargo.lock` (`cargo deny` sees only its configured targets), with the
+  pinned `cargo-audit` in the workflow's `CARGO_AUDIT`
+- `pip-audit --no-deps --disable-pip -r <view>` over every committed Python
+  lock except the CPython 3.10 callback lock, once for the slice each CI
+  interpreter installs (`PIP_AUDIT_VIEWS`, CPython 3.10.22 and 3.12.15,
+  written by `python -I .github/release/lock_view.py <lock> <version> <view>`,
+  because pip-audit itself skips lines whose marker is false for its own
+  interpreter), from the hashed `.github/release/pip-audit-requirements.txt`
+  installed on CPython 3.12.15
+- `cargo llvm-cov --locked --workspace --all-features --summary-only --no-fail-fast`
+  on `GUI_RUST`, with the pinned `cargo-llvm-cov` in `CARGO_LLVM_COV`: the
+  `coverage` job writes the line, region and function totals to the run's step
+  summary and never fails the run, because coverage has no floor; read a drop
+  there, since no gate catches it
 
 Python lock freshness is checked in CI by
 `python3 docs/_build/check_requirements_lock.py` (`docs.yml`) and
 `python3 .github/release/check_python_locks.py` (`release-staging.yml`).
+Both resolve as of the one UTC instant in
+`.github/release/python-lock-exclude-newer` (`uv pip compile --exclude-newer`,
+recorded in every lock's header), so a package released after it cannot turn a
+committed lock stale. To take newer packages, move that instant forward in its
+own change and regenerate every lock with the command its header records; both
+checks then pass again. A new advisory still fails the `deny` scan whatever
+the instant.
 
 Also run `cargo check --workspace --all-targets --all-features` as the
 workspace-wide all-feature compilation check (with the two GUI exclusions on
@@ -135,6 +165,7 @@ Point `ATUNE_OPTUNA_PYTHON` at that environment's interpreter, then run:
 ```sh
 ATUNE_OPTUNA_PYTHON=/path/to/venv/bin/python cargo test --locked -p atune_cli --test optuna_export --test optuna_import --test optuna_rdb -- --ignored
 ATUNE_OPTUNA_PYTHON=/path/to/venv/bin/python cargo test --locked -p atune --features optuna-compat,optuna-rdb --lib optuna_compat -- --ignored
+ATUNE_OPTUNA_PYTHON=/path/to/venv/bin/python cargo test --locked -p atune --features importance --lib importance::tests::cross_check_against_live_optuna -- --ignored
 ```
 
 These tests fail on a missing import or a version other than Optuna 5.0.0.

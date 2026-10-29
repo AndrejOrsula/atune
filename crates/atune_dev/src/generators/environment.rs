@@ -41,7 +41,7 @@
 //! file opaque if it names `env::var` at all.
 
 use crate::error::{Error, Result};
-use crate::generated_doc::{GeneratedDoc, repo_root};
+use crate::generated_doc::GeneratedDoc;
 use crate::rust_source;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -218,9 +218,9 @@ fn string_constants(file: &syn::File) -> Vec<(String, String, Vec<Attribute>)> {
 }
 
 /// One file's call sites.
-struct Scan<'a> {
+struct Scan<'constants> {
     /// Every `&str` constant in the workspace, by identifier.
-    constants: &'a BTreeMap<String, BTreeSet<String>>,
+    constants: &'constants BTreeMap<String, BTreeSet<String>>,
     /// `env::var` reads whose variable is known.
     reads: BTreeSet<String>,
     /// `Command::env` writes whose variable is known.
@@ -351,7 +351,7 @@ struct PublicEntry {
 impl AllowList {
     /// Reads and validates the shape of `env_public.toml`.
     fn read() -> Result<Self> {
-        let source = std::fs::read_to_string(repo_root().join(ALLOW_LIST))
+        let source = std::fs::read_to_string(crate::generated_doc::repo_root().join(ALLOW_LIST))
             .map_err(|io| Error::io(ALLOW_LIST, io))?;
         let document: DocumentMut = source.parse().map_err(|error| {
             Error::unclassifiable(
@@ -754,7 +754,9 @@ mod tests {
         let study = &surface.variables["ATUNE_STUDY"];
         assert!(!study.declared.is_empty(), "declared as a `pub const`");
         assert!(
-            study.written.contains("crates/atune_core/src/exec/mod.rs"),
+            study
+                .written
+                .contains("crates/atune_core/src/exec/environment.rs"),
             "set on the child: {:?}",
             study.written
         );

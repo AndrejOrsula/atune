@@ -37,7 +37,7 @@ const STUDY_NAME: &str = "rdb-cli";
 /// four distribution kinds and an intermediate curve, a pruned trial, and a
 /// failed trial. Drops the write handle on return so the CLI can open it.
 fn populate(path: &Path) {
-    let storage = Arc::new(JournalStorage::open(path).unwrap());
+    let storage = Arc::new(JournalStorage::try_new(path).unwrap());
     let cfg = StudyConfig::new(STUDY_NAME)
         .with_seed(7)
         .with_directions([Direction::Minimize])

@@ -290,7 +290,7 @@ fn continuous_box(dim: usize) -> String {
 }
 
 /// The **shifted** sphere `Σ (xᵢ − cᵢ)²`, with the same alternating
-/// `+1.234 / −2.345` offsets [`atune_bench::Problem::shifted_sphere`] uses.
+/// `+1.234 / −2.345` offsets [`atune_bench::Problem::new_with_shifted_sphere`] uses.
 ///
 /// Shifted, never centered (`docs/project/contributing.md#numerical-validation`): a centered bowl on
 /// `[-5, 5]` puts its optimum exactly on a Sobol warmup node, so *every*

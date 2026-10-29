@@ -21,15 +21,13 @@ use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
 const STUDY: StudyId = StudyId::new(1);
 
 fn meta(seed: u64, number: u64) -> TrialMeta {
-    TrialMeta::derive(TrialId::new(number + 1), TrialNumber::new(number), seed)
+    TrialMeta::new_with_study_seed(TrialId::new(number + 1), TrialNumber::new(number), seed)
 }
 
 fn float_space(names: &[&str]) -> SpaceSchema {
-    SpaceSchema::new(
-        names
-            .iter()
-            .map(|name| ParamSpec::new(*name, Distribution::float(0.0, 1.0).unwrap()).unwrap()),
-    )
+    SpaceSchema::try_new(names.iter().map(|name| {
+        ParamSpec::try_new(*name, Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap()
+    }))
     .unwrap()
 }
 
@@ -174,7 +172,7 @@ fn ard_sampler_is_deterministic_and_fits_per_axis_lengthscales() {
         .completed()
         .map(|t| t.values.as_ref().unwrap()[0])
         .collect();
-    let model = Gp::fit_map(&inputs, &targets, &[], true).unwrap();
+    let model = Gp::try_new_with_map(&inputs, &targets, &[], true).unwrap();
     let ls = model.lengthscales();
     assert!(ls[1] > 3.0 * ls[0], "irrelevant y must be longer: {ls:?}");
     assert!((model.lengthscale() - (ls[0] * ls[1]).sqrt()).abs() < 1e-12);
@@ -188,7 +186,7 @@ fn feasibility_probability_matches_the_posterior() {
     let inputs: Vec<Vec<f64>> = (0..9).map(|i| vec![f64::from(i) / 8.0]).collect();
     // c(x) = x − 0.5: feasible for x ≤ 0.5.
     let values: Vec<f64> = inputs.iter().map(|x| x[0] - 0.5).collect();
-    let gp = Gp::fit(&inputs, &values).unwrap();
+    let gp = Gp::try_new(&inputs, &values).unwrap();
     for x in [0.05, 0.3, 0.49, 0.62, 0.95] {
         let (mean, variance) = gp.posterior(&[x]);
         let sigma = variance.sqrt();
@@ -273,7 +271,7 @@ fn kriging_believer_lowers_the_acquisition_at_a_pending_point() {
         vec![0.6, 0.6],
     ];
     let targets = vec![1.0, 0.4, 0.7, 0.2];
-    let gp = Gp::fit_mle(&inputs, &targets, 11).unwrap();
+    let gp = Gp::try_new_with_mle(&inputs, &targets, 11).unwrap();
     let pending = vec![vec![0.7, 0.45]];
     let believer = gp.condition_on_pending(&pending).unwrap();
     assert_eq!(believer.n_observed(), 4);
@@ -295,7 +293,7 @@ fn kriging_believer_lowers_the_acquisition_at_a_pending_point() {
         gp.best_target(Direction::Minimize)
     );
     // A malformed pending point is refused.
-    gp.condition_on_pending(&[vec![0.5]]).unwrap_err();
+    let _ = gp.condition_on_pending(&[vec![0.5]]).unwrap_err();
 }
 
 /// Pending points through the sampler: a running sibling at the default
@@ -352,14 +350,14 @@ fn a_running_sibling_moves_the_proposal() {
 fn hamming_kernel_treats_categories_as_equidistant() {
     // Three categories at unit centres 1/6, 1/2, 5/6.
     let inputs = vec![vec![1.0 / 6.0], vec![0.5], vec![5.0 / 6.0]];
-    let gp = Gp::fit_map(&inputs, &[0.0, 1.0, 2.0], &[true], false).unwrap();
+    let gp = Gp::try_new_with_map(&inputs, &[0.0, 1.0, 2.0], &[true], false).unwrap();
     let variance = |x: f64| gp.posterior(&[x]).1;
     assert!(variance(0.5) < variance(0.3));
     assert!((variance(0.3) - variance(0.95)).abs() < 1e-12);
     // The Euclidean kernel would make 0.3 closer to the data than 0.95.
-    let euclid = Gp::fit_map(&inputs, &[0.0, 1.0, 2.0], &[false], false).unwrap();
+    let euclid = Gp::try_new_with_map(&inputs, &[0.0, 1.0, 2.0], &[false], false).unwrap();
     assert!((euclid.posterior(&[0.3]).1 - euclid.posterior(&[0.95]).1).abs() > 1e-6);
-    Gp::fit_map(&inputs, &[0.0, 1.0, 2.0], &[true, false], false).unwrap_err();
+    let _ = Gp::try_new_with_map(&inputs, &[0.0, 1.0, 2.0], &[true, false], false).unwrap_err();
 }
 
 /// MIXED SPACE through the sampler: categorical and integer proposals are legal,
@@ -367,14 +365,15 @@ fn hamming_kernel_treats_categories_as_equidistant() {
 /// setting is read), and the categorical-aware search finds the good category.
 #[test]
 fn mixed_space_search_finds_the_good_category() {
-    let space = SpaceSchema::new([
-        ParamSpec::new(
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new(
             "opt",
-            Distribution::cat_labels(["adam", "sgd", "rmsprop", "lion"]).unwrap(),
+            Distribution::try_new_with_categorical_labels(["adam", "sgd", "rmsprop", "lion"])
+                .unwrap(),
         )
         .unwrap(),
-        ParamSpec::new("layers", Distribution::int(1, 6).unwrap()).unwrap(),
-        ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+        ParamSpec::try_new("layers", Distribution::try_new_with_int(1, 6).unwrap()).unwrap(),
+        ParamSpec::try_new("x", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
     ])
     .unwrap();
     let objective = |p: &Assignment| {

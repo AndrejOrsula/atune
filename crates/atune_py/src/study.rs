@@ -52,7 +52,7 @@
 //! either); use `optimize` for the fan.
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 
 use atune_facade::scheduler::Scheduler;
@@ -62,18 +62,15 @@ use numpy::PyArray1;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyDict, PyList};
 
-use crate::convert::{categorical_choice, state_from_str};
-use crate::dto::categorical_column;
-use crate::enums::{direction_member, state_member};
-use crate::errors::{AtuneError, err_to_py};
+use crate::convert;
+use crate::dto;
+use crate::enums;
+use crate::errors::{self, AtuneError};
 use crate::frozen::FrozenTrial;
-use crate::objective::{
-    CallbackScheduler, ErrSlot, PyObjective, RunClock, deadline_millis, validated_callbacks,
-    validated_catch,
-};
-use crate::ownership::{
-    ActiveRunGuard, ActiveRunSlot, ParkedTrial, Term, parse_term, wrong_thread,
-};
+use crate::objective;
+use crate::objective::{CallbackScheduler, ErrSlot, PyObjective, RunClock};
+use crate::ownership;
+use crate::ownership::{ActiveRunGuard, ActiveRunSlot, ParkedTrial, Term};
 use crate::report::{LineageNode, ReevalReport, ResourceLedger};
 use crate::trial::Trial;
 
@@ -210,7 +207,7 @@ impl Study {
         // categorical integer is still ParamValue::Cat(index), not I64, and
         // both its stable label and exact payload must match.
         if let Some(choices) = self.categorical_choices(value.py(), name)? {
-            let (label, payload) = categorical_choice(value)?;
+            let (label, payload) = convert::categorical_choice(value)?;
             let index = choices.index_of_typed(&label, &payload).ok_or_else(|| {
                 AtuneError::new_err(format!(
                     "enqueue(): {label:?} with its recorded scalar type is not one of `{name}`'s \
@@ -360,23 +357,28 @@ impl Study {
                 "trial params and distributions must have identical keys",
             ));
         }
-        let snapshot = self.inner.snapshot().map_err(err_to_py)?;
+        let snapshot = self.inner.snapshot().map_err(errors::err_to_py)?;
         for (name, value) in &trial.params {
             let distribution = trial
                 .distributions
                 .get(name)
                 .ok_or_else(|| AtuneError::new_err("trial parameter has no distribution"))?;
-            atune_facade::space::ParamSpec::new(name, distribution.clone()).map_err(err_to_py)?;
+            if name.is_empty() {
+                return Err(errors::err_to_py(atune_facade::Error::InvalidSpace(
+                    "a parameter name cannot be empty".into(),
+                )));
+            }
+            distribution.validate().map_err(errors::err_to_py)?;
             if !distribution.contains(value) {
                 return Err(AtuneError::new_err(
                     "trial parameter is outside its distribution",
                 ));
             }
-            for previous in snapshot
+            let previous_distributions = snapshot
                 .view()
                 .all()
-                .filter_map(|trial| trial.distributions.get(name))
-            {
+                .filter_map(|trial| trial.distributions.get(name));
+            for previous in previous_distributions {
                 if !previous.is_compatible_with(distribution) {
                     return Err(AtuneError::new_err(format!(
                         "incompatible distribution for {name:?}"
@@ -387,8 +389,11 @@ impl Study {
         let keys = crate::history::constraint_keys(trial)?;
         crate::constraints::validate_keys(&self.inner, &keys)?;
         crate::constraints::remember_keys(&self.inner, &keys)?;
-        self.inner.recover_finalizations().map_err(err_to_py)?;
-        crate::history::append(self.storage.as_ref(), self.inner.id(), trial).map_err(err_to_py)
+        self.inner
+            .recover_finalizations()
+            .map_err(errors::err_to_py)?;
+        crate::history::append(self.storage.as_ref(), self.inner.id(), trial)
+            .map_err(errors::err_to_py)
     }
 
     /// Rejects live operations from a thread other than the creating thread.
@@ -396,7 +401,7 @@ impl Study {
         if thread::current().id() == self.owner_thread {
             Ok(())
         } else {
-            Err(wrong_thread("Study"))
+            Err(ownership::wrong_thread("Study"))
         }
     }
 
@@ -434,37 +439,37 @@ impl Study {
     ///   `optimize` and the final stages build, and they re-attach through
     ///   `Python::attach`, which also works from a detached thread.
     ///
-    /// `ask` and `tell` do not come through here, although each waits on
-    /// storage. `ask` recovers pending finalizations before it claims a
-    /// trial, and a terminal `tell` may recover them after its write, when
-    /// another handle held the study's finalization claim. Recovery takes
-    /// that study-wide claim with an exact observation, and a handle that
-    /// loses the race to another handle gets the core's retryable
-    /// `Error::LeaseLost`, which this binding raises as `AtuneError`.
-    /// Separate processes can already lose that race, and so can separate
-    /// handles on a free-threaded runtime. On a GIL-enabled runtime the GIL
-    /// is what keeps separate handles in one process from racing there, so
-    /// releasing it for `ask` and `tell` waits on a fix for the race.
-    /// `optimize` loads its run handle under the GIL for the same reason,
-    /// since loading recovers too.
+    /// `ask` and `tell` remain attached because each can recover pending
+    /// finalizations. On a GIL-enabled runtime, the GIL serializes handles in
+    /// one process before they reach the study-wide recovery claim. Separate
+    /// processes and free-threaded Python do not get that protection; a handle
+    /// that loses the claim receives the core's retryable `Error::LeaseLost`,
+    /// which this binding raises as `RetryableError`. `optimize` also loads its run
+    /// handle while attached because loading performs recovery.
     ///
     /// # Errors
     ///
-    /// The core error `operation` returns, mapped by [`err_to_py`].
+    /// The core error `operation` returns, mapped by [`errors::err_to_py`].
     fn detached<'s, T, F>(&'s self, py: Python<'_>, operation: F) -> PyResult<T>
     where
         F: Send + FnOnce(&'s atune_facade::Study) -> atune_facade::Result<T>,
         atune_facade::Result<T>: Send,
     {
         let inner: &'s atune_facade::Study = &self.inner;
-        py.detach(move || operation(inner)).map_err(err_to_py)
+        py.detach(move || operation(inner))
+            .map_err(errors::err_to_py)
     }
 
     /// Refuses a new optimize/re-evaluation run while manual ask/tell owns a
     /// live trial on this wrapper.
     fn ensure_no_parked_trial(&self) -> PyResult<()> {
-        let parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
-        if parked.as_ref().is_some_and(|owner| owner.is_active()) {
+        let parked = self
+            .parked
+            .lock()
+            .map_err(|_| ownership::poisoned_ownership_state())?;
+        if let Some(owner) = parked.as_ref()
+            && owner.is_active()?
+        {
             Err(AtuneError::new_err(
                 "a previous trial is still outstanding: call tell() before starting another Study mutation",
             ))
@@ -480,13 +485,11 @@ impl Drop for Study {
         // pyclass. `ParkedTrial::close` uses only the copied owner token and
         // core's synchronized lifecycle path, so no borrowed context is
         // accessed here.
-        if let Some(owner) = self
-            .parked
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            owner.close();
+        let Ok(parked) = self.parked.get_mut() else {
+            return;
+        };
+        if let Some(owner) = parked.take() {
+            let _ = owner.close();
         }
     }
 }
@@ -674,8 +677,8 @@ impl Study {
         stop.store(false, std::sync::atomic::Ordering::SeqCst);
         // Validate every argument before a single trial runs, so a bad `catch`
         // element or a non-callable callback costs no evaluations.
-        let catch = validated_catch(catch)?;
-        let callbacks = validated_callbacks(callbacks)?;
+        let catch = objective::validated_catch(catch)?;
+        let callbacks = objective::validated_callbacks(callbacks)?;
         if !callbacks.is_empty() && workers > 1 {
             return Err(AtuneError::new_err(format!(
                 "callbacks= needs n_jobs=1, and n_jobs={workers} was requested: a callback runs on \
@@ -684,11 +687,11 @@ impl Study {
                  cannot work, so it is refused here instead of failing inside your callback"
             )));
         }
-        let deadline = deadline_millis(timeout)?;
+        let deadline = objective::deadline_millis(timeout)?;
         // `deadline_millis` is always set, because it is also how `stop()`
         // reaches core's loop (see `RunClock`); with no `timeout` it is
         // `u64::MAX`, which no real clock reaches.
-        let mut budget = atune_facade::Budget::unbounded().with_deadline_millis(deadline);
+        let mut budget = atune_facade::Budget::new().with_deadline_millis(deadline);
         if let Some(n_trials) = n_trials {
             let base = me.detached(py, atune_facade::Study::trial_count)?;
             budget.max_trials =
@@ -735,22 +738,28 @@ impl Study {
             .share_queue_from(&me.inner)
             .share_finalization_runtime_from(&me.inner)
             .load(me.inner.id())
-            .map_err(err_to_py)?;
+            .map_err(errors::err_to_py)?;
         // Released before the run: an objective or a callback that calls back
         // into this `Study` takes its own borrow, and holding one across the run
         // would make a future `&mut self` binding fail there instead of here.
         let objective_study = Arc::clone(&me.inner);
         drop(me);
-        let pyobj = PyObjective::with(objective, Arc::clone(&errors), catch, objective_study);
+        let pyobj = PyObjective::new_with_callbacks(
+            objective,
+            Arc::clone(&errors),
+            catch,
+            objective_study,
+            Some(Arc::clone(&stop)),
+        );
         // Release the outer GIL so core's worker threads can attach;
         // `PyObjective::evaluate` re-takes it per objective call.
         let result = py.detach(|| handle.optimize_with(&pyobj));
         // A raised Python exception is re-raised verbatim, ahead of any core
         // error the run surfaced from it (the faithful-propagation contract).
-        if let Some(error) = errors.take() {
+        if let Some(error) = errors.read(py) {
             return Err(error);
         }
-        result.map_err(err_to_py)?;
+        result.map_err(errors::err_to_py)?;
         Ok(())
     }
 
@@ -790,7 +799,7 @@ impl Study {
     /// whatever it returns.
     pub(crate) fn stop(&self) -> PyResult<()> {
         self.ensure_owner()?;
-        self.active_run.stop();
+        self.active_run.stop()?;
         Ok(())
     }
 
@@ -807,8 +816,13 @@ impl Study {
         self.ensure_owner()?;
         self.active_run.ensure_idle()?;
         {
-            let mut parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
-            if parked.as_ref().is_some_and(|owner| owner.is_active()) {
+            let mut parked = self
+                .parked
+                .lock()
+                .map_err(|_| ownership::poisoned_ownership_state())?;
+            if let Some(owner) = parked.as_ref()
+                && owner.is_active()?
+            {
                 return Err(AtuneError::new_err(
                     "a previous trial is still outstanding: call tell() before ask() again",
                 ));
@@ -819,22 +833,29 @@ impl Study {
             parked.take();
         }
         // Recovery and the claim keep the GIL; `Study::detached` explains why.
-        self.inner.recover_finalizations().map_err(err_to_py)?;
-        let Some(ctx) = self.inner.ask().map_err(err_to_py)? else {
+        self.inner
+            .recover_finalizations()
+            .map_err(errors::err_to_py)?;
+        let Some(ctx) = self.inner.ask().map_err(errors::err_to_py)? else {
             return Err(AtuneError::new_err(
                 "no trial is available (the study budget is exhausted or its target value is met)",
             ));
         };
-        let owner = ParkedTrial::new(ctx, Arc::clone(&self.inner)).map_err(err_to_py)?;
-        let handle = Trial::from_parked(Arc::clone(&owner), Arc::clone(&self.inner));
-        *self.parked.lock().unwrap_or_else(PoisonError::into_inner) = Some(owner);
+        let owner =
+            ParkedTrial::try_new(ctx, Arc::clone(&self.inner)).map_err(errors::err_to_py)?;
+        let handle = Trial::new_with_parked(Arc::clone(&owner), Arc::clone(&self.inner));
+        *self
+            .parked
+            .lock()
+            .map_err(|_| ownership::poisoned_ownership_state())? = Some(owner);
         Ok(Bound::new(py, handle)?.unbind())
     }
 
     /// Tells the outstanding trial its terminal state.
     ///
-    /// The default (`state=None`) **completes** the trial with `values` (a float
-    /// or a sequence of floats). `state="pruned"` records it
+    /// The default (`state=None`, or the explicit `state="complete"`)
+    /// **completes** the trial with `values` (a float or a sequence of floats).
+    /// `state="pruned"` records it
     /// [pruned](atune_facade::trial::TrialState::Pruned) — no values are written,
     /// its last intermediate becomes its objective. `state="failed"` records it
     /// [failed](atune_facade::trial::TrialState::Failed), with `values` (if given)
@@ -842,7 +863,8 @@ impl Study {
     /// prune or a failure, which the `optimize` path did implicitly through raised
     /// sentinels.
     ///
-    /// A default (`state=None`) completion is **not** unconditionally recorded
+    /// A default (`state=None`) or explicit `state="complete"` completion is
+    /// **not** unconditionally recorded
     /// `Complete`: the trial's context is consulted first, and a scheduler
     /// decision is authoritative even on the manual path (the same rule core's
     /// `run_trial` follows). If a scheduler
@@ -864,17 +886,17 @@ impl Study {
         self.active_run.ensure_idle()?;
         // Decide (and parse) the terminal action first, so a bad argument leaves
         // the trial parked and recoverable rather than dropped mid-flight.
-        let action = parse_term(values, state, self.inner.config().directions().len())?;
+        let action = ownership::parse_term(values, state, self.inner.config().directions().len())?;
         let owner = self
             .parked
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .map_err(|_| ownership::poisoned_ownership_state())?
             .as_ref()
             .cloned()
             .ok_or_else(|| {
                 AtuneError::new_err("tell() called with no outstanding trial; call ask() first")
             })?;
-        if !trial.borrow().points_to(&owner) {
+        if !trial.borrow().points_to(&owner)? {
             return Err(AtuneError::new_err(
                 "tell() trial does not match this study's outstanding ask",
             ));
@@ -887,8 +909,9 @@ impl Study {
                 // A completion consults the context: a scheduler that pruned or
                 // paused the trial via `report` is authoritative, so a caught-and-
                 // returned prune is still recorded pruned (as core's `run_trial`
-                // does). An explicit `state=` below is the caller's own decision and
-                // is honoured verbatim.
+                // does). `state="complete"` arrives here too, so it follows the
+                // same rule; an explicit `state="pruned"` or `"failed"` below is
+                // the caller's own decision and is honoured verbatim.
                 Term::Complete(outcome) => {
                     if ctx.is_pruned() {
                         self.inner.tell_pruned_recoverable(ctx)
@@ -901,7 +924,7 @@ impl Study {
                 Term::Pruned => self.inner.tell_pruned_recoverable(ctx),
                 Term::Failed(message) => self.inner.tell_failed_recoverable(ctx, &message),
             };
-            result.map_err(err_to_py)
+            result.map_err(errors::err_to_py)
         });
         let committed = result.is_ok()
             || self.inner.view().is_ok_and(|view| {
@@ -910,8 +933,11 @@ impl Study {
                     .is_some_and(|trial| trial.state != TrialState::Running)
             });
         if committed {
-            owner.retire();
-            let mut parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
+            owner.retire()?;
+            let mut parked = self
+                .parked
+                .lock()
+                .map_err(|_| ownership::poisoned_ownership_state())?;
             if parked
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, &owner))
@@ -971,8 +997,10 @@ impl Study {
             fixed.insert(name.clone(), self.enqueued_value(&name, &value)?);
         }
         self.inner
-            .enqueue(atune_facade::trial::TrialTemplate::fixed(fixed))
-            .map_err(err_to_py)
+            .enqueue(atune_facade::trial::TrialTemplate::new_with_fixed_params(
+                fixed,
+            ))
+            .map_err(errors::err_to_py)
     }
 
     /// User-owned JSON metadata attached to this study.
@@ -980,7 +1008,7 @@ impl Study {
     fn user_attrs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         self.ensure_owner()?;
         let attrs = self.detached(py, atune_facade::Study::user_attrs)?;
-        crate::dto::user_attrs_dict(py, &attrs)
+        dto::user_attrs_dict(py, &attrs)
     }
 
     /// Inserts or replaces one JSON-compatible user attribute on this study.
@@ -992,7 +1020,7 @@ impl Study {
         }
         self.ensure_owner()?;
         let py = value.py();
-        let value = crate::dto::json_from_py(value)?;
+        let value = dto::json_from_py(value)?;
         self.detached(py, move |inner| inner.set_user_attr(key, value))
     }
 
@@ -1108,7 +1136,7 @@ impl Study {
         // than partway through a filter.
         let wanted: Vec<TrialState> = states
             .iter()
-            .map(|state| state_from_str(state))
+            .map(|state| convert::state_from_str(state))
             .collect::<PyResult<_>>()?;
         self.detached(py, |inner| {
             let snapshot = inner.snapshot()?;
@@ -1159,7 +1187,7 @@ impl Study {
             .config()
             .directions()
             .iter()
-            .map(|direction| direction_member(py, *direction))
+            .map(|direction| enums::direction_member(py, *direction))
             .collect()
     }
 
@@ -1178,7 +1206,7 @@ impl Study {
         self.ensure_owner()?;
         let directions = self.inner.config().directions();
         match directions {
-            [single] => direction_member(py, *single),
+            [single] => enums::direction_member(py, *single),
             _ => Err(AtuneError::new_err(format!(
                 "this study has {} objectives, so it has no single direction: read `directions` \
                  instead",
@@ -1386,7 +1414,7 @@ impl Study {
     fn resource_ledger(&self, py: Python<'_>) -> PyResult<ResourceLedger> {
         self.ensure_owner()?;
         let ledger = self.detached(py, atune_facade::Study::resource_ledger)?;
-        ResourceLedger::new(py, &ledger)
+        ResourceLedger::try_new(py, &ledger)
     }
 
     /// The study's trials as a `dict[str, numpy.ndarray]`, one entry per column.
@@ -1449,7 +1477,7 @@ impl Study {
         // both select the same rows)
         let states = PyList::empty(py);
         for trial in &trials {
-            states.append(state_member(py, trial.state)?)?;
+            states.append(enums::state_member(py, trial.state)?)?;
         }
         dict.set_item("state", states)?;
 
@@ -1495,10 +1523,10 @@ impl Study {
                 .find_map(|trial| trial.params.get(name).map(ParamValue::kind));
             match kind {
                 Some(ValueKind::Cat) => {
-                    dict.set_item(key, categorical_column(py, &trials, name)?)?;
+                    dict.set_item(key, dto::categorical_column(py, &trials, name)?)?;
                 }
                 _ => {
-                    dict.set_item(key, crate::dto::numeric_column(py, &trials, name, kind))?;
+                    dict.set_item(key, dto::numeric_column(py, &trials, name, kind))?;
                 }
             }
         }
@@ -1533,11 +1561,11 @@ impl Study {
         let result = py.detach(|| stage(inner, &py_objective));
         // A raised Python exception is re-raised verbatim, ahead of any core error
         // the stage surfaced from it.
-        if let Some(error) = py_objective.take_err() {
+        if let Some(error) = py_objective.read_err(py) {
             return Err(error);
         }
-        let report = result.map_err(err_to_py)?;
-        ReevalReport::new(py, &report)
+        let report = result.map_err(errors::err_to_py)?;
+        ReevalReport::try_new(py, &report)
     }
 
     fn front_or_best(&self, py: Python<'_>) -> PyResult<Vec<FrozenTrial>> {

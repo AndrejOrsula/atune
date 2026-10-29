@@ -1,15 +1,14 @@
 //! The read-only `FrozenTrial` wrapper.
 
 use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 
 use atune_facade::space::{Distribution, ParamValue};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList};
 
-use crate::convert::{categorical_value, datetime_from_millis, distribution_dict};
-use crate::dto::user_attrs_dict;
-use crate::enums::state_member;
+use crate::convert;
+use crate::dto;
+use crate::enums;
 
 /// An immutable snapshot of a finished (or in-flight) trial, as Python sees it.
 ///
@@ -34,7 +33,7 @@ impl FrozenTrial {
     }
 
     /// An immutable record constructed without any backing storage.
-    pub(crate) const fn detached(inner: atune_facade::trial::FrozenTrial) -> Self {
+    pub(crate) const fn new_with_detached_trial(inner: atune_facade::trial::FrozenTrial) -> Self {
         Self {
             inner,
             detached: true,
@@ -99,7 +98,7 @@ impl FrozenTrial {
     /// is what makes the Optuna reading work at all.
     #[getter]
     fn state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        state_member(py, self.inner.state)
+        enums::state_member(py, self.inner.state)
     }
 
     /// The single objective value, or `None` if the trial has none yet or is
@@ -132,7 +131,7 @@ impl FrozenTrial {
     /// User-owned JSON metadata attached to this trial.
     #[getter]
     fn user_attrs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        user_attrs_dict(py, &self.inner.user_attrs)
+        dto::user_attrs_dict(py, &self.inner.user_attrs)
     }
 
     /// Stable categorical labels as `{name: (choices, selected_label)}`.
@@ -201,7 +200,7 @@ impl FrozenTrial {
                     // `Study.trials_dataframe`, so the two reads of the same
                     // categorical can never disagree about its type.
                     let resolved = match choices {
-                        Some(choices) => categorical_value(py, choices, *index)?,
+                        Some(choices) => convert::categorical_value(py, choices, *index)?,
                         None => None,
                     };
                     match resolved {
@@ -297,7 +296,7 @@ impl FrozenTrial {
     #[getter]
     fn datetime_start<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
         self.start_millis()
-            .map(|millis| datetime_from_millis(py, millis))
+            .map(|millis| convert::datetime_from_millis(py, millis))
             .transpose()
     }
 
@@ -311,7 +310,7 @@ impl FrozenTrial {
     fn datetime_complete<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
         self.inner
             .finished_at_millis
-            .map(|millis| datetime_from_millis(py, millis))
+            .map(|millis| convert::datetime_from_millis(py, millis))
             .transpose()
     }
 
@@ -328,8 +327,8 @@ impl FrozenTrial {
         else {
             return Ok(None);
         };
-        let start = datetime_from_millis(py, start)?;
-        let finish = datetime_from_millis(py, finish)?;
+        let start = convert::datetime_from_millis(py, start)?;
+        let finish = convert::datetime_from_millis(py, finish)?;
         Ok(Some(finish.sub(start)?))
     }
 
@@ -364,7 +363,7 @@ impl FrozenTrial {
     fn distributions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let dict = PyDict::new(py);
         for (name, distribution) in &self.inner.distributions {
-            dict.set_item(name, distribution_dict(py, distribution)?)?;
+            dict.set_item(name, convert::distribution_dict(py, distribution)?)?;
         }
         Ok(dict)
     }
@@ -406,6 +405,8 @@ impl FrozenTrial {
     /// key whose hash changes as the trial finishes is a key that gets lost in the
     /// dict it was put in.
     fn __hash__(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+
         let mut hasher = DefaultHasher::new();
         self.inner.study.get().hash(&mut hasher);
         self.inner.id.get().hash(&mut hasher);

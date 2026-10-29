@@ -30,7 +30,6 @@
 //! *not* stability-guaranteed across `rand` releases, and that exact drift has
 //! already broken golden tests elsewhere in this workspace.
 
-use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
@@ -43,7 +42,9 @@ use serde::{Deserialize, Serialize};
 /// Each variant maps to a stable `u64` [`tag`](Stream::tag) that feeds the
 /// mixing function. Tags are part of the stability commitment described in the
 /// [module documentation](self).
+/// This enum may gain variants; downstream matches must handle unknown variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum Stream {
     /// Parameter sampling for the trial.
     Sampler,
@@ -241,13 +242,16 @@ pub fn rng_for(study_seed: u64, trial_number: u64, stream: Stream) -> ChaCha8Rng
 /// that the study loop hands to samplers.
 #[must_use]
 pub fn rng_from_seed(seed: u64) -> ChaCha8Rng {
+    use rand::SeedableRng;
+
     ChaCha8Rng::seed_from_u64(seed)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Stream, rng_for, rng_from_seed, seed_for, seed_for_name};
+    use super::Stream;
     use rand::RngExt;
+    use std::collections::HashSet;
 
     /// GOLDEN VALUES — DO NOT EDIT TO MAKE A CHANGED IMPLEMENTATION PASS.
     ///
@@ -275,7 +279,7 @@ mod tests {
         ];
         for &(study_seed, number, stream, expected) in cases {
             assert_eq!(
-                seed_for(study_seed, number, stream),
+                super::seed_for(study_seed, number, stream),
                 expected,
                 "seed_for({study_seed}, {number}, {stream:?}) drifted"
             );
@@ -302,7 +306,7 @@ mod tests {
         ];
         for &(base, name, expected) in cases {
             assert_eq!(
-                seed_for_name(base, name),
+                super::seed_for_name(base, name),
                 expected,
                 "seed_for_name({base}, {name:?}) drifted"
             );
@@ -314,39 +318,42 @@ mod tests {
     /// names exist, nor on the order they are asked for in.
     #[test]
     fn seed_for_name_is_order_and_context_free() {
-        let base = seed_for(42, 3, Stream::Sampler);
+        let base = super::seed_for(42, 3, Stream::Sampler);
         let names = ["lr", "batch", "momentum", "amp", "layers"];
 
-        let forward: Vec<u64> = names.iter().map(|n| seed_for_name(base, n)).collect();
+        let forward: Vec<u64> = names
+            .iter()
+            .map(|n| super::seed_for_name(base, n))
+            .collect();
         let backward: Vec<u64> = names
             .iter()
             .rev()
-            .map(|n| seed_for_name(base, n))
+            .map(|n| super::seed_for_name(base, n))
             .rev()
             .collect();
         assert_eq!(forward, backward, "draw order must not matter");
 
         // Asking for one name in isolation gives the same answer as asking for
         // it as part of a wide space.
-        assert_eq!(seed_for_name(base, "momentum"), forward[2]);
+        assert_eq!(super::seed_for_name(base, "momentum"), forward[2]);
     }
 
     #[test]
     fn distinct_names_give_distinct_seeds() {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for base in 0..4_u64 {
             for index in 0..256_u32 {
                 let name = format!("param_{index}");
                 assert!(
-                    seen.insert(seed_for_name(base, &name)),
+                    seen.insert(super::seed_for_name(base, &name)),
                     "collision at ({base}, {name})"
                 );
             }
         }
         // Names that differ only in one byte, and prefixes of one another.
-        let distinct: std::collections::HashSet<u64> = ["a", "b", "ab", "ba", "aa", "", " "]
+        let distinct: HashSet<u64> = ["a", "b", "ab", "ba", "aa", "", " "]
             .into_iter()
-            .map(|name| seed_for_name(7, name))
+            .map(|name| super::seed_for_name(7, name))
             .collect();
         assert_eq!(distinct.len(), 7);
     }
@@ -366,7 +373,7 @@ mod tests {
 
     #[test]
     fn distinct_inputs_give_distinct_seeds() {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for study_seed in 0..4_u64 {
             for number in 0..64_u64 {
                 for stream in [
@@ -378,7 +385,7 @@ mod tests {
                     Stream::Custom(0),
                 ] {
                     assert!(
-                        seen.insert(seed_for(study_seed, number, stream)),
+                        seen.insert(super::seed_for(study_seed, number, stream)),
                         "collision at ({study_seed}, {number}, {stream:?})"
                     );
                 }
@@ -389,12 +396,12 @@ mod tests {
     #[test]
     fn seed_derivation_is_pure() {
         assert_eq!(
-            seed_for(9, 3, Stream::Sampler),
-            seed_for(9, 3, Stream::Sampler)
+            super::seed_for(9, 3, Stream::Sampler),
+            super::seed_for(9, 3, Stream::Sampler)
         );
         assert_ne!(
-            seed_for(9, 3, Stream::Sampler),
-            seed_for(3, 9, Stream::Sampler)
+            super::seed_for(9, 3, Stream::Sampler),
+            super::seed_for(3, 9, Stream::Sampler)
         );
     }
 
@@ -404,19 +411,26 @@ mod tests {
         let draw = |rng: &mut rand_chacha::ChaCha8Rng| -> [u64; 4] {
             [rng.random(), rng.random(), rng.random(), rng.random()]
         };
-        let a = draw(&mut rng_for(7, 2, Stream::Sampler));
-        let b = draw(&mut rng_for(7, 2, Stream::Sampler));
-        let c = draw(&mut rng_for(7, 3, Stream::Sampler));
+        let a = draw(&mut super::rng_for(7, 2, Stream::Sampler));
+        let b = draw(&mut super::rng_for(7, 2, Stream::Sampler));
+        let c = draw(&mut super::rng_for(7, 3, Stream::Sampler));
         assert_eq!(a, b);
         assert_ne!(a, c);
-        assert_eq!(a, draw(&mut rng_from_seed(seed_for(7, 2, Stream::Sampler))));
+        assert_eq!(
+            a,
+            draw(&mut super::rng_from_seed(super::seed_for(
+                7,
+                2,
+                Stream::Sampler
+            )))
+        );
     }
 
     /// A golden for the RNG wiring itself: catches a silent `rand`/`rand_chacha`
     /// algorithm change, which is exactly the drift this test guards against.
     #[test]
     fn rng_first_draw_golden() {
-        let mut rng = rng_from_seed(0);
+        let mut rng = super::rng_from_seed(0);
         assert_eq!(rng.random::<u64>(), 0xb585_f767_a79a_3b6c);
     }
 }

@@ -6,7 +6,6 @@
 //! output appends exceptional observer status; JSON keeps its schema and sends
 //! that status to stderr.
 
-use atune::pareto::is_feasible;
 use atune::space::{Distribution, ParamValue};
 use atune::study::{Study, StudyConfig, StudyReader};
 use atune::trial::{FrozenTrial, TrialState};
@@ -54,17 +53,14 @@ pub(crate) fn best(query: &StudyQuery) -> CliResult<()> {
     let snapshot = reader.snapshot();
     let (best, pareto_front) = summary::canonical_ranking(reader.config(), snapshot);
     match query.format {
-        OutputFormat::Text => print!(
-            "{}",
-            human_output(
-                best_report(reader.config(), best.as_ref(), &pareto_front),
-                reader.consistency(),
-                reader.pending_finalizations(),
-            )
-        ),
+        OutputFormat::Text => common::write_stdout(&human_output(
+            best_report(reader.config(), best.as_ref(), &pareto_front),
+            reader.consistency(),
+            reader.pending_finalizations(),
+        ))?,
         OutputFormat::Json => {
             let value = best.as_ref().map_or(Value::Null, trial_json);
-            println!("{}", serde_json::to_string_pretty(&value)?);
+            common::write_stdout(&format!("{}\n", serde_json::to_string_pretty(&value)?))?;
             summary::emit_observer_status(reader.consistency(), reader.pending_finalizations());
         }
     }
@@ -94,17 +90,14 @@ pub(crate) fn trials(query: &StudyQuery) -> CliResult<()> {
     all.sort_by_key(|trial| trial.number.get());
 
     match query.format {
-        OutputFormat::Text => print!(
-            "{}",
-            human_output(
-                trials_table(&all, multi_objective, &front_numbers),
-                reader.consistency(),
-                reader.pending_finalizations(),
-            )
-        ),
+        OutputFormat::Text => common::write_stdout(&human_output(
+            trials_table(&all, multi_objective, &front_numbers),
+            reader.consistency(),
+            reader.pending_finalizations(),
+        ))?,
         OutputFormat::Json => {
             let array = Value::Array(all.iter().map(|trial| trial_json(trial)).collect());
-            println!("{}", serde_json::to_string_pretty(&array)?);
+            common::write_stdout(&format!("{}\n", serde_json::to_string_pretty(&array)?))?;
             summary::emit_observer_status(reader.consistency(), reader.pending_finalizations());
         }
     }
@@ -125,15 +118,12 @@ pub(crate) fn print_run_summary(study: &Study) -> CliResult<()> {
         .filter(|trial| trial.state == TrialState::Pruned)
         .count();
     let failed = view.failed().count();
-    println!(
-        "atune run: done — {} trial(s): {complete} complete, {pruned} pruned, {failed} failed",
+    common::write_stdout(&format!(
+        "atune run: done — {} trial(s): {complete} complete, {pruned} pruned, {failed} failed\n",
         view.len(),
-    );
+    ))?;
     let (best, pareto_front) = summary::canonical_ranking(study.config(), &snapshot);
-    print!(
-        "{}",
-        best_report(study.config(), best.as_ref(), &pareto_front)
-    );
+    common::write_stdout(&best_report(study.config(), best.as_ref(), &pareto_front))?;
     Ok(())
 }
 
@@ -173,9 +163,11 @@ fn pareto_front_text(front: &[FrozenTrial]) -> String {
     let least_violating = front
         .iter()
         .any(|trial| trial.declared_constraints().is_some())
-        && !front
-            .iter()
-            .any(|trial| trial.declared_constraints().is_some_and(is_feasible));
+        && !front.iter().any(|trial| {
+            trial
+                .declared_constraints()
+                .is_some_and(atune::pareto::is_feasible)
+        });
     let qualifier = if least_violating {
         " (least-violating; no feasible trial)"
     } else {
@@ -354,10 +346,8 @@ fn f64_json(v: f64) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use atune::id::{TrialId, WorkerId};
     use atune::space::{Distribution, ParamValue};

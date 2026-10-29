@@ -15,6 +15,7 @@
 // Design provenance:
 // the determinism contract — `docs/concepts/determinism.md`.
 
+use crate::error::{Error, Result};
 use crate::study::Direction;
 use serde::{Deserialize, Serialize};
 
@@ -140,6 +141,39 @@ impl PbtEngine {
                 .iter()
                 .zip(&other.clusters)
                 .all(|(a, b)| a.lo.to_bits() == b.lo.to_bits() && a.hi.to_bits() == b.hi.to_bits())
+    }
+
+    /// Refuses decoded snapshot state outside the policy's live invariants.
+    pub(crate) fn validate_restored_state(&self) -> Result<()> {
+        if self.period == 0 || self.period_count >= self.period {
+            return Err(Error::Storage(
+                "online snapshot: PbtLite period count is outside its period".into(),
+            ));
+        }
+        if !self.period_sum.is_finite() || self.prev_mean.is_some_and(|mean| !mean.is_finite()) {
+            return Err(Error::Storage(
+                "online snapshot: PbtLite has a non-finite reward aggregate".into(),
+            ));
+        }
+        if self.period_count == 0 && self.period_sum != 0.0 {
+            return Err(Error::Storage(
+                "online snapshot: PbtLite has a reward sum without period observations".into(),
+            ));
+        }
+        for (cluster_index, cluster) in self.clusters.iter().enumerate() {
+            if !cluster.current.is_finite()
+                || !cluster.lo.is_finite()
+                || !cluster.hi.is_finite()
+                || cluster.lo > cluster.hi
+                || cluster.current < cluster.lo
+                || cluster.current > cluster.hi
+            {
+                return Err(Error::Storage(format!(
+                    "online snapshot: PbtLite cluster {cluster_index} has a current value outside its finite bounds"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 

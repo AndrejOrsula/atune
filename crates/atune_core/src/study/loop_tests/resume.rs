@@ -1,6 +1,30 @@
 //! Resume: a second handle continues the study with its configuration and numbering.
 
-use super::*;
+use super::support;
+#[cfg(feature = "system")]
+use super::support::{HookedStorage, LeaseHooks};
+use crate::clock::ManualClock;
+#[cfg(feature = "system")]
+use crate::error::Error;
+use crate::error::Result;
+#[cfg(feature = "system")]
+use crate::id::TrialId;
+use crate::id::WorkerId;
+use crate::objective::{Outcome, TrialCtx};
+#[cfg(feature = "system")]
+use crate::scheduler::{Command, Decision, Scheduler};
+use crate::space::Scale;
+use crate::storage::{MemStorage, Storage};
+#[cfg(feature = "system")]
+use crate::study::StudyView;
+use crate::study::{Budget, Study, StudyConfig};
+#[cfg(feature = "system")]
+use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+use std::sync::Arc;
+#[cfg(feature = "system")]
+use std::sync::Mutex;
+#[cfg(feature = "system")]
+use std::sync::atomic::Ordering;
 
 // ------------------------------------------------------------------- resume
 
@@ -9,12 +33,12 @@ use super::*;
 #[test]
 fn a_second_handle_resumes_the_study() {
     let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
-    let space = one_param_space();
+    let space = support::one_param_space();
 
     let first = Study::builder()
         .storage(Arc::clone(&storage))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(3))
+        .budget(Budget::new_with_trials(3))
         .worker(WorkerId::new(1))
         .create(
             StudyConfig::new("resumable")
@@ -27,14 +51,14 @@ fn a_second_handle_resumes_the_study() {
             Ok(ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?.into())
         })
         .unwrap();
-    let before = assignments(&first);
+    let before = support::assignments(&first);
     let id = first.id();
     drop(first);
 
     let second = Study::builder()
         .storage(storage)
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(5))
+        .budget(Budget::new_with_trials(5))
         .worker(WorkerId::new(2))
         .load(id)
         .unwrap();
@@ -47,7 +71,7 @@ fn a_second_handle_resumes_the_study() {
         })
         .unwrap();
 
-    let after = assignments(&second);
+    let after = support::assignments(&second);
     assert_eq!(
         after.keys().copied().collect::<Vec<_>>(),
         vec![0, 1, 2, 3, 4],
@@ -101,7 +125,7 @@ fn two_handles_share_one_study_without_colliding() {
 fn ask_reports_a_spent_budget_as_none() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new("spent").with_seed(79))
         .unwrap();
 
@@ -168,7 +192,7 @@ fn a_failed_resume_attempt_keeps_the_trial_queued() {
     let other = study.ask().unwrap().unwrap();
     study.tell(other, 1.0.into()).unwrap();
 
-    hide_lifecycle_once_on_this_thread();
+    support::hide_lifecycle_once_on_this_thread();
     let missing = study.ask().map(|ctx| ctx.map(|ctx| ctx.meta().id));
     assert!(
         matches!(&missing, Err(Error::Unsupported(_))),

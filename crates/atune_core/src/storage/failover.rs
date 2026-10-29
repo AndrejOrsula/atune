@@ -7,7 +7,7 @@ use super::{
 };
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, WorkerId};
-use crate::telemetry::{Metric, OperationId, Outcome, record};
+use crate::telemetry::{self, Metric, OperationId, Outcome};
 use crate::trial::{FrozenTrial, TrialDelta, TrialState, TrialTemplate};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -320,10 +320,10 @@ pub fn fail_over_stale(
         })?;
         let mut intent = FinalizationIntent::new();
         if requeue {
-            intent = intent.with_effect(OutboxEffectIntent::replacement(
+            intent = intent.with_effect(OutboxEffectIntent::new_with_replacement(
                 0,
                 ReplacementSpec::new(
-                    TrialTemplate::fixed(trial.params.clone()),
+                    TrialTemplate::new_with_fixed_params(trial.params.clone()),
                     trial.retries.saturating_add(1),
                     Some(trial.id),
                 ),
@@ -336,7 +336,7 @@ pub fn fail_over_stale(
         if !lifecycle.fail_stale(
             FailStaleRequest::new(observation, now_millis, grace, message).with_intent(intent),
         )? {
-            record(
+            telemetry::record(
                 Metric::FailoverOutcome,
                 Outcome::Lost,
                 observation.epoch(),
@@ -345,7 +345,7 @@ pub fn fail_over_stale(
             policy.clear_probe(study, trial.id)?;
             continue;
         }
-        record(
+        telemetry::record(
             Metric::FailoverOutcome,
             Outcome::Ok,
             observation.epoch(),
@@ -450,7 +450,7 @@ fn collect_recovery_effects(
     study: StudyId,
     terminal_sequences: &BTreeMap<TrialId, u64>,
 ) -> Result<BTreeSet<OutboxEffectKey>> {
-    let mut request = OutboxPageRequest::defaults(study);
+    let mut request = OutboxPageRequest::new_with_defaults(study);
     let mut expected_horizon = None;
     let mut previous = None;
     let mut seen_keys = BTreeSet::new();
@@ -568,7 +568,7 @@ fn collect_recovery_effects(
                         "outbox page continuation did not advance".into(),
                     ));
                 }
-                request = OutboxPageRequest::defaults(study).with_after(next);
+                request = OutboxPageRequest::new_with_defaults(study).with_after(next);
             }
         }
     }
@@ -850,7 +850,7 @@ mod tests {
                 .fail_stale(
                     FailStaleRequest::new(pending_observation, 0, 1, "pending replacement")
                         .with_intent(FinalizationIntent::new().with_effect(
-                            OutboxEffectIntent::replacement(
+                            OutboxEffectIntent::new_with_replacement(
                                 0,
                                 ReplacementSpec::new(TrialTemplate::default(), 1, Some(pending)),
                             ),
@@ -900,7 +900,7 @@ mod tests {
         let lifecycle = storage.trial_lifecycle().unwrap();
         let healthy_observation = lifecycle.observe(healthy).unwrap();
         let healthy_token =
-            TrialOwnerToken::from_parts(healthy, healthy_worker, healthy_observation.epoch());
+            TrialOwnerToken::new(healthy, healthy_worker, healthy_observation.epoch());
         let policy = FailoverPolicy::new(10, WorkerId::new(7));
 
         assert_eq!(
@@ -933,7 +933,7 @@ mod tests {
         let trial = running(
             &storage,
             study,
-            Some(TrialTemplate::fixed(params)),
+            Some(TrialTemplate::new_with_fixed_params(params)),
             WorkerId::new(2),
             0,
         );
@@ -1065,7 +1065,7 @@ mod tests {
                 if let (true, Some(trial)) = (row.event, row.trial) {
                     self.0
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .expect("failover event capture mutex poisoned")
                         .push(trial);
                 }
             }
@@ -1094,7 +1094,7 @@ mod tests {
             fail_over_stale(&storage, study, 1_000, &policy)
         });
         drop(disarm);
-        swept.expect_err("the injected fault must reach the caller");
+        let _ = swept.expect_err("the injected fault must reach the caller");
         assert_eq!(*logged.lock().unwrap(), [first.get(), second.get()]);
         for trial in [first, second] {
             assert_eq!(storage.get_trial(trial).unwrap().state, TrialState::Failed);

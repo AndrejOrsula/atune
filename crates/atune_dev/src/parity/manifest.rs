@@ -431,7 +431,6 @@ fn unclaimed(
 #[cfg(test)]
 mod tests {
     use super::{Manifest, PYTHON_DIR, RUST_DIR, rust_sources, sources, unclaimed};
-    use crate::generated_doc::repo_root;
     use crate::parity::block::Compare;
     use std::collections::BTreeSet;
 
@@ -504,7 +503,7 @@ mod tests {
         // when they found nothing, which reads in a CI log exactly like the gate
         // having held. Both refuse the empty case now; this is the measurement that
         // the case is not the one the repository is in.
-        let root = repo_root();
+        let root = crate::generated_doc::repo_root();
         assert!(
             !rust_sources(root).unwrap().is_empty(),
             "{RUST_DIR} is empty"

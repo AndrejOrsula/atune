@@ -17,13 +17,13 @@
 //! That gives crossterm a real PTY, so the assertions cover the terminal setup
 //! and teardown that ratatui's `TestBackend` cannot observe.
 
-use assert_cmd::cargo::cargo_bin;
 use atune::atune_core::id::{StudyId, WorkerId};
 use atune::atune_core::space::{Distribution, ParamValue};
 use atune::atune_core::storage::{
     ClaimRequest, ClaimTarget, FinalizationIntent, JournalStorage, OutboxAdvanceRequest,
-    OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey, OutboxPhase, ReservationOutcome,
-    ReserveAndCreateRequest, Storage, TerminalOutcome, TerminalRequest, TrialLifecycleStorage,
+    OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey, OutboxPhase, ParamWrite,
+    ReservationOutcome, ReserveAndCreateRequest, Storage, TerminalOutcome, TerminalRequest,
+    TrialLifecycleStorage,
 };
 use atune::atune_core::study::{Direction, StudyConfig};
 use atune::atune_core::trial::TrialState;
@@ -41,7 +41,14 @@ const TOP_PTY_TIMEOUT: Duration = Duration::from_secs(10);
 const TOP_PTY_TEST_COMMAND: &str = "cargo test -p atune_cli --test top_pty -- --test-threads=1";
 const EVIDENCE_SOURCES: &[&str] = &[
     "crates/atune_cli/src/top.rs",
+    "crates/atune_cli/src/top/live.rs",
+    "crates/atune_cli/src/top/render.rs",
     "crates/atune_cli/src/summary.rs",
+    "crates/atune_cli/src/summary/format.rs",
+    "crates/atune_cli/src/summary/growth.rs",
+    "crates/atune_cli/src/summary/observer.rs",
+    "crates/atune_cli/src/summary/reduction.rs",
+    "crates/atune_cli/src/summary/study_summary.rs",
     "crates/atune_cli/tests/top_pty.rs",
     "crates/atune_dev/env_public.toml",
     "crates/atune_core/src/study/reader.rs",
@@ -51,7 +58,7 @@ const EVIDENCE_SOURCES: &[&str] = &[
 /// Creates a study whose source is complete while its paused target and source
 /// finalization remain observable to the read-only viewer.
 fn populate(path: &Path) {
-    let storage = JournalStorage::open(path).expect("open fixture journal");
+    let storage = JournalStorage::try_new(path).expect("open fixture journal");
     let study = storage
         .create_study(
             StudyConfig::new(TOP_PTY_FIXTURE)
@@ -84,19 +91,22 @@ fn populate(path: &Path) {
     let source_token = lifecycle
         .claim(
             ClaimRequest::new(ClaimTarget::Reservation(source), WorkerId::new(12), 2).with_params(
-                vec![(
-                    "x".to_owned(),
-                    Distribution::float(0.0, 1.0).expect("valid fixture distribution"),
-                    ParamValue::F64(0.25),
-                )],
+                vec![ParamWrite {
+                    name: "x".to_owned(),
+                    distribution: Distribution::try_new_with_float(0.0, 1.0)
+                        .expect("valid fixture distribution"),
+                    value: ParamValue::F64(0.25),
+                }],
             ),
         )
         .expect("claim source");
     let key = lifecycle
         .terminal_with_intent(
             TerminalRequest::new(source_token, TerminalOutcome::Complete(vec![0.17])),
-            FinalizationIntent::new()
-                .with_effect(OutboxEffectIntent::resume(TOP_PTY_EFFECT, target_id)),
+            FinalizationIntent::new().with_effect(OutboxEffectIntent::new_with_resume(
+                TOP_PTY_EFFECT,
+                target_id,
+            )),
         )
         .expect("commit source and outbox");
 
@@ -638,7 +648,7 @@ fn top_real_pty_renders_pending_effects_and_restores_terminal() {
     let before_bytes = std::fs::read(&journal).expect("read fixture journal before top");
     let before_dir = directory_snapshot(dir.path());
 
-    let binary = cargo_bin("atune");
+    let binary = assert_cmd::cargo::cargo_bin("atune");
     let command = "if ! stty rows 24 cols 100; then exit 125; fi; before=$(stty -g) || exit 126; if [ -z \"$before\" ]; then exit 127; fi; \"$ATUNE_TOP_BIN\" top --study \"$ATUNE_TOP_STUDY\" --interval 100; status=$?; after=$(stty -g) || exit 128; if [ -z \"$after\" ]; then exit 129; fi; printf '\\n__ATUNE_TOP_STATUS__%s\\n__ATUNE_TOP_BEFORE__%s\\n__ATUNE_TOP_AFTER__%s\\n' \"$status\" \"$before\" \"$after\"; exit \"$status\"";
     let mut child = Command::new("setsid")
         .arg("script")

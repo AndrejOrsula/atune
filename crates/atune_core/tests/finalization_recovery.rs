@@ -5,19 +5,31 @@ use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, WorkerId};
 use atune_core::sampler::{Random, Sampler, SamplerState};
 use atune_core::space::{Assignment, Distribution, ParamValue, SpaceSchema};
-use atune_core::storage::{JournalOptions, JournalStorage, OutboxPhase, Scope, StateBlob, Storage};
+use atune_core::storage::{
+    AbandonRequest, ClaimRequest, FailStaleRequest, FencedMutationRequest,
+    FinalizationAcquireRequest, FinalizationObservation, FinalizationToken, JournalOptions,
+    JournalStorage, LeaseObservation, OutboxPhase, ReservationOutcome, ReserveAndCreateRequest,
+    Scope, StateBlob, Storage, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+};
 use atune_core::study::{Study, StudyConfig, StudyView};
-use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
+use atune_core::trial::{
+    FrozenTrial, TrialDelta, TrialMeta, TrialRecord, TrialState, TrialTemplate,
+};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod support;
 
 const CALLBACK_MARKER: &str = "ATUNE_FINALIZATION_CALLBACK:";
+
+fn is_callback_marker_line(line: &str) -> bool {
+    line.split_whitespace()
+        .any(|field| field == CALLBACK_MARKER)
+}
 
 #[expect(
     clippy::needless_pass_by_value,
@@ -49,13 +61,187 @@ impl Drop for ChildGuard {
 }
 
 fn open_journal(path: &str, worker: u64) -> Result<JournalStorage> {
-    JournalStorage::with_options(
+    JournalStorage::try_new_with_options(
         path,
         JournalOptions::new()
             .worker(WorkerId::new(worker))
             .lock_grace_millis(1_000)
             .lock_timeout_millis(2_000),
     )
+}
+
+/// Journal adapter that renews a live owner immediately before the one
+/// compare-and-acquire call. This pins the race boundary without timing sleeps.
+struct RecoveryRaceStorage {
+    inner: Arc<JournalStorage>,
+    lifecycle: RecoveryRaceLifecycle,
+}
+
+impl RecoveryRaceStorage {
+    fn new(inner: Arc<JournalStorage>) -> Self {
+        Self {
+            lifecycle: RecoveryRaceLifecycle {
+                inner: Arc::clone(&inner),
+                owner: Mutex::new(None),
+                armed: AtomicBool::new(false),
+            },
+            inner,
+        }
+    }
+
+    fn arm(&self, owner: FinalizationToken) -> Result<()> {
+        *self
+            .lifecycle
+            .owner
+            .lock()
+            .map_err(|_| Error::Storage("recovery race owner mutex poisoned".into()))? =
+            Some(owner);
+        self.lifecycle.armed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+impl Storage for RecoveryRaceStorage {
+    fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
+        self.inner.create_study(cfg)
+    }
+
+    fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
+        self.inner.study_config(study)
+    }
+
+    fn create_trial(&self, study: StudyId, template: Option<TrialTemplate>) -> Result<TrialRecord> {
+        self.inner.create_trial(study, template)
+    }
+
+    fn try_transition(
+        &self,
+        trial: atune_core::id::TrialId,
+        from: TrialState,
+        to: TrialState,
+    ) -> Result<bool> {
+        self.inner.try_transition(trial, from, to)
+    }
+
+    fn write_params(
+        &self,
+        trial: atune_core::id::TrialId,
+        batch: &[(String, Distribution, ParamValue)],
+    ) -> Result<()> {
+        self.inner.write_params(trial, batch)
+    }
+
+    fn report(&self, trial: atune_core::id::TrialId, step: u64, values: &[f64]) -> Result<()> {
+        self.inner.report(trial, step, values)
+    }
+
+    fn set_values(&self, trial: atune_core::id::TrialId, values: &[f64]) -> Result<()> {
+        self.inner.set_values(trial, values)
+    }
+
+    fn set_error(&self, trial: atune_core::id::TrialId, message: &str) -> Result<()> {
+        self.inner.set_error(trial, message)
+    }
+
+    fn heartbeat(&self, trial: atune_core::id::TrialId, now_millis: u64) -> Result<()> {
+        self.inner.heartbeat(trial, now_millis)
+    }
+
+    fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
+        self.inner.put_state(scope, blob)
+    }
+
+    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+        self.inner.get_state(scope)
+    }
+
+    fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
+        Some(&self.lifecycle)
+    }
+
+    fn sync(
+        &self,
+        study: StudyId,
+        cursor: atune_core::storage::Cursor,
+    ) -> Result<(Vec<TrialDelta>, atune_core::storage::Cursor)> {
+        self.inner.sync(study, cursor)
+    }
+
+    fn get_trial(&self, trial: atune_core::id::TrialId) -> Result<FrozenTrial> {
+        self.inner.get_trial(trial)
+    }
+}
+
+struct RecoveryRaceLifecycle {
+    inner: Arc<JournalStorage>,
+    owner: Mutex<Option<FinalizationToken>>,
+    armed: AtomicBool,
+}
+
+impl RecoveryRaceLifecycle {
+    fn delegate(&self) -> Result<&dyn TrialLifecycleStorage> {
+        self.inner
+            .trial_lifecycle()
+            .ok_or_else(|| Error::Unsupported("Journal lifecycle capability".into()))
+    }
+}
+
+impl TrialLifecycleStorage for RecoveryRaceLifecycle {
+    fn reserve_and_create_if_budget(
+        &self,
+        request: ReserveAndCreateRequest,
+    ) -> Result<ReservationOutcome> {
+        self.delegate()?.reserve_and_create_if_budget(request)
+    }
+
+    fn abandon(&self, request: AbandonRequest) -> Result<bool> {
+        self.delegate()?.abandon(request)
+    }
+
+    fn observe(&self, trial: atune_core::id::TrialId) -> Result<LeaseObservation> {
+        self.delegate()?.observe(trial)
+    }
+
+    fn observe_finalization(&self, study: StudyId) -> Result<FinalizationObservation> {
+        self.delegate()?.observe_finalization(study)
+    }
+
+    fn acquire_finalization(
+        &self,
+        request: FinalizationAcquireRequest,
+    ) -> Result<FinalizationToken> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            let owner = self
+                .owner
+                .lock()
+                .map_err(|_| Error::Storage("recovery race owner mutex poisoned".into()))?
+                .as_ref()
+                .copied()
+                .ok_or_else(|| Error::Storage("recovery race was armed without an owner".into()))?;
+            self.delegate()?.renew_finalization(owner)?;
+        }
+        self.delegate()?.acquire_finalization(request)
+    }
+
+    fn claim(&self, request: ClaimRequest) -> Result<TrialOwnerToken> {
+        self.delegate()?.claim(request)
+    }
+
+    fn renew(&self, request: atune_core::storage::RenewRequest) -> Result<LeaseObservation> {
+        self.delegate()?.renew(request)
+    }
+
+    fn fail_stale(&self, request: FailStaleRequest) -> Result<bool> {
+        self.delegate()?.fail_stale(request)
+    }
+
+    fn fenced_mutate(&self, request: FencedMutationRequest) -> Result<()> {
+        self.delegate()?.fenced_mutate(request)
+    }
+
+    fn terminal(&self, request: TerminalRequest) -> Result<()> {
+        self.delegate()?.terminal(request)
+    }
 }
 
 #[derive(Default)]
@@ -170,7 +356,7 @@ fn wait_for_callback(child: &mut ChildGuard) -> Result<()> {
             match reader.read_line(&mut line) {
                 Ok(0) => break,
                 Ok(_) => {
-                    let is_marker = line.trim() == CALLBACK_MARKER;
+                    let is_marker = is_callback_marker_line(&line);
                     if line_tx.send(Ok(line)).is_err() {
                         break;
                     }
@@ -186,30 +372,33 @@ fn wait_for_callback(child: &mut ChildGuard) -> Result<()> {
         }
     });
     let deadline = Instant::now() + Duration::from_secs(10);
-    let result = (|| loop {
-        match line_rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(Ok(line)) if line.trim() == CALLBACK_MARKER => break Ok(()),
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                return Err(Error::Storage(format!("reading child stdout: {error}")));
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(Error::Storage(
-                    "child exited before entering finalization callback".into(),
-                ));
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if let Some(status) = child.0.try_wait().map_err(io_error)? {
-                    return Err(Error::Storage(format!(
-                        "child exited before callback: {status}"
-                    )));
+    let result = (|| {
+        let mut observed = Vec::new();
+        loop {
+            match line_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(Ok(line)) if is_callback_marker_line(&line) => break Ok(()),
+                Ok(Ok(line)) => observed.push(line.trim_end().to_owned()),
+                Ok(Err(error)) => {
+                    return Err(Error::Storage(format!("reading child stdout: {error}")));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(Error::Storage(
+                        "child exited before entering finalization callback".into(),
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(status) = child.0.try_wait().map_err(io_error)? {
+                        return Err(Error::Storage(format!(
+                            "child exited before callback: {status}"
+                        )));
+                    }
                 }
             }
-        }
-        if Instant::now() >= deadline {
-            return Err(Error::Storage(
-                "timed out waiting for child callback".into(),
-            ));
+            if Instant::now() >= deadline {
+                return Err(Error::Storage(format!(
+                    "timed out waiting for child callback; observed stdout: {observed:?}"
+                )));
+            }
         }
     })();
     if result.is_err() {
@@ -257,7 +446,7 @@ fn exercise_abandoned_claim(load_after_crash: bool) -> Result<()> {
     );
     wait_for_callback(&mut child)?;
 
-    let initial = JournalStorage::open_read_only(&path)?
+    let initial = JournalStorage::try_new_read_only(&path)?
         .trial_lifecycle()
         .ok_or_else(|| Error::Unsupported("lifecycle".into()))?
         .observe_finalization(study_id)?;
@@ -265,7 +454,7 @@ fn exercise_abandoned_claim(load_after_crash: bool) -> Result<()> {
     let renewal_deadline = Instant::now() + Duration::from_secs(10);
     loop {
         std::thread::sleep(Duration::from_millis(100));
-        let current = JournalStorage::open_read_only(&path)?
+        let current = JournalStorage::try_new_read_only(&path)?
             .trial_lifecycle()
             .ok_or_else(|| Error::Unsupported("lifecycle".into()))?
             .observe_finalization(study_id)?;
@@ -324,6 +513,59 @@ fn exercise_abandoned_claim(load_after_crash: bool) -> Result<()> {
     let released = lifecycle.observe_finalization(study_id)?;
     assert!(!released.held(), "recovery must release the durable claim");
     assert!(released.fence() > 0, "ownership activation must persist");
+    Ok(())
+}
+
+#[test]
+fn public_recovery_maps_heartbeat_cas_race_to_backpressure() -> Result<()> {
+    let directory = support::TempDir::new("finalization-recovery-cas-race");
+    let path = directory.join("study.atj").to_string_lossy().into_owned();
+    let base = Arc::new(open_journal(&path, 10)?);
+    let race = Arc::new(RecoveryRaceStorage::new(Arc::clone(&base)));
+    let study = Study::builder()
+        .storage(Arc::clone(&race) as Arc<dyn Storage>)
+        .sampler(Arc::new(BlockingSampler::default()))
+        .worker(WorkerId::new(10))
+        .create(StudyConfig::new("recovery-cas-race"))?;
+    let lifecycle = base
+        .trial_lifecycle()
+        .ok_or(Error::Unsupported("lifecycle".into()))?;
+    let owner = lifecycle.acquire_finalization(FinalizationAcquireRequest::new(study.id()))?;
+    race.arm(owner)?;
+
+    let recovered = study.recover_finalizations();
+    assert!(
+        matches!(recovered, Err(Error::Backpressure(_))),
+        "recovery must report active-owner backpressure, got {recovered:?}"
+    );
+    lifecycle.release_finalization(owner)?;
+    Ok(())
+}
+
+#[test]
+fn writable_load_maps_heartbeat_cas_race_to_backpressure() -> Result<()> {
+    let directory = support::TempDir::new("finalization-load-cas-race");
+    let path = directory.join("study.atj").to_string_lossy().into_owned();
+    let base = Arc::new(open_journal(&path, 20)?);
+    let study_id = base.create_study(StudyConfig::new("load-cas-race"))?;
+    let lifecycle = base
+        .trial_lifecycle()
+        .ok_or(Error::Unsupported("lifecycle".into()))?;
+    let owner = lifecycle.acquire_finalization(FinalizationAcquireRequest::new(study_id))?;
+    let race = Arc::new(RecoveryRaceStorage::new(Arc::clone(&base)));
+    race.arm(owner)?;
+
+    let loaded = Study::builder()
+        .storage(Arc::clone(&race) as Arc<dyn Storage>)
+        .sampler(Arc::new(BlockingSampler::default()))
+        .worker(WorkerId::new(21))
+        .load(study_id);
+    let load_error = loaded.as_ref().err();
+    assert!(
+        matches!(load_error, Some(Error::Backpressure(_))),
+        "writable load must report active-owner backpressure, got {load_error:?}"
+    );
+    lifecycle.release_finalization(owner)?;
     Ok(())
 }
 

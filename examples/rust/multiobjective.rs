@@ -56,7 +56,10 @@
 
 use std::sync::Arc;
 
-use atune::prelude::*;
+use atune::{
+    Budget, Direction, Error, FrozenTrial, Nsga2, Outcome, ParamValue, Result, Scale, Study,
+    StudyConfig, TrialCtx,
+};
 
 /// The study's name, which is also the parity block's `study` field.
 const STUDY: &str = "multiobjective";
@@ -157,8 +160,8 @@ fn main() -> Result<()> {
     // --8<-- [start:study]
     let study = Study::builder()
         .parallelism(THREADS)
-        .budget(Budget::trials(TRIALS))
-        .sampler(Arc::new(Nsga2::with_population_size(POPULATION)?))
+        .budget(Budget::new_with_trials(TRIALS))
+        .sampler(Arc::new(Nsga2::try_new_with_population_size(POPULATION)?))
         .create(
             StudyConfig::new(STUDY)
                 .with_directions([Direction::Minimize, Direction::Minimize])?
@@ -196,26 +199,25 @@ fn main() -> Result<()> {
 
     // A front has no single best, so the block reports the one this example
     // names: lowest error, ties by trial number.
-    let mut ranked = front.clone();
-    ranked.sort_by(|a, b| {
-        let (left, right) = (first_objective(a), first_objective(b));
-        left.total_cmp(&right).then(a.number.cmp(&b.number))
-    });
-    let best = ranked
-        .first()
+    let best = front
+        .iter()
+        .min_by(|a, b| {
+            let (left, right) = (first_objective(a), first_objective(b));
+            left.total_cmp(&right).then(a.number.cmp(&b.number))
+        })
         .ok_or_else(|| Error::NotFound("the front is empty".to_owned()))?;
     let values = objective_vector(best)?;
     println!("lowest-error member: #{}", best.number.get());
 
     // Last, always: the comparator starts at the header line and ignores
     // everything a reader-friendly example prints above it.
-    print_parity_block(best, &values);
+    print_parity_block(best, values);
     Ok(())
 }
 
 /// A trial's objective vector, or an error naming the trial.
-fn objective_vector(trial: &FrozenTrial) -> Result<Vec<f64>> {
-    trial.values.clone().ok_or_else(|| {
+fn objective_vector(trial: &FrozenTrial) -> Result<&[f64]> {
+    trial.values.as_deref().ok_or_else(|| {
         Error::NotFound(format!(
             "trial #{} is on the front but has no objective vector",
             trial.number.get()

@@ -9,8 +9,7 @@ There is one sentence to take away before the detail. **An executor is not a new
 loop; it is an `Objective`.** The subprocess executor that ships with atune is an
 ordinary implementation of the trait, and its `run` method is a thin wrapper over
 the study's own `optimize_with`. That is why it inherits parallelism, retries,
-budgets, panic isolation and resume rather than reimplementing them, and it is the
-shape to copy.
+budgets and resume rather than reimplementing them, and it is the shape to copy.
 
 ## The objective seam
 
@@ -59,7 +58,17 @@ An objective does not set a trial's state; the error it returns does.
 | [`Error::TrialPruned`](../reference/errors.md#errortrialpruned) | pruned, keeping its last intermediate value |
 | [`Error::TrialPaused`](../reference/errors.md#errortrialpaused) | paused, keeping its checkpoint reference |
 | any other error | failed, with the message kept in the record |
-| a panic | failed — caught per trial, so one bad configuration cannot poison the study. Two cases cannot be caught and are documented rather than papered over: a build without the `system` feature, and a profile compiled with `panic = "abort"`. |
+| a Rust panic | is not caught around the objective. In a sequential run it unwinds through the driver; with threaded workers the worker join reports `Error::Storage`. It does not become a failed trial, which may remain `Running` until stale-lease failover. |
+
+Study lifecycle observers run after the associated event is committed. If an
+observer panics, the panic propagates to its caller; the committed event is not
+rolled back.
+
+The Python binding has a separate boundary: an exception from a Python objective
+is recorded as a failed trial, while an exception from a Python application
+callback skips the remaining callbacks for that trial. The run continues, then
+re-raises the first Python exception after the run; the callback error does not
+change the already committed trial state.
 
 The first two are **sentinels, not faults**: `report` returns them, and letting `?`
 propagate is the idiomatic path rather than a shortcut — the study listing below
@@ -82,7 +91,8 @@ ask/tell and nothing more". `ask` still checks the budget, still has storage ass
 the contiguous trial number, still derives the sampler seed and still persists the
 joint sample as one batch write, so a hand-rolled loop keeps every determinism
 property. What it does *not* keep is what the loop layered on top — the thread
-fan-out, the retry policy, and the panic isolation. Take those on knowingly.
+fan-out and retry policy. A panic from an objective propagates through the
+driver; a hand-written loop must choose its own panic boundary.
 
 `tell` has three siblings — `tell_pruned`, `tell_failed` and `tell_paused` — which
 are how a hand-rolled driver reaches the states an `Objective` reaches by returning

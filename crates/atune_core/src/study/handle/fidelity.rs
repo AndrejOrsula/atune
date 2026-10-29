@@ -1,8 +1,48 @@
-use super::{Result, StudyView, TrialId, trained};
-use crate::id::TrialNumber;
-use crate::storage::Cursor;
+use super::Study;
+use crate::error::Result;
+use crate::id::{StudyId, TrialId, TrialNumber};
+use crate::storage::{Cursor, Storage};
+use crate::study::{StudyView, ledger};
 use crate::trial::TrialDelta;
 use std::collections::BTreeMap;
+
+fn read_fork_base(storage: &dyn Storage, study: StudyId, trial: TrialId) -> Result<u64> {
+    let origin = crate::study::lineage::LINEAGE_STATE
+        .read::<crate::study::ForkOrigin>(storage, study, trial)?;
+    Ok(ledger::charge_base(origin.as_ref()))
+}
+
+impl Study {
+    /// The fidelity this study has consumed, in its declared
+    /// [`ResourceUnit`](crate::study::ResourceUnit): the view's tally, which
+    /// charges the trials synced since the last call and reads each reporting
+    /// trial's `atune.lineage` record once.
+    ///
+    /// The tally is exact for the locked view. Another sync since ask's
+    /// clone can only increase it: bases are fixed, highest steps only grow,
+    /// and trials are never removed. A newer tally can stop asking earlier
+    /// but can never undercharge the snapshot used by the budget check.
+    pub(super) fn fidelity_used(&self) -> Result<u64> {
+        self.lock_view()?
+            .fidelity_used(|trial| read_fork_base(self.storage.as_ref(), self.id, trial))
+    }
+
+    /// `trial`'s fidelity charge base ([`charge_base`](crate::study::ledger::charge_base)), read from its
+    /// `atune.lineage` record. The record is written once, at the claim, so
+    /// the base is cached.
+    pub(super) fn fork_base(&self, trial: TrialId) -> Result<u64> {
+        self.lock_view()?.fork_base(trial, |trial| {
+            read_fork_base(self.storage.as_ref(), self.id, trial)
+        })
+    }
+}
+
+#[cfg(test)]
+pub(in crate::study) fn fidelity_used(view: &StudyView, base_of: impl Fn(TrialId) -> u64) -> u64 {
+    view.all()
+        .map(|trial| ledger::trained(trial, base_of(trial.id)))
+        .fold(0_u64, u64::saturating_add)
+}
 
 /// The view and its optional budget tally share one lock and cursor.
 ///
@@ -120,7 +160,7 @@ impl FidelityTally {
             .values()
             .filter_map(|number| view.get(*number))
             .filter(|trial| !trial.intermediates.is_empty())
-            .map(|trial| Ok((trial.id, trained(trial, base_of(trial.id)?))))
+            .map(|trial| Ok((trial.id, ledger::trained(trial, base_of(trial.id)?))))
             .collect::<Result<Vec<_>>>()?;
         for (trial, charge) in charges {
             let previous = self.charges.insert(trial, charge).unwrap_or(0);
@@ -137,14 +177,17 @@ impl FidelityTally {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CachedView, FidelityTally};
     use crate::clock::ManualClock;
     use crate::error::Error;
     use crate::id::StudyId;
-    use crate::storage::MemStorage;
+    use crate::id::{TrialId, TrialNumber};
+    use crate::storage::{Cursor, MemStorage};
+    use crate::study::StudyView;
     use crate::study::handle::fidelity_used;
     use crate::study::{Budget, Direction, Study, StudyConfig};
-    use crate::trial::FrozenTrial;
+    use crate::trial::{FrozenTrial, TrialDelta};
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     fn trial(number: u64, steps: &[u64]) -> FrozenTrial {

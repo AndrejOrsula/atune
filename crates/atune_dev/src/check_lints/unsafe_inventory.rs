@@ -1,10 +1,8 @@
 //! The `unsafe` inventory: every hand-written `unsafe` operation under
 //! [`MIRROR_SRC`], found by parsing the sources and held to [`OPERATIONS`].
 
-use super::{Kind, MIRROR_SRC, OPERATIONS, Operation, display};
+use super::mirror::{Kind, MIRROR_SRC, OPERATIONS, Operation};
 use crate::error::{Error, Result};
-#[cfg(test)]
-use crate::generated_doc::repo_root;
 use proc_macro2::TokenTree;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -41,13 +39,26 @@ pub(super) fn inventory(dir: &Path) -> Result<Counts> {
         let file = syn::parse_file(&text).map_err(|err| {
             Error::unclassifiable(
                 "check-lints",
-                format!("{}: cannot be parsed as Rust: {err}", display(&path)),
+                format!(
+                    "{}: cannot be parsed as Rust: {err}",
+                    super::mirror::display(&path)
+                ),
             )
         })?;
-        let name = path.file_name().map_or_else(
-            || display(&path),
-            |name| name.to_string_lossy().into_owned(),
-        );
+        let name = path
+            .strip_prefix(dir)
+            .map_err(|_| {
+                Error::unclassifiable(
+                    "check-lints",
+                    format!(
+                        "{}: source path is outside `{}`",
+                        super::mirror::display(&path),
+                        super::mirror::display(dir)
+                    ),
+                )
+            })?
+            .to_string_lossy()
+            .replace('\\', "/");
         let safety = {
             let mut scan = Scan::new(name.clone(), &text, &mut counts);
             scan.visit_file(&file);
@@ -84,12 +95,12 @@ struct ObservedOperation {
 }
 
 /// The syn walk that fills a [`Counts`].
-struct Scan<'a> {
+struct Scan<'counts> {
     file: String,
     safety_comments: Vec<String>,
     next_safety: usize,
     scope: Vec<String>,
-    counts: &'a mut Counts,
+    counts: &'counts mut Counts,
 }
 
 impl Scan<'_> {
@@ -497,7 +508,7 @@ fn blanket_failures(blanket: &[String]) -> Vec<Error> {
 					 one reviewed operation, which is the one override with no legitimate use \
 					 here\n\
 					 hint: put the `#[allow(unsafe_code)]` on the item instead, and add the \
-					 operation to `OPERATIONS` in `crates/atune_dev/src/check_lints.rs`"
+					 operation to `OPERATIONS` in `crates/atune_dev/src/check_lints/mirror.rs`"
                 ),
             )
         })
@@ -711,10 +722,10 @@ fn unsafe_drift(
     let hint = if have > want {
         "hint: a new one is a widening of the single documented `unsafe` relaxation, so it \
          needs the argument that admits it written into `OPERATIONS` in \
-         `crates/atune_dev/src/check_lints.rs` — and a reviewer who read it"
+         `crates/atune_dev/src/check_lints/mirror.rs` — and a reviewer who read it"
     } else {
         "hint: one fewer is good news, and the record still has to say so: delete the entry \
-         from `OPERATIONS` in `crates/atune_dev/src/check_lints.rs`"
+         from `OPERATIONS` in `crates/atune_dev/src/check_lints/mirror.rs`"
     };
     Error::unclassifiable(
         "check-lints",
@@ -749,7 +760,7 @@ mod tests {
 
     /// The live inventory, as the gate sees it.
     fn repository_counts() -> Counts {
-        super::inventory(&super::repo_root().join(super::MIRROR_SRC))
+        super::inventory(&crate::generated_doc::repo_root().join(super::MIRROR_SRC))
             .expect("the mirror crate's sources parse")
     }
 
@@ -782,14 +793,14 @@ mod tests {
         let mut counts = repository_counts();
         *counts
             .per_file
-            .entry(("ownership.rs".to_owned(), Kind::Block))
+            .entry(("ownership/borrowed_ctx.rs".to_owned(), Kind::Block))
             .or_default() += 1;
 
         let failures = compare_operations(&counts);
         assert_eq!(failures.len(), 1, "one surprise, one failure");
         let text = failures[0].to_string();
         assert!(
-            text.contains("ownership.rs") && text.contains("`unsafe` block"),
+            text.contains("ownership/borrowed_ctx.rs") && text.contains("`unsafe` block"),
             "the failure names the file and the kind: {text}"
         );
         assert!(
@@ -812,7 +823,7 @@ mod tests {
         let mut counts = repository_counts();
         counts
             .per_file
-            .remove(&("ownership.rs".to_owned(), Kind::Impl));
+            .remove(&("ownership/borrowed_ctx.rs".to_owned(), Kind::Impl));
 
         let failures = compare_operations(&counts);
         assert_eq!(failures.len(), 1, "the shortfall is a failure, not a pass");
@@ -826,12 +837,12 @@ mod tests {
     #[test]
     fn replacing_an_operation_with_the_same_file_and_kind_is_reported() {
         // A count-only inventory would accept this replacement: both entries
-        // are `unsafe` blocks in `ownership.rs`. The AST identity must still
-        // reject it.
+        // are `unsafe` blocks in `ownership/borrowed_ctx.rs`. The AST identity
+        // must still reject it.
         let source = std::fs::read_to_string(
-            super::repo_root()
+            crate::generated_doc::repo_root()
                 .join(super::MIRROR_SRC)
-                .join("ownership.rs"),
+                .join("ownership/borrowed_ctx.rs"),
         )
         .expect("the ownership source is readable");
         let replaced = source.replacen("as_ptr()", "as_ref()", 1);
@@ -839,7 +850,7 @@ mod tests {
             source, replaced,
             "the fixture replacement must be observable"
         );
-        let counts = scan("ownership.rs", &replaced);
+        let counts = scan("ownership/borrowed_ctx.rs", &replaced);
 
         let failures = compare_operations(&counts);
         assert!(
@@ -853,9 +864,9 @@ mod tests {
     #[test]
     fn changing_a_local_safety_rationale_is_reported() {
         let source = std::fs::read_to_string(
-            super::repo_root()
+            crate::generated_doc::repo_root()
                 .join(super::MIRROR_SRC)
-                .join("ownership.rs"),
+                .join("ownership/borrowed_ctx.rs"),
         )
         .expect("the ownership source is readable");
         let replaced = source.replacen("the pointer is never dereferenced", "a different proof", 1);
@@ -863,7 +874,7 @@ mod tests {
             source, replaced,
             "the fixture replacement must be observable"
         );
-        let counts = scan("ownership.rs", &replaced);
+        let counts = scan("ownership/borrowed_ctx.rs", &replaced);
 
         let failures = compare_operations(&counts);
         assert!(
@@ -961,5 +972,43 @@ mod tests {
             compare_operations(&counts).is_empty(),
             "and they agree file by file and kind by kind"
         );
+    }
+
+    #[test]
+    fn source_identity_includes_directories() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "atune-unsafe-inventory-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let ownership = root.join("ownership");
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&ownership).expect("create ownership fixture directory");
+        std::fs::create_dir_all(&elsewhere).expect("create duplicate-basename fixture directory");
+        let source = "// SAFETY: fixture proof.\nunsafe impl Send for BorrowedCtx {}\n";
+        std::fs::write(ownership.join("borrowed_ctx.rs"), source)
+            .expect("write recorded-path fixture");
+        std::fs::write(elsewhere.join("borrowed_ctx.rs"), source)
+            .expect("write duplicate-basename fixture");
+
+        let counts = super::inventory(&root).expect("fixture sources parse");
+        let expected = ("ownership/borrowed_ctx.rs".to_owned(), Kind::Impl);
+        let misplaced = ("elsewhere/borrowed_ctx.rs".to_owned(), Kind::Impl);
+        assert_eq!(counts.per_file.get(&expected), Some(&1));
+        assert_eq!(counts.per_file.get(&misplaced), Some(&1));
+
+        let failures = compare_operations(&counts);
+        assert!(
+            failures.iter().any(|failure| {
+                let message = failure.to_string();
+                message.contains("elsewhere/borrowed_ctx.rs") && message.contains("unrecorded")
+            }),
+            "a same-basename operation outside its recorded directory must fail: {failures:?}"
+        );
+
+        std::fs::remove_dir_all(root).expect("remove inventory fixture");
     }
 }

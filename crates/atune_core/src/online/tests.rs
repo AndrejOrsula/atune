@@ -13,6 +13,7 @@
 use super::{Mabc, OnlineTuner, PbtLite};
 use crate::study::Direction;
 use rand::RngExt;
+use std::collections::BTreeSet;
 
 // ---------------------------------------------------------------------------
 // The exact UCB golden, checked against an independent reimplementation
@@ -72,7 +73,7 @@ fn ref_sequence(
 fn production_sequence(rounds: usize) -> Vec<usize> {
     let mut tuner = OnlineTuner::builder()
         .cluster("x", &GOLDEN_VALUES)
-        .policy(Mabc::ucb(64).exploration(GOLDEN_C)) // window ≫ rounds: no eviction
+        .policy(Mabc::new_with_ucb(64).exploration(GOLDEN_C)) // window ≫ rounds: no eviction
         .direction(Direction::Maximize)
         .build()
         .unwrap();
@@ -257,7 +258,7 @@ fn the_hot_path_reallocates_nothing() {
         .cluster("lr", &[1e-4, 3e-4, 1e-3])
         .cluster("ent", &[0.0, 0.01, 0.02])
         .cluster("epochs", &[1.0, 4.0, 10.0])
-        .policy(Mabc::ucb(16))
+        .policy(Mabc::new_with_ucb(16))
         .build()
         .unwrap();
     let mut pbt = OnlineTuner::builder()
@@ -318,7 +319,7 @@ fn snapshot_restore_round_trips_and_continues_identically() {
         OnlineTuner::builder()
             .cluster("lr", &[1e-4, 3e-4, 1e-3])
             .cluster("ent", &[0.0, 0.01])
-            .policy(Mabc::ucb(8))
+            .policy(Mabc::new_with_ucb(8))
             .flush_every(10)
             .build()
             .unwrap()
@@ -377,11 +378,11 @@ fn restore_compares_candidate_values_bit_for_bit() {
     let signed = |zero: f64| {
         OnlineTuner::builder()
             .cluster("lr", &[zero, 1e-3])
-            .policy(Mabc::ucb(8))
+            .policy(Mabc::new_with_ucb(8))
             .build()
             .unwrap()
     };
-    signed(-0.0)
+    let _ = signed(-0.0)
         .restore(&signed(0.0).snapshot().unwrap())
         .expect_err("a signed-zero candidate mismatch is refused");
     signed(-0.0)
@@ -393,7 +394,7 @@ fn restore_compares_candidate_values_bit_for_bit() {
 fn restore_refuses_a_mismatched_shape() {
     let mut tuner = OnlineTuner::builder()
         .cluster("lr", &[1e-4, 3e-4, 1e-3])
-        .policy(Mabc::ucb(8))
+        .policy(Mabc::new_with_ucb(8))
         .build()
         .unwrap();
     let blob = tuner.snapshot().unwrap();
@@ -401,10 +402,10 @@ fn restore_refuses_a_mismatched_shape() {
     // Different cluster name.
     let mut other = OnlineTuner::builder()
         .cluster("lr2", &[1e-4, 3e-4, 1e-3])
-        .policy(Mabc::ucb(8))
+        .policy(Mabc::new_with_ucb(8))
         .build()
         .unwrap();
-    other.restore(&blob).expect_err("name mismatch is refused");
+    let _ = other.restore(&blob).expect_err("name mismatch is refused");
 
     // Different policy.
     let mut pbt = OnlineTuner::builder()
@@ -412,7 +413,7 @@ fn restore_refuses_a_mismatched_shape() {
         .policy(PbtLite::new(4))
         .build()
         .unwrap();
-    pbt.restore(&blob).expect_err("policy mismatch is refused");
+    let _ = pbt.restore(&blob).expect_err("policy mismatch is refused");
 
     // Another producer or schema version is incompatible persisted state.
     let foreign = crate::storage::StateBlob::new("tpe", blob.version, blob.data.clone());
@@ -432,7 +433,7 @@ fn restore_refuses_a_mismatched_shape() {
     // adopting the blob would silently swap the arms' values.
     let mut moved = OnlineTuner::builder()
         .cluster("lr", &[1e-4, 3e-4, 2e-3])
-        .policy(Mabc::ucb(8))
+        .policy(Mabc::new_with_ucb(8))
         .build()
         .unwrap();
     for reward in [0.5, 0.25] {
@@ -467,10 +468,10 @@ fn restore_refuses_a_mismatched_shape() {
     // per-cluster bounds.
     let mut explorer = OnlineTuner::builder()
         .cluster("lr", &[1e-4, 3e-4, 1e-3])
-        .policy(Mabc::ucb(8).exploration(0.5))
+        .policy(Mabc::new_with_ucb(8).exploration(0.5))
         .build()
         .unwrap();
-    explorer
+    let _ = explorer
         .restore(&blob)
         .expect_err("an exploration constant mismatch is refused");
     let pbt_tuner = |values: &[f64], policy: PbtLite| {
@@ -483,10 +484,10 @@ fn restore_refuses_a_mismatched_shape() {
     let pbt_blob = pbt_tuner(&[1e-4, 3e-4, 1e-3], PbtLite::new(4))
         .snapshot()
         .unwrap();
-    pbt_tuner(&[1e-4, 3e-4, 1e-3], PbtLite::new(4).factors(0.5, 2.0))
+    let _ = pbt_tuner(&[1e-4, 3e-4, 1e-3], PbtLite::new(4).factors(0.5, 2.0))
         .restore(&pbt_blob)
         .expect_err("a factor mismatch is refused");
-    pbt_tuner(&[1e-5, 3e-4, 1e-3], PbtLite::new(4))
+    let _ = pbt_tuner(&[1e-5, 3e-4, 1e-3], PbtLite::new(4))
         .restore(&pbt_blob)
         .expect_err("a bound mismatch is refused");
     pbt_tuner(&[1e-4, 3e-4, 1e-3], PbtLite::new(4))
@@ -497,6 +498,170 @@ fn restore_refuses_a_mismatched_shape() {
     tuner.restore(&blob).unwrap();
 }
 
+fn state_test_mabc() -> OnlineTuner {
+    OnlineTuner::builder()
+        .cluster("lr", &[1.0, 2.0])
+        .policy(Mabc::new_with_ucb(2))
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn restore_rejects_mabc_arms_that_do_not_match_candidates_atomically() {
+    let mut source = state_test_mabc();
+    let _ = source.suggest();
+    source.observe(4.0);
+    let mut blob = source.snapshot().unwrap();
+    blob.data["engine"]["Mabc"]["clusters"][0]["arms"] = serde_json::json!([]);
+
+    let mut restored = state_test_mabc();
+    let before = restored.snapshot().unwrap();
+    assert!(matches!(
+        restored.restore(&blob),
+        Err(crate::error::Error::Storage(_))
+    ));
+    assert_eq!(restored.snapshot().unwrap(), before);
+}
+
+#[test]
+fn restore_rejects_mabc_ring_capacity_mismatch_atomically() {
+    let source = state_test_mabc();
+    let mut blob = source.snapshot().unwrap();
+    blob.data["engine"]["Mabc"]["clusters"][0]["ring"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+
+    let mut restored = state_test_mabc();
+    let before = restored.snapshot().unwrap();
+    assert!(matches!(
+        restored.restore(&blob),
+        Err(crate::error::Error::Storage(_))
+    ));
+    assert_eq!(restored.snapshot().unwrap(), before);
+}
+
+#[test]
+fn restore_rejects_mabc_ring_head_outside_window_atomically() {
+    let mut source = state_test_mabc();
+    for reward in [1.0, 2.0] {
+        let _ = source.suggest();
+        source.observe(reward);
+    }
+    let mut blob = source.snapshot().unwrap();
+    blob.data["engine"]["Mabc"]["clusters"][0]["ring_head"] = serde_json::json!(999);
+
+    let mut restored = state_test_mabc();
+    let before = restored.snapshot().unwrap();
+    assert!(matches!(
+        restored.restore(&blob),
+        Err(crate::error::Error::Storage(_))
+    ));
+    assert_eq!(restored.snapshot().unwrap(), before);
+}
+
+#[test]
+fn restore_rejects_mabc_ring_arm_out_of_range_atomically() {
+    let mut source = state_test_mabc();
+    let _ = source.suggest();
+    source.observe(1.0);
+    let mut blob = source.snapshot().unwrap();
+    blob.data["engine"]["Mabc"]["clusters"][0]["ring"][0][0] = serde_json::json!(2);
+
+    let mut restored = state_test_mabc();
+    let before = restored.snapshot().unwrap();
+    assert!(matches!(
+        restored.restore(&blob),
+        Err(crate::error::Error::Storage(_))
+    ));
+    assert_eq!(restored.snapshot().unwrap(), before);
+}
+
+#[test]
+fn restore_rejects_mabc_arm_counts_that_disagree_with_ring_atomically() {
+    let mut source = state_test_mabc();
+    let _ = source.suggest();
+    source.observe(1.0);
+    let mut blob = source.snapshot().unwrap();
+    blob.data["engine"]["Mabc"]["clusters"][0]["arms"][0]["win_count"] = serde_json::json!(0);
+
+    let mut restored = state_test_mabc();
+    let before = restored.snapshot().unwrap();
+    assert!(matches!(
+        restored.restore(&blob),
+        Err(crate::error::Error::Storage(_))
+    ));
+    assert_eq!(restored.snapshot().unwrap(), before);
+}
+
+#[test]
+fn restore_accepts_valid_incremental_sum_rounding_after_eviction() {
+    let build = || {
+        OnlineTuner::builder()
+            .cluster("lr", &[1.0])
+            .policy(Mabc::new_with_ucb(2))
+            .build()
+            .unwrap()
+    };
+    let mut source = build();
+    for reward in [1.0e16, 1.0, 1.0] {
+        let _ = source.suggest();
+        source.observe(reward);
+    }
+
+    let blob = source.snapshot().unwrap();
+    let cluster = &blob.data["engine"]["Mabc"]["clusters"][0];
+    assert_eq!(cluster["arms"][0]["win_sum"], 1.0);
+    assert_eq!(cluster["ring"][0][1], 1.0);
+    assert_eq!(cluster["ring"][1][1], 1.0);
+
+    let mut restored = build();
+    restored.restore(&blob).unwrap();
+    assert_eq!(restored.snapshot().unwrap(), blob);
+}
+
+#[test]
+fn restore_rejects_pbt_current_outside_bounds_atomically() {
+    let build = || {
+        OnlineTuner::builder()
+            .cluster("lr", &[1.0, 2.0, 4.0])
+            .policy(PbtLite::new(2))
+            .build()
+            .unwrap()
+    };
+    let mut blob = build().snapshot().unwrap();
+    blob.data["engine"]["PbtLite"]["clusters"][0]["current"] = serde_json::json!(999.0);
+
+    let mut restored = build();
+    let before = restored.snapshot().unwrap();
+    assert!(matches!(
+        restored.restore(&blob),
+        Err(crate::error::Error::Storage(_))
+    ));
+    assert_eq!(restored.snapshot().unwrap(), before);
+}
+
+#[test]
+fn restore_rejects_pbt_period_count_at_boundary_atomically() {
+    let build = || {
+        OnlineTuner::builder()
+            .cluster("lr", &[1.0, 2.0, 4.0])
+            .policy(PbtLite::new(2))
+            .build()
+            .unwrap()
+    };
+    let mut blob = build().snapshot().unwrap();
+    blob.data["engine"]["PbtLite"]["period_count"] = serde_json::json!(2);
+
+    let mut restored = build();
+    let before = restored.snapshot().unwrap();
+    assert!(matches!(
+        restored.restore(&blob),
+        Err(crate::error::Error::Storage(_))
+    ));
+    assert_eq!(restored.snapshot().unwrap(), before);
+}
+
 /// A finite snapshot encodes byte-identically to plain `serde_json` (the
 /// non-finite refusal changes no finite blob). The text is pinned from the
 /// encoder as it was before that refusal existed.
@@ -504,7 +669,7 @@ fn restore_refuses_a_mismatched_shape() {
 fn a_finite_snapshot_encodes_byte_identically() {
     let mut tuner = OnlineTuner::builder()
         .cluster("lr", &[1e-4, 3e-4])
-        .policy(Mabc::ucb(2))
+        .policy(Mabc::new_with_ucb(2))
         .seed(7)
         .flush_every(3)
         .build()
@@ -514,7 +679,7 @@ fn a_finite_snapshot_encodes_byte_identically() {
         tuner.observe(reward);
     }
     let blob = tuner.snapshot().unwrap();
-    let state = super::OnlineState {
+    let state = super::tuner::OnlineState {
         direction: tuner.direction,
         rounds: tuner.rounds,
         seed: tuner.seed,
@@ -538,7 +703,7 @@ fn snapshot_refuses_a_non_finite_return_naming_its_pointer() {
     let build = || {
         OnlineTuner::builder()
             .cluster("lr", &[1e-4, 3e-4])
-            .policy(Mabc::ucb(2))
+            .policy(Mabc::new_with_ucb(2))
             .build()
             .unwrap()
     };
@@ -652,29 +817,29 @@ fn pbt_lite_snapshot_restore_round_trips_and_continues_identically() {
 
 #[test]
 fn builder_rejects_malformed_configurations() {
-    OnlineTuner::builder()
-        .policy(Mabc::ucb(8))
+    let _ = OnlineTuner::builder()
+        .policy(Mabc::new_with_ucb(8))
         .build()
         .expect_err("no clusters");
-    OnlineTuner::builder()
+    let _ = OnlineTuner::builder()
         .cluster("x", &[])
         .build()
         .expect_err("empty value set");
-    OnlineTuner::builder()
+    let _ = OnlineTuner::builder()
         .cluster("x", &[1.0])
         .cluster("x", &[2.0])
         .build()
         .expect_err("duplicate cluster name");
-    OnlineTuner::builder()
+    let _ = OnlineTuner::builder()
         .cluster("x", &[1.0, f64::NAN])
         .build()
         .expect_err("non-finite value");
-    OnlineTuner::builder()
+    let _ = OnlineTuner::builder()
         .cluster("x", &[1.0])
-        .policy(Mabc::ucb(0))
+        .policy(Mabc::new_with_ucb(0))
         .build()
         .expect_err("zero window");
-    OnlineTuner::builder()
+    let _ = OnlineTuner::builder()
         .cluster("x", &[1.0])
         .policy(PbtLite::new(0))
         .build()
@@ -694,12 +859,12 @@ fn drive_round_equals_manual_suggest_observe() {
 
     let mut manual = OnlineTuner::builder()
         .cluster("x", &[10.0, 20.0, 30.0])
-        .policy(Mabc::ucb(8))
+        .policy(Mabc::new_with_ucb(8))
         .build()
         .unwrap();
     let mut driven = OnlineTuner::builder()
         .cluster("x", &[10.0, 20.0, 30.0])
-        .policy(Mabc::ucb(8))
+        .policy(Mabc::new_with_ucb(8))
         .build()
         .unwrap();
 
@@ -800,7 +965,7 @@ fn callback_rng_snapshot_restore_replays_the_next_round() {
         OnlineTuner::builder()
             .cluster("x", &[1.0, 2.0])
             .seed(0x1234_5678_9abc_def0)
-            .policy(Mabc::ucb(8))
+            .policy(Mabc::new_with_ucb(8))
             .build()
             .unwrap()
     };
@@ -821,7 +986,7 @@ fn callback_rng_snapshot_restore_replays_the_next_round() {
     let mut restored = OnlineTuner::builder()
         .cluster("x", &[1.0, 2.0])
         .seed(123)
-        .policy(Mabc::ucb(8))
+        .policy(Mabc::new_with_ucb(8))
         .build()
         .unwrap();
     restored.restore(&snapshot).unwrap();
@@ -839,7 +1004,7 @@ fn callback_rng_restore_defaults_missing_snapshot_seed_to_zero() {
         OnlineTuner::builder()
             .cluster("x", &[1.0, 2.0])
             .seed(seed)
-            .policy(Mabc::ucb(8))
+            .policy(Mabc::new_with_ucb(8))
             .build()
             .unwrap()
     };
@@ -877,7 +1042,8 @@ fn pbt_lite_rejects_a_zero_start() {
         .cluster("ent", &[0.0, 0.01, 0.02])
         .policy(PbtLite::new(4))
         .build();
-    frozen.expect_err("a PbtLite knob starting at 0.0 must be refused, not silently frozen");
+    let _ =
+        frozen.expect_err("a PbtLite knob starting at 0.0 must be refused, not silently frozen");
 
     // A NON-zero start on a range that includes 0 is fine (it drifts within one
     // sign) — this is exactly what the ablation bench uses.
@@ -893,7 +1059,7 @@ fn pbt_lite_rejects_a_zero_start() {
         .policy(PbtLite::new(2))
         .build()
         .unwrap();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for round in 0..40 {
         let value = ok.suggest().value_at(0).unwrap();
         seen.insert(value.to_bits());

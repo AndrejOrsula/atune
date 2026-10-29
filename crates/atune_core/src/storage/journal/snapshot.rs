@@ -151,14 +151,34 @@ pub(super) fn store_with_limits(
     )?;
     admission::check_json_collection_budget(&bytes, limits.records, admission::RECORDS_RESOURCE)?;
 
-    let write = || -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&temp)?;
+    // `create_new` never opens through an existing name, so a symlink planted
+    // at the staging path cannot redirect the write onto its target.
+    // An existing entry, a leftover of an interrupted write at this position
+    // or a planted link, is unlinked once and the exclusive create retried;
+    // unlinking a symlink never touches what it points at, and a directory
+    // whose sticky bit protects the entry fails the snapshot instead.
+    let create = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+    };
+    let mut file = match create() {
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(&temp).and_then(|()| create())
+        }
+        created => created,
+    }
+    .map_err(|err| Error::Storage(format!("journal snapshot {}: {err}", temp.display())))?;
+    let write = |file: &mut std::fs::File| -> std::io::Result<()> {
         file.write_all(&bytes)?;
         // Durable *before* the rename, so the rename can never publish a file
         // whose contents are still in flight.
         file.sync_all()
     };
-    if let Err(err) = write() {
+    let written = write(&mut file);
+    drop(file);
+    if let Err(err) = written {
         let _ = std::fs::remove_file(&temp);
         return Err(Error::Storage(format!(
             "journal snapshot {}: {err}",
@@ -189,7 +209,8 @@ fn is_resource_limit(error: &Error) -> bool {
 ///
 /// Same directory (so the rename stays within one filesystem) and named after
 /// the writer and the position, so two workers snapshotting at once stage into
-/// different files and neither sees the other's partial write.
+/// different files and neither sees the other's partial write. The name is
+/// predictable, so [`store_with_limits`] creates it exclusively.
 fn temp_path(path: &Path, snapshot: &Snapshot) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(format!(

@@ -10,19 +10,19 @@
 //! deadline behind spacedeck's own `--timeout`; and a bound on the envelope it
 //! may print.
 
+use super::capped;
+use super::environment::{self, DEFAULT_PARAM_PREFIX, ENV_SPACEDECK_CLI};
 use super::process::{self, Wait};
-use super::result::{parse_checkpoint, parse_objective};
-use super::template::render_value;
-use super::{
-    CommandTemplate, DEFAULT_PARAM_PREFIX, ENV_SPACEDECK_CLI, STDERR_IN_MESSAGE_LIMIT,
-    SubprocessError, set_child_env, tail_message,
-};
+use super::result;
+use super::subprocess::{STDERR_IN_MESSAGE_LIMIT, SubprocessError};
+use super::template::CommandTemplate;
 use crate::error::{Error, Result};
 use crate::objective::{Objective, Outcome, TrialCtx};
 use crate::space::SpaceSchema;
 use crate::study::Study;
-use crate::telemetry::{Metric, OperationId, Outcome as Measured, record};
+use crate::telemetry::{Metric, OperationId, Outcome as Measured};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,11 @@ const SPACEDECK_SCHEMA: &str = "spacedeck/v1";
 /// CLI can make this process hold, and the buffer grows only with what
 /// arrives. A longer answer has been cut to its tail and fails the trial.
 const SPACEDECK_ENVELOPE_LIMIT: usize = 6 * 2 * (8 << 20) + (1 << 20);
+
+/// The retained tail of the spacedeck CLI's own stderr. Its diagnostics
+/// are short; only stdout carries the envelope, so stderr does not get the
+/// envelope's bound.
+const SPACEDECK_STDERR_CAPTURE_LIMIT: usize = 64 * 1024;
 
 /// How much longer than its `--timeout` spacedeck may take before the adapter
 /// kills it.
@@ -254,14 +259,14 @@ impl SpacedeckExecutor {
     ///
     /// Returns [`Error::InvalidSpace`] when the target is empty or a command
     /// placeholder is absent from `schema`.
-    pub fn new(schema: &SpaceSchema, target: &str, template: CommandTemplate) -> Result<Self> {
+    pub fn try_new(schema: &SpaceSchema, target: &str, template: CommandTemplate) -> Result<Self> {
         let target = target.to_owned();
         if target.trim().is_empty() || target.contains('\0') {
             return Err(Error::InvalidSpace(
                 "spacedeck target selector must be non-empty and contain no NUL".to_owned(),
             ));
         }
-        super::validate_param_exports(
+        environment::validate_param_exports(
             &schema.names().map(str::to_owned).collect::<Vec<_>>(),
             Some(DEFAULT_PARAM_PREFIX),
         )?;
@@ -350,31 +355,35 @@ impl SpacedeckExecutor {
         study.optimize_with(self)
     }
 
+    /// Runs one trial and emits its one
+    /// [`SubprocessOutcome`](Metric::SubprocessOutcome) measurement.
     fn evaluate_trial(&self, ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
         let started = Instant::now();
-        let result = self.dispatch(ctx);
-        let measured = if result.is_ok() {
-            Measured::Ok
-        } else {
-            Measured::Failed
+        let (measured, result) = match self.command(ctx) {
+            Ok(command) => self.answer(command, ctx),
+            Err(err) => (Measured::Failed, Err(err)),
         };
-        record(
+        crate::telemetry::record(
             Metric::SubprocessOutcome,
             measured,
-            super::elapsed_millis(started),
+            super::subprocess::elapsed_millis(started),
             OperationId::NONE,
         );
         result
     }
 
-    fn dispatch(&self, ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
-        let mut values = std::collections::BTreeMap::new();
+    /// The spacedeck invocation that runs this trial's payload.
+    fn command(&self, ctx: &mut TrialCtx<'_>) -> Result<Command> {
+        let mut values = BTreeMap::new();
         for name in &self.names {
             let value = ctx.suggest_declared(name)?;
             let distribution = ctx
                 .distribution(name)
                 .ok_or_else(|| Error::UnknownParam(name.clone()))?;
-            values.insert(name.clone(), render_value(name, distribution, value)?);
+            values.insert(
+                name.clone(),
+                super::template::render_value(name, distribution, value)?,
+            );
         }
         let mut command = Command::new(&self.cli);
         command
@@ -393,7 +402,7 @@ impl SpacedeckExecutor {
         // spacedeck forwards only the variables its `--env` names, so each one
         // the shared builder sets (the handshake, then every parameter) is
         // named.
-        let forwarded = set_child_env(
+        let forwarded = environment::set_child_env(
             &mut command,
             ctx.study_id(),
             ctx,
@@ -406,49 +415,33 @@ impl SpacedeckExecutor {
         }
         let args = self.template.substitute(&values)?;
         command.arg("--").arg(self.template.program()).args(args);
-        let (stdout, stderr) = self.run_cli(command)?;
-        let envelope: RunEnvelope = serde_json::from_slice(&stdout).map_err(|err| {
-            Error::objective(SubprocessError::new(format!(
-                "spacedeck returned invalid JSON: {err}; stderr: {}",
-                tail_message(&stderr, STDERR_IN_MESSAGE_LIMIT)
-            )))
-        })?;
-        let result = envelope.into_single_result()?;
-        if result.status != "ok" && result.exit.is_none() {
-            return Err(Error::objective(SubprocessError::new(format!(
-                "spacedeck could not run the trial: {}",
-                tail_message(
-                    result.error.unwrap_or(result.status).as_bytes(),
-                    STDERR_IN_MESSAGE_LIMIT
-                )
-            ))));
-        }
-        match result.exit {
-            Some(0) => {
-                let objective = parse_objective(result.stdout.as_bytes()).map_err(|err| {
-                    Error::objective(SubprocessError::new(format!(
-                        "remote objective output was invalid: {err}; stderr: {}",
-                        tail_message(result.stderr.as_bytes(), STDERR_IN_MESSAGE_LIMIT)
-                    )))
-                })?;
-                if let Some((step, reference)) = parse_checkpoint(result.stdout.as_bytes()) {
-                    ctx.record_checkpoint(step, reference)?;
-                }
-                Ok(Outcome::new(objective))
-            }
-            Some(code) if code == super::PRUNE_EXIT_CODE => Err(Error::TrialPruned),
-            Some(code) => Err(Error::objective(SubprocessError::new(format!(
-                "remote objective exited with {code}: {}",
-                tail_message(result.stderr.as_bytes(), STDERR_IN_MESSAGE_LIMIT)
-            )))),
-            None => Err(Error::objective(SubprocessError::new(format!(
-                "spacedeck result omitted payload exit status: {}",
-                tail_message(
-                    result.error.unwrap_or(result.status).as_bytes(),
-                    STDERR_IN_MESSAGE_LIMIT
-                )
-            )))),
-        }
+        Ok(command)
+    }
+
+    /// Runs `command` and classifies how the trial ended.
+    ///
+    /// Returns the [measurement](Measured) beside the trial's result, as
+    /// [`Subprocess`](super::Subprocess) does for a child: a spacedeck
+    /// killed at the local deadline is [`Lost`](Measured::Lost), a row with
+    /// the payload's exit is measured by
+    /// [`measure_exited`](super::subprocess::measure_exited) before its
+    /// checkpoint is recorded, and anything else that left no exit to read is
+    /// [`Failed`](Measured::Failed). A remote timeout is among the last:
+    /// spacedeck reports it as an `unreachable` row without an exit, which the
+    /// envelope does not tell apart from a host it never reached.
+    fn answer(&self, command: Command, ctx: &mut TrialCtx<'_>) -> (Measured, Result<Outcome>) {
+        let row = match self.run_cli(command).and_then(|(stdout, stderr)| {
+            read_row(&stdout, &stderr).map_err(|err| (Measured::Failed, err))
+        }) {
+            Ok(row) => row,
+            Err((measured, err)) => return (measured, Err(err)),
+        };
+        let interpreted = interpret(&row);
+        let measured = super::subprocess::measure_exited(&interpreted, row.exit);
+        (
+            measured,
+            super::subprocess::finish_exited(interpreted, ctx, row.stdout.as_bytes()),
+        )
     }
 
     /// How long the spacedeck CLI may run before it is killed: the remote
@@ -470,42 +463,124 @@ impl SpacedeckExecutor {
     /// is the remote `--timeout` plus the grace (see
     /// [`SPACEDECK_DEADLINE_GRACE`]). Its aggregate exit code is deliberately
     /// ignored: the payload's own exit travels in the envelope.
-    fn run_cli(&self, mut command: Command) -> Result<(Vec<u8>, Vec<u8>)> {
+    ///
+    /// # Errors
+    ///
+    /// The trial's error, measured [`Lost`](Measured::Lost) when the local
+    /// deadline killed spacedeck and [`Failed`](Measured::Failed) otherwise.
+    fn run_cli(
+        &self,
+        mut command: Command,
+    ) -> std::result::Result<(Vec<u8>, Vec<u8>), (Measured, Error)> {
+        let failed = |err| (Measured::Failed, err);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         process::isolate_process_group(&mut command);
         let mut child = command.spawn().map_err(|err| {
-            Error::objective(SubprocessError::new(format!(
+            failed(Error::objective(SubprocessError::new(format!(
                 "could not spawn `{}`: {err}",
                 self.cli
-            )))
+            ))))
         })?;
         let deadline = self.local_deadline();
         // One byte past the bound is what tells a cut envelope from one that
         // fills it exactly.
         let cap = self.envelope_limit.saturating_add(1);
-        let waited = process::wait_capped(&mut child, deadline, cap, true).map_err(|err| {
-            Error::objective(SubprocessError::new(format!("spacedeck i/o: {err}")))
+        let waited = process::wait_capped(
+            &mut child,
+            deadline,
+            cap,
+            SPACEDECK_STDERR_CAPTURE_LIMIT,
+            true,
+        )
+        .map_err(|err| {
+            failed(Error::objective(SubprocessError::new(format!(
+                "spacedeck i/o: {err}"
+            ))))
         })?;
         match waited {
-            Wait::TimedOut { stderr } => Err(Error::objective(SubprocessError::new(format!(
-                "spacedeck did not answer within {:?} (its timeout plus a {:?} grace) and \
-                 was killed; stderr: {}",
-                deadline.unwrap_or_default(),
-                self.deadline_grace,
-                tail_message(&stderr, STDERR_IN_MESSAGE_LIMIT)
-            )))),
+            Wait::TimedOut { stderr } => Err((
+                Measured::Lost,
+                Error::objective(SubprocessError::new(format!(
+                    "spacedeck did not answer within {:?} (its timeout plus a {:?} grace) and \
+                     was killed; stderr: {}",
+                    deadline.unwrap_or_default(),
+                    self.deadline_grace,
+                    capped::tail_message(&stderr, STDERR_IN_MESSAGE_LIMIT)
+                ))),
+            )),
             Wait::Exited { stdout, .. } if stdout.len() > self.envelope_limit => {
-                Err(Error::objective(SubprocessError::new(format!(
+                Err(failed(Error::objective(SubprocessError::new(format!(
                     "spacedeck's answer is longer than the {}-byte envelope bound, so only its \
                      tail was kept and it cannot be read",
                     self.envelope_limit
-                ))))
+                )))))
             }
             Wait::Exited { stdout, stderr, .. } => Ok((stdout, stderr)),
         }
+    }
+}
+
+/// The one host row that answers a trial, read from spacedeck's `--json`
+/// answer.
+///
+/// # Errors
+///
+/// A trial failure when the answer is not spacedeck's JSON, holds no single
+/// host row, or reports a host where the payload never ran.
+fn read_row(stdout: &[u8], stderr: &[u8]) -> Result<RunResult> {
+    let envelope: RunEnvelope = serde_json::from_slice(stdout).map_err(|err| {
+        Error::objective(SubprocessError::new(format!(
+            "spacedeck returned invalid JSON: {err}; stderr: {}",
+            capped::tail_message(stderr, STDERR_IN_MESSAGE_LIMIT)
+        )))
+    })?;
+    let row = envelope.into_single_result()?;
+    if row.status != "ok" && row.exit.is_none() {
+        return Err(Error::objective(SubprocessError::new(format!(
+            "spacedeck could not run the trial: {}",
+            capped::tail_message(
+                row.error.as_deref().unwrap_or(&row.status).as_bytes(),
+                STDERR_IN_MESSAGE_LIMIT
+            )
+        ))));
+    }
+    Ok(row)
+}
+
+/// The trial's result as the payload's exit and output give it, before any
+/// checkpoint is recorded.
+///
+/// # Errors
+///
+/// [`Error::TrialPruned`] for the prune exit code, and a trial failure for a
+/// zero exit without a readable objective, any other exit, or a row without
+/// one.
+fn interpret(row: &RunResult) -> Result<Outcome> {
+    match row.exit {
+        Some(0) => {
+            let objective = result::parse_objective(row.stdout.as_bytes()).map_err(|err| {
+                Error::objective(SubprocessError::new(format!(
+                    "remote objective output was invalid: {err}; stderr: {}",
+                    capped::tail_message(row.stderr.as_bytes(), STDERR_IN_MESSAGE_LIMIT)
+                )))
+            })?;
+            Ok(Outcome::new(objective))
+        }
+        Some(code) if code == super::PRUNE_EXIT_CODE => Err(Error::TrialPruned),
+        Some(code) => Err(Error::objective(SubprocessError::new(format!(
+            "remote objective exited with {code}: {}",
+            capped::tail_message(row.stderr.as_bytes(), STDERR_IN_MESSAGE_LIMIT)
+        )))),
+        None => Err(Error::objective(SubprocessError::new(format!(
+            "spacedeck result omitted payload exit status: {}",
+            capped::tail_message(
+                row.error.as_deref().unwrap_or(&row.status).as_bytes(),
+                STDERR_IN_MESSAGE_LIMIT
+            )
+        )))),
     }
 }
 
@@ -545,8 +620,12 @@ mod tests {
     use std::time::Duration;
 
     fn schema() -> SpaceSchema {
-        SpaceSchema::new([ParamSpec::new("lr", Distribution::float(0.01, 0.1).unwrap()).unwrap()])
-            .unwrap()
+        SpaceSchema::try_new([ParamSpec::try_new(
+            "lr",
+            Distribution::try_new_with_float(0.01, 0.1).unwrap(),
+        )
+        .unwrap()])
+        .unwrap()
     }
 
     /// Runs one trial against a fake `spacedeck` whose shell `body` checks its
@@ -589,17 +668,17 @@ mod tests {
 
         let schema = schema();
         let executor = configure(
-            SpacedeckExecutor::new(
+            SpacedeckExecutor::try_new(
                 &schema,
                 "@test",
-                CommandTemplate::new("trainer", ["--lr={lr}"]).unwrap(),
+                CommandTemplate::try_new("trainer", ["--lr={lr}"]).unwrap(),
             )
             .unwrap()
             .cli_path(cli.to_str().unwrap())
             .timeout(Duration::from_millis(1500)),
         );
         let study = Study::builder()
-            .budget(Budget::trials(1))
+            .budget(Budget::new_with_trials(1))
             .create(
                 StudyConfig::new(format!("spacedeck-objective-{name}"))
                     .with_seed(7)
@@ -699,10 +778,10 @@ mod tests {
     #[test]
     fn a_pick_refuses_an_empty_or_nul_value() {
         let executor = || {
-            SpacedeckExecutor::new(
+            SpacedeckExecutor::try_new(
                 &schema(),
                 "@test",
-                CommandTemplate::new("trainer", ["--lr={lr}"]).unwrap(),
+                CommandTemplate::try_new("trainer", ["--lr={lr}"]).unwrap(),
             )
             .unwrap()
         };
@@ -826,6 +905,160 @@ mod tests {
         assert!(error.contains("did not answer within"), "{error}");
     }
 
+    /// A scoped subscriber keeping the outcome of every `subprocess_outcome`
+    /// measurement.
+    struct Outcomes(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Outcomes {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == crate::telemetry::METRICS_TARGET
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = MetricFields::default();
+            event.record(&mut fields);
+            if fields.metric == "subprocess_outcome" {
+                self.0.lock().unwrap().push(fields.outcome);
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// The two label fields of one measurement.
+    #[derive(Default)]
+    struct MetricFields {
+        metric: String,
+        outcome: String,
+    }
+
+    impl tracing::field::Visit for MetricFields {
+        fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            match field.name() {
+                "metric" => value.clone_into(&mut self.metric),
+                "outcome" => value.clone_into(&mut self.outcome),
+                _ => {}
+            }
+        }
+    }
+
+    /// Raises the process-global `tracing` gates once so a scoped subscriber
+    /// is consulted at all; see `study::handle`'s `open_the_global_gates`
+    /// for the measured reason.
+    fn open_the_global_gates() {
+        struct Permissive;
+        impl tracing::Subscriber for Permissive {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, _event: &tracing::Event<'_>) {}
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // Err means another test set one first, which is just as good.
+            let _ = tracing::subscriber::set_global_default(Permissive);
+        });
+    }
+
+    /// [`run_one_with`], also returning the outcome of each
+    /// `subprocess_outcome` measurement the trial emitted. The study runs
+    /// sequentially, so its objective runs on this thread, inside the scope.
+    fn measured(
+        name: &str,
+        body: &str,
+        envelope: &str,
+        configure: impl FnOnce(SpacedeckExecutor) -> SpacedeckExecutor,
+    ) -> (FrozenTrial, Vec<String>) {
+        open_the_global_gates();
+        let outcomes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let trial =
+            tracing::subscriber::with_default(Outcomes(std::sync::Arc::clone(&outcomes)), || {
+                run_one_with(name, body, envelope, 0, configure)
+            });
+        let outcomes = outcomes.lock().unwrap().clone();
+        (trial, outcomes)
+    }
+
+    /// each way a trial can end is measured as the process executor
+    /// measures the same end of a child (`tests/exec_subprocess.rs`,
+    /// `every_way_a_child_can_end_is_one_honest_subprocess_measurement`): a
+    /// prune is the protocol working, a zero exit without a readable
+    /// objective is a program that does not implement it, and a spacedeck
+    /// killed at the local deadline is work given up. A remote timeout
+    /// arrives as an `unreachable` row without an exit, which the envelope
+    /// cannot tell apart from a host that was never reached, so it stays
+    /// `failed`.
+    #[test]
+    fn every_way_a_trial_can_end_is_measured_as_the_process_executor_measures_it() {
+        let pruned = format!(r#""failed","exit":{}"#, crate::exec::PRUNE_EXIT_CODE);
+        for (name, status, state, outcome) in [
+            (
+                "clean",
+                r#""ok","exit":0,"stdout":"0.5\n""#,
+                TrialState::Complete,
+                "ok",
+            ),
+            (
+                "failed",
+                r#""failed","exit":3"#,
+                TrialState::Failed,
+                "failed",
+            ),
+            ("pruned", pruned.as_str(), TrialState::Pruned, "ok"),
+            (
+                "unreadable",
+                r#""ok","exit":0,"stdout":"hello\n""#,
+                TrialState::Failed,
+                "unsupported",
+            ),
+            (
+                "unreachable",
+                r#""unreachable","error":"timed out""#,
+                TrialState::Failed,
+                "failed",
+            ),
+        ] {
+            let (trial, outcomes) =
+                measured(&format!("metric-{name}"), "", &ok_row(status), |executor| {
+                    executor
+                });
+            assert_eq!(trial.state, state, "{name}");
+            assert_eq!(outcomes, [outcome], "{name}: one measurement");
+        }
+
+        let (trial, outcomes) = measured(
+            "metric-hung",
+            "sleep 30",
+            &ok_row(r#""ok","exit":0,"stdout":"1.25\n""#),
+            |mut executor| {
+                executor.deadline_grace = Duration::ZERO;
+                executor.timeout(Duration::from_millis(50))
+            },
+        );
+        assert_eq!(trial.state, TrialState::Failed);
+        assert_eq!(outcomes, ["lost"], "hung: one measurement");
+    }
+
     /// A timeout reaches spacedeck in whole milliseconds rounded up, so only a
     /// zero one is spacedeck's "no bound".
     #[test]
@@ -848,10 +1081,10 @@ mod tests {
     /// killed before spacedeck's own timeout.
     #[test]
     fn the_local_deadline_uses_the_rounded_remote_timeout() {
-        let mut executor = SpacedeckExecutor::new(
+        let mut executor = SpacedeckExecutor::try_new(
             &schema(),
             "@test",
-            CommandTemplate::new("trainer", ["--lr={lr}"]).unwrap(),
+            CommandTemplate::try_new("trainer", ["--lr={lr}"]).unwrap(),
         )
         .unwrap()
         .timeout(Duration::from_micros(1500));
@@ -874,10 +1107,10 @@ mod tests {
     /// timeout plus the grace otherwise.
     #[test]
     fn the_local_deadline_follows_the_remote_timeout() {
-        let executor = SpacedeckExecutor::new(
+        let executor = SpacedeckExecutor::try_new(
             &schema(),
             "@test",
-            CommandTemplate::new("trainer", ["--lr={lr}"]).unwrap(),
+            CommandTemplate::try_new("trainer", ["--lr={lr}"]).unwrap(),
         )
         .unwrap();
         assert_eq!(executor.local_deadline(), None);

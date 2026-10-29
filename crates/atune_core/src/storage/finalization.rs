@@ -65,13 +65,6 @@ impl FinalizationToken {
         Self { study, fence }
     }
 
-    /// Constructs a token for a backend implementation.
-    #[doc(hidden)]
-    #[must_use]
-    pub const fn from_parts(study: StudyId, fence: u64) -> Self {
-        Self::new(study, fence)
-    }
-
     /// The study owned by this token.
     #[must_use]
     pub const fn study(self) -> StudyId {
@@ -115,13 +108,6 @@ impl FinalizationObservation {
             heartbeat_seq,
             held,
         }
-    }
-
-    /// Constructs an observation for a backend implementation.
-    #[doc(hidden)]
-    #[must_use]
-    pub const fn from_parts(study: StudyId, fence: u64, heartbeat_seq: u64, held: bool) -> Self {
-        Self::new(study, fence, heartbeat_seq, held)
     }
 
     /// The observed study.
@@ -255,7 +241,7 @@ pub struct FinalizationState {
 }
 
 impl FinalizationState {
-    const fn vacant() -> Self {
+    const fn new() -> Self {
         Self {
             fence: 0,
             heartbeat_seq: 0,
@@ -296,7 +282,7 @@ impl FinalizationState {
 
 fn decode_state(study: StudyId, blob: Option<&StateBlob>) -> Result<FinalizationState> {
     let Some(blob) = blob else {
-        return Ok(FinalizationState::vacant());
+        return Ok(FinalizationState::new());
     };
     if !blob.is(FINALIZATION_BLOB_KIND, FINALIZATION_BLOB_VERSION) {
         return Err(Error::Incompatible {
@@ -428,10 +414,7 @@ pub fn plan_finalization_acquire(
         heartbeat_seq: state.heartbeat_seq,
         held: true,
     };
-    Ok((
-        next.blob(),
-        FinalizationToken::from_parts(request.study, fence),
-    ))
+    Ok((next.blob(), FinalizationToken::new(request.study, fence)))
 }
 
 /// Plans renewal of an active finalization claim.
@@ -674,7 +657,7 @@ mod tests {
             )
             .is_err()
         );
-        plan_finalization_renew(Some(&released), token)
+        let _ = plan_finalization_renew(Some(&released), token)
             .expect_err("released finalization cannot be renewed");
     }
 
@@ -686,7 +669,7 @@ mod tests {
             FINALIZATION_BLOB_VERSION,
             serde_json::json!({"held": true}),
         );
-        read_finalization_observation(study, Some(&malformed))
+        let _ = read_finalization_observation(study, Some(&malformed))
             .expect_err("malformed finalization observation is rejected");
         let incompatible = StateBlob::new("other", 1, serde_json::json!({}));
         assert!(matches!(
@@ -694,7 +677,7 @@ mod tests {
             Err(Error::Incompatible { .. })
         ));
         let contradiction = state_blob(0, 1, false, false);
-        read_finalization_observation(study, Some(&contradiction))
+        let _ = read_finalization_observation(study, Some(&contradiction))
             .expect_err("contradictory finalization observation is rejected");
     }
 

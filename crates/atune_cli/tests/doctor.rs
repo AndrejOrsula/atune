@@ -46,7 +46,7 @@ fn write_trial(storage: &JournalStorage, study: StudyId, value: f64, objective: 
             record.id,
             &[(
                 "x".to_owned(),
-                Distribution::float(0.0, 100.0).unwrap(),
+                Distribution::try_new_with_float(0.0, 100.0).unwrap(),
                 ParamValue::F64(value),
             )],
         )
@@ -63,7 +63,7 @@ fn write_trial(storage: &JournalStorage, study: StudyId, value: f64, objective: 
 /// `x = 99`, deep in `uniform(0, 100)`'s outer band — the same shape
 /// `diagnose`'s own unit test uses, persisted to a real journal.
 fn write_pressed_study(path: &Path) {
-    let storage = JournalStorage::open(path).unwrap();
+    let storage = JournalStorage::try_new(path).unwrap();
     let study = storage.create_study(StudyConfig::new("pressed")).unwrap();
     for i in 0..16_u32 {
         let value = if i < 4 { 99.0 } else { 50.0 };
@@ -76,7 +76,7 @@ fn write_pressed_study(path: &Path) {
 /// `Interior` could-be-narrowed finding — this study must dodge every rule,
 /// not only the boundary one).
 fn write_clean_study(path: &Path) {
-    let storage = JournalStorage::open(path).unwrap();
+    let storage = JournalStorage::try_new(path).unwrap();
     let study = storage.create_study(StudyConfig::new("clean")).unwrap();
     let top = [10.0, 25.0, 45.0, 80.0];
     for (i, value) in top.into_iter().enumerate() {

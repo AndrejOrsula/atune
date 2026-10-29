@@ -24,7 +24,7 @@
 
 use crate::error::Result;
 use crate::generated_doc::GeneratedDoc;
-use crate::markdown::{one_line, paragraphs};
+use crate::markdown;
 use clap::{Arg, Command, CommandFactory};
 use std::fmt::Write as _;
 
@@ -105,7 +105,7 @@ fn render_command(out: &mut String, command: &mut Command, ancestry: &str) {
         let _ = writeln!(out, "Also spelled {}.\n", spelled.join(", "));
     }
     if let Some(about) = &about {
-        let _ = writeln!(out, "{}\n", paragraphs(about).join("\n\n"));
+        let _ = writeln!(out, "{}\n", markdown::paragraphs(about).join("\n\n"));
     }
     let _ = writeln!(out, "```console\n{}\n```\n", usage.trim_end());
 
@@ -149,7 +149,7 @@ fn render_argument(out: &mut String, arg: &Arg) {
         .or_else(|| arg.get_help())
         .map(ToString::to_string)
         .unwrap_or_default();
-    let mut blocks = paragraphs(&help);
+    let mut blocks = markdown::paragraphs(&help);
     let summary = if blocks.is_empty() {
         String::new()
     } else {
@@ -216,7 +216,7 @@ fn render_metadata(out: &mut String, arg: &Arg) {
         for (name, help) in &values {
             match help {
                 Some(help) => {
-                    let _ = writeln!(out, "    - `{name}` — {}", one_line(help));
+                    let _ = writeln!(out, "    - `{name}` — {}", markdown::one_line(help));
                 }
                 None => {
                     let _ = writeln!(out, "    - `{name}`");

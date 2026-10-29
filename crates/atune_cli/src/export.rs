@@ -6,7 +6,7 @@
 //! code. The heavy lifting — the exact
 //! distribution/state/intermediate/attr mapping — lives in
 //! [`atune::optuna_compat`]; this module is the CLI shell around it.
-use std::io::{self, BufWriter, Write as _};
+use std::io::BufWriter;
 use std::path::Path;
 
 use atune::optuna_compat;
@@ -37,6 +37,8 @@ use crate::summary;
 /// [`CliError::Atune`] on a backend or export fault; [`CliError::Io`] if the
 /// journal output file cannot be written.
 pub(crate) fn export(args: &ExportArgs) -> CliResult<()> {
+    use std::io::Write as _;
+
     if !common::is_remote_storage_spec(&args.study) && !args.study.exists() {
         return Err(no_study(args));
     }
@@ -51,7 +53,7 @@ pub(crate) fn export(args: &ExportArgs) -> CliResult<()> {
         .into_iter()
         .chain(args.optuna_rdb.as_deref())
         .collect();
-    let plan = atune::output::OutputPlan::new(reader.backing_paths(), &destinations)?;
+    let plan = atune::output::OutputPlan::try_new(reader.backing_paths(), &destinations)?;
     let mut journal = if let Some(path) = journal_path {
         let mut staged = plan.stage(path)?;
         optuna_compat::export_reader(&reader, staged.file_mut())?;
@@ -76,10 +78,14 @@ pub(crate) fn export(args: &ExportArgs) -> CliResult<()> {
             // Explicit `-`, or no journal path while no database was requested either:
             // stream the journal to stdout (the historical default).
             (Some(_), _) | (None, false) => {
-                let stdout = io::stdout();
-                let mut writer = BufWriter::new(stdout.lock());
-                optuna_compat::export_reader(&reader, &mut writer)?;
-                writer.flush()?;
+                let mut writer = BufWriter::new(common::WatchedStdout::lock());
+                let streamed = optuna_compat::export_reader(&reader, &mut writer)
+                    .map_err(CliError::from)
+                    .and_then(|()| writer.flush().map_err(CliError::from));
+                // A closed downstream pipe ends the stream normally.
+                if !writer.get_ref().closed() {
+                    streamed?;
+                }
             }
             // Only `--optuna-rdb`: the database is the whole output.
             (None, true) => {}

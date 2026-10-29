@@ -12,13 +12,13 @@
 // Design provenance:
 // the scheduler and execution models — `docs/extending/scheduler.md`, `docs/extending/objective-and-executor.md`.
 
-use super::rung::{occupies_population, value_at_step};
-use super::{
-    Decision, PopulationDecision, PopulationReport, PopulationReportMode, RestartMode, Scheduler,
-    SchedulerState, population_view,
+use super::api::{
+    Decision, FanReportMode, PopulationDecision, PopulationReport, PopulationReportMode,
+    RestartMode, Scheduler, SchedulerState,
 };
+use super::rung;
 use crate::error::{Error, Result};
-use crate::seed::{Stream, rng_from_seed, seed_for};
+use crate::seed::{self, Stream};
 use crate::space::{Assignment, Distribution, ParamValue};
 use crate::study::{Direction, StudyView};
 use crate::trial::{FrozenTrial, TrialMeta};
@@ -64,7 +64,9 @@ pub enum TieBreak {
 }
 
 /// How a scalar hyperparameter is perturbed during the **explore** step.
+/// This enum may gain variants; downstream matches must handle unknown variants.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum Perturb {
     /// Multiply each scalar by one of two factors, chosen per parameter by the
     /// seeded RNG (Jaderberg et al.: `0.8` or `1.2`). Integer parameters are
@@ -94,7 +96,7 @@ impl Default for Perturb {
 impl Perturb {
     /// Multiply each scalar by `down` or `up`, chosen at random per parameter.
     #[must_use]
-    pub const fn factors(down: f64, up: f64) -> Self {
+    pub const fn new_with_factors(down: f64, up: f64) -> Self {
         Self::Factors { down, up }
     }
 
@@ -300,7 +302,7 @@ fn clamp_i64(value: i64, dist: Option<&Distribution>) -> i64 {
 ///
 /// // `sac.hidden` is an Int, so it would otherwise be perturbed; freezing it
 /// // makes every fork child inherit the parent's width verbatim.
-/// let pbt = Pbt::new(1_000)?.with_frozen(["sac.hidden"]);
+/// let pbt = Pbt::try_new(1_000)?.with_frozen(["sac.hidden"]);
 /// assert_eq!(pbt.frozen().collect::<Vec<_>>(), ["sac.hidden"]);
 /// # Ok::<(), atune_core::Error>(())
 /// ```
@@ -420,7 +422,7 @@ fn clamp_i64(value: i64, dist: Option<&Distribution>) -> i64 {
 ///
 /// // Decide every 10 resource units; Jaderberg defaults (bottom/top 20%,
 /// // perturb by 0.8 / 1.2).
-/// let pbt = Pbt::new(10)?;
+/// let pbt = Pbt::try_new(10)?;
 /// assert_eq!(pbt.interval(), 10);
 /// # Ok::<(), atune_core::Error>(())
 /// ```
@@ -460,8 +462,8 @@ impl Pbt {
     ///
     /// [`Error::InvalidSpace`] if `interval` is `0` — an interval of zero would
     /// gate every trial before it has run, exactly as a rung at step 0 does
-    /// ([`RungLadder::new`](crate::scheduler::RungLadder::new)).
-    pub fn new(interval: u64) -> Result<Self> {
+    /// ([`RungLadder::try_new`](crate::scheduler::RungLadder::try_new)).
+    pub fn try_new(interval: u64) -> Result<Self> {
         if interval == 0 {
             return Err(Error::InvalidSpace(
                 "a PBT interval must be >= 1: an interval of 0 would rank every trial before it \
@@ -779,8 +781,10 @@ impl Pbt {
                 if tied == 0 {
                     0
                 } else {
-                    let decision_seed = seed_for(reporter.sampler_seed, step, Stream::Scheduler);
-                    let mut draw = rng_from_seed(seed_for(decision_seed, 1, Stream::Scheduler));
+                    let decision_seed =
+                        seed::seed_for(reporter.sampler_seed, step, Stream::Scheduler);
+                    let mut draw =
+                        seed::rng_from_seed(seed::seed_for(decision_seed, 1, Stream::Scheduler));
                     draw.random_range(0..=tied)
                 }
             }
@@ -821,7 +825,11 @@ impl Pbt {
         // from an RNG seeded from the reporting trial's derived seed and the step,
         // so the choice is reproducible single-worker and never uses ambient
         // entropy (`docs/concepts/determinism.md`).
-        let mut rng = rng_from_seed(seed_for(reporter.sampler_seed, step, Stream::Scheduler));
+        let mut rng = seed::rng_from_seed(seed::seed_for(
+            reporter.sampler_seed,
+            step,
+            Stream::Scheduler,
+        ));
         let parent = top[rng.random_range(0..top.len())];
         let mutation = self.perturb.mutate(parent, &self.frozen, &mut rng)?;
         Ok(match self.restart {
@@ -839,8 +847,8 @@ impl Pbt {
 }
 
 impl Scheduler for Pbt {
-    fn fan_report_mode(&self) -> super::FanReportMode {
-        super::FanReportMode::AlignedAggregate
+    fn fan_report_mode(&self) -> FanReportMode {
+        FanReportMode::AlignedAggregate
     }
 
     fn population_report_mode(&self) -> PopulationReportMode {
@@ -852,7 +860,7 @@ impl Scheduler for Pbt {
         study: &StudyView,
         reports: &[PopulationReport],
     ) -> Result<Vec<PopulationDecision>> {
-        let view = population_view(study, reports)?;
+        let view = super::population::population_view(study, reports)?;
         // `population_view` checked that every report uses one step, so one
         // population serves the whole batch; each report only excludes itself.
         let cache = OnceCell::new();
@@ -903,21 +911,21 @@ impl Scheduler for Pbt {
 /// step, in view order, with each occupant's count of strictly better
 /// occupants computed on first use.
 #[derive(Debug)]
-struct Population<'v> {
+struct Population<'view> {
     /// The occupants and their values at the step.
-    occupants: Vec<(&'v FrozenTrial, f64)>,
+    occupants: Vec<(&'view FrozenTrial, f64)>,
     /// Per occupant, how many occupants are strictly better.
     better: OnceCell<Vec<usize>>,
 }
 
-impl<'v> Population<'v> {
+impl<'view> Population<'view> {
     /// The occupants of `view` with a value for objective `obj` at `step`.
-    fn gather(view: &'v StudyView, step: u64, obj: usize) -> Self {
+    fn gather(view: &'view StudyView, step: u64, obj: usize) -> Self {
         Self {
             occupants: view
                 .all()
-                .filter(|trial| occupies_population(trial.state))
-                .filter_map(|trial| value_at_step(trial, step, obj).map(|v| (trial, v)))
+                .filter(|trial| rung::occupies_population(trial.state))
+                .filter_map(|trial| rung::value_at_step(trial, step, obj).map(|v| (trial, v)))
                 .collect(),
             better: OnceCell::new(),
         }
@@ -970,7 +978,7 @@ mod tests {
     use crate::scheduler::{
         Decision, PopulationReport, PopulationReportMode, RestartMode, Scheduler,
     };
-    use crate::seed::{Stream, rng_from_seed, seed_for};
+    use crate::seed::{self, Stream};
     use crate::space::{Distribution, ParamValue};
     use crate::study::{Direction, StudyView};
     use crate::trial::{FrozenTrial, TrialMeta, TrialState};
@@ -1001,9 +1009,10 @@ mod tests {
         trial.state = TrialState::Complete;
         trial.intermediates = vec![(step, vec![value])];
         trial.params.insert("lr", ParamValue::F64(lr));
-        trial
-            .distributions
-            .insert("lr".into(), Distribution::float(1e-4, 1.0).unwrap());
+        trial.distributions.insert(
+            "lr".into(),
+            Distribution::try_new_with_float(1e-4, 1.0).unwrap(),
+        );
         trial
     }
 
@@ -1014,7 +1023,7 @@ mod tests {
     /// The reporting trial, with a fixed derived seed so the exploit choice is
     /// reproducible.
     fn reporter(number: u64) -> TrialMeta {
-        TrialMeta::derive(TrialId::new(9), TrialNumber::new(number), 42)
+        TrialMeta::new_with_study_seed(TrialId::new(9), TrialNumber::new(number), 42)
     }
 
     /// A hand-built population of five members with values `10..50` at the
@@ -1042,7 +1051,7 @@ mod tests {
     /// scalar-only mutation; the parent it copies is one of the top set.
     #[test]
     fn an_underperformer_forks_from_a_top_performer() {
-        let pbt = Pbt::new(10).unwrap();
+        let pbt = Pbt::try_new(10).unwrap();
         let v = population(Direction::Minimize); // best = small
         // Reporter value 99 (worst of six): n = 6, n_bottom = 1, n_top = 1.
         let decision = pbt.on_report(&v, &reporter(5), 10, &[99.0]).unwrap();
@@ -1064,7 +1073,7 @@ mod tests {
 
     #[test]
     fn batched_synthetic_population_returns_one_exploit_explore_command() {
-        let scheduler = Pbt::new(10).unwrap();
+        let scheduler = Pbt::try_new(10).unwrap();
         let mut study = view(Direction::Minimize);
         let values = [10.0, 20.0, 30.0, 40.0, 99.0];
         let reports: Vec<_> = values
@@ -1110,7 +1119,7 @@ mod tests {
     #[test]
     fn a_configured_restart_replaces_the_fork_with_the_same_choice() {
         let v = population(Direction::Minimize);
-        let Decision::Fork { parent, mutation } = Pbt::new(10)
+        let Decision::Fork { parent, mutation } = Pbt::try_new(10)
             .unwrap()
             .on_report(&v, &reporter(5), 10, &[99.0])
             .unwrap()
@@ -1119,9 +1128,9 @@ mod tests {
         };
         for mode in [
             RestartMode::Fresh,
-            RestartMode::shrink_perturb(0.5, 0.01).unwrap(),
+            RestartMode::try_new_with_shrink_perturb(0.5, 0.01).unwrap(),
         ] {
-            let pbt = Pbt::new(10).unwrap().with_restart(mode);
+            let pbt = Pbt::try_new(10).unwrap().with_restart(mode);
             assert_eq!(pbt.restart(), Some(mode));
             assert_eq!(
                 pbt.on_report(&v, &reporter(5), 10, &[99.0]).unwrap(),
@@ -1132,14 +1141,14 @@ mod tests {
                 }
             );
         }
-        assert_eq!(Pbt::new(10).unwrap().restart(), None);
+        assert_eq!(Pbt::try_new(10).unwrap().restart(), None);
     }
 
     /// An invalid restart mode is rejected when a report uses the scheduler.
     #[test]
     fn an_invalid_restart_mode_is_rejected_at_report() {
         let v = population(Direction::Minimize);
-        let pbt = Pbt::new(10)
+        let pbt = Pbt::try_new(10)
             .unwrap()
             .with_restart(RestartMode::ShrinkPerturb {
                 shrink: 0.0,
@@ -1154,7 +1163,7 @@ mod tests {
     /// A trial above the exploit quantile just continues.
     #[test]
     fn a_top_performer_continues() {
-        let pbt = Pbt::new(10).unwrap();
+        let pbt = Pbt::try_new(10).unwrap();
         let v = population(Direction::Minimize);
         // Reporter value 5 (best of six): not in the worst 1/6.
         assert_eq!(
@@ -1166,7 +1175,7 @@ mod tests {
     /// Maximize flips which end exploits.
     #[test]
     fn maximize_flips_who_exploits() {
-        let pbt = Pbt::new(10).unwrap();
+        let pbt = Pbt::try_new(10).unwrap();
         let v = population(Direction::Maximize); // best = large
         // Worst of six (value 5) exploits; it copies the best (value 50).
         let decision = pbt.on_report(&v, &reporter(5), 10, &[5.0]).unwrap();
@@ -1185,7 +1194,7 @@ mod tests {
     /// for the worst trial.
     #[test]
     fn between_intervals_is_never_a_decision_point() {
-        let pbt = Pbt::new(10).unwrap();
+        let pbt = Pbt::try_new(10).unwrap();
         let v = population(Direction::Minimize); // members reported at step 10
         for step in [1, 5, 9, 11, 15, 19] {
             assert_eq!(
@@ -1205,7 +1214,7 @@ mod tests {
     /// RL crash-reality case.
     #[test]
     fn a_diverged_reporter_exploits() {
-        let pbt = Pbt::new(10).unwrap();
+        let pbt = Pbt::try_new(10).unwrap();
         let v = population(Direction::Minimize);
         assert!(matches!(
             pbt.on_report(&v, &reporter(5), 10, &[f64::NAN]).unwrap(),
@@ -1223,8 +1232,8 @@ mod tests {
     #[test]
     fn perturbation_keeps_stepped_scalars_on_their_grid() {
         use rand::SeedableRng;
-        let float = Distribution::float_step(-1.0, 5.0, 1.5).unwrap();
-        let int = Distribution::int_step(0, 20, 4).unwrap();
+        let float = Distribution::try_new_with_stepped_float(-1.0, 5.0, 1.5).unwrap();
+        let int = Distribution::try_new_with_stepped_int(0, 20, 4).unwrap();
         for seed in 0..32 {
             for (x, n) in [(2.0, 8), (5.0, 20), (-1.0, 4)] {
                 let mut parent = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), STUDY, 0);
@@ -1248,9 +1257,10 @@ mod tests {
         // An unstepped scalar keeps its exact scaled value.
         let mut parent = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), STUDY, 0);
         parent.params.insert("lr", ParamValue::F64(0.3));
-        parent
-            .distributions
-            .insert("lr".into(), Distribution::float(0.0, 1.0).unwrap());
+        parent.distributions.insert(
+            "lr".into(),
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+        );
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(3);
         let lr = Perturb::default()
             .mutate(&parent, &BTreeSet::new(), &mut rng)
@@ -1266,18 +1276,21 @@ mod tests {
         use rand::SeedableRng;
         let mut parent = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), STUDY, 0);
         parent.params.insert("lr", ParamValue::F64(0.5));
-        parent
-            .distributions
-            .insert("lr".into(), Distribution::float(1e-4, 1.0).unwrap());
+        parent.distributions.insert(
+            "lr".into(),
+            Distribution::try_new_with_float(1e-4, 1.0).unwrap(),
+        );
         parent.params.insert("epochs", ParamValue::I64(10));
-        parent
-            .distributions
-            .insert("epochs".into(), Distribution::int(1, 100).unwrap());
+        parent.distributions.insert(
+            "epochs".into(),
+            Distribution::try_new_with_int(1, 100).unwrap(),
+        );
         // A scalar at the upper bound: even the up-factor must clamp back in.
         parent.params.insert("clip", ParamValue::F64(1.0));
-        parent
-            .distributions
-            .insert("clip".into(), Distribution::float(0.0, 1.0).unwrap());
+        parent.distributions.insert(
+            "clip".into(),
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+        );
         // Shape parameters must be left out of the mutation entirely.
         parent.params.insert("opt", ParamValue::Cat(1));
         parent.params.insert("use_gae", ParamValue::Bool(true));
@@ -1331,15 +1344,16 @@ mod tests {
             })
             .expect("a seed with an upward first draw");
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
-        let result = Perturb::factors(0.8, 2.0).mutate(&parent, &BTreeSet::new(), &mut rng);
-        result.expect_err("overflow must not silently omit the scalar");
+        let result =
+            Perturb::new_with_factors(0.8, 2.0).mutate(&parent, &BTreeSet::new(), &mut rng);
+        let _ = result.expect_err("overflow must not silently omit the scalar");
 
         let mut integer_parent = FrozenTrial::new(TrialId::new(2), TrialNumber::new(1), STUDY, 0);
         integer_parent
             .params
             .insert("steps", ParamValue::I64(i64::MAX));
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
-        Perturb::factors(0.8, 2.0)
+        let _ = Perturb::new_with_factors(0.8, 2.0)
             .mutate(&integer_parent, &BTreeSet::new(), &mut rng)
             .expect_err("integer overflow must not silently saturate the scalar");
     }
@@ -1357,13 +1371,15 @@ mod tests {
         use rand::SeedableRng;
         let mut parent = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), STUDY, 0);
         parent.params.insert("lr", ParamValue::F64(0.5));
-        parent
-            .distributions
-            .insert("lr".into(), Distribution::float(1e-4, 1.0).unwrap());
+        parent.distributions.insert(
+            "lr".into(),
+            Distribution::try_new_with_float(1e-4, 1.0).unwrap(),
+        );
         parent.params.insert("sac.hidden", ParamValue::I64(256));
-        parent
-            .distributions
-            .insert("sac.hidden".into(), Distribution::int(64, 512).unwrap());
+        parent.distributions.insert(
+            "sac.hidden".into(),
+            Distribution::try_new_with_int(64, 512).unwrap(),
+        );
 
         // Unfrozen: an integer width IS perturbed — the trap.
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(11);
@@ -1407,9 +1423,10 @@ mod tests {
         let mut parent = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), STUDY, 0);
         for name in ["a_lr", "z_lr"] {
             parent.params.insert(name, ParamValue::F64(0.5));
-            parent
-                .distributions
-                .insert(name.into(), Distribution::float(1e-4, 1.0).unwrap());
+            parent.distributions.insert(
+                name.into(),
+                Distribution::try_new_with_float(1e-4, 1.0).unwrap(),
+            );
         }
 
         // A seed whose first two `bool` draws DIFFER, so skipping vs
@@ -1453,7 +1470,7 @@ mod tests {
     /// decision path.
     #[test]
     fn the_frozen_list_accumulates_and_reaches_the_decision() {
-        let pbt = Pbt::new(10)
+        let pbt = Pbt::try_new(10)
             .unwrap()
             .with_frozen(["sac.hidden"])
             .with_frozen(["ppo.hidden".to_owned()]);
@@ -1462,12 +1479,12 @@ mod tests {
             ["ppo.hidden", "sac.hidden"],
             "names accumulate and are exposed in sorted order"
         );
-        assert!(Pbt::new(10).unwrap().frozen().next().is_none());
+        assert!(Pbt::try_new(10).unwrap().frozen().next().is_none());
 
         // Through `on_report`: the population carries a scalar `lr`, and the
         // frozen scheduler must leave it out of the exploit mutation.
         let v = population(Direction::Minimize);
-        let Decision::Fork { mutation, .. } = Pbt::new(10)
+        let Decision::Fork { mutation, .. } = Pbt::try_new(10)
             .unwrap()
             .with_frozen(["lr"])
             .on_report(&v, &reporter(5), 10, &[99.0])
@@ -1485,7 +1502,7 @@ mod tests {
     /// always accepts it.
     #[test]
     fn the_fork_mutation_is_scalar_only() {
-        let pbt = Pbt::new(10).unwrap();
+        let pbt = Pbt::try_new(10).unwrap();
         let mut v = view(Direction::Minimize);
         // A population whose members carry a shape parameter too.
         for (n, value) in [10.0, 20.0, 30.0, 40.0, 50.0].into_iter().enumerate() {
@@ -1511,7 +1528,7 @@ mod tests {
     /// perturbation) — single-worker reproducibility.
     #[test]
     fn the_decision_is_deterministic() {
-        let pbt = Pbt::new(10).unwrap();
+        let pbt = Pbt::try_new(10).unwrap();
         let v = population(Direction::Minimize);
         let first = pbt.on_report(&v, &reporter(5), 10, &[99.0]).unwrap();
         let second = pbt.on_report(&v, &reporter(5), 10, &[99.0]).unwrap();
@@ -1528,7 +1545,7 @@ mod tests {
     /// continues.
     #[test]
     fn degenerate_populations_continue_cleanly() {
-        let pbt = Pbt::new(10).unwrap();
+        let pbt = Pbt::try_new(10).unwrap();
 
         // One trial (the reporter alone): n = 1, no quantile, Continue.
         let empty = view(Direction::Minimize);
@@ -1566,7 +1583,7 @@ mod tests {
     /// A multi-objective study is never forked (no single dimension to rank by).
     #[test]
     fn multi_objective_is_never_forked() {
-        let pbt = Pbt::new(10).unwrap();
+        let pbt = Pbt::try_new(10).unwrap();
         let mut v = StudyView::new(STUDY, vec![Direction::Minimize, Direction::Maximize], None);
         for n in 0..5 {
             let mut m = member(n, 10, 9.0, 0.1);
@@ -1582,13 +1599,13 @@ mod tests {
 
     #[test]
     fn a_zero_interval_is_rejected() {
-        Pbt::new(0).expect_err("an interval of 0 gates before any run");
-        Pbt::new(1).expect("an interval of 1 is valid");
+        let _ = Pbt::try_new(0).expect_err("an interval of 0 gates before any run");
+        Pbt::try_new(1).expect("an interval of 1 is valid");
     }
 
     #[test]
     fn fractions_are_clamped_and_no_state_is_persisted() {
-        let pbt = Pbt::new(5)
+        let pbt = Pbt::try_new(5)
             .unwrap()
             .with_bottom_fraction(2.0)
             .with_top_fraction(-1.0);
@@ -1604,33 +1621,37 @@ mod tests {
     fn invalid_pbt_configuration_is_rejected_at_report() {
         let view = view(Direction::Minimize);
         for pbt in [
-            Pbt::new(5).unwrap().with_bottom_fraction(f64::NAN),
-            Pbt::new(5).unwrap().with_top_fraction(f64::INFINITY),
-            Pbt::new(5)
+            Pbt::try_new(5).unwrap().with_bottom_fraction(f64::NAN),
+            Pbt::try_new(5).unwrap().with_top_fraction(f64::INFINITY),
+            Pbt::try_new(5)
                 .unwrap()
-                .with_perturb(Perturb::factors(0.0, 1.2)),
-            Pbt::new(5)
+                .with_perturb(Perturb::new_with_factors(0.0, 1.2)),
+            Pbt::try_new(5)
                 .unwrap()
-                .with_perturb(Perturb::factors(0.8, 1.0)),
-            Pbt::new(5)
+                .with_perturb(Perturb::new_with_factors(0.8, 1.0)),
+            Pbt::try_new(5)
                 .unwrap()
-                .with_perturb(Perturb::factors(0.8, f64::NAN)),
-            Pbt::new(5).unwrap().with_objective(1),
+                .with_perturb(Perturb::new_with_factors(0.8, f64::NAN)),
+            Pbt::try_new(5).unwrap().with_objective(1),
         ] {
-            pbt.on_report(&view, &reporter(0), 5, &[0.5])
+            let _ = pbt
+                .on_report(&view, &reporter(0), 5, &[0.5])
                 .expect_err("invalid report must be rejected");
         }
 
         // Finite out-of-range fractions retain the documented clamping behavior.
         assert_eq!(
-            Pbt::new(5)
+            Pbt::try_new(5)
                 .unwrap()
                 .with_bottom_fraction(2.0)
                 .bottom_fraction(),
             1.0
         );
         assert_eq!(
-            Pbt::new(5).unwrap().with_top_fraction(-1.0).top_fraction(),
+            Pbt::try_new(5)
+                .unwrap()
+                .with_top_fraction(-1.0)
+                .top_fraction(),
             0.0
         );
     }
@@ -1645,8 +1666,12 @@ mod tests {
     use std::sync::Arc;
 
     fn lr_space() -> SpaceSchema {
-        SpaceSchema::new([ParamSpec::new("lr", Distribution::float(1e-3, 1.0).unwrap()).unwrap()])
-            .unwrap()
+        SpaceSchema::try_new([ParamSpec::try_new(
+            "lr",
+            Distribution::try_new_with_float(1e-3, 1.0).unwrap(),
+        )
+        .unwrap()])
+        .unwrap()
     }
 
     /// One trial's e2e record: its id, its fork parent (if any) and its `lr`.
@@ -1663,8 +1688,8 @@ mod tests {
     fn run_pbt(seed: u64) -> BTreeMap<u64, Node> {
         let study = Study::builder()
             .clock(Arc::new(ManualClock::new(0)))
-            .scheduler(Arc::new(Pbt::new(1).unwrap())) // decide at every report (step 1)
-            .budget(Budget::trials(9))
+            .scheduler(Arc::new(Pbt::try_new(1).unwrap())) // decide at every report (step 1)
+            .budget(Budget::new_with_trials(9))
             .create(
                 StudyConfig::new("pbt-e2e")
                     .with_seed(seed)
@@ -1760,7 +1785,7 @@ mod tests {
     /// Every malformed batch is refused before any decision is made.
     #[test]
     fn a_malformed_population_batch_fails_closed() {
-        let pbt = Pbt::new(10).unwrap();
+        let pbt = Pbt::try_new(10).unwrap();
         let (study, reports) = running_batch(Direction::Minimize, 1.0);
         let refuse = |batch: &[PopulationReport], study: &StudyView| {
             pbt.on_population_report(study, batch).unwrap_err()
@@ -1792,7 +1817,7 @@ mod tests {
     /// `Minimize` on `v` and `Maximize` on `-v` decide every member identically.
     #[test]
     fn population_decisions_are_sign_invariant() {
-        let pbt = Pbt::new(10).unwrap();
+        let pbt = Pbt::try_new(10).unwrap();
         let (min_study, min_reports) = running_batch(Direction::Minimize, 1.0);
         let (max_study, max_reports) = running_batch(Direction::Maximize, -1.0);
         assert_eq!(
@@ -1807,7 +1832,7 @@ mod tests {
     #[test]
     fn batched_decisions_equal_the_per_report_path() {
         for ties in [TieBreak::Strict, TieBreak::Seeded] {
-            let pbt = Pbt::new(10).unwrap().with_tie_break(ties);
+            let pbt = Pbt::try_new(10).unwrap().with_tie_break(ties);
             let mut study = view(Direction::Minimize);
             for (n, value) in [15.0, 30.0, 30.0, 60.0].into_iter().enumerate() {
                 study.upsert(member(20 + n as u64, 10, value, 0.5));
@@ -1824,7 +1849,7 @@ mod tests {
                     PopulationReport::new(meta, 10, vec![value])
                 })
                 .collect();
-            let merged = super::population_view(&study, &reports).unwrap();
+            let merged = super::super::population::population_view(&study, &reports).unwrap();
             let batched = pbt.on_population_report(&study, &reports).unwrap();
             assert_eq!(batched.len(), reports.len());
             for (report, decided) in reports.iter().zip(&batched) {
@@ -1850,7 +1875,7 @@ mod tests {
     /// above and the decisions PBT returns for it, serialized.
     #[test]
     fn the_population_fixture_is_regenerated_from_pbt() {
-        let pbt = Pbt::new(10).unwrap();
+        let pbt = Pbt::try_new(10).unwrap();
         let (study, reports) = running_batch(Direction::Minimize, 1.0);
         let decisions = pbt.on_population_report(&study, &reports).unwrap();
         let generated = serde_json::to_string_pretty(&serde_json::json!({
@@ -1871,7 +1896,7 @@ mod tests {
     /// every member and forks none.
     #[test]
     fn the_population_terminal_fixture_is_regenerated_from_pbt() {
-        let pbt = Pbt::new(10).unwrap().with_horizon(10);
+        let pbt = Pbt::try_new(10).unwrap().with_horizon(10);
         let (study, reports) = running_batch(Direction::Minimize, 1.0);
         let decisions = pbt.on_population_report(&study, &reports).unwrap();
         assert!(
@@ -1900,13 +1925,13 @@ mod tests {
         let v = population(Direction::Minimize);
         let worst = reporter(5);
         assert!(matches!(
-            Pbt::new(10)
+            Pbt::try_new(10)
                 .unwrap()
                 .on_report(&v, &worst, 10, &[99.0])
                 .unwrap(),
             Decision::Fork { .. }
         ));
-        let terminal = Pbt::new(10).unwrap().with_horizon(10);
+        let terminal = Pbt::try_new(10).unwrap().with_horizon(10);
         assert_eq!(terminal.horizon(), Some(10));
         assert_eq!(
             terminal.on_report(&v, &worst, 10, &[99.0]).unwrap(),
@@ -1922,17 +1947,17 @@ mod tests {
             Decision::Continue
         );
         // An interior boundary below the horizon is unaffected.
-        let interior = Pbt::new(10).unwrap().with_horizon(20);
+        let interior = Pbt::try_new(10).unwrap().with_horizon(20);
         assert_eq!(
             interior.on_report(&v, &worst, 10, &[99.0]).unwrap(),
-            Pbt::new(10)
+            Pbt::try_new(10)
                 .unwrap()
                 .on_report(&v, &worst, 10, &[99.0])
                 .unwrap()
         );
         // Step 0 is the start line, never a final report.
         assert!(matches!(
-            Pbt::new(10)
+            Pbt::try_new(10)
                 .unwrap()
                 .with_horizon(0)
                 .on_report(&v, &worst, 10, &[99.0]),
@@ -1949,12 +1974,13 @@ mod tests {
             tied.upsert(member(n, 10, 0.0, 0.1 * (n as f64 + 1.0)));
         }
         // n = 10: n_bottom = 2, so the expected exploit rate is 2/10.
-        let strict = Pbt::new(10).unwrap();
-        let seeded = Pbt::new(10).unwrap().with_tie_break(TieBreak::Seeded);
+        let strict = Pbt::try_new(10).unwrap();
+        let seeded = Pbt::try_new(10).unwrap().with_tie_break(TieBreak::Seeded);
         assert_eq!(strict.tie_break(), TieBreak::Strict);
         let mut forks = 0;
         for number in 0..400 {
-            let meta = TrialMeta::derive(TrialId::new(9), TrialNumber::new(number), 42);
+            let meta =
+                TrialMeta::new_with_study_seed(TrialId::new(9), TrialNumber::new(number), 42);
             assert_eq!(
                 strict.on_report(&tied, &meta, 10, &[0.0]).unwrap(),
                 Decision::Continue
@@ -2006,8 +2032,8 @@ mod tests {
         };
         let mut wins = 0;
         for seed in 0..SEEDS {
-            let pbt = Pbt::new(10).unwrap();
-            let mut rng = rng_from_seed(seed_for(seed, 0, Stream::Custom(9)));
+            let pbt = Pbt::try_new(10).unwrap();
+            let mut rng = seed::rng_from_seed(seed::seed_for(seed, 0, Stream::Custom(9)));
             let mut lrs: Vec<f64> = (0..MEMBERS)
                 .map(|_| 10f64.powf(rng.random_range(-4.0..0.0)))
                 .collect();

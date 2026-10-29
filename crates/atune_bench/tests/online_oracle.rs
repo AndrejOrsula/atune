@@ -34,9 +34,7 @@
     reason = "an integration oracle compares exact reproduced values"
 )]
 
-use atune_bench::online_bench::{
-    N_ROUNDS, ablation_row, run_online, run_pbt_lite, run_static_best,
-};
+use atune_bench::online_bench::N_ROUNDS;
 
 /// The pinned sliding-window length.
 const WINDOW: u32 = 14;
@@ -56,8 +54,8 @@ const N_SEEDS: u64 = 64;
 /// arms selected; per-regime optimal-arm fraction ≈ [0.73, 0.63, 0.73].
 #[test]
 fn online_tracks_the_drift_and_beats_the_best_fixed_arm_noise_free() {
-    let online = run_online(WINDOW, C, 0.0, 0);
-    let (static_arm, static_total) = run_static_best(0.0, 0);
+    let online = atune_bench::online_bench::run_online(WINDOW, C, 0.0, 0);
+    let (static_arm, static_total) = atune_bench::online_bench::run_static_best(0.0, 0);
 
     // The hindsight-best fixed arm is a *single* arm; the online tuner uses all
     // three regime optima. This is the adaptivity a fixed choice cannot have.
@@ -96,7 +94,9 @@ fn online_tracks_the_drift_and_beats_the_best_fixed_arm_noise_free() {
 fn online_beats_static_over_a_seed_sweep_with_the_table_printed() {
     let mut rows = Vec::with_capacity(usize::try_from(N_SEEDS).unwrap());
     for seed in 0..N_SEEDS {
-        rows.push(ablation_row(seed, NOISE, WINDOW, C, PERIOD));
+        rows.push(atune_bench::online_bench::ablation_row(
+            seed, NOISE, WINDOW, C, PERIOD,
+        ));
     }
 
     let mut wins_over_static = 0_u64;
@@ -174,20 +174,20 @@ fn online_beats_static_over_a_seed_sweep_with_the_table_printed() {
 fn the_ablation_is_deterministic() {
     for seed in [0_u64, 7, 31, 63] {
         assert_eq!(
-            ablation_row(seed, NOISE, WINDOW, C, PERIOD),
-            ablation_row(seed, NOISE, WINDOW, C, PERIOD),
+            atune_bench::online_bench::ablation_row(seed, NOISE, WINDOW, C, PERIOD),
+            atune_bench::online_bench::ablation_row(seed, NOISE, WINDOW, C, PERIOD),
             "seed {seed} replays identically"
         );
     }
     // The online run itself, twice.
     assert_eq!(
-        run_online(WINDOW, C, NOISE, 5),
-        run_online(WINDOW, C, NOISE, 5),
+        atune_bench::online_bench::run_online(WINDOW, C, NOISE, 5),
+        atune_bench::online_bench::run_online(WINDOW, C, NOISE, 5),
         "the online run is reproducible"
     );
     assert_eq!(
-        run_pbt_lite(PERIOD, NOISE, 5),
-        run_pbt_lite(PERIOD, NOISE, 5),
+        atune_bench::online_bench::run_pbt_lite(PERIOD, NOISE, 5),
+        atune_bench::online_bench::run_pbt_lite(PERIOD, NOISE, 5),
         "the PBT-lite run is reproducible"
     );
 }

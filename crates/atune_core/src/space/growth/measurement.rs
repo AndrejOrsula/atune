@@ -278,7 +278,7 @@ fn pareto_capped<'a>(
 /// ```
 /// use atune_core::space::{Band, Distribution, Side, band};
 ///
-/// let lr = Distribution::float_log(1e-5, 1e-2).unwrap();
+/// let lr = Distribution::try_new_with_log_float(1e-5, 1e-2).unwrap();
 /// assert_eq!(band(&lr, Side::Low).unwrap(), Band::Continuous { width: 0.02 });
 /// assert_eq!(
 ///     band(&lr, Side::Low).unwrap(),
@@ -286,10 +286,10 @@ fn pareto_capped<'a>(
 ///     "symmetric today -- see the note above"
 /// );
 ///
-/// let batch = Distribution::int(1, 4).unwrap();
+/// let batch = Distribution::try_new_with_int(1, 4).unwrap();
 /// assert_eq!(band(&batch, Side::High).unwrap(), Band::Discrete { count: 1 });
 ///
-/// band(&Distribution::boolean(), Side::Low).unwrap_err();
+/// band(&Distribution::new_with_boolean(), Side::Low).unwrap_err();
 /// ```
 #[expect(
     unused_variables,
@@ -396,7 +396,7 @@ fn discrete_band_count(cardinality: u64) -> u64 {
 /// ```
 /// use atune_core::space::{Distribution, ParamValue, Side, pressure};
 ///
-/// let lr = Distribution::float(0.0, 1.0).unwrap();
+/// let lr = Distribution::try_new_with_float(0.0, 1.0).unwrap();
 /// let top = [ParamValue::F64(0.99), ParamValue::F64(0.5)];
 /// assert_eq!(pressure(&lr, Side::High, &top, top.len()).unwrap(), 0.5);
 /// assert_eq!(pressure(&lr, Side::Low, &top, top.len()).unwrap(), 0.0);
@@ -595,7 +595,7 @@ mod tests {
     use super::{Band, Side, band, pressure, top_set, top_set_size};
     use crate::error::Error;
     use crate::id::{TrialId, TrialNumber};
-    use crate::space::growth::tests::{STUDY, complete, view};
+    use crate::space::growth::replay::tests as fixtures;
     use crate::space::{Distribution, ParamValue};
     use crate::study::Direction;
     use crate::trial::{FrozenTrial, TrialState};
@@ -605,27 +605,35 @@ mod tests {
     #[test]
     fn band_splits_continuous_from_discrete() {
         assert_eq!(
-            band(&Distribution::float(0.0, 1.0).unwrap(), Side::Low).unwrap(),
+            band(
+                &Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+                Side::Low
+            )
+            .unwrap(),
             Band::Continuous { width: 0.02 }
         );
         assert_eq!(
-            band(&Distribution::float_log(1e-5, 1e-2).unwrap(), Side::Low).unwrap(),
+            band(
+                &Distribution::try_new_with_log_float(1e-5, 1e-2).unwrap(),
+                Side::Low
+            )
+            .unwrap(),
             Band::Continuous { width: 0.02 },
             "log scaling does not change the band shape, only what pressure does with it"
         );
         // int(1, 4): cardinality 4, ceil(0.02 * 4) = 1 -- the example in `band`'s own doc.
         assert_eq!(
-            band(&Distribution::int(1, 4).unwrap(), Side::High).unwrap(),
+            band(&Distribution::try_new_with_int(1, 4).unwrap(), Side::High).unwrap(),
             Band::Discrete { count: 1 }
         );
         // cardinality 51: ceil(0.02 * 51) = 2.
         assert_eq!(
-            band(&Distribution::int(0, 50).unwrap(), Side::High).unwrap(),
+            band(&Distribution::try_new_with_int(0, 50).unwrap(), Side::High).unwrap(),
             Band::Discrete { count: 2 }
         );
         assert_eq!(
             band(
-                &Distribution::float_step(0.0, 10.0, 3.0).unwrap(),
+                &Distribution::try_new_with_stepped_float(0.0, 10.0, 3.0).unwrap(),
                 Side::Low
             )
             .unwrap(),
@@ -640,10 +648,10 @@ mod tests {
     #[test]
     fn band_is_symmetric_across_sides_today() {
         for dist in [
-            Distribution::float(0.0, 1.0).unwrap(),
-            Distribution::float_log(1e-5, 1e-2).unwrap(),
-            Distribution::int(0, 50).unwrap(),
-            Distribution::float_step(0.0, 10.0, 3.0).unwrap(),
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+            Distribution::try_new_with_log_float(1e-5, 1e-2).unwrap(),
+            Distribution::try_new_with_int(0, 50).unwrap(),
+            Distribution::try_new_with_stepped_float(0.0, 10.0, 3.0).unwrap(),
         ] {
             assert_eq!(
                 band(&dist, Side::Low).unwrap(),
@@ -655,11 +663,14 @@ mod tests {
     #[test]
     fn band_refuses_categorical_and_boolean() {
         assert!(matches!(
-            band(&Distribution::boolean(), Side::Low),
+            band(&Distribution::new_with_boolean(), Side::Low),
             Err(Error::Unsupported(_))
         ));
         assert!(matches!(
-            band(&Distribution::cat_labels(["a", "b"]).unwrap(), Side::Low),
+            band(
+                &Distribution::try_new_with_categorical_labels(["a", "b"]).unwrap(),
+                Side::Low
+            ),
             Err(Error::Unsupported(_))
         ));
     }
@@ -679,7 +690,7 @@ mod tests {
 
     #[test]
     fn pressure_flags_values_pressed_against_each_bound() {
-        let d = Distribution::float(0.0, 100.0).unwrap();
+        let d = Distribution::try_new_with_float(0.0, 100.0).unwrap();
         let top = [
             ParamValue::F64(1.0),  // unit 0.01: low band
             ParamValue::F64(99.0), // unit 0.99: high band
@@ -694,7 +705,7 @@ mod tests {
 
     #[test]
     fn pressure_is_zero_in_the_interior() {
-        let d = Distribution::float(0.0, 100.0).unwrap();
+        let d = Distribution::try_new_with_float(0.0, 100.0).unwrap();
         let top = [ParamValue::F64(50.0)];
         assert_eq!(pressure(&d, Side::Low, &top, top.len()).unwrap(), 0.0);
         assert_eq!(pressure(&d, Side::High, &top, top.len()).unwrap(), 0.0);
@@ -705,8 +716,8 @@ mod tests {
     /// band in the transformed coordinate, not in the value.
     #[test]
     fn pressure_on_a_log_parameter_uses_the_transformed_coordinate() {
-        let linear = Distribution::float(1.0, 1000.0).unwrap();
-        let log = Distribution::float_log(1.0, 1000.0).unwrap();
+        let linear = Distribution::try_new_with_float(1.0, 1000.0).unwrap();
+        let log = Distribution::try_new_with_log_float(1.0, 1000.0).unwrap();
         let top = [ParamValue::F64(15.0)];
 
         // Linearly, 15 is 1.4% of the way from 1 to 1000: inside the 2% band.
@@ -723,7 +734,7 @@ mod tests {
     /// divided by `values.len()` would read this as `3 / 3 = 1.0`.
     #[test]
     fn pressure_denominator_is_the_top_set_not_the_recorded_count() {
-        let d = Distribution::float(0.0, 1.0).unwrap();
+        let d = Distribution::try_new_with_float(0.0, 1.0).unwrap();
         let recorded_by_the_conditional_branch = [
             ParamValue::F64(0.999),
             ParamValue::F64(0.995),
@@ -741,7 +752,7 @@ mod tests {
     /// refuses outright (`pressure_rejects_an_empty_top_set`).
     #[test]
     fn pressure_is_zero_when_no_top_set_trial_recorded_the_parameter() {
-        let d = Distribution::float(0.0, 1.0).unwrap();
+        let d = Distribution::try_new_with_float(0.0, 1.0).unwrap();
         assert_eq!(pressure(&d, Side::Low, &[], 4).unwrap(), 0.0);
         assert_eq!(pressure(&d, Side::High, &[], 4).unwrap(), 0.0);
     }
@@ -751,7 +762,7 @@ mod tests {
     /// than answering `0.0` for a `0 / 0`.
     #[test]
     fn pressure_rejects_an_empty_top_set() {
-        let d = Distribution::float(0.0, 1.0).unwrap();
+        let d = Distribution::try_new_with_float(0.0, 1.0).unwrap();
         assert!(matches!(
             pressure(&d, Side::Low, &[], 0),
             Err(Error::InvalidSpace(_))
@@ -763,7 +774,7 @@ mod tests {
     /// violation, never silently saturated or truncated.
     #[test]
     fn pressure_rejects_more_values_than_the_top_set_holds() {
-        let d = Distribution::float(0.0, 1.0).unwrap();
+        let d = Distribution::try_new_with_float(0.0, 1.0).unwrap();
         let too_many = [
             ParamValue::F64(0.1),
             ParamValue::F64(0.2),
@@ -778,7 +789,7 @@ mod tests {
     #[test]
     fn pressure_on_a_stepped_or_discrete_support_counts_grid_points() {
         // int(1, 4): band is exactly the single point 4 (high) or 1 (low).
-        let d = Distribution::int(1, 4).unwrap();
+        let d = Distribution::try_new_with_int(1, 4).unwrap();
         assert_eq!(
             pressure(&d, Side::High, &[ParamValue::I64(4)], 1).unwrap(),
             1.0
@@ -793,7 +804,7 @@ mod tests {
         );
 
         // int(0, 50): cardinality 51, band count 2 -> points 49 and 50.
-        let wide = Distribution::int(0, 50).unwrap();
+        let wide = Distribution::try_new_with_int(0, 50).unwrap();
         assert_eq!(
             pressure(&wide, Side::High, &[ParamValue::I64(49)], 1).unwrap(),
             1.0
@@ -829,7 +840,7 @@ mod tests {
     /// crowding, not an error and not dropped.
     #[test]
     fn pressure_clamps_out_of_range_values_instead_of_erroring() {
-        let d = Distribution::float(0.0, 1.0).unwrap();
+        let d = Distribution::try_new_with_float(0.0, 1.0).unwrap();
         let over = [ParamValue::F64(5.0)];
         assert_eq!(pressure(&d, Side::High, &over, 1).unwrap(), 1.0);
         assert_eq!(pressure(&d, Side::Low, &over, 1).unwrap(), 0.0);
@@ -839,7 +850,7 @@ mod tests {
         assert_eq!(pressure(&d, Side::High, &under, 1).unwrap(), 0.0);
 
         // The same clamp applies to a discrete support.
-        let int_d = Distribution::int(1, 4).unwrap();
+        let int_d = Distribution::try_new_with_int(1, 4).unwrap();
         assert_eq!(
             pressure(&int_d, Side::High, &[ParamValue::I64(100)], 1).unwrap(),
             1.0
@@ -854,14 +865,14 @@ mod tests {
     fn pressure_refuses_categorical_and_a_kind_mismatch() {
         assert!(matches!(
             pressure(
-                &Distribution::boolean(),
+                &Distribution::new_with_boolean(),
                 Side::Low,
                 &[ParamValue::Bool(true)],
                 1
             ),
             Err(Error::Unsupported(_))
         ));
-        let d = Distribution::float(0.0, 1.0).unwrap();
+        let d = Distribution::try_new_with_float(0.0, 1.0).unwrap();
         assert!(matches!(
             pressure(&d, Side::Low, &[ParamValue::I64(0)], 1),
             Err(Error::OutOfRange { .. })
@@ -872,10 +883,11 @@ mod tests {
 
     #[test]
     fn top_set_is_empty_with_zero_completed_trials() {
-        let mut v = view(vec![Direction::Minimize]);
+        let mut v = fixtures::view(vec![Direction::Minimize]);
         assert!(top_set(&v).is_empty(), "no trials at all");
 
-        let mut running = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), STUDY, 0);
+        let mut running =
+            FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), fixtures::STUDY, 0);
         running.state = TrialState::Running;
         v.upsert(running);
         assert!(top_set(&v).is_empty(), "a running trial has not voted yet");
@@ -883,9 +895,9 @@ mod tests {
 
     #[test]
     fn top_set_uses_the_least_violating_trials_when_none_is_feasible() {
-        let mut v = view(vec![Direction::Minimize]);
+        let mut v = fixtures::view(vec![Direction::Minimize]);
         for n in 0..5_u32 {
-            let mut trial = complete(u64::from(n), vec![f64::from(n)]);
+            let mut trial = fixtures::complete(u64::from(n), vec![f64::from(n)]);
             trial.constraints = vec![f64::from(5 - n)]; // all > 0: violated
             v.upsert(trial);
         }
@@ -899,9 +911,9 @@ mod tests {
 
     #[test]
     fn top_set_prefers_any_declaration_to_an_unchecked_trial() {
-        let mut v = view(vec![Direction::Minimize]);
-        v.upsert(complete(0, vec![0.0]));
-        let mut checked = complete(1, vec![10.0]);
+        let mut v = fixtures::view(vec![Direction::Minimize]);
+        v.upsert(fixtures::complete(0, vec![0.0]));
+        let mut checked = fixtures::complete(1, vec![10.0]);
         checked.constraints = vec![2.0];
         v.upsert(checked);
 
@@ -918,12 +930,12 @@ mod tests {
     /// the objective-best trial is the infeasible one.
     #[test]
     fn top_set_drops_only_the_infeasible_candidates_when_some_are_feasible() {
-        let mut v = view(vec![Direction::Minimize]);
-        let mut best_but_infeasible = complete(0, vec![0.0]);
+        let mut v = fixtures::view(vec![Direction::Minimize]);
+        let mut best_but_infeasible = fixtures::complete(0, vec![0.0]);
         best_but_infeasible.constraints = vec![1.0]; // > 0: violated
         v.upsert(best_but_infeasible);
         for n in 1..=4_u32 {
-            let mut feasible = complete(u64::from(n), vec![f64::from(n)]);
+            let mut feasible = fixtures::complete(u64::from(n), vec![f64::from(n)]);
             feasible.constraints = vec![-1.0];
             v.upsert(feasible);
         }
@@ -938,9 +950,9 @@ mod tests {
 
     #[test]
     fn top_set_single_objective_takes_the_best_quartile_with_floor_and_cap() {
-        let mut v = view(vec![Direction::Minimize]);
+        let mut v = fixtures::view(vec![Direction::Minimize]);
         for n in 0..16_u32 {
-            v.upsert(complete(u64::from(n), vec![f64::from(n)]));
+            v.upsert(fixtures::complete(u64::from(n), vec![f64::from(n)]));
         }
         // n = 16 candidates: ceil(0.25 * 16) = 4, at the floor exactly.
         let numbers: Vec<u64> = top_set(&v).into_iter().map(|t| t.number.get()).collect();
@@ -953,9 +965,9 @@ mod tests {
 
     #[test]
     fn top_set_single_objective_keeps_every_candidate_below_the_floor() {
-        let mut v = view(vec![Direction::Minimize]);
-        v.upsert(complete(0, vec![2.0]));
-        v.upsert(complete(1, vec![1.0]));
+        let mut v = fixtures::view(vec![Direction::Minimize]);
+        v.upsert(fixtures::complete(0, vec![2.0]));
+        v.upsert(fixtures::complete(1, vec![1.0]));
         let numbers: Vec<u64> = top_set(&v).into_iter().map(|t| t.number.get()).collect();
         assert_eq!(numbers, [1, 0], "both candidates, best first");
     }
@@ -964,9 +976,9 @@ mod tests {
     /// best-first for a maximized objective is *highest* value first.
     #[test]
     fn top_set_single_objective_respects_maximize_direction() {
-        let mut v = view(vec![Direction::Maximize]);
+        let mut v = fixtures::view(vec![Direction::Maximize]);
         for n in 0..16_u32 {
-            v.upsert(complete(u64::from(n), vec![f64::from(n)]));
+            v.upsert(fixtures::complete(u64::from(n), vec![f64::from(n)]));
         }
         let numbers: Vec<u64> = top_set(&v).into_iter().map(|t| t.number.get()).collect();
         assert_eq!(
@@ -982,9 +994,10 @@ mod tests {
     /// first sort cannot pass this contract.
     #[test]
     fn top_set_equal_infeasible_violations_break_ties_by_trial_number() {
-        let mut v = view(vec![Direction::Minimize]);
+        let mut v = fixtures::view(vec![Direction::Minimize]);
         for number in 0..16_u64 {
-            let mut trial = complete(number, vec![f64::from(u32::try_from(15 - number).unwrap())]);
+            let mut trial =
+                fixtures::complete(number, vec![f64::from(u32::try_from(15 - number).unwrap())]);
             trial.constraints = vec![1.0];
             v.upsert(trial);
         }
@@ -1001,10 +1014,10 @@ mod tests {
     /// the other, and 2 is dominated by both.
     #[test]
     fn top_set_multi_objective_returns_the_pareto_front() {
-        let mut v = view(vec![Direction::Minimize, Direction::Minimize]);
-        v.upsert(complete(0, vec![1.0, 10.0]));
-        v.upsert(complete(1, vec![2.0, 9.0]));
-        v.upsert(complete(2, vec![5.0, 20.0]));
+        let mut v = fixtures::view(vec![Direction::Minimize, Direction::Minimize]);
+        v.upsert(fixtures::complete(0, vec![1.0, 10.0]));
+        v.upsert(fixtures::complete(1, vec![2.0, 9.0]));
+        v.upsert(fixtures::complete(2, vec![5.0, 20.0]));
         let numbers: Vec<u64> = top_set(&v).into_iter().map(|t| t.number.get()).collect();
         assert_eq!(numbers, [0, 1], "the front, not a single best trial");
     }
@@ -1014,12 +1027,12 @@ mod tests {
     /// `directions` pass-through into `pareto_front_indices`).
     #[test]
     fn top_set_multi_objective_uses_each_objectives_own_direction() {
-        let mut v = view(vec![Direction::Minimize, Direction::Maximize]);
-        v.upsert(complete(0, vec![1.0, 10.0]));
+        let mut v = fixtures::view(vec![Direction::Minimize, Direction::Maximize]);
+        v.upsert(fixtures::complete(0, vec![1.0, 10.0]));
         // Dominated by trial 0 only once objective 1 is correctly maximized
         // (tied on objective 0, strictly worse on objective 1).
-        v.upsert(complete(1, vec![1.0, 1.0]));
-        v.upsert(complete(2, vec![5.0, 20.0]));
+        v.upsert(fixtures::complete(1, vec![1.0, 1.0]));
+        v.upsert(fixtures::complete(2, vec![5.0, 20.0]));
         let numbers: Vec<u64> = top_set(&v).into_iter().map(|t| t.number.get()).collect();
         assert_eq!(
             numbers,
@@ -1037,7 +1050,7 @@ mod tests {
     /// most needs to see. The exact kept set is therefore pinned outright.
     #[test]
     fn top_set_multi_objective_caps_a_large_front_by_crowding() {
-        let mut v = view(vec![Direction::Minimize, Direction::Minimize]);
+        let mut v = fixtures::view(vec![Direction::Minimize, Direction::Minimize]);
         // An anti-diagonal front: (i, 99 - i) for i in 0..100. Every point
         // trades off against every other, so all 100 are non-dominated, and
         // the uniform spacing gives every interior point an identical,
@@ -1045,7 +1058,7 @@ mod tests {
         // boundary of both objectives) get NSGA-II's infinite extreme
         // distance.
         for i in 0..100_u32 {
-            v.upsert(complete(
+            v.upsert(fixtures::complete(
                 u64::from(i),
                 vec![f64::from(i), f64::from(99 - i)],
             ));
@@ -1066,10 +1079,10 @@ mod tests {
 
     #[test]
     fn top_set_drops_incomparable_objectives() {
-        let mut v = view(vec![Direction::Minimize]);
-        v.upsert(complete(0, vec![f64::NAN]));
-        v.upsert(complete(1, vec![1.0, 2.0])); // wrong arity for a 1-objective study
-        v.upsert(complete(2, vec![3.0]));
+        let mut v = fixtures::view(vec![Direction::Minimize]);
+        v.upsert(fixtures::complete(0, vec![f64::NAN]));
+        v.upsert(fixtures::complete(1, vec![1.0, 2.0])); // wrong arity for a 1-objective study
+        v.upsert(fixtures::complete(2, vec![3.0]));
         let numbers: Vec<u64> = top_set(&v).into_iter().map(|t| t.number.get()).collect();
         assert_eq!(numbers, [2], "only the well-formed trial competes");
     }

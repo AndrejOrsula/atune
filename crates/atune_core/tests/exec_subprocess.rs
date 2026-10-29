@@ -20,15 +20,13 @@
 //! timeout, parallelism, and journal resume.
 
 use atune_core::clock::ManualClock;
-#[cfg(unix)]
-use atune_core::exec::run_capped_in_parent_group;
 use atune_core::exec::{
     CommandTemplate, DEFAULT_PARAM_PREFIX, ENV_CHECKPOINT, ENV_EVALUATE, ENV_RECIPE,
     ENV_RESTART_MODE, ENV_RESTART_NOISE, ENV_RESTART_SEED, ENV_RESTART_SHRINK, ENV_SEED, ENV_STUDY,
     ENV_TRIAL, ENV_TRIAL_EPOCH, ENV_TRIAL_NUMBER, ENV_TRIAL_WORKER, Subprocess,
 };
 use atune_core::id::TrialId;
-use atune_core::seed::{Stream, seed_for};
+use atune_core::seed::Stream;
 use atune_core::seed_protocol::SeedProtocol;
 use atune_core::space::{Distribution, ParamSpec, ParamValue, SpaceSchema, dsl};
 use atune_core::storage::JournalStorage;
@@ -83,7 +81,13 @@ fn main() {
             out.push('\n');
         }
         let mut vars: Vec<(String, String)> =
-            env::vars().filter(|(k, _)| k.starts_with("ATUNE_")).collect();
+            env::vars()
+                .filter(|(k, _)| {
+                    k.starts_with("ATUNE_")
+                        || k.starts_with("CUSTOM_PARAM_")
+                        || matches!(k.as_str(), "CUSTOM_CONTROL" | "CUSTOM_DEADLINE")
+                })
+                .collect();
         vars.sort();
         for (k, v) in vars {
             out.push_str("env\t");
@@ -380,15 +384,15 @@ fn render_f64(value: &ParamValue) -> String {
 fn template_substitution_places_the_sampled_value_in_argv() {
     let dir = fresh_dir("subst");
     let schema = dsl::parse_schema([("lr", "uniform(0.0, 1.0)")]).unwrap();
-    let template = CommandTemplate::new(child_bin(), ["--lr={lr}"]).unwrap();
-    let exec = Subprocess::new(schema.clone(), template)
+    let template = CommandTemplate::try_new(child_bin(), ["--lr={lr}"]).unwrap();
+    let exec = Subprocess::try_new(schema.clone(), template)
         .unwrap()
         .env("CHILD_RECORD_DIR", as_str(&dir))
         .env("CHILD_STDOUT", "0.5");
 
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new("subst").with_seed(7).with_space(schema))
         .unwrap();
     exec.run(&study).unwrap();
@@ -411,8 +415,8 @@ fn the_environment_handshake_sets_the_identity_and_seed_vars() {
     let dir = fresh_dir("env");
     let seed = 123;
     let schema = dsl::parse_schema([("lr", "uniform(0.0, 1.0)")]).unwrap();
-    let template = CommandTemplate::new(child_bin(), NO_ARGS).unwrap();
-    let exec = Subprocess::new(schema.clone(), template)
+    let template = CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap();
+    let exec = Subprocess::try_new(schema.clone(), template)
         .unwrap()
         .export_params(DEFAULT_PARAM_PREFIX)
         .env("CHILD_RECORD_DIR", as_str(&dir))
@@ -420,7 +424,7 @@ fn the_environment_handshake_sets_the_identity_and_seed_vars() {
 
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new("env").with_seed(seed).with_space(schema))
         .unwrap();
     exec.run(&study).unwrap();
@@ -447,7 +451,8 @@ fn the_environment_handshake_sets_the_identity_and_seed_vars() {
         Some(&trial.number.get().to_string())
     );
     // The child seed is a pure function of the trial number — determinism.
-    let expected_seed = seed_for(seed, trial.number.get(), Stream::Objective).to_string();
+    let expected_seed =
+        atune_core::seed::seed_for(seed, trial.number.get(), Stream::Objective).to_string();
     assert_eq!(record.env.get(ENV_SEED), Some(&expected_seed));
     // The parameter was exported under the default prefix.
     let sampled = render_f64(trial.params.get("lr").unwrap());
@@ -455,6 +460,456 @@ fn the_environment_handshake_sets_the_identity_and_seed_vars() {
         record.env.get(&format!("{DEFAULT_PARAM_PREFIX}lr")),
         Some(&sampled)
     );
+}
+
+#[test]
+fn a_framework_key_cannot_be_used_for_an_exported_parameter() {
+    let dir = fresh_dir("reserved-export");
+    let schema = dsl::parse_schema([("TRIAL", "uniform(-2.0, -1.0)")]).unwrap();
+    let exec = Subprocess::try_new(
+        schema.clone(),
+        CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap(),
+    )
+    .unwrap()
+    .export_params("ATUNE_")
+    .env("CHILD_RECORD_DIR", as_str(&dir))
+    .env("CHILD_STDOUT", "0.5");
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::new_with_trials(1))
+        .create(
+            StudyConfig::new("reserved-export")
+                .with_seed(1)
+                .with_space(schema),
+        )
+        .unwrap();
+
+    let error = exec
+        .run(&study)
+        .expect_err("reserved export key must be refused");
+    assert!(
+        matches!(&error, atune_core::Error::InvalidSpace(message) if message.contains(ENV_TRIAL) && message.contains("reserved")),
+        "expected a typed reserved-key configuration error, got {error:?}"
+    );
+    assert_eq!(
+        study.trial_count().unwrap(),
+        0,
+        "preflight creates no trial"
+    );
+    assert!(
+        std::fs::read_dir(&dir).unwrap().next().is_none(),
+        "preflight must not launch the child"
+    );
+}
+
+#[test]
+fn a_framework_key_cannot_be_used_for_the_deadline_environment() {
+    let dir = fresh_dir("reserved-deadline");
+    let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
+    let exec = Subprocess::try_new(
+        schema.clone(),
+        CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap(),
+    )
+    .unwrap()
+    .deadline_env(ENV_TRIAL)
+    .timeout(Duration::from_secs(30))
+    .env("CHILD_RECORD_DIR", as_str(&dir))
+    .env("CHILD_STDOUT", "0.5");
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::new_with_trials(1))
+        .create(
+            StudyConfig::new("reserved-deadline")
+                .with_seed(1)
+                .with_space(schema),
+        )
+        .unwrap();
+
+    let error = exec
+        .run(&study)
+        .expect_err("reserved deadline key must be refused");
+    assert!(
+        matches!(&error, atune_core::Error::InvalidSpace(message) if message.contains(ENV_TRIAL) && message.contains("reserved")),
+        "expected a typed reserved-key configuration error, got {error:?}"
+    );
+    assert_eq!(
+        study.trial_count().unwrap(),
+        0,
+        "preflight creates no trial"
+    );
+    assert!(
+        std::fs::read_dir(&dir).unwrap().next().is_none(),
+        "preflight must not launch the child"
+    );
+}
+
+#[test]
+fn malformed_deadline_environment_keys_are_rejected_before_trial_allocation() {
+    for (index, key) in ["", "BAD=KEY", "BAD\0KEY"].into_iter().enumerate() {
+        let dir = fresh_dir(&format!("malformed-deadline-{index}"));
+        let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
+        let exec = Subprocess::try_new(
+            schema.clone(),
+            CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap(),
+        )
+        .unwrap()
+        .deadline_env(key)
+        .timeout(Duration::from_secs(30))
+        .env("CHILD_RECORD_DIR", as_str(&dir))
+        .env("CHILD_STDOUT", "0.5");
+        let study = Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::new_with_trials(1))
+            .create(
+                StudyConfig::new(format!("malformed-deadline-{index}"))
+                    .with_seed(1)
+                    .with_space(schema),
+            )
+            .unwrap();
+
+        let error = exec
+            .run(&study)
+            .expect_err("malformed deadline environment key must be refused");
+        assert!(matches!(error, atune_core::Error::InvalidSpace(_)));
+        assert_eq!(study.trial_count().unwrap(), 0);
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+    }
+}
+
+#[test]
+fn direct_objective_rejects_malformed_deadline_keys_before_child_launch() {
+    let dir = fresh_dir("malformed-deadline-objective");
+    let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
+    let exec = Subprocess::try_new(
+        schema.clone(),
+        CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap(),
+    )
+    .unwrap()
+    .deadline_env("BAD=KEY")
+    .timeout(Duration::from_secs(30))
+    .env("CHILD_RECORD_DIR", as_str(&dir))
+    .env("CHILD_STDOUT", "0.5");
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::new_with_trials(1))
+        .create(
+            StudyConfig::new("malformed-deadline-objective")
+                .with_seed(1)
+                .with_space(schema),
+        )
+        .unwrap();
+
+    study.optimize_with(&exec).unwrap();
+    let trial = &sorted_trials(&study)[0];
+    assert_eq!(trial.state, TrialState::Failed);
+    assert!(trial.error.as_deref().is_some_and(|message| {
+        message.contains("BAD=KEY") && message.contains("empty or contains")
+    }));
+    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+}
+
+#[test]
+fn deadline_environment_cannot_replace_an_exported_parameter() {
+    let dir = fresh_dir("deadline-export-collision");
+    let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
+    let exec = Subprocess::try_new(
+        schema.clone(),
+        CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap(),
+    )
+    .unwrap()
+    .export_params("CUSTOM_PARAM_")
+    .deadline_env("CUSTOM_PARAM_x")
+    .timeout(Duration::from_secs(30))
+    .env("CHILD_RECORD_DIR", as_str(&dir))
+    .env("CHILD_STDOUT", "0.5");
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::new_with_trials(1))
+        .create(
+            StudyConfig::new("deadline-export-collision")
+                .with_seed(1)
+                .with_space(schema),
+        )
+        .unwrap();
+
+    let error = exec
+        .run(&study)
+        .expect_err("deadline environment must not replace an exported parameter");
+    assert!(
+        matches!(error, atune_core::Error::InvalidSpace(message) if message.contains("CUSTOM_PARAM_x"))
+    );
+    assert_eq!(study.trial_count().unwrap(), 0);
+    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+}
+
+#[test]
+fn deadline_environment_cannot_replace_a_default_namespace_export() {
+    let dir = fresh_dir("deadline-default-export-collision");
+    let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
+    let exec = Subprocess::try_new(
+        schema.clone(),
+        CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap(),
+    )
+    .unwrap()
+    .export_params(DEFAULT_PARAM_PREFIX)
+    .deadline_env("ATUNE_PARAM_x")
+    .timeout(Duration::from_secs(30))
+    .env("CHILD_RECORD_DIR", as_str(&dir))
+    .env("CHILD_STDOUT", "0.5");
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::new_with_trials(1))
+        .create(
+            StudyConfig::new("deadline-default-export-collision")
+                .with_seed(1)
+                .with_space(schema),
+        )
+        .unwrap();
+
+    let error = exec
+        .run(&study)
+        .expect_err("deadline environment must not replace a default export");
+    assert!(matches!(error, atune_core::Error::InvalidSpace(_)));
+    assert_eq!(study.trial_count().unwrap(), 0);
+    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+}
+
+#[test]
+fn direct_objective_rejects_deadline_export_collisions_before_child_launch() {
+    let dir = fresh_dir("deadline-export-objective-collision");
+    let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
+    let exec = Subprocess::try_new(
+        schema.clone(),
+        CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap(),
+    )
+    .unwrap()
+    .export_params("CUSTOM_PARAM_")
+    .deadline_env("CUSTOM_PARAM_x")
+    .timeout(Duration::from_secs(30))
+    .env("CHILD_RECORD_DIR", as_str(&dir))
+    .env("CHILD_STDOUT", "0.5");
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::new_with_trials(1))
+        .create(
+            StudyConfig::new("deadline-export-objective-collision")
+                .with_seed(1)
+                .with_space(schema),
+        )
+        .unwrap();
+
+    study.optimize_with(&exec).unwrap();
+    let trial = &sorted_trials(&study)[0];
+    assert_eq!(trial.state, TrialState::Failed);
+    assert!(trial.error.as_deref().is_some_and(|message| {
+        message.contains("CUSTOM_PARAM_x") && message.contains("exported parameter")
+    }));
+    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+}
+
+#[test]
+fn unused_deadline_environment_is_not_validated_without_a_timeout() {
+    let dir = fresh_dir("unused-malformed-deadline");
+    let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
+    let exec = Subprocess::try_new(
+        schema.clone(),
+        CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap(),
+    )
+    .unwrap()
+    .deadline_env("BAD=KEY")
+    .env("CHILD_RECORD_DIR", as_str(&dir))
+    .env("CHILD_STDOUT", "0.5");
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::new_with_trials(1))
+        .create(
+            StudyConfig::new("unused-malformed-deadline")
+                .with_seed(1)
+                .with_space(schema),
+        )
+        .unwrap();
+
+    exec.run(&study).unwrap();
+    assert_eq!(study.trial_count().unwrap(), 1);
+}
+
+#[test]
+fn direct_objective_rejects_reserved_exports_before_child_launch() {
+    let dir = fresh_dir("reserved-export-objective");
+    let schema = dsl::parse_schema([("TRIAL", "uniform(-2.0, -1.0)")]).unwrap();
+    let exec = Subprocess::try_new(
+        schema.clone(),
+        CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap(),
+    )
+    .unwrap()
+    .export_params("ATUNE_")
+    .env("CHILD_RECORD_DIR", as_str(&dir))
+    .env("CHILD_STDOUT", "0.5");
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::new_with_trials(1))
+        .create(
+            StudyConfig::new("reserved-export-objective")
+                .with_seed(1)
+                .with_space(schema),
+        )
+        .unwrap();
+
+    study.optimize_with(&exec).unwrap();
+    let trial = &sorted_trials(&study)[0];
+    assert_eq!(trial.state, TrialState::Failed);
+    assert!(
+        trial
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains(ENV_TRIAL) && message.contains("reserved")),
+        "the direct Objective path should retain the typed validation error: {:?}",
+        trial.error
+    );
+    assert!(
+        std::fs::read_dir(&dir).unwrap().next().is_none(),
+        "direct Objective validation must precede child launch"
+    );
+}
+
+#[test]
+fn direct_objective_rejects_reserved_deadline_keys_before_child_launch() {
+    let dir = fresh_dir("reserved-deadline-objective");
+    let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
+    let exec = Subprocess::try_new(
+        schema.clone(),
+        CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap(),
+    )
+    .unwrap()
+    .deadline_env(ENV_TRIAL)
+    .timeout(Duration::from_secs(30))
+    .env("CHILD_RECORD_DIR", as_str(&dir))
+    .env("CHILD_STDOUT", "0.5");
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::new_with_trials(1))
+        .create(
+            StudyConfig::new("reserved-deadline-objective")
+                .with_seed(1)
+                .with_space(schema),
+        )
+        .unwrap();
+
+    study.optimize_with(&exec).unwrap();
+    let trial = &sorted_trials(&study)[0];
+    assert_eq!(trial.state, TrialState::Failed);
+    assert!(
+        trial
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains(ENV_TRIAL) && message.contains("deadline")),
+        "the direct Objective path should retain the deadline validation error: {:?}",
+        trial.error
+    );
+    assert!(
+        std::fs::read_dir(&dir).unwrap().next().is_none(),
+        "direct Objective validation must precede child launch"
+    );
+}
+
+#[test]
+fn valid_custom_export_and_deadline_keys_preserve_the_framework_handshake() {
+    let dir = fresh_dir("custom-keys");
+    let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
+    let exec = Subprocess::try_new(
+        schema.clone(),
+        CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap(),
+    )
+    .unwrap()
+    .export_params("CUSTOM_PARAM_")
+    .deadline_env("CUSTOM_DEADLINE")
+    .timeout(Duration::from_secs(30))
+    .env("CUSTOM_CONTROL", "preserved")
+    .env("CHILD_RECORD_DIR", as_str(&dir))
+    .env("CHILD_STDOUT", "0.5");
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::new_with_trials(1))
+        .create(
+            StudyConfig::new("custom-keys")
+                .with_seed(1)
+                .with_space(schema),
+        )
+        .unwrap();
+
+    exec.run(&study).unwrap();
+    let trial = &sorted_trials(&study)[0];
+    let record = read_record(&dir, trial.id);
+    assert_eq!(record.env.get(ENV_TRIAL), Some(&trial.id.get().to_string()));
+    assert_eq!(
+        record.env.get("CUSTOM_CONTROL").map(String::as_str),
+        Some("preserved")
+    );
+    assert_eq!(
+        record.env.get("CUSTOM_PARAM_x"),
+        Some(&render_f64(trial.params.get("x").unwrap()))
+    );
+    assert!(
+        record
+            .env
+            .get("CUSTOM_DEADLINE")
+            .is_some_and(|value| value.parse::<u64>().is_ok_and(|millis| millis > 0))
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn framework_key_collision_is_case_insensitive_on_windows() {
+    let dir = fresh_dir("reserved-export-case");
+    let schema = dsl::parse_schema([("trial", "uniform(-2.0, -1.0)")]).unwrap();
+    let exec = Subprocess::try_new(
+        schema.clone(),
+        CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap(),
+    )
+    .unwrap()
+    .export_params("atune_")
+    .env("CHILD_RECORD_DIR", as_str(&dir));
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::new_with_trials(1))
+        .create(StudyConfig::new("reserved-export-case").with_space(schema))
+        .unwrap();
+
+    assert!(matches!(
+        exec.run(&study),
+        Err(atune_core::Error::InvalidSpace(message))
+            if message.contains("ATUNE_TRIAL") && message.contains("reserved")
+    ));
+    assert_eq!(study.trial_count().unwrap(), 0);
+    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn deadline_export_key_collision_is_case_insensitive_on_windows() {
+    let dir = fresh_dir("deadline-export-case-collision");
+    let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
+    let exec = Subprocess::try_new(
+        schema.clone(),
+        CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap(),
+    )
+    .unwrap()
+    .export_params("CUSTOM_PARAM_")
+    .deadline_env("custom_param_X")
+    .timeout(Duration::from_secs(30))
+    .env("CHILD_RECORD_DIR", as_str(&dir));
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::new_with_trials(1))
+        .create(StudyConfig::new("deadline-export-case-collision").with_space(schema))
+        .unwrap();
+
+    assert!(matches!(
+        exec.run(&study),
+        Err(atune_core::Error::InvalidSpace(_))
+    ));
+    assert_eq!(study.trial_count().unwrap(), 0);
+    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
 }
 
 /// Restarts the first reporting trial once, in a fixed mode.
@@ -492,12 +947,12 @@ fn a_restart_child_receives_the_restart_environment() {
     use atune_core::scheduler::RestartMode;
 
     let seed = 31;
-    let shrink = RestartMode::shrink_perturb(0.5, 0.25).unwrap();
+    let shrink = RestartMode::try_new_with_shrink_perturb(0.5, 0.25).unwrap();
     for (tag, mode) in [("fresh", RestartMode::Fresh), ("shrink", shrink)] {
         let dir = fresh_dir(&format!("restart-{tag}"));
         let schema = dsl::parse_schema([("lr", "uniform(0.0, 1.0)")]).unwrap();
-        let template = CommandTemplate::new(child_bin(), NO_ARGS).unwrap();
-        let exec = Subprocess::new(schema.clone(), template)
+        let template = CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap();
+        let exec = Subprocess::try_new(schema.clone(), template)
             .unwrap()
             .env("CHILD_RECORD_DIR", as_str(&dir))
             .env("CHILD_STDOUT", "1.0");
@@ -507,7 +962,7 @@ fn a_restart_child_receives_the_restart_environment() {
                 fired: std::sync::atomic::AtomicBool::new(false),
                 mode,
             }))
-            .budget(Budget::trials(3))
+            .budget(Budget::new_with_trials(3))
             .create(StudyConfig::new(tag).with_seed(seed).with_space(schema))
             .unwrap();
         // Trial 0 trains in process, checkpoints, and is restarted; trial 1 (the
@@ -533,7 +988,7 @@ fn a_restart_child_receives_the_restart_environment() {
             child.env.get(ENV_RESTART_MODE).map(String::as_str),
             Some(mode.name())
         );
-        let expected_seed = seed_for(seed, 1, Stream::Restart).to_string();
+        let expected_seed = atune_core::seed::seed_for(seed, 1, Stream::Restart).to_string();
         assert_eq!(child.env.get(ENV_RESTART_SEED), Some(&expected_seed));
         if matches!(mode, RestartMode::ShrinkPerturb { .. }) {
             assert_eq!(
@@ -580,8 +1035,8 @@ fn an_estimand_child_receives_the_estimand_environment() {
 
     let dir = fresh_dir("estimand");
     let schema = dsl::parse_schema([("lr", "uniform(0.0, 1.0)")]).unwrap();
-    let template = CommandTemplate::new(child_bin(), NO_ARGS).unwrap();
-    let exec = Subprocess::new(schema.clone(), template)
+    let template = CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap();
+    let exec = Subprocess::try_new(schema.clone(), template)
         .unwrap()
         .env("CHILD_RECORD_DIR", as_str(&dir))
         .env("CHILD_STDOUT", "1.0")
@@ -591,9 +1046,9 @@ fn an_estimand_child_receives_the_estimand_environment() {
         .clock(Arc::new(ManualClock::new(0)))
         .scheduler(Arc::new(RestartFirst {
             fired: std::sync::atomic::AtomicBool::new(false),
-            mode: RestartMode::shrink_perturb(0.5, 0.25).unwrap(),
+            mode: RestartMode::try_new_with_shrink_perturb(0.5, 0.25).unwrap(),
         }))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .seed_protocol(SeedProtocol::new().with_test_seeds(1))
         .create(StudyConfig::new("estimand").with_seed(3).with_space(schema))
         .unwrap();
@@ -697,8 +1152,8 @@ fn parameter_environment_is_rebuilt_and_process_marker_is_not_injected() {
     let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
     let run = |tag: &str, export: bool| {
         let dir = fresh_dir(tag);
-        let template = CommandTemplate::new(child_bin(), NO_ARGS).unwrap();
-        let mut exec = Subprocess::new(schema.clone(), template)
+        let template = CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap();
+        let mut exec = Subprocess::try_new(schema.clone(), template)
             .unwrap()
             .env("ATUNE_PARAM_extra", "extra-from-executor")
             .env("ATUNE_PARAM_unplanned", "executor-stale")
@@ -716,7 +1171,7 @@ fn parameter_environment_is_rebuilt_and_process_marker_is_not_injected() {
 
         let study = Study::builder()
             .clock(Arc::new(ManualClock::new(0)))
-            .budget(Budget::trials(1))
+            .budget(Budget::new_with_trials(1))
             .create(
                 StudyConfig::new(format!("env-rebuild-{tag}"))
                     .with_seed(7)
@@ -769,20 +1224,21 @@ fn parameter_environment_is_rebuilt_and_process_marker_is_not_injected() {
 #[test]
 fn invalid_export_key_is_rejected_before_the_study_claims_a_trial() {
     for name in ["bad=key", "bad\0key"] {
-        let schema =
-            SpaceSchema::new([
-                ParamSpec::new(name, Distribution::float(0.0, 1.0).unwrap()).unwrap()
-            ])
-            .unwrap();
-        let exec = Subprocess::new(
+        let schema = SpaceSchema::try_new([ParamSpec::try_new(
+            name,
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+        )
+        .unwrap()])
+        .unwrap();
+        let exec = Subprocess::try_new(
             schema.clone(),
-            CommandTemplate::new(child_bin(), NO_ARGS).unwrap(),
+            CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap(),
         )
         .unwrap()
         .export_params(DEFAULT_PARAM_PREFIX);
         let study = Study::builder()
             .clock(Arc::new(ManualClock::new(0)))
-            .budget(Budget::trials(1))
+            .budget(Budget::new_with_trials(1))
             .create(StudyConfig::new(format!("invalid-export-{name:?}")).with_space(schema))
             .unwrap();
 
@@ -865,7 +1321,9 @@ fn parent_group_owner_child(dir: &Path) {
         .arg(&marker)
         .arg(&late_marker);
 
-    let result = run_capped_in_parent_group(command, Some(Duration::from_millis(100)), 16).unwrap();
+    let result =
+        atune_core::exec::run_capped_in_parent_group(command, Some(Duration::from_millis(100)), 16)
+            .unwrap();
     assert!(matches!(
         result,
         atune_core::exec::CappedRun::TimedOut { .. }
@@ -891,16 +1349,16 @@ fn parent_group_owner_child(dir: &Path) {
 fn held_out_subprocess_replay_does_not_require_a_live_owner_token() {
     let dir = fresh_dir("held-out-no-owner");
     let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
-    let exec = Subprocess::new(
+    let exec = Subprocess::try_new(
         schema.clone(),
-        CommandTemplate::new(child_bin(), NO_ARGS).unwrap(),
+        CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap(),
     )
     .unwrap()
     .env("CHILD_RECORD_DIR", as_str(&dir))
     .env("CHILD_STDOUT", "1.0");
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .seed_protocol(SeedProtocol::new().with_tune_seeds(1).with_test_seeds(1))
         .create(
             StudyConfig::new("held-out-subprocess")
@@ -945,15 +1403,15 @@ fn a_zero_exit_records_the_value_the_child_computed_from_its_parameter() {
     // The child echoes its own sampled parameter as the objective, so a correct
     // value proves the whole loop: sample -> env -> child -> stdout -> tell.
     let schema = dsl::parse_schema([("x", "uniform(-3.0, 3.0)")]).unwrap();
-    let template = CommandTemplate::new(child_bin(), NO_ARGS).unwrap();
-    let exec = Subprocess::new(schema.clone(), template)
+    let template = CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap();
+    let exec = Subprocess::try_new(schema.clone(), template)
         .unwrap()
         .export_params(DEFAULT_PARAM_PREFIX)
         .env("CHILD_ECHO_ENV", format!("{DEFAULT_PARAM_PREFIX}x"));
 
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new("value").with_seed(5).with_space(schema))
         .unwrap();
     exec.run(&study).unwrap();
@@ -971,15 +1429,15 @@ fn a_zero_exit_records_the_value_the_child_computed_from_its_parameter() {
 #[test]
 fn the_prune_sentinel_exit_records_a_pruned_trial() {
     let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
-    let template = CommandTemplate::new(child_bin(), NO_ARGS).unwrap();
+    let template = CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap();
     // Exit with the default prune sentinel (42).
-    let exec = Subprocess::new(schema.clone(), template)
+    let exec = Subprocess::try_new(schema.clone(), template)
         .unwrap()
         .env("CHILD_EXIT", "42");
 
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new("prune").with_seed(1).with_space(schema))
         .unwrap();
     exec.run(&study).unwrap();
@@ -993,15 +1451,15 @@ fn the_prune_sentinel_exit_records_a_pruned_trial() {
 #[test]
 fn a_nonzero_exit_records_a_failed_trial_and_keeps_stderr() {
     let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
-    let template = CommandTemplate::new(child_bin(), NO_ARGS).unwrap();
-    let exec = Subprocess::new(schema.clone(), template)
+    let template = CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap();
+    let exec = Subprocess::try_new(schema.clone(), template)
         .unwrap()
         .env("CHILD_EXIT", "3")
         .env("CHILD_STDERR", "cuda-out-of-memory");
 
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new("fail").with_seed(1).with_space(schema))
         .unwrap();
     exec.run(&study).unwrap();
@@ -1025,15 +1483,15 @@ fn a_nonzero_exit_records_a_failed_trial_and_keeps_stderr() {
 #[test]
 fn a_garbage_objective_on_a_zero_exit_is_a_clean_failure() {
     let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
-    let template = CommandTemplate::new(child_bin(), NO_ARGS).unwrap();
+    let template = CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap();
     // Exit 0 but print something that is not a number — a bug in the program.
-    let exec = Subprocess::new(schema.clone(), template)
+    let exec = Subprocess::try_new(schema.clone(), template)
         .unwrap()
         .env("CHILD_STDOUT", "training complete!");
 
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new("garbage").with_seed(1).with_space(schema))
         .unwrap();
     exec.run(&study).unwrap();
@@ -1052,8 +1510,8 @@ fn a_garbage_objective_on_a_zero_exit_is_a_clean_failure() {
 #[test]
 fn bounded_capture_keeps_the_objective_tail() {
     let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
-    let template = CommandTemplate::new(child_bin(), NO_ARGS).unwrap();
-    let exec = Subprocess::new(schema.clone(), template)
+    let template = CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap();
+    let exec = Subprocess::try_new(schema.clone(), template)
         .unwrap()
         .capture_limit(32)
         .env(
@@ -1062,7 +1520,7 @@ fn bounded_capture_keeps_the_objective_tail() {
         );
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(
             StudyConfig::new("bounded-capture")
                 .with_seed(1)
@@ -1080,9 +1538,9 @@ fn bounded_capture_keeps_the_objective_tail() {
 #[test]
 fn a_timeout_kills_the_child_and_fails_the_trial() {
     let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
-    let template = CommandTemplate::new(child_bin(), NO_ARGS).unwrap();
+    let template = CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap();
     // The child would sleep thirty seconds; the timeout is 200 ms.
-    let exec = Subprocess::new(schema.clone(), template)
+    let exec = Subprocess::try_new(schema.clone(), template)
         .unwrap()
         .timeout(Duration::from_millis(200))
         .env("CHILD_SLEEP_MS", "30000")
@@ -1090,7 +1548,7 @@ fn a_timeout_kills_the_child_and_fails_the_trial() {
 
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new("timeout").with_seed(1).with_space(schema))
         .unwrap();
     let started = std::time::Instant::now();
@@ -1121,12 +1579,13 @@ fn a_backgrounded_pipe_holder_does_not_stall_the_run() {
     // `sh` prints the objective and exits 0 at once, but backgrounds a 30 s
     // `sleep` that inherits the stdout pipe. No timeout is set — this is the
     // pure inherited-pipe hang, independent of `--timeout`.
-    let template = CommandTemplate::new("/bin/sh", ["-c", "sleep 30 & echo 0.5; exit 0"]).unwrap();
-    let exec = Subprocess::new(schema.clone(), template).unwrap();
+    let template =
+        CommandTemplate::try_new("/bin/sh", ["-c", "sleep 30 & echo 0.5; exit 0"]).unwrap();
+    let exec = Subprocess::try_new(schema.clone(), template).unwrap();
 
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new("bg").with_seed(1).with_space(schema))
         .unwrap();
 
@@ -1163,14 +1622,14 @@ fn a_timeout_kills_a_surviving_descendant_within_a_bounded_margin() {
     // inherits the stdout pipe, so a pid-only kill would both leak it and stall
     // the reader-thread join past the deadline.
     let script = format!("(sleep 5; : > '{}') & sleep 30", marker.display());
-    let template = CommandTemplate::new("/bin/sh", ["-c", script.as_str()]).unwrap();
-    let exec = Subprocess::new(schema.clone(), template)
+    let template = CommandTemplate::try_new("/bin/sh", ["-c", script.as_str()]).unwrap();
+    let exec = Subprocess::try_new(schema.clone(), template)
         .unwrap()
         .timeout(Duration::from_secs(1));
 
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(
             StudyConfig::new("descendant")
                 .with_seed(1)
@@ -1215,12 +1674,12 @@ fn repeated_normal_exit_background_children_do_not_accumulate_resources() {
     let marker = dir.join("survived.marker");
     let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
     let script = format!("(sleep 1; : > '{}') & echo 0.5; exit 0", marker.display());
-    let template = CommandTemplate::new("/bin/sh", ["-c", script.as_str()]).unwrap();
-    let exec = Subprocess::new(schema.clone(), template).unwrap();
+    let template = CommandTemplate::try_new("/bin/sh", ["-c", script.as_str()]).unwrap();
+    let exec = Subprocess::try_new(schema.clone(), template).unwrap();
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .parallelism(1)
-        .budget(Budget::trials(24))
+        .budget(Budget::new_with_trials(24))
         .create(
             StudyConfig::new("repeated-normal-exit")
                 .with_seed(1)
@@ -1262,14 +1721,14 @@ fn repeated_timeouts_do_not_accumulate_reader_resources() {
         return;
     }
     let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
-    let template = CommandTemplate::new("/bin/sh", ["-c", "sleep 60 & sleep 60"]).unwrap();
-    let exec = Subprocess::new(schema.clone(), template)
+    let template = CommandTemplate::try_new("/bin/sh", ["-c", "sleep 60 & sleep 60"]).unwrap();
+    let exec = Subprocess::try_new(schema.clone(), template)
         .unwrap()
         .timeout(Duration::from_millis(20));
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .parallelism(1)
-        .budget(Budget::trials(24))
+        .budget(Budget::new_with_trials(24))
         .create(
             StudyConfig::new("repeated-timeouts")
                 .with_seed(1)
@@ -1303,8 +1762,8 @@ fn parallelism_runs_several_children_at_once() {
     let record_dir = fresh_dir("par-rec");
     let conc_dir = fresh_dir("par-conc");
     let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
-    let template = CommandTemplate::new(child_bin(), NO_ARGS).unwrap();
-    let exec = Subprocess::new(schema.clone(), template)
+    let template = CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap();
+    let exec = Subprocess::try_new(schema.clone(), template)
         .unwrap()
         .env("CHILD_RECORD_DIR", as_str(&record_dir))
         .env("CHILD_CONC_DIR", as_str(&conc_dir))
@@ -1313,7 +1772,7 @@ fn parallelism_runs_several_children_at_once() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .parallelism(4)
-        .budget(Budget::trials(8))
+        .budget(Budget::new_with_trials(8))
         .create(StudyConfig::new("parallel").with_seed(1).with_space(schema))
         .unwrap();
     exec.run(&study).unwrap();
@@ -1343,8 +1802,8 @@ fn a_subprocess_study_resumes_from_its_journal() {
         .with_seed(11)
         .with_space(schema.clone());
 
-    let template = CommandTemplate::new(child_bin(), NO_ARGS).unwrap();
-    let exec = Subprocess::new(schema, template)
+    let template = CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap();
+    let exec = Subprocess::try_new(schema, template)
         .unwrap()
         .export_params(DEFAULT_PARAM_PREFIX)
         .env("CHILD_ECHO_ENV", format!("{DEFAULT_PARAM_PREFIX}x"));
@@ -1353,11 +1812,11 @@ fn a_subprocess_study_resumes_from_its_journal() {
     let study_id;
     let before;
     {
-        let journal = JournalStorage::open(&path).unwrap();
+        let journal = JournalStorage::try_new(&path).unwrap();
         let study = Study::builder()
             .storage(Arc::new(journal))
             .clock(Arc::new(ManualClock::new(0)))
-            .budget(Budget::trials(2))
+            .budget(Budget::new_with_trials(2))
             .create(config)
             .unwrap();
         study_id = study.id();
@@ -1369,11 +1828,11 @@ fn a_subprocess_study_resumes_from_its_journal() {
     // A fresh worker resumes the same journal and runs the study out to four.
     let after;
     {
-        let journal = JournalStorage::open(&path).unwrap();
+        let journal = JournalStorage::try_new(&path).unwrap();
         let study = Study::builder()
             .storage(Arc::new(journal))
             .clock(Arc::new(ManualClock::new(0)))
-            .budget(Budget::trials(4))
+            .budget(Budget::new_with_trials(4))
             .load(study_id)
             .unwrap();
         exec.run(&study).unwrap();
@@ -1499,7 +1958,7 @@ fn metrics_of(name: &str, exec: &Subprocess) -> Vec<MetricEvent> {
         // Sequential: the objective then runs on this thread, which is the one
         // whose buffer is read back.
         .parallelism(1)
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new(name).with_seed(1).with_space(schema))
         .unwrap();
     exec.run(&study).unwrap();
@@ -1517,8 +1976,8 @@ fn metrics_of(name: &str, exec: &Subprocess) -> Vec<MetricEvent> {
 /// An executor over the helper child, with `x` declared so `run` can sample it.
 fn probe_exec() -> Subprocess {
     let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
-    let template = CommandTemplate::new(child_bin(), NO_ARGS).unwrap();
-    Subprocess::new(schema, template).unwrap()
+    let template = CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap();
+    Subprocess::try_new(schema, template).unwrap()
 }
 
 #[test]
@@ -1527,14 +1986,14 @@ fn a_capture_limit_of_zero_is_refused_rather_than_capturing_without_a_limit() {
     // silently remove the one memory bound a runaway child faces while
     // `capture_limit` still claimed to impose one.
     let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
-    let template = CommandTemplate::new(child_bin(), NO_ARGS).unwrap();
-    let exec = Subprocess::new(schema.clone(), template)
+    let template = CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap();
+    let exec = Subprocess::try_new(schema.clone(), template)
         .unwrap()
         .capture_limit(0)
         .env("CHILD_STDOUT", "0.5");
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(
             StudyConfig::new("zero-capture-limit")
                 .with_seed(1)
@@ -1554,13 +2013,13 @@ fn a_capture_limit_of_zero_is_refused_rather_than_capturing_without_a_limit() {
 #[test]
 fn a_capture_limit_above_the_ceiling_is_refused() {
     let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
-    let template = CommandTemplate::new(child_bin(), NO_ARGS).unwrap();
-    let exec = Subprocess::new(schema.clone(), template)
+    let template = CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap();
+    let exec = Subprocess::try_new(schema.clone(), template)
         .unwrap()
         .capture_limit(atune_core::exec::MAX_OUTPUT_CAPTURE_LIMIT + 1);
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(
             StudyConfig::new("huge-capture-limit")
                 .with_seed(1)
@@ -1634,10 +2093,10 @@ fn every_way_a_child_can_end_is_one_honest_subprocess_measurement() {
 fn a_program_that_cannot_be_spawned_still_produces_one_failed_measurement() {
     let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
     let missing = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("no-such-executable-at-all");
-    let template = CommandTemplate::new(missing, NO_ARGS).unwrap();
+    let template = CommandTemplate::try_new(missing, NO_ARGS).unwrap();
     let events = metrics_of(
         "metric-spawn-failure",
-        &Subprocess::new(schema, template).unwrap(),
+        &Subprocess::try_new(schema, template).unwrap(),
     );
     assert_eq!(events.len(), 1, "a failed attempt is still measured once");
     assert_eq!(events[0].outcome, "failed");

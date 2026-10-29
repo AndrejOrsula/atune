@@ -16,8 +16,8 @@ use crate::study::StudyConfig;
 /// produces [`Error::Unsupported`] from every operation; callers must not fall
 /// back to probing conventional [`crate::id::StudyId`] values.
 #[derive(Clone, Copy)]
-pub struct StudyLocator<'a> {
-    storage: &'a dyn Storage,
+pub struct StudyLocator<'storage> {
+    storage: &'storage dyn Storage,
 }
 
 impl core::fmt::Debug for StudyLocator<'_> {
@@ -26,10 +26,10 @@ impl core::fmt::Debug for StudyLocator<'_> {
     }
 }
 
-impl<'a> StudyLocator<'a> {
+impl<'storage> StudyLocator<'storage> {
     /// Binds a locator to one storage backend.
     #[must_use]
-    pub const fn new(storage: &'a dyn Storage) -> Self {
+    pub const fn new(storage: &'storage dyn Storage) -> Self {
         Self { storage }
     }
 

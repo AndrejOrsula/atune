@@ -8,10 +8,8 @@
 )]
 
 use atune_core::Error;
-use atune_core::pareto::{TrialConstraints, constraint_scope};
-use atune_core::seed_protocol::{
-    FAN_BLOB_KIND, FAN_BLOB_VERSION, ReplicateFan, ReplicateResult, fan_scope,
-};
+use atune_core::pareto::TrialConstraints;
+use atune_core::seed_protocol::{FAN_BLOB_KIND, FAN_BLOB_VERSION, ReplicateFan, ReplicateResult};
 use atune_core::space::{Assignment, Distribution, Open, ParamSpec, ParamValue, SpaceSchema};
 #[cfg(feature = "system")]
 use atune_core::storage::JournalStorage;
@@ -41,7 +39,7 @@ impl TempDir {
             let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir()
                 .join(format!("atune-snapshot-{}-{sequence}", std::process::id()));
-            match Self::create(path) {
+            match Self::try_new(path) {
                 Ok(directory) => return directory,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => panic!("create temporary directory: {error}"),
@@ -49,7 +47,7 @@ impl TempDir {
         }
     }
 
-    fn create(path: std::path::PathBuf) -> std::io::Result<Self> {
+    fn try_new(path: std::path::PathBuf) -> std::io::Result<Self> {
         // Own cleanup only after exclusively creating this directory. A stale
         // path or another live fixture must never acquire a second owner.
         fs::create_dir(&path)?;
@@ -73,10 +71,10 @@ impl Drop for TempDir {
 fn temporary_directory_does_not_adopt_an_occupied_path() {
     let owner = TempDir::new();
     fs::write(owner.file(), b"owned fixture").expect("write owned fixture");
-    let error = TempDir::create(owner.path.clone())
+    let error = TempDir::try_new(owner.path.clone())
         .expect_err("an existing directory must never receive a second cleanup owner");
     assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
-    let file_error = TempDir::create(owner.file())
+    let file_error = TempDir::try_new(owner.file())
         .expect_err("an existing file must not be adopted as a directory");
     assert_eq!(file_error.kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(
@@ -147,7 +145,7 @@ fn put_constraints(
 ) {
     storage
         .put_state(
-            constraint_scope(study, trial),
+            atune_core::pareto::constraint_scope(study, trial),
             StateBlob::encode("atune.constraints", 1, &TrialConstraints::new(values))
                 .expect("encode constraints"),
         )
@@ -162,7 +160,7 @@ fn put_fan(
 ) {
     storage
         .put_state(
-            fan_scope(study, trial),
+            atune_core::seed_protocol::fan_scope(study, trial),
             StateBlob::encode(FAN_BLOB_KIND, FAN_BLOB_VERSION, fan).expect("encode fan"),
         )
         .expect("store fan");
@@ -253,7 +251,7 @@ fn empty_mem_snapshot_keeps_identity_and_atomic_marker() {
     let study = storage
         .create_study(StudyConfig::new("empty"))
         .expect("create study");
-    let reader = StudyReader::new(storage, study).expect("read study");
+    let reader = StudyReader::try_new(storage, study).expect("read study");
 
     assert_empty_reader(&reader, study);
 }
@@ -263,23 +261,23 @@ fn empty_mem_snapshot_keeps_identity_and_atomic_marker() {
 fn empty_journal_snapshot_keeps_identity_and_atomic_marker() {
     let dir = TempDir::new();
     let path = dir.file();
-    let writer = JournalStorage::open(&path).expect("open journal");
+    let writer = JournalStorage::try_new(&path).expect("open journal");
     let study = writer
         .create_study(StudyConfig::new("empty"))
         .expect("create study");
     drop(writer);
 
     let storage: Arc<dyn Storage> =
-        Arc::new(JournalStorage::open_read_only(&path).expect("open read-only journal"));
-    let reader = StudyReader::new(storage, study).expect("read study");
+        Arc::new(JournalStorage::try_new_read_only(&path).expect("open read-only journal"));
+    let reader = StudyReader::try_new(storage, study).expect("read study");
 
     assert_empty_reader(&reader, study);
 }
 
 fn assert_hydrated_constraints_fan_and_policy(storage: Arc<dyn Storage>) {
-    let space = SpaceSchema::new([ParamSpec::new(
+    let space = SpaceSchema::try_new([ParamSpec::try_new(
         "lr",
-        Distribution::float(0.0, 1.0).expect("valid distribution"),
+        Distribution::try_new_with_float(0.0, 1.0).expect("valid distribution"),
     )
     .expect("valid parameter")])
     .expect("valid space");
@@ -295,24 +293,24 @@ fn assert_hydrated_constraints_fan_and_policy(storage: Arc<dyn Storage>) {
     put_constraints(storage.as_ref(), study, badly_infeasible, vec![3.0]);
     put_constraints(storage.as_ref(), study, less_infeasible, vec![1.0]);
 
-    let fan = ReplicateFan {
-        tune: vec![
+    let fan = ReplicateFan::new(
+        vec![
             ReplicateResult::new(0, 11, vec![100.0]),
             ReplicateResult::new(1, 13, vec![101.0]),
         ],
-        test: vec![ReplicateResult::new(0, 17, vec![99.0])],
-    };
+        vec![ReplicateResult::new(0, 17, vec![99.0])],
+    );
     put_fan(storage.as_ref(), study, feasible, &fan);
 
-    let lr_policy = Open::linear(0.0..=1.0).up();
-    let late_policy = Open::linear(10.0..=20.0).down();
+    let lr_policy = Open::new_with_linear(0.0..=1.0).up();
+    let late_policy = Open::new_with_linear(10.0..=20.0).down();
     put_policy(storage.as_ref(), study, "lr", &lr_policy);
     // This parameter is absent from both the declared schema and trial
     // assignments. Exact backends must still discover it through the named
     // prefix selector.
     put_policy(storage.as_ref(), study, "late", &late_policy);
 
-    let reader = StudyReader::new(Arc::clone(&storage), study).expect("read hydrated study");
+    let reader = StudyReader::try_new(Arc::clone(&storage), study).expect("read hydrated study");
     let snapshot = reader.snapshot();
     assert_eq!(snapshot.consistency(), SnapshotConsistency::Atomic);
     let feasible_view = snapshot
@@ -355,7 +353,7 @@ fn assert_hydrated_constraints_fan_and_policy(storage: Arc<dyn Storage>) {
     put_constraints(storage.as_ref(), all_infeasible, worse, vec![4.0]);
     put_constraints(storage.as_ref(), all_infeasible, better, vec![1.0]);
     let all_infeasible_reader =
-        StudyReader::new(storage, all_infeasible).expect("read all-infeasible study");
+        StudyReader::try_new(storage, all_infeasible).expect("read all-infeasible study");
     assert_eq!(
         all_infeasible_reader
             .snapshot()
@@ -384,7 +382,7 @@ fn mem_snapshot_hydrates_constraints_fans_policies_and_ranking() {
 fn journal_snapshot_hydrates_constraints_fans_policies_and_ranking() {
     let dir = TempDir::new();
     let path = dir.file();
-    let storage = Arc::new(JournalStorage::open(&path).expect("open journal"));
+    let storage = Arc::new(JournalStorage::try_new(&path).expect("open journal"));
     assert_hydrated_constraints_fan_and_policy(storage);
 }
 
@@ -397,7 +395,7 @@ fn assert_explicit_empty_constraints_are_undeclared(storage: Arc<dyn Storage>) {
     put_constraints(storage.as_ref(), study, unchecked, Vec::new());
     put_constraints(storage.as_ref(), study, infeasible, vec![1.0]);
 
-    let reader = StudyReader::new(storage, study).expect("empty constraints are valid");
+    let reader = StudyReader::try_new(storage, study).expect("empty constraints are valid");
     let unchecked_view = reader
         .view()
         .all()
@@ -421,7 +419,7 @@ fn mem_snapshot_accepts_explicit_empty_constraints_as_undeclared() {
 fn journal_snapshot_accepts_explicit_empty_constraints_as_undeclared() {
     let dir = TempDir::new();
     let storage: Arc<dyn Storage> =
-        Arc::new(JournalStorage::open(dir.file()).expect("open journal"));
+        Arc::new(JournalStorage::try_new(dir.file()).expect("open journal"));
     assert_explicit_empty_constraints_are_undeclared(storage);
 }
 
@@ -440,7 +438,7 @@ fn assert_constrained_multi_objective_without_feasible_trial(storage: Arc<dyn St
     put_constraints(storage.as_ref(), study, first_least_violation, vec![1.0]);
     put_constraints(storage.as_ref(), study, second_least_violation, vec![1.0]);
 
-    let reader = StudyReader::new(storage, study).expect("read multi-objective study");
+    let reader = StudyReader::try_new(storage, study).expect("read multi-objective study");
     assert_eq!(reader.snapshot().best_trial(), None);
     assert_eq!(
         reader
@@ -464,7 +462,7 @@ fn mem_snapshot_ranks_constrained_multi_objective_without_feasible_trial() {
 fn journal_snapshot_ranks_constrained_multi_objective_without_feasible_trial() {
     let dir = TempDir::new();
     let storage: Arc<dyn Storage> =
-        Arc::new(JournalStorage::open(dir.file()).expect("open journal"));
+        Arc::new(JournalStorage::try_new(dir.file()).expect("open journal"));
     assert_constrained_multi_objective_without_feasible_trial(storage);
 }
 
@@ -480,7 +478,7 @@ fn assert_malformed_objectives_are_visible_but_not_ranked(storage: Arc<dyn Stora
     let nan = complete_trial(storage.as_ref(), study, f64::NAN);
     let wrong_arity = prune_trial_values(storage.as_ref(), study, &[-100.0, 9_999.0]);
 
-    let reader = StudyReader::new(storage, study).expect("read malformed objective study");
+    let reader = StudyReader::try_new(storage, study).expect("read malformed objective study");
     let visible: Vec<_> = reader.view().visible().map(|trial| trial.id).collect();
     assert_eq!(visible, [valid, nan, wrong_arity]);
     assert!(
@@ -527,7 +525,7 @@ fn mem_study_reader_keeps_malformed_objectives_visible_but_excludes_them_from_ra
 fn journal_study_reader_keeps_malformed_objectives_visible_but_excludes_them_from_ranking() {
     let dir = TempDir::new();
     let storage: Arc<dyn Storage> =
-        Arc::new(JournalStorage::open(dir.file()).expect("open journal"));
+        Arc::new(JournalStorage::try_new(dir.file()).expect("open journal"));
     assert_malformed_objectives_are_visible_but_not_ranked(storage);
 }
 
@@ -549,7 +547,7 @@ fn snapshot_rejects_inconsistent_canonical_constraint_arity(storage: Arc<dyn Sto
     put_constraints(storage.as_ref(), study, second, vec![1.0, 2.0]);
     put_constraints(storage.as_ref(), study, first, vec![1.0]);
 
-    let error = StudyReader::new(storage, study)
+    let error = StudyReader::try_new(storage, study)
         .expect_err("ragged canonical constraints must be rejected")
         .to_string();
     assert_eq!(
@@ -568,7 +566,7 @@ fn mem_snapshot_rejects_inconsistent_canonical_constraint_arity() {
 fn journal_snapshot_rejects_inconsistent_canonical_constraint_arity() {
     let dir = TempDir::new();
     let storage: Arc<dyn Storage> =
-        Arc::new(JournalStorage::open(dir.file()).expect("open journal"));
+        Arc::new(JournalStorage::try_new(dir.file()).expect("open journal"));
     snapshot_rejects_inconsistent_canonical_constraint_arity(storage);
 }
 
@@ -597,7 +595,7 @@ fn assert_pending_outbox_filtering_and_order(storage: Arc<dyn Storage>) {
     );
     assert!(all.iter().any(|record| record.key == foreign));
 
-    let reader = StudyReader::new(storage, study).expect("read target study");
+    let reader = StudyReader::try_new(storage, study).expect("read target study");
     assert_eq!(reader.consistency(), SnapshotConsistency::Atomic);
     let pending = reader.pending_finalizations();
     assert_eq!(pending.len(), 2);
@@ -620,7 +618,7 @@ fn mem_snapshot_filters_done_and_foreign_outboxes_in_key_order() {
 fn journal_snapshot_filters_done_and_foreign_outboxes_in_key_order() {
     let dir = TempDir::new();
     let path = dir.file();
-    let storage = Arc::new(JournalStorage::open(&path).expect("open journal"));
+    let storage = Arc::new(JournalStorage::try_new(&path).expect("open journal"));
     assert_pending_outbox_filtering_and_order(storage);
 }
 
@@ -634,16 +632,16 @@ fn source_compatible_storage_default_snapshot_is_best_effort() {
         .read_snapshot(&SnapshotRequest::new(study))
         .expect("read snapshot");
     assert_eq!(snapshot.consistency(), SnapshotConsistency::BestEffort);
-    let reader = StudyReader::new(storage, study).expect("read study");
+    let reader = StudyReader::try_new(storage, study).expect("read study");
     assert_eq!(reader.consistency(), SnapshotConsistency::BestEffort);
 }
 
 #[test]
 fn source_compatible_default_snapshot_has_bounded_structural_reads() {
     let storage = Arc::new(DefaultOnlyStorage::new());
-    let space = SpaceSchema::new([ParamSpec::new(
+    let space = SpaceSchema::try_new([ParamSpec::try_new(
         "declared",
-        Distribution::float(0.0, 1.0).expect("valid distribution"),
+        Distribution::try_new_with_float(0.0, 1.0).expect("valid distribution"),
     )
     .expect("valid parameter")])
     .expect("valid space");
@@ -657,15 +655,15 @@ fn source_compatible_default_snapshot_has_bounded_structural_reads() {
     let mut params = Assignment::new();
     params.insert("discovered", ParamValue::F64(0.25));
     storage
-        .create_trial(study, Some(TrialTemplate::fixed(params)))
+        .create_trial(study, Some(TrialTemplate::new_with_fixed_params(params)))
         .expect("create trial with discovered parameter");
     let _target_outbox = create_pending(storage.as_ref(), study, 7, 1.0);
     let _foreign_outbox = create_pending(storage.as_ref(), foreign, 8, 2.0);
-    let discovered_policy = Open::linear(0.0..=1.0).up();
+    let discovered_policy = Open::new_with_linear(0.0..=1.0).up();
     put_policy(storage.as_ref(), study, "discovered", &discovered_policy);
 
-    let reader =
-        StudyReader::new(Arc::<DefaultOnlyStorage>::clone(&storage), study).expect("read study");
+    let reader = StudyReader::try_new(Arc::<DefaultOnlyStorage>::clone(&storage), study)
+        .expect("read study");
     assert_eq!(reader.consistency(), SnapshotConsistency::BestEffort);
     assert_eq!(
         reader
@@ -735,7 +733,7 @@ fn raw_snapshot_explicit_foreign_scope_remains_verbatim() {
 fn journal_raw_snapshot_explicit_foreign_scope_remains_verbatim() {
     let dir = TempDir::new();
     let storage: Arc<dyn Storage> =
-        Arc::new(JournalStorage::open(dir.file()).expect("open journal"));
+        Arc::new(JournalStorage::try_new(dir.file()).expect("open journal"));
     assert_raw_snapshot_explicit_foreign_scope_remains_verbatim(storage.as_ref());
 }
 
@@ -746,12 +744,12 @@ fn reader_refresh_failure_preserves_previous_snapshot() {
         .create_study(StudyConfig::new("refresh-failure"))
         .expect("create study");
     let trial = complete_trial(storage.as_ref(), study, 1.0);
-    let mut reader = StudyReader::new(Arc::clone(&storage), study).expect("read study");
+    let mut reader = StudyReader::try_new(Arc::clone(&storage), study).expect("read study");
     let before = reader.snapshot().clone();
 
     storage
         .put_state(
-            constraint_scope(study, trial),
+            atune_core::pareto::constraint_scope(study, trial),
             StateBlob::new("atune.constraints", 1, serde_json::json!(null)),
         )
         .expect("store malformed constraints");
@@ -767,8 +765,8 @@ fn reader_refresh_reuses_the_immutable_study_config() {
         .create_study(StudyConfig::new("config-immutable"))
         .expect("create study");
     complete_trial(storage.as_ref(), study, 1.0);
-    let mut reader =
-        StudyReader::new(Arc::<DefaultOnlyStorage>::clone(&storage), study).expect("read study");
+    let mut reader = StudyReader::try_new(Arc::<DefaultOnlyStorage>::clone(&storage), study)
+        .expect("read study");
     assert_eq!(storage.config_reads(), 1);
 
     reader.refresh().expect("refresh study");
@@ -785,11 +783,11 @@ fn reader_uses_only_config_and_snapshot_seams_and_preserves_failed_refresh() {
 
     let spy = Arc::new(ReaderStorageSpy::new(backend));
     let mut reader =
-        StudyReader::new(Arc::<ReaderStorageSpy>::clone(&spy), study).expect("read study");
+        StudyReader::try_new(Arc::<ReaderStorageSpy>::clone(&spy), study).expect("read study");
     let before = reader.snapshot().clone();
     reader.refresh().expect("refresh study");
     spy.fail_next_snapshot();
-    reader.refresh().expect_err("failed read must be returned");
+    let _ = reader.refresh().expect_err("failed read must be returned");
 
     assert_eq!(reader.snapshot(), &before);
     assert_eq!(spy.config_reads(), 1, "refresh retains the original config");
@@ -1020,9 +1018,9 @@ fn assert_refresh_catches_state_only_writes<F>(
 ) where
     F: FnOnce(),
 {
-    let space = SpaceSchema::new([ParamSpec::new(
+    let space = SpaceSchema::try_new([ParamSpec::try_new(
         "lr",
-        Distribution::float(0.0, 1.0).expect("valid distribution"),
+        Distribution::try_new_with_float(0.0, 1.0).expect("valid distribution"),
     )
     .expect("valid parameter")])
     .expect("valid space");
@@ -1031,17 +1029,17 @@ fn assert_refresh_catches_state_only_writes<F>(
         .expect("create study");
     let worse_objective = complete_trial(writer, study, 0.0);
     let better_objective = complete_trial(writer, study, 100.0);
-    let mut reader = StudyReader::new(reader_storage, study).expect("read study");
+    let mut reader = StudyReader::try_new(reader_storage, study).expect("read study");
     assert_eq!(
         reader.snapshot().best_trial().map(|trial| trial.id),
         Some(worse_objective),
         "without declared constraints objective ranking remains unchanged"
     );
 
-    let fan = ReplicateFan::from_tune(vec![ReplicateResult::new(0, 31, vec![100.0])]);
+    let fan = ReplicateFan::new_with_tune(vec![ReplicateResult::new(0, 31, vec![100.0])]);
     put_constraints(writer, study, better_objective, vec![-1.0]);
     put_fan(writer, study, better_objective, &fan);
-    let policy = Open::linear(0.0..=1.0).up();
+    let policy = Open::new_with_linear(0.0..=1.0).up();
     put_policy(writer, study, "lr", &policy);
     before_refresh();
 
@@ -1076,9 +1074,9 @@ fn mem_reader_refreshes_state_only_constraint_fan_and_policy_writes() {
 fn journal_read_only_refreshes_state_only_writes_without_mutating_file() {
     let dir = TempDir::new();
     let path = dir.file();
-    let writer = Arc::new(JournalStorage::open(&path).expect("open journal"));
+    let writer = Arc::new(JournalStorage::try_new(&path).expect("open journal"));
     let reader_storage: Arc<dyn Storage> =
-        Arc::new(JournalStorage::open_read_only(&path).expect("open read-only journal"));
+        Arc::new(JournalStorage::try_new_read_only(&path).expect("open read-only journal"));
     let mut before = None;
     assert_refresh_catches_state_only_writes(writer.as_ref(), reader_storage, || {
         before = Some(fs::read(&path).expect("read journal before refresh"));
@@ -1100,7 +1098,7 @@ fn snapshot_legacy_fan_fallback_and_retry_sibling_are_explicit() {
         .expect("create study");
     let legacy_trial = complete_trial(&storage, study, 0.0);
     let retry_trial = complete_trial(&storage, study, 1.0);
-    let fan = ReplicateFan::from_tune(vec![ReplicateResult::new(0, 7, vec![0.75])]);
+    let fan = ReplicateFan::new_with_tune(vec![ReplicateResult::new(0, 7, vec![0.75])]);
 
     storage
         .put_state(
@@ -1115,7 +1113,7 @@ fn snapshot_legacy_fan_fallback_and_retry_sibling_are_explicit() {
         )
         .expect("store retry sibling");
 
-    let reader = StudyReader::new(Arc::new(storage), study).expect("read legacy fan");
+    let reader = StudyReader::try_new(Arc::new(storage), study).expect("read legacy fan");
     assert_eq!(reader.snapshot().trial_fan(legacy_trial), Some(&fan));
     assert_eq!(reader.snapshot().trial_fan(retry_trial), None);
 }
@@ -1147,7 +1145,7 @@ fn snapshot_canonical_fan_errors_never_fall_back_to_legacy() {
             .create_study(StudyConfig::new(format!("canonical-fan-{name}")))
             .expect("create study");
         let trial = complete_trial(&storage, study, 0.0);
-        let legacy = ReplicateFan::from_tune(vec![ReplicateResult::new(0, 9, vec![0.5])]);
+        let legacy = ReplicateFan::new_with_tune(vec![ReplicateResult::new(0, 9, vec![0.5])]);
         storage
             .put_state(
                 Scope::Trial(trial),
@@ -1157,7 +1155,7 @@ fn snapshot_canonical_fan_errors_never_fall_back_to_legacy() {
             .expect("store legacy fan");
         storage
             .put_state(
-                fan_scope(study, trial),
+                atune_core::seed_protocol::fan_scope(study, trial),
                 StateBlob::new(
                     if unknown_kind {
                         "third-party.fan"
@@ -1170,7 +1168,7 @@ fn snapshot_canonical_fan_errors_never_fall_back_to_legacy() {
             )
             .expect("store canonical fan");
 
-        let result = StudyReader::new(Arc::new(storage), study);
+        let result = StudyReader::try_new(Arc::new(storage), study);
         if unknown_kind || version != FAN_BLOB_VERSION {
             assert!(matches!(result, Err(Error::Incompatible { .. })));
         } else {
@@ -1190,11 +1188,11 @@ fn snapshot_rejects_same_version_fan_with_wrong_row_arity() {
         .create_study(StudyConfig::new("malformed-fan"))
         .expect("create study");
     let trial = complete_trial(&storage, study, 0.0);
-    let malformed = ReplicateFan::from_tune(vec![ReplicateResult::new(0, 7, vec![0.0, 1.0])]);
+    let malformed = ReplicateFan::new_with_tune(vec![ReplicateResult::new(0, 7, vec![0.0, 1.0])]);
     put_fan(&storage, study, trial, &malformed);
 
     assert!(matches!(
-        StudyReader::new(Arc::new(storage), study),
+        StudyReader::try_new(Arc::new(storage), study),
         Err(Error::Conflict(_))
     ));
 }
@@ -1216,7 +1214,7 @@ fn snapshot_unknown_legacy_fan_kind_is_incompatible() {
         .expect("store unknown legacy state");
 
     assert!(matches!(
-        StudyReader::new(Arc::new(storage), study),
+        StudyReader::try_new(Arc::new(storage), study),
         Err(Error::Incompatible { .. })
     ));
 }
@@ -1332,12 +1330,12 @@ fn snapshot_emits_structural_counts_once_per_read() {
         .expect("create study");
     let first = complete_trial(storage.as_ref(), study, 0.0);
     let _second = complete_trial(storage.as_ref(), study, 1.0);
-    let fan = ReplicateFan::from_tune(vec![ReplicateResult::new(0, 31, vec![0.5])]);
+    let fan = ReplicateFan::new_with_tune(vec![ReplicateResult::new(0, 31, vec![0.5])]);
     put_fan(storage.as_ref(), study, first, &fan);
     let _pending = create_pending(storage.as_ref(), study, 7, 2.0);
 
     tracing::subscriber::with_default(capture, || {
-        StudyReader::new(Arc::<MemStorage>::clone(&storage), study).expect("read study");
+        StudyReader::try_new(Arc::<MemStorage>::clone(&storage), study).expect("read study");
     });
 
     let events = events.lock().expect("metric capture lock").clone();
@@ -1381,18 +1379,18 @@ fn journal_snapshot_emits_structural_counts_once_per_read() {
     let capture = SnapshotMetricCapture(Arc::clone(&events));
 
     let dir = TempDir::new();
-    let storage = Arc::new(JournalStorage::open(dir.file()).expect("open journal"));
+    let storage = Arc::new(JournalStorage::try_new(dir.file()).expect("open journal"));
     let study = storage
         .create_study(StudyConfig::new("journal-snapshot-metrics"))
         .expect("create study");
     let first = complete_trial(storage.as_ref(), study, 0.0);
     let _second = complete_trial(storage.as_ref(), study, 1.0);
-    let fan = ReplicateFan::from_tune(vec![ReplicateResult::new(0, 31, vec![0.5])]);
+    let fan = ReplicateFan::new_with_tune(vec![ReplicateResult::new(0, 31, vec![0.5])]);
     put_fan(storage.as_ref(), study, first, &fan);
     let _pending = create_pending(storage.as_ref(), study, 7, 2.0);
 
     tracing::subscriber::with_default(capture, || {
-        StudyReader::new(storage, study).expect("read journal study");
+        StudyReader::try_new(storage, study).expect("read journal study");
     });
 
     let events = events.lock().expect("metric capture lock").clone();
@@ -1781,9 +1779,9 @@ impl Storage for LineageStorageSpy {
 #[test]
 fn lineage_uses_one_hydrated_snapshot_and_preserves_genealogy() {
     let storage = Arc::new(LineageStorageSpy::new());
-    let space = SpaceSchema::new([ParamSpec::new(
+    let space = SpaceSchema::try_new([ParamSpec::try_new(
         "lr",
-        Distribution::float(0.0, 1.0).expect("valid distribution"),
+        Distribution::try_new_with_float(0.0, 1.0).expect("valid distribution"),
     )
     .expect("valid parameter")])
     .expect("valid space");
@@ -1794,7 +1792,10 @@ fn lineage_uses_one_hydrated_snapshot_and_preserves_genealogy() {
     let mut root_params = Assignment::new();
     root_params.insert("lr", ParamValue::F64(0.1));
     let root = storage
-        .create_trial(study_id, Some(TrialTemplate::fixed(root_params)))
+        .create_trial(
+            study_id,
+            Some(TrialTemplate::new_with_fixed_params(root_params)),
+        )
         .expect("create root");
     assert!(
         storage
@@ -1813,7 +1814,13 @@ fn lineage_uses_one_hydrated_snapshot_and_preserves_genealogy() {
     let mut child_params = Assignment::new();
     child_params.insert("lr", ParamValue::F64(0.12));
     let child = storage
-        .create_trial(study_id, Some(TrialTemplate::fork(root.id, child_params)))
+        .create_trial(
+            study_id,
+            Some(TrialTemplate::new_with_parent_and_mutation(
+                root.id,
+                child_params,
+            )),
+        )
         .expect("create child");
     assert!(
         storage

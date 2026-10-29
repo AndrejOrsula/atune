@@ -23,6 +23,7 @@ use atune_core::sampler::{Qmc, Random, Sampler};
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
+use std::collections::BTreeSet;
 
 const STUDY: StudyId = StudyId::new(1);
 
@@ -37,7 +38,7 @@ fn close(got: f64, want: f64, tol: f64, what: &str) {
 /// THE GP POSTERIOR GOLDEN.
 ///
 /// A small hand-computable case with **fixed** hyperparameters (bypassing the
-/// median heuristic via [`Gp::with_hyperparameters`]), asserting the posterior
+/// median heuristic via [`Gp::try_new_with_hyperparameters`]), asserting the posterior
 /// `μ(x*)` and `σ²(x*)` against a 50-digit `mpmath` evaluation of the exact
 /// kernel algebra `μ = k*ᵀK⁻¹y`, `σ² = k(x*,x*) − k*ᵀK⁻¹k*`. This pins the
 /// Cholesky solve: a sign error in `α`, a transposed solve, or a wrong `k*`
@@ -48,7 +49,8 @@ fn gp_posterior_matches_the_kernel_algebra() {
     // Two 1-D points X = {0, 1}, targets y = {-1, +1}, ℓ = 1, σ_f² = 1,
     // σ_n² = 1e-6.
     let gp =
-        Gp::with_hyperparameters(&[vec![0.0], vec![1.0]], &[-1.0, 1.0], 1.0, 1.0, 1e-6).unwrap();
+        Gp::try_new_with_hyperparameters(&[vec![0.0], vec![1.0]], &[-1.0, 1.0], 1.0, 1.0, 1e-6)
+            .unwrap();
 
     // (x*, μ, σ²) from mpmath at 50 dps.
     let cases: &[(f64, f64, f64)] = &[
@@ -64,7 +66,7 @@ fn gp_posterior_matches_the_kernel_algebra() {
 
     // A 3-point asymmetric case with non-trivial hyperparameters: X = {0.1, 0.5,
     // 0.9}, y = {1, -2, 0.5}, ℓ = 0.3, σ_f² = 2, σ_n² = 1e-4.
-    let gp3 = Gp::with_hyperparameters(
+    let gp3 = Gp::try_new_with_hyperparameters(
         &[vec![0.1], vec![0.5], vec![0.9]],
         &[1.0, -2.0, 0.5],
         0.3,
@@ -85,10 +87,10 @@ fn gp_posterior_matches_the_kernel_algebra() {
 /// THE STANDARDIZED-FRAME GOLDEN.
 ///
 /// Every *other* posterior/logEI golden builds the GP through
-/// [`Gp::with_hyperparameters`], which pins `target_mean = 0` and
+/// [`Gp::try_new_with_hyperparameters`], which pins `target_mean = 0` and
 /// `target_std = 1` — so the standardize / un-standardize round-trip is an
 /// identity no-op and is never actually exercised. This golden closes that gap:
-/// it fits a real [`Gp::fit`] on **non-zero-mean, non-unit-scale** targets
+/// it fits a real [`Gp::try_new`] on **non-zero-mean, non-unit-scale** targets
 /// (`y = [10, 12, 8, 11]`, so `target_mean = 10.25` and
 /// `target_std = √(35/16) ≈ 1.479`), then pins three things a 60-dps `mpmath`
 /// reference computes *independently* from the documented equations:
@@ -110,7 +112,7 @@ fn gp_posterior_matches_the_kernel_algebra() {
 fn fit_standardizes_and_posterior_and_acquisition_share_the_frame() {
     // ℓ = median pairwise distance of {0.1, 0.4, 0.6, 0.9} = 0.4; σ_f² = 1,
     // σ_n² = 1e-6; mean = 10.25, std = √(35/16) ≈ 1.479019945774904.
-    let gp = Gp::fit(
+    let gp = Gp::try_new(
         &[vec![0.1], vec![0.4], vec![0.6], vec![0.9]],
         &[10.0, 12.0, 8.0, 11.0],
     )
@@ -155,8 +157,8 @@ fn extreme_target_spread_is_finite_or_refused_by_both_fit_paths() {
     let targets = [-1e308, 1e308];
 
     for fit in [
-        Gp::fit(&inputs, &targets),
-        Gp::fit_mle(&inputs, &targets, 17),
+        Gp::try_new(&inputs, &targets),
+        Gp::try_new_with_mle(&inputs, &targets, 17),
     ] {
         match fit {
             Ok(gp) => {
@@ -182,8 +184,8 @@ fn large_constant_targets_remain_finite_in_both_fit_paths() {
     let targets = [1e308, 1e308];
 
     for fit in [
-        Gp::fit(&inputs, &targets),
-        Gp::fit_mle(&inputs, &targets, 17),
+        Gp::try_new(&inputs, &targets),
+        Gp::try_new_with_mle(&inputs, &targets, 17),
     ] {
         let gp = fit.expect("a finite constant target has representable variance");
         let (mean, variance) = gp.posterior(&[0.5]);
@@ -203,12 +205,13 @@ fn public_constructors_reject_ragged_training_inputs() {
     let inputs = [vec![0.0], vec![0.5, 0.75]];
     let targets = [0.0, 1.0];
 
-    Gp::fit(&inputs, &targets).expect_err("fit");
-    Gp::fit_mle(&inputs, &targets, 17).expect_err("fit_mle");
+    let _ = Gp::try_new(&inputs, &targets).expect_err("fit");
+    let _ = Gp::try_new_with_mle(&inputs, &targets, 17).expect_err("fit_mle");
 
-    Gp::with_hyperparameters(&inputs, &targets, 0.5, 1.0, 1e-6).expect_err("with_hyperparameters");
+    let _ = Gp::try_new_with_hyperparameters(&inputs, &targets, 0.5, 1.0, 1e-6)
+        .expect_err("with_hyperparameters");
 
-    Gp::fit_map(&inputs, &targets, &[], false).expect_err("fit_map control");
+    let _ = Gp::try_new_with_map(&inputs, &targets, &[], false).expect_err("fit_map control");
 }
 
 /// The internal model boundary must account for signal amplitude when it checks
@@ -220,7 +223,7 @@ fn inverse_variance_bound_includes_signal_amplitude() {
     let inputs = vec![vec![0.0], vec![1.0]];
     let targets = vec![-0.5, 0.5];
     let build = |target_std| {
-        Gp::build(
+        Gp::try_new_with_kernel(
             inputs.clone(),
             targets.clone(),
             Kernel::new(0.5, 1e3),
@@ -262,7 +265,8 @@ fn inverse_variance_bound_includes_signal_amplitude() {
 #[test]
 fn posterior_interpolates_and_variance_collapses_at_data() {
     let gp =
-        Gp::with_hyperparameters(&[vec![0.2], vec![0.8]], &[3.0, -1.0], 0.5, 1.0, 1e-8).unwrap();
+        Gp::try_new_with_hyperparameters(&[vec![0.2], vec![0.8]], &[3.0, -1.0], 0.5, 1.0, 1e-8)
+            .unwrap();
     let (mean_at_data, var_at_data) = gp.posterior(&[0.2]);
     close(mean_at_data, 3.0, 1e-3, "μ at a training point ≈ y");
     assert!(
@@ -275,9 +279,9 @@ fn posterior_interpolates_and_variance_collapses_at_data() {
 }
 
 fn unit_bowl_space() -> SpaceSchema {
-    SpaceSchema::new([
-        ParamSpec::new("x", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
-        ParamSpec::new("y", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
+    SpaceSchema::try_new([
+        ParamSpec::try_new("x", Distribution::try_new_with_float(-5.0, 5.0).unwrap()).unwrap(),
+        ParamSpec::try_new("y", Distribution::try_new_with_float(-5.0, 5.0).unwrap()).unwrap(),
     ])
     .unwrap()
 }
@@ -287,7 +291,7 @@ fn view(space: Option<SpaceSchema>) -> StudyView {
 }
 
 fn meta(seed: u64, number: u64) -> TrialMeta {
-    TrialMeta::derive(TrialId::new(number + 1), TrialNumber::new(number), seed)
+    TrialMeta::new_with_study_seed(TrialId::new(number + 1), TrialNumber::new(number), seed)
 }
 
 /// A sphere over the 2-D space, for generating plausible completed trials.
@@ -471,9 +475,13 @@ fn optuna_search_uses_2048_deterministic_sobol_candidates() {
     // Without mixed-space search, candidate coordinates stay continuous even
     // for integer distributions. Generating through those distributions would
     // collapse the design to only two values on this axis.
-    let discrete = SpaceSchema::new([
-        ParamSpec::new("x", Distribution::int(0, 1).unwrap()).unwrap(),
-        ParamSpec::new("y", Distribution::float_log(1e-8, 1e8).unwrap()).unwrap(),
+    let discrete = SpaceSchema::try_new([
+        ParamSpec::try_new("x", Distribution::try_new_with_int(0, 1).unwrap()).unwrap(),
+        ParamSpec::try_new(
+            "y",
+            Distribution::try_new_with_log_float(1e-8, 1e8).unwrap(),
+        )
+        .unwrap(),
     ])
     .unwrap();
     let candidates = optuna_candidates(
@@ -579,8 +587,12 @@ fn optuna_search_composes_with_the_other_model_depth_settings() {
 #[test]
 fn optuna_candidates_vary_uniform_fallback_axes() {
     let dimensions = atune_core::sampler::SOBOL_DIMENSIONS + 1;
-    let space = SpaceSchema::new((0..dimensions).map(|axis| {
-        ParamSpec::new(format!("p{axis}"), Distribution::float(0.0, 1.0).unwrap()).unwrap()
+    let space = SpaceSchema::try_new((0..dimensions).map(|axis| {
+        ParamSpec::try_new(
+            format!("p{axis}"),
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+        )
+        .unwrap()
     }))
     .unwrap();
     let study = view(Some(space.clone()));
@@ -613,12 +625,12 @@ fn define_by_run_falls_back_to_independent_draws() {
     );
 
     let assignment = gp
-        .sample_relative(&view, &meta(3, 0), &SpaceSchema::empty())
+        .sample_relative(&view, &meta(3, 0), &SpaceSchema::new())
         .unwrap();
     assert!(assignment.is_empty());
 
     // The independent fallback is the uniform draw, in support.
-    let dist = Distribution::float_log(1e-5, 1e-1).unwrap();
+    let dist = Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap();
     let value = gp
         .sample_independent(&view, &meta(3, 0), "lr", &dist)
         .unwrap();
@@ -664,12 +676,24 @@ fn multi_objective_falls_back_without_panicking() {
 /// GP-EI drives it through the one unit-space kernel.
 #[test]
 fn every_kind_is_in_support_when_the_gp_drives() {
-    let space = SpaceSchema::new([
-        ParamSpec::new("lr", Distribution::float_log(1e-5, 1e-1).unwrap()).unwrap(),
-        ParamSpec::new("step", Distribution::float_step(0.0, 11.0, 3.0).unwrap()).unwrap(),
-        ParamSpec::new("layers", Distribution::int(1, 8).unwrap()).unwrap(),
-        ParamSpec::new("opt", Distribution::cat_labels(["adam", "sgd"]).unwrap()).unwrap(),
-        ParamSpec::new("amp", Distribution::boolean()).unwrap(),
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new(
+            "lr",
+            Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new(
+            "step",
+            Distribution::try_new_with_stepped_float(0.0, 11.0, 3.0).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("layers", Distribution::try_new_with_int(1, 8).unwrap()).unwrap(),
+        ParamSpec::try_new(
+            "opt",
+            Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("amp", Distribution::new_with_boolean()).unwrap(),
     ])
     .unwrap();
 
@@ -731,20 +755,20 @@ fn usable_behind_a_trait_object() {
 #[test]
 fn optuna_search_pads_and_rounds_numeric_grids() {
     let distributions = [
-        Distribution::int(-5, 1).unwrap(),
-        Distribution::float_step(-2.0, 2.0, 0.5).unwrap(),
-        Distribution::int_log(1, 9).unwrap(),
-        Distribution::int(3, 3).unwrap(),
-        Distribution::int(i64::MAX - 4, i64::MAX).unwrap(),
+        Distribution::try_new_with_int(-5, 1).unwrap(),
+        Distribution::try_new_with_stepped_float(-2.0, 2.0, 0.5).unwrap(),
+        Distribution::try_new_with_log_int(1, 9).unwrap(),
+        Distribution::try_new_with_int(3, 3).unwrap(),
+        Distribution::try_new_with_int(i64::MAX - 4, i64::MAX).unwrap(),
     ];
-    let space = SpaceSchema::new(
+    let space = SpaceSchema::try_new(
         distributions
             .iter()
             .enumerate()
-            .map(|(i, d)| ParamSpec::new(format!("p{i}"), d.clone()).unwrap()),
+            .map(|(i, d)| ParamSpec::try_new(format!("p{i}"), d.clone()).unwrap()),
     )
     .unwrap();
-    let optuna = Axes::optuna(&space);
+    let optuna = Axes::new_with_optuna(&space);
     let legacy = Axes::new(&space, true);
     for (axis, dist) in distributions.iter().enumerate() {
         for value in dist.grid_values().unwrap() {
@@ -850,13 +874,17 @@ fn optuna_search_roulette_uses_ei_weights_without_replacement() {
 /// dozens of times. This trace exercises selection, fitting and refinement.
 #[test]
 fn optuna_search_does_not_replay_the_continuous_incumbent() {
-    let space = SpaceSchema::new((0..8).map(|i| {
-        ParamSpec::new(format!("p{i}"), Distribution::float(-5.12, 2.12).unwrap()).unwrap()
+    let space = SpaceSchema::try_new((0..8).map(|i| {
+        ParamSpec::try_new(
+            format!("p{i}"),
+            Distribution::try_new_with_float(-5.12, 2.12).unwrap(),
+        )
+        .unwrap()
     }))
     .unwrap();
     let mut history = view(Some(space.clone()));
     let sampler = GpEi::new().with_ard(true).with_optuna_search(true);
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let mut repeats = 0;
     for number in 0..60 {
         let params = sampler

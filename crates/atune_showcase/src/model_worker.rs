@@ -1,7 +1,8 @@
 //! Browser-worker entry and plain-object protocol with `Float64Array` samples.
 
 use js_sys::{Float64Array, Object, Reflect};
-use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{DedicatedWorkerGlobalScope, MessageEvent};
 
 use crate::belief::{Belief, ModelMap};
@@ -35,21 +36,21 @@ fn object(kind: &str) -> Result<Object, JsValue> {
 
 fn set_key(object: &Object, key: ModelKey) -> Result<(), JsValue> {
     // Strings preserve all generation/count bits across JavaScript's numbers.
-    set(object, "generation", &key.0.to_string().into())?;
-    set(object, "completed", &key.1.to_string().into())?;
-    set(object, "map", &key.2.slug().into())
+    set(object, "generation", &key.generation.to_string().into())?;
+    set(object, "completed", &key.completed.to_string().into())?;
+    set(object, "map", &key.map.slug().into())
 }
 
 fn key(object: &JsValue) -> Result<ModelKey, JsValue> {
-    Ok((
-        string(object, "generation")?
+    Ok(ModelKey {
+        generation: string(object, "generation")?
             .parse()
             .map_err(|_| invalid())?,
-        string(object, "completed")?
+        completed: string(object, "completed")?
             .parse()
             .map_err(|_| invalid())?,
-        ModelMap::from_slug(&string(object, "map")?).ok_or_else(invalid)?,
-    ))
+        map: ModelMap::from_slug(&string(object, "map")?).ok_or_else(invalid)?,
+    })
 }
 
 fn set_array(object: &Object, name: &str, values: &[f64]) -> Result<(), JsValue> {
@@ -187,7 +188,7 @@ fn execute(request: ModelRequest, latest: &mut Option<(ModelKey, Belief)>) -> Mo
             inputs,
             targets,
         } => {
-            let fitted = model_job::fit(key.2, model_job::size(inputs.len()), &inputs, &targets);
+            let fitted = model_job::fit(key.map, model_job::size(inputs.len()), &inputs, &targets);
             let raster = fitted.map(|(belief, raster)| {
                 *latest = Some((key, belief));
                 raster

@@ -32,8 +32,58 @@ def test_freshness_uses_a_true_upgrade_command(
     monkeypatch.setattr(locks.subprocess, "run", fake_compile)
     assert locks.check_freshness(input_path, lock_path) == []
     assert "--upgrade" in captured
+    cutoff = locks.exclude_newer()
+    assert captured[captured.index("--exclude-newer") + 1] == cutoff
     custom = captured[captured.index("--custom-compile-command") + 1]
     assert "--upgrade" in custom
+    assert f" --exclude-newer {cutoff} " in custom
+
+
+def test_every_lock_header_records_the_one_resolution_instant() -> None:
+    # the release locks and the documentation lock resolve at the same
+    # recorded instant, so moving it is one edit plus a regeneration.
+    cutoff = locks.exclude_newer()
+    headers = {
+        lock_path: (locks.ROOT / lock_path).read_text(encoding="utf-8").splitlines()[1]
+        for lock_path in [
+            *(lock_path for _, lock_path in locks.LOCK_SPECS),
+            Path("docs/requirements.txt"),
+        ]
+    }
+    assert len(headers) == 15
+    for lock_path, header in headers.items():
+        assert header.startswith(
+            f"#    uv pip compile --upgrade --exclude-newer {cutoff} "
+        ), lock_path
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "2026-10-29\n",
+        "2026-10-29T00:00:00+01:00\n",
+        "2026-13-01T00:00:00Z\n",
+        "2026-10-29T00:00:00Z\n2026-10-30T00:00:00Z\n",
+        "# only a comment\n",
+    ],
+    ids=["local-date", "offset", "month-13", "two-instants", "empty"],
+)
+def test_an_unusable_resolution_instant_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    instant = tmp_path / "python-lock-exclude-newer"
+    instant.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError):
+        locks.exclude_newer(instant)
+
+    def no_compile(command: list[str], **_: object) -> SimpleNamespace:
+        raise AssertionError(f"uv ran without a resolution instant: {command}")
+
+    monkeypatch.setattr(locks, "EXCLUDE_NEWER", instant)
+    monkeypatch.setattr(locks.subprocess, "run", no_compile)
+    input_path, lock_path = locks.LOCK_SPECS[0]
+    [failure] = locks.check_freshness(input_path, lock_path)
+    assert failure.startswith("no lock resolution instant:")
 
 
 def test_a_python_floor_reaches_the_command_and_its_header(

@@ -22,8 +22,8 @@
 //! multi-fidelity incumbents — so a documentation page quoting them can cite a
 //! committed file instead of transcribed stdout.
 
-use atune_bench::dehb_bench::{DeKnobs, MultiFidelity, run_dehb, run_full_fidelity};
-use atune_bench::{Problem, SamplerKind, optimize};
+use atune_bench::dehb_bench::{DeKnobs, MultiFidelity};
+use atune_bench::{Problem, SamplerKind};
 use serde_json::json;
 use std::process::ExitCode;
 
@@ -39,13 +39,13 @@ const DEFAULT_UNIT_BUDGET: u64 = 1440;
 /// The problems the printer sweeps, built fresh each run.
 fn problems() -> Vec<Problem> {
     vec![
-        Problem::sphere(2),
-        Problem::sphere(5),
-        Problem::shifted_sphere(2),
-        Problem::shifted_sphere(5),
-        Problem::rastrigin(2),
-        Problem::ackley(2),
-        Problem::branin(),
+        Problem::new_with_sphere(2),
+        Problem::new_with_sphere(5),
+        Problem::new_with_shifted_sphere(2),
+        Problem::new_with_shifted_sphere(5),
+        Problem::new_with_rastrigin(2),
+        Problem::new_with_ackley(2),
+        Problem::new_with_branin(),
     ]
 }
 
@@ -58,7 +58,8 @@ fn mean_curve(
 ) -> Result<Vec<f64>, String> {
     let mut acc = vec![0.0; budget];
     for seed in 0..seeds {
-        let curve = optimize(&*kind.build(), problem, seed, budget).map_err(|e| e.to_string())?;
+        let curve = atune_bench::optimize(&*kind.build(), problem, seed, budget)
+            .map_err(|e| e.to_string())?;
         for (a, v) in acc.iter_mut().zip(curve.values()) {
             *a += *v;
         }
@@ -227,9 +228,9 @@ fn multi_fidelity(seeds: u64) -> Result<Vec<serde_json::Value>, String> {
          quality is the true value of the best configuration evaluated at the FULL budget\n"
     );
     let problems = [
-        ("bowl", MultiFidelity::bowl()),
-        ("rugged", MultiFidelity::rugged()),
-        ("wide-bowl", MultiFidelity::wide_bowl()),
+        ("bowl", MultiFidelity::try_new_with_bowl()),
+        ("rugged", MultiFidelity::try_new_with_rugged()),
+        ("wide-bowl", MultiFidelity::try_new_with_wide_bowl()),
     ];
     let mut sections = Vec::new();
     for (label, built) in problems {
@@ -238,12 +239,22 @@ fn multi_fidelity(seeds: u64) -> Result<Vec<serde_json::Value>, String> {
         println!("{label} ({}, ladder {ladder:?})", problem.name());
         let mut rows: Vec<(String, f64, f64)> = Vec::new();
         for seed in 0..seeds.max(1) {
-            let dehb = run_dehb(&problem, DeKnobs::reference(), DEFAULT_UNIT_BUDGET, seed)
-                .map_err(|e| e.to_string())?;
+            let dehb = atune_bench::dehb_bench::run_dehb(
+                &problem,
+                DeKnobs::new(),
+                DEFAULT_UNIT_BUDGET,
+                seed,
+            )
+            .map_err(|e| e.to_string())?;
             accumulate(&mut rows, "dehb", dehb.incumbent_true, dehb.evaluations());
             for kind in [SamplerKind::Random, SamplerKind::Tpe] {
-                let run = run_full_fidelity(&problem, kind, DEFAULT_UNIT_BUDGET, seed)
-                    .map_err(|e| e.to_string())?;
+                let run = atune_bench::dehb_bench::run_full_fidelity(
+                    &problem,
+                    kind,
+                    DEFAULT_UNIT_BUDGET,
+                    seed,
+                )
+                .map_err(|e| e.to_string())?;
                 accumulate(
                     &mut rows,
                     kind.label(),

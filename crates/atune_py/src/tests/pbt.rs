@@ -1,8 +1,9 @@
 //! The `Pbt` and `Pb2` schedulers: forks, recipes, estimands and validation.
 
 use pyo3::prelude::*;
+use std::collections::{BTreeMap, HashSet};
 
-use super::run;
+use super::support;
 
 /// 19. A PBT study materializes fork children and `lineage()` shows them: at
 ///     least one node reports `is_fork == True` with a parent.
@@ -14,7 +15,7 @@ use super::run;
 fn pbt_forks_appear_in_lineage() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"pbt_forks",
             cr#"
@@ -62,7 +63,7 @@ n_trials = len(study.trials)
 fn pbt_fork_recipes_are_exported() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"pbt_recipe",
             cr#"
@@ -124,7 +125,7 @@ except atune.AtuneError as error:
 fn pbt_estimands_and_the_resource_ledger_are_exported() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"pbt_estimands",
             cr#"
@@ -199,17 +200,14 @@ top_amounts = (top_entry.trained, top_entry.lineage, top_entry.age,
         let ledger_shape: (String, usize, bool) =
             module.getattr("ledger_shape").unwrap().extract().unwrap();
         assert_eq!(ledger_shape, ("steps".to_owned(), 20, true));
-        let top_evaluations: std::collections::BTreeMap<String, usize> = module
+        let top_evaluations: BTreeMap<String, usize> = module
             .getattr("top_evaluations")
             .unwrap()
             .extract()
             .unwrap();
         assert_eq!(
             top_evaluations,
-            std::collections::BTreeMap::from([
-                ("checkpoint".to_owned(), 2),
-                ("recipe".to_owned(), 2)
-            ])
+            BTreeMap::from([("checkpoint".to_owned(), 2), ("recipe".to_owned(), 2)])
         );
         let top_amounts: (u64, u64, u64, bool) =
             module.getattr("top_amounts").unwrap().extract().unwrap();
@@ -226,7 +224,7 @@ top_amounts = (top_entry.trained, top_entry.lineage, top_entry.age,
 fn pbt_restarts_are_configurable_and_validated() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"pbt_restart",
             cr#"
@@ -275,26 +273,18 @@ for keywords in (dict(restart="shrink_perturb"),
         assert_eq!(n_plain, 0, "the default still forks");
         let fresh_keys: Vec<String> = module.getattr("fresh_keys").unwrap().extract().unwrap();
         assert_eq!(fresh_keys, ["mode", "seed"]);
-        let fresh_shape: (
-            String,
-            Option<String>,
-            std::collections::HashSet<Option<String>>,
-        ) = module.getattr("fresh_shape").unwrap().extract().unwrap();
+        let fresh_shape: (String, Option<String>, HashSet<Option<String>>) =
+            module.getattr("fresh_shape").unwrap().extract().unwrap();
         assert_eq!(
             fresh_shape,
             (
                 "fresh".to_owned(),
                 None,
-                std::collections::HashSet::from([Some("fresh".to_owned())])
+                HashSet::from([Some("fresh".to_owned())])
             )
         );
-        let shrunk_shape: (
-            String,
-            f64,
-            f64,
-            Option<String>,
-            std::collections::HashSet<Option<String>>,
-        ) = module.getattr("shrunk_shape").unwrap().extract().unwrap();
+        let shrunk_shape: (String, f64, f64, Option<String>, HashSet<Option<String>>) =
+            module.getattr("shrunk_shape").unwrap().extract().unwrap();
         assert_eq!(
             shrunk_shape,
             (
@@ -302,7 +292,7 @@ for keywords in (dict(restart="shrink_perturb"),
                 0.5,
                 0.01,
                 Some("ckpt".to_owned()),
-                std::collections::HashSet::from([Some("shrink_perturb".to_owned())])
+                HashSet::from([Some("shrink_perturb".to_owned())])
             )
         );
         let errors: Vec<Option<String>> = module.getattr("errors").unwrap().extract().unwrap();
@@ -332,7 +322,7 @@ for keywords in (dict(restart="shrink_perturb"),
 fn pb2_scheduler_forks_replays_and_validates() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"pb2_scheduler",
             cr#"
@@ -403,7 +393,7 @@ for keywords in (dict(start_fitness=True),
 fn pbt_accepts_a_horizon_and_a_tie_policy() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"pbt_knobs",
             cr#"

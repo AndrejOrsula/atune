@@ -26,7 +26,7 @@
 imports = [
   "from collections.abc import Callable, Iterable, Mapping, Sequence",
   "from enum import Enum",
-  "from typing import Any, TypeAlias, TypeVar",
+  "from typing import Any, Literal, TypeAlias, TypeVar",
   "",
   "import datetime",
   "import numpy.typing",
@@ -188,7 +188,7 @@ returns = "ResourceLedger"
 
 [symbols."atune.Study.tell"]
 returns = "None"
-params = { trial = "Trial", values = "float | Sequence[float] | None", state = "str | TrialState | None" }
+params = { trial = "Trial", values = "float | Sequence[float] | None", state = "Literal[\"complete\", \"pruned\", \"failed\"] | TrialState | None" }
 
 [symbols."atune.Study.trials"]
 returns = "list[FrozenTrial]"

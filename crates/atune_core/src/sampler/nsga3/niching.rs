@@ -132,6 +132,57 @@ pub(super) fn normalize(objectives: &mut [Vec<f64>]) {
         return;
     };
     let m = first.len();
+    let axis_scales = overflow_axis_scales(objectives, m);
+    let shared_scale = axis_scales.iter().copied().fold(1.0_f64, f64::min);
+    scale_overflowing_axes(objectives, &axis_scales, shared_scale);
+    translate_to_ideal(objectives, m);
+
+    let extremes = extreme_points(objectives, &axis_scales, shared_scale, m);
+    let (inverse, fallback_maxima) = inverse_intercepts(objectives, extremes, m);
+    rescale_by_intercepts(objectives, &inverse, fallback_maxima.as_deref());
+}
+
+fn overflow_axis_scales(objectives: &[Vec<f64>], m: usize) -> Vec<f64> {
+    // Preserve the existing arithmetic and its seeded outcomes for ordinary
+    // objective ranges. A finite `value - ideal` can overflow only when a
+    // negative ideal and a positive value span more than `f64::MAX`; in that
+    // case scale only those axes. Adjusting the ASF weights by the same axis
+    // scales preserves its original comparisons without shrinking unrelated
+    // axes, and the scale leaves headroom for the off-axis multiplier.
+    (0..m)
+        .map(|axis| {
+            let ideal = objectives
+                .iter()
+                .filter_map(|row| row.get(axis).copied())
+                .fold(f64::INFINITY, f64::min);
+            let range_overflows = ideal.is_finite()
+                && ideal < 0.0
+                && objectives
+                    .iter()
+                    .filter_map(|row| row.get(axis).copied())
+                    .any(|value| value.is_finite() && value > 0.0 && !(value - ideal).is_finite());
+            if range_overflows {
+                0.25 / ASF_OFF_AXIS_WEIGHT
+            } else {
+                1.0
+            }
+        })
+        .collect()
+}
+
+fn scale_overflowing_axes(objectives: &mut [Vec<f64>], axis_scales: &[f64], shared_scale: f64) {
+    if shared_scale < 1.0 {
+        for row in objectives.iter_mut() {
+            for (axis, value) in row.iter_mut().enumerate() {
+                if let Some(scale) = axis_scales.get(axis) {
+                    *value *= scale;
+                }
+            }
+        }
+    }
+}
+
+fn translate_to_ideal(objectives: &mut [Vec<f64>], m: usize) {
     for axis in 0..m {
         let ideal = objectives
             .iter()
@@ -143,18 +194,24 @@ pub(super) fn normalize(objectives: &mut [Vec<f64>]) {
             }
         }
     }
+}
 
-    let extremes: Vec<Vec<f64>> = (0..m)
+fn extreme_points(
+    objectives: &[Vec<f64>],
+    axis_scales: &[f64],
+    shared_scale: f64,
+    m: usize,
+) -> Vec<Vec<f64>> {
+    (0..m)
         .map(|axis| {
             let asf = |row: &[f64]| -> f64 {
                 row.iter()
                     .enumerate()
                     .map(|(k, value)| {
-                        if k == axis {
-                            *value
-                        } else {
-                            value * ASF_OFF_AXIS_WEIGHT
-                        }
+                        let axis_scale = axis_scales.get(k).copied().unwrap_or(1.0);
+                        let original_weight = if k == axis { 1.0 } else { ASF_OFF_AXIS_WEIGHT };
+                        let adjusted_weight = shared_scale / axis_scale * original_weight;
+                        value * adjusted_weight
                     })
                     .fold(f64::NEG_INFINITY, f64::max)
             };
@@ -167,8 +224,15 @@ pub(super) fn normalize(objectives: &mut [Vec<f64>]) {
             }
             best.map_or_else(|| vec![0.0; m], |(_, row)| row.to_vec())
         })
-        .collect();
+        .collect()
+}
 
+fn inverse_intercepts(
+    objectives: &[Vec<f64>],
+    extremes: Vec<Vec<f64>>,
+    m: usize,
+) -> (Vec<f64>, Option<Vec<f64>>) {
+    let mut fallback_maxima = None;
     let inverse = solve(extremes, vec![1.0; m])
         .filter(|inverse| {
             inverse
@@ -176,19 +240,40 @@ pub(super) fn normalize(objectives: &mut [Vec<f64>]) {
                 .all(|value| value.is_finite() && *value > 0.0)
         })
         .unwrap_or_else(|| {
-            (0..m)
+            let maxima: Vec<f64> = (0..m)
                 .map(|axis| {
-                    let max = objectives
+                    objectives
                         .iter()
                         .filter_map(|row| row.get(axis).copied())
-                        .fold(0.0_f64, f64::max);
-                    if max > 0.0 { 1.0 / max } else { 1.0 }
+                        .fold(0.0_f64, f64::max)
                 })
-                .collect()
+                .collect();
+            let inverse = maxima
+                .iter()
+                .map(|max| if *max > 0.0 { 1.0 / max } else { 1.0 })
+                .collect();
+            fallback_maxima = Some(maxima);
+            inverse
         });
+    (inverse, fallback_maxima)
+}
+
+fn rescale_by_intercepts(
+    objectives: &mut [Vec<f64>],
+    inverse: &[f64],
+    fallback_maxima: Option<&[f64]>,
+) {
     for row in objectives.iter_mut() {
-        for (value, scale) in row.iter_mut().zip(&inverse) {
-            *value *= scale;
+        let scaled_axes = row.iter_mut().zip(inverse).enumerate();
+        for (axis, (value, scale)) in scaled_axes {
+            if scale.is_finite() {
+                *value *= scale;
+            } else if let Some(max) = fallback_maxima
+                .and_then(|maxima| maxima.get(axis))
+                .filter(|max| **max > 0.0)
+            {
+                *value /= max;
+            }
         }
     }
 }
@@ -240,7 +325,8 @@ fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
         for row in (col + 1)..n {
             let factor = a.get(row)?.get(col)? / pivot;
             if let Some(target) = a.get_mut(row) {
-                for (value, above) in target.iter_mut().zip(&pivot_values).skip(col) {
+                let pivot_row_updates = target.iter_mut().zip(&pivot_values).skip(col);
+                for (value, above) in pivot_row_updates {
                     *value -= factor * above;
                 }
             }
@@ -279,7 +365,8 @@ pub(super) fn associate(objectives: &[Vec<f64>], references: &[Vec<f64>]) -> Vec
         .iter()
         .map(|row| {
             let mut best = (usize::MAX, f64::INFINITY);
-            for (index, (reference, norm)) in references.iter().zip(&norms).enumerate() {
+            let reference_norms = references.iter().zip(&norms).enumerate();
+            for (index, (reference, norm)) in reference_norms {
                 let projection = row.iter().zip(reference).map(|(s, w)| s * w).sum::<f64>() / norm;
                 let distance = row
                     .iter()
@@ -331,7 +418,8 @@ pub(super) fn niche_select(
         *niche_count.entry(*reference).or_insert(0) += 1;
     }
     let mut candidates: BTreeMap<usize, Vec<(f64, usize)>> = BTreeMap::new();
-    for (row, (reference, distance)) in association.iter().enumerate().skip(n_elite) {
+    let non_elite_associations = association.iter().enumerate().skip(n_elite);
+    for (row, (reference, distance)) in non_elite_associations {
         candidates
             .entry(*reference)
             .or_default()

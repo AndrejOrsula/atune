@@ -12,11 +12,12 @@ happens in exactly one place.
 ## Quickstart
 
 ```rust
-use atune::prelude::*;
+use atune::space::Scale;
+use atune::study::{Budget, Study, StudyConfig};
 
 let study = Study::builder()
     .parallelism(4)
-    .budget(Budget::trials(256))
+    .budget(Budget::new_with_trials(256))
     .create(StudyConfig::new("rastrigin").with_seed(42))?;
 
 study.optimize(|ctx| {
@@ -87,8 +88,7 @@ something the facade does not export.
 
 | Path | Contents |
 |---|---|
-| `atune::prelude` | what writing an objective needs, and nothing else |
-| crate root | the same names, for callers who dislike glob imports |
+| crate root and modules | explicit imports for the public facade API |
 | `atune::{attrs, checkpoint, clock, error, exec, id, objective, online, pareto, sampler, scheduler, seed, seed_protocol, space, storage, study, telemetry, trial}` | one module per `atune_core` module, complete enough to *implement* a seam |
 | `atune::{cmaes, gp, pb2, carbs, sqlite, remote, importance, optuna_compat, diagnose}` | the feature-gated algorithms and backends, one module each, present only with the feature named after it |
 | `atune::{transfer, auto_sampler}` | warm-starting a study from a previous one, and the rule-based sampler picker |

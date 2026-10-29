@@ -1,9 +1,15 @@
-use super::{
-    Error, MAX_CONSECUTIVE_LOST_RACES, Objective, Outcome, Result, Study, StudyEvent, TrialCtx,
-    evaluate,
-};
+use super::{Error, Objective, Outcome, Result, Study, StudyEvent, TrialCtx};
 use crate::telemetry::OperationId;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Maximum consecutive lost ask races tolerated by one optimize worker.
+const MAX_CONSECUTIVE_LOST_RACES: u32 = 64;
+
+/// Runs the objective. A panic unwinds through the sequential path, or through
+/// the worker thread boundary when optimize is parallel.
+pub(super) fn evaluate(objective: &dyn Objective, ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
+    objective.evaluate(ctx)
+}
 
 /// Consecutive backpressure retries of `ask` that only yield before a worker
 /// starts sleeping between attempts.
@@ -57,7 +63,7 @@ impl Study {
     /// | budget spent | `Ok(())` |
     /// | [`Error::SpaceExhausted`] from the sampler | `Ok(())` — a grid search ends this way |
     /// | a failing objective | the trial is recorded `Failed` (and maybe retried); the loop continues |
-    /// | a panicking objective | as a failure, when it can be caught — see below |
+    /// | a panicking objective | unwinds sequentially; parallel joins return `Err(..)` |
     /// | a storage or sampler fault | `Err(..)`, after the trial in flight is recorded |
     ///
     /// "Recorded" holds for successful terminal writes and for finalization
@@ -73,14 +79,12 @@ impl Study {
     ///
     /// # Panics in the objective
     ///
-    /// With the `system` feature the objective is run inside
-    /// [`std::panic::catch_unwind`] and a panic is recorded as a failed trial,
-    /// so one bad configuration cannot poison the study. **Two cases cannot be
-    /// caught and are documented rather than papered over**: a build without
-    /// the `system` feature (there is no `catch_unwind` on the wasm path), and
-    /// a profile compiled with `panic = "abort"`. In both, a panicking
-    /// objective takes the process down and the trial is left `Running` for a
-    /// later fail-over.
+    /// A sequential objective panic unwinds through `optimize`. In parallel,
+    /// it unwinds its worker; `optimize` joins every worker and returns an
+    /// error if any worker panicked. A panicking objective is not converted
+    /// into a trial outcome, so its trial remains `Running` for durable
+    /// stale-lease fail-over. A profile compiled with `panic = "abort"` still
+    /// aborts the process.
     ///
     /// # Determinism
     ///
@@ -97,10 +101,12 @@ impl Study {
     ///
     /// # Errors
     ///
-    /// The first error any worker reports; the other workers finish the trial
-    /// they hold first and then stop, rather than running out the remaining
-    /// budget. [`Error::Conflict`] if `parallelism > 1` was requested from a
-    /// build without the `system` feature.
+    /// The first fatal error any worker reports; the other workers finish the
+    /// trial they hold first and then stop, rather than running out the
+    /// remaining budget. A [`Error::LeaseLost`] while committing one trial is
+    /// local to that trial, so its worker moves on. [`Error::Conflict`] if
+    /// `parallelism > 1` was requested from a build without the `system`
+    /// feature.
     pub fn optimize<F>(&self, objective: F) -> Result<()>
     where
         F: Fn(&mut TrialCtx<'_>) -> Result<Outcome> + Send + Sync,
@@ -214,18 +220,17 @@ impl Study {
             let handles: Vec<_> = (0..self.parallelism)
                 .map(|_| {
                     let stop = &stop;
-                    scope.spawn(move || self.run_guarded_worker(objective, stop))
+                    scope.spawn(move || {
+                        let _stop_on_unwind = StopOnWorkerUnwind(stop);
+                        self.run_worker(objective, Some(stop))
+                    })
                 })
                 .collect();
             for handle in handles {
-                let outcome = handle.join().unwrap_or_else(|_| {
-                    // A worker that unwound past `catch_unwind` is a fault like
-                    // any other: the survivors must not keep spending.
-                    stop.store(true, Ordering::SeqCst);
-                    Err(Error::Storage(
-                        "a worker thread panicked outside the objective".into(),
-                    ))
-                });
+                let outcome = match handle.join() {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err(Error::Storage("an optimize worker panicked".into())),
+                };
                 if let Err(err) = outcome
                     && first_error.is_none()
                 {
@@ -234,30 +239,6 @@ impl Study {
             }
         });
         first_error.map_or(Ok(()), Err)
-    }
-
-    /// One parallel worker, with its panic boundary.
-    ///
-    /// A panic that escapes the worker (a library fault outside the
-    /// objective's own `catch_unwind`) sets the shared stop flag right here,
-    /// as it unwinds, so the surviving workers stop after the trial they hold
-    /// instead of only when `optimize_scoped`'s in-order joins reach this
-    /// worker.
-    #[cfg(feature = "system")]
-    pub(in crate::study) fn run_guarded_worker(
-        &self,
-        objective: &dyn Objective,
-        stop: &AtomicBool,
-    ) -> Result<()> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.run_worker(objective, Some(stop))
-        }))
-        .unwrap_or_else(|_| {
-            stop.store(true, Ordering::SeqCst);
-            Err(Error::Storage(
-                "a worker thread panicked outside the objective".into(),
-            ))
-        })
     }
 
     /// One worker's loop: ask, evaluate, tell, repeat.
@@ -293,7 +274,15 @@ impl Study {
                 Ok(Some(ctx)) => {
                     lost = 0;
                     refused = 0;
-                    self.run_trial(objective, ctx)?;
+                    match self.run_trial(objective, ctx) {
+                        // The fenced terminal write decides whether this
+                        // worker still owns its trial. A lost lease cannot
+                        // commit that trial, but it does not make a shared
+                        // backend fault or a reason for sibling workers to
+                        // stop spending the remaining budget.
+                        Ok(()) | Err(Error::LeaseLost) => {}
+                        Err(error) => return Err(error),
+                    }
                 }
                 // The budget is spent, or an exhaustive sampler has handed out
                 // every point. Both are how a study ends, not how it fails.
@@ -374,6 +363,20 @@ impl Study {
         }
 
         Ok(())
+    }
+}
+
+/// Publishes cancellation as soon as a worker starts unwinding, without
+/// inspecting shared state or waiting for the parent to join this thread.
+#[cfg(feature = "system")]
+struct StopOnWorkerUnwind<'stop_flag>(&'stop_flag AtomicBool);
+
+#[cfg(feature = "system")]
+impl Drop for StopOnWorkerUnwind<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::SeqCst);
+        }
     }
 }
 

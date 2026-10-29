@@ -71,8 +71,8 @@ Every type that implements `Storage`, from `atune::storage`. They all pass the s
 | Type | Path | Feature | What it does |
 |---|---|---|---|
 | `JournalStorage` | `atune::storage::JournalStorage` | `system` | A resumable study shared between processes without a server. |
-| `MemStorage` | `atune::storage::MemStorage` | always | The reference in-memory `Storage` backend: `RwLock`-guarded, copy-on-write reads. |
-| `RemoteStorage` | `atune::storage::RemoteStorage` | `remote` | A network `Storage` that talks to an `atune serve` process. |
-| `SqliteStorage` | `atune::storage::SqliteStorage` | `sqlite` | A `Storage` backend over a single `SQLite` database. |
+| `MemStorage` | `atune::storage::MemStorage` | always | The reference in-memory `crate::storage::Storage` backend: `RwLock`-guarded, copy-on-write reads. |
+| `RemoteStorage` | `atune::storage::RemoteStorage` | `remote` | A network `atune_core::storage::Storage` that talks to an `atune serve` process. |
+| `SqliteStorage` | `atune::storage::SqliteStorage` | `sqlite` | A `atune_core::storage::Storage` backend over a single `SQLite` database. |
 
 <!-- End auto-generated catalog -->

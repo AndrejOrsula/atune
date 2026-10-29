@@ -2,16 +2,15 @@
 
 use super::{
     ActiveTrialProgress, ChunkWork, Error, PAGE_ITEM_TOO_LARGE_PREFIX, PageSessionCache,
-    PageSessionData, PageSessionProgress, PageToken, Payload, PoisonError, Result, Serialize,
-    SnapshotPageRepr, SnapshotRequest, SnapshotRequestRepr, Storage, StorageSnapshot, StudyId,
-    TrialId, chunk_trial_with_work, encoded_len, encoded_len_frozen_trial, encoded_len_trial_delta,
-    encoded_len_trial_deltas, io, is_page_item_too_large,
+    PageSessionData, PageSessionProgress, PageToken, Payload, Result, Serialize, SnapshotPageRepr,
+    SnapshotRequest, SnapshotRequestRepr, Storage, StorageSnapshot, StudyId, TrialId, io,
 };
+use crate::remote::wire;
 
 /// Keeps an item-size refusal typed all the way to the client. Other sizing
 /// failures retain the broader diagnostic context used by the server.
 pub(super) fn page_sizing_error(error: &io::Error) -> Error {
-    if is_page_item_too_large(error) {
+    if wire::is_page_item_too_large(error) {
         Error::Storage(error.to_string())
     } else {
         Error::Storage(format!("remote page sizing failed: {error}"))
@@ -36,25 +35,25 @@ pub(super) fn session_sizing_error(error: &io::Error) -> Error {
 /// client, without allocating one encoded monolith just to measure it.
 pub(super) fn snapshot_session_bytes(snapshot: &StorageSnapshot) -> Result<usize> {
     let mut bytes =
-        encoded_len(&snapshot.cursor()).map_err(|error| session_sizing_error(&error))?;
+        wire::encoded_len(&snapshot.cursor()).map_err(|error| session_sizing_error(&error))?;
     for delta in snapshot.deltas() {
         bytes = bytes.saturating_add(
-            encoded_len_trial_delta(delta)
+            wire::encoded_len_trial_delta(delta)
                 .map_err(|error| session_sizing_error(&error))?
                 .saturating_add(1),
         );
     }
     for (scope, blob) in snapshot.states() {
         bytes = bytes.saturating_add(
-            encoded_len(&(scope, blob))
+            wire::encoded_len(&(scope, blob))
                 .map_err(|error| session_sizing_error(&error))?
                 .saturating_add(1),
         );
     }
     for outbox in snapshot.outboxes() {
-        let repr = crate::remote::wire::LifecycleOutboxRecordRepr::from(outbox.clone());
+        let repr = wire::LifecycleOutboxRecordRepr::from(outbox.clone());
         bytes = bytes.saturating_add(
-            encoded_len(&repr)
+            wire::encoded_len(&repr)
                 .map_err(|error| session_sizing_error(&error))?
                 .saturating_add(1),
         );
@@ -108,7 +107,7 @@ impl PageWork {
 
 pub(super) fn encoded_page_len<T: Serialize>(value: &T, work: &mut PageWork) -> io::Result<usize> {
     work.encoded_components = work.encoded_components.saturating_add(1);
-    encoded_len(value)
+    wire::encoded_len(value)
 }
 
 /// Builds a snapshot page while holding only this session's progress mutex.
@@ -122,7 +121,7 @@ pub(super) fn build_snapshot_page(
     data: &PageSessionData,
     progress: &mut PageSessionProgress,
     request_repr: &SnapshotRequestRepr,
-    limit: crate::remote::wire::PageLimit,
+    limit: wire::PageLimit,
     token: PageToken,
     work: &mut PageWork,
 ) -> Result<Payload> {
@@ -196,7 +195,7 @@ pub(super) fn build_snapshot_page(
         let outboxes = snapshot.outboxes();
         while *next_outbox < outboxes.len() {
             let entry = &outboxes[*next_outbox];
-            let repr = crate::remote::wire::LifecycleOutboxRecordRepr::from(entry.clone());
+            let repr = wire::LifecycleOutboxRecordRepr::from(entry.clone());
             let entry_bytes = encoded_page_len(&repr, work)
                 .map_err(|err| Error::Storage(format!("remote page sizing failed: {err}")))?
                 .saturating_add(1);
@@ -238,7 +237,7 @@ pub(super) fn build_snapshot_page(
     let outboxes = snapshot.outboxes()[outbox_start..*next_outbox]
         .iter()
         .cloned()
-        .map(crate::remote::wire::LifecycleOutboxRecordRepr::from)
+        .map(wire::LifecycleOutboxRecordRepr::from)
         .collect::<Vec<_>>();
     work.cloned_items = work.cloned_items.saturating_add(outboxes.len());
     Ok(Payload::Snapshot(SnapshotPageRepr {
@@ -265,7 +264,7 @@ pub(super) fn page_snapshot(
     backend: &dyn Storage,
     sessions: &PageSessionCache,
     request: &SnapshotRequestRepr,
-    limit: crate::remote::wire::PageLimit,
+    limit: wire::PageLimit,
     token: Option<PageToken>,
 ) -> Result<Payload> {
     let request_repr = request.clone();
@@ -309,10 +308,7 @@ pub(super) fn page_snapshot(
         ..PageWork::default()
     };
     let result = {
-        let mut progress = session
-            .progress
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut progress = session.lock_progress()?;
         build_snapshot_page(
             &session.data,
             &mut progress,
@@ -324,10 +320,10 @@ pub(super) fn page_snapshot(
     };
     match &result {
         Ok(Payload::Snapshot(page)) if !page.more => {
-            sessions.remove(token);
+            sessions.remove(token)?;
         }
         Err(_) if initial => {
-            sessions.remove(token);
+            sessions.remove(token)?;
         }
         _ => {}
     }
@@ -343,7 +339,7 @@ pub(super) fn build_sync_page(
     progress: &mut PageSessionProgress,
     study: StudyId,
     cursor: atune_core::storage::Cursor,
-    limit: crate::remote::wire::PageLimit,
+    limit: wire::PageLimit,
     token: PageToken,
     work: &mut PageWork,
 ) -> Result<Payload> {
@@ -413,7 +409,7 @@ pub(super) fn page_sync(
     sessions: &PageSessionCache,
     study: StudyId,
     cursor: atune_core::storage::Cursor,
-    limit: crate::remote::wire::PageLimit,
+    limit: wire::PageLimit,
     token: Option<PageToken>,
 ) -> Result<Payload> {
     let (token, session, initial) = if let Some(token) = token {
@@ -429,8 +425,8 @@ pub(super) fn page_sync(
                 session: None,
             });
         }
-        let bytes =
-            encoded_len_trial_deltas(&deltas).map_err(|error| session_sizing_error(&error))?;
+        let bytes = wire::encoded_len_trial_deltas(&deltas)
+            .map_err(|error| session_sizing_error(&error))?;
         let (token, session) = sessions.insert_borrowed(
             PageSessionData::Sync {
                 study,
@@ -448,10 +444,7 @@ pub(super) fn page_sync(
         ..PageWork::default()
     };
     let result = {
-        let mut progress = session
-            .progress
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut progress = session.lock_progress()?;
         build_sync_page(
             &session.data,
             &mut progress,
@@ -464,10 +457,10 @@ pub(super) fn page_sync(
     };
     match &result {
         Ok(Payload::Sync { more: false, .. }) => {
-            sessions.remove(token);
+            sessions.remove(token)?;
         }
         Err(_) if initial => {
-            sessions.remove(token);
+            sessions.remove(token)?;
         }
         _ => {}
     }
@@ -486,17 +479,17 @@ pub(super) fn page_trial(
     sessions: &PageSessionCache,
     trial: TrialId,
     from: u64,
-    limit: crate::remote::wire::PageLimit,
+    limit: wire::PageLimit,
     token: Option<PageToken>,
 ) -> Result<Payload> {
     if token.is_none() {
         let snapshot = backend.get_trial(trial)?;
-        let bytes =
-            encoded_len_frozen_trial(&snapshot).map_err(|error| session_sizing_error(&error))?;
+        let bytes = wire::encoded_len_frozen_trial(&snapshot)
+            .map_err(|error| session_sizing_error(&error))?;
         let mut work = PageWork::default();
         let mut chunk_work = ChunkWork::default();
         let (mut chunk, _) =
-            chunk_trial_with_work(&snapshot, from, limit, limit.budget(), &mut chunk_work)
+            wire::chunk_trial_with_work(&snapshot, from, limit, limit.budget(), &mut chunk_work)
                 .map_err(|error| page_sizing_error(&error))?;
         work.merge_chunk(chunk_work);
         if chunk.is_complete() {
@@ -511,10 +504,7 @@ pub(super) fn page_trial(
             bytes,
         )?;
         {
-            let mut progress = session
-                .progress
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut progress = session.lock_progress()?;
             if let PageSessionProgress::Trial { next_from } = &mut *progress {
                 *next_from = chunk.next_from();
             }
@@ -532,10 +522,7 @@ pub(super) fn page_trial(
         page_lookups: 1,
         ..PageWork::default()
     };
-    let mut progress = session
-        .progress
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut progress = session.lock_progress()?;
     let (snapshot, active_kind, expected_from) = match (&*session.data, &*progress) {
         (
             PageSessionData::Trial {
@@ -629,7 +616,7 @@ pub(super) fn page_trial(
     }
     let mut chunk_work = ChunkWork::default();
     let (mut chunk, _) =
-        chunk_trial_with_work(snapshot, from, limit, limit.budget(), &mut chunk_work)
+        wire::chunk_trial_with_work(snapshot, from, limit, limit.budget(), &mut chunk_work)
             .map_err(|error| page_sizing_error(&error))?;
     work.merge_chunk(chunk_work);
     let complete = chunk.is_complete();
@@ -668,7 +655,7 @@ pub(super) fn page_trial(
     }
     drop(progress);
     if remove_session {
-        sessions.remove(token);
+        sessions.remove(token)?;
     }
     work.emit("trial");
     Ok(Payload::Trial(chunk))
@@ -685,14 +672,10 @@ fn page_trial_deltas(
     deltas: &[atune_core::trial::TrialDelta],
     next: &mut usize,
     active: &mut Option<ActiveTrialProgress>,
-    limit: crate::remote::wire::PageLimit,
+    limit: wire::PageLimit,
     token: PageToken,
     work: &mut PageWork,
-) -> Result<(
-    Vec<crate::remote::wire::TrialDeltaChunkRepr>,
-    usize,
-    Option<u64>,
-)> {
+) -> Result<(Vec<wire::TrialDeltaChunkRepr>, usize, Option<u64>)> {
     let budget = limit.budget();
     let max_trials = limit.trials();
     let mut used = 0_usize;
@@ -705,9 +688,9 @@ fn page_trial_deltas(
         let delta = &deltas[*next];
         let mut chunk_work = ChunkWork::default();
         let (mut chunk, measured) =
-            match chunk_trial_with_work(&delta.trial, 0, limit, budget, &mut chunk_work) {
+            match wire::chunk_trial_with_work(&delta.trial, 0, limit, budget, &mut chunk_work) {
                 Ok(result) => result,
-                Err(error) if !chunks.is_empty() && is_page_item_too_large(&error) => break,
+                Err(error) if !chunks.is_empty() && wire::is_page_item_too_large(&error) => break,
                 Err(error) => return Err(page_sizing_error(&error)),
             };
         work.merge_chunk(chunk_work);
@@ -724,7 +707,7 @@ fn page_trial_deltas(
         }
         used = used.saturating_add(measured);
         last_seq = Some(delta.seq);
-        chunks.push(crate::remote::wire::TrialDeltaChunkRepr {
+        chunks.push(wire::TrialDeltaChunkRepr {
             seq: delta.seq,
             chunk,
         });

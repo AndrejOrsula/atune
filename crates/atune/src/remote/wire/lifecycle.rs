@@ -9,7 +9,7 @@ use super::{
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::scheduler::RestartMode;
-use atune_core::space::{CatChoiceValue, CatChoices, Distribution, ParamValue};
+use atune_core::space::{CatChoiceValue, CatChoices, Distribution, ParamValue, Scale};
 use atune_core::storage::{
     AbandonRequest, ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutation,
     FencedMutationRequest, FinalizationAcquireRequest, FinalizationIntent, FinalizationObservation,
@@ -144,7 +144,7 @@ impl TryFrom<LifecycleChoicesRepr> for CatChoices {
                 ),
             });
         }
-        Self::from_typed(
+        Self::try_new_with_typed_choices(
             repr.choices
                 .into_iter()
                 .map(|choice| (choice.label, choice.value.into())),
@@ -218,15 +218,22 @@ impl TryFrom<LifecycleDistributionRepr> for Distribution {
                 high,
                 log,
                 step,
-            } => Self::new_float(low.0, high.0, log, step.map(|value| value.0)),
+            } => Self::try_new_with_float_options(
+                low.0,
+                high.0,
+                Scale::from_log(log),
+                step.map(|value| value.0),
+            ),
             LifecycleDistributionRepr::Int {
                 low,
                 high,
                 log,
                 step,
-            } => Self::new_int(low, high, log, step),
-            LifecycleDistributionRepr::Cat { choices } => Ok(Self::cat(choices.try_into()?)),
-            LifecycleDistributionRepr::Bool => Ok(Self::boolean()),
+            } => Self::try_new_with_int_options(low, high, Scale::from_log(log), step),
+            LifecycleDistributionRepr::Cat { choices } => {
+                Ok(Self::new_with_categorical_choices(choices.try_into()?))
+            }
+            LifecycleDistributionRepr::Bool => Ok(Self::new_with_boolean()),
         }
     }
 }
@@ -239,11 +246,11 @@ pub(crate) struct LifecycleParamEntryRepr {
 }
 
 impl From<ParamWrite> for LifecycleParamEntryRepr {
-    fn from((name, distribution, value): ParamWrite) -> Self {
+    fn from(param: ParamWrite) -> Self {
         Self {
-            name,
-            distribution: distribution.into(),
-            value: value.into(),
+            name: param.name,
+            distribution: param.distribution.into(),
+            value: param.value.into(),
         }
     }
 }
@@ -258,11 +265,11 @@ pub(crate) fn lifecycle_batch_from_repr(
     batch
         .into_iter()
         .map(|entry| {
-            Ok((
-                entry.name,
-                entry.distribution.try_into()?,
-                entry.value.into(),
-            ))
+            Ok(ParamWrite {
+                name: entry.name,
+                distribution: entry.distribution.try_into()?,
+                value: entry.value.into(),
+            })
         })
         .collect()
 }
@@ -938,7 +945,7 @@ impl From<TrialReservation> for LifecycleReservationRepr {
 
 impl From<LifecycleReservationRepr> for TrialReservation {
     fn from(reservation: LifecycleReservationRepr) -> Self {
-        Self::from_parts(TrialId::new(reservation.trial))
+        Self::new(TrialId::new(reservation.trial))
     }
 }
 
@@ -961,7 +968,7 @@ impl From<TrialOwnerToken> for LifecycleOwnerTokenRepr {
 
 impl From<LifecycleOwnerTokenRepr> for TrialOwnerToken {
     fn from(token: LifecycleOwnerTokenRepr) -> Self {
-        Self::from_parts(
+        Self::new(
             TrialId::new(token.trial),
             WorkerId::new(token.worker),
             token.epoch,
@@ -1036,7 +1043,7 @@ impl From<LeaseObservation> for LifecycleObservationRepr {
 
 impl From<LifecycleObservationRepr> for LeaseObservation {
     fn from(observation: LifecycleObservationRepr) -> Self {
-        Self::from_parts(
+        Self::new(
             TrialId::new(observation.trial),
             observation.state.into(),
             observation.owner.map(WorkerId::new),
@@ -1065,7 +1072,7 @@ impl From<FinalizationToken> for LifecycleFinalizationTokenRepr {
 
 impl From<LifecycleFinalizationTokenRepr> for FinalizationToken {
     fn from(token: LifecycleFinalizationTokenRepr) -> Self {
-        Self::from_parts(StudyId::new(token.study), token.fence)
+        Self::new(StudyId::new(token.study), token.fence)
     }
 }
 
@@ -1091,7 +1098,7 @@ impl From<FinalizationObservation> for LifecycleFinalizationObservationRepr {
 
 impl From<LifecycleFinalizationObservationRepr> for FinalizationObservation {
     fn from(observation: LifecycleFinalizationObservationRepr) -> Self {
-        Self::from_parts(
+        Self::new(
             StudyId::new(observation.study),
             observation.fence,
             observation.heartbeat_seq,
@@ -1189,34 +1196,39 @@ pub(crate) enum LifecycleMutationRepr {
     },
 }
 
-impl From<FencedMutation> for LifecycleMutationRepr {
-    fn from(mutation: FencedMutation) -> Self {
+impl TryFrom<FencedMutation> for LifecycleMutationRepr {
+    type Error = Error;
+
+    fn try_from(mutation: FencedMutation) -> Result<Self> {
         match mutation {
-            FencedMutation::WriteParams(batch) => Self::WriteParams {
+            FencedMutation::WriteParams(batch) => Ok(Self::WriteParams {
                 batch: lifecycle_batch_to_repr(batch),
-            },
-            FencedMutation::Report { step, values } => Self::Report {
+            }),
+            FencedMutation::Report { step, values } => Ok(Self::Report {
                 step,
                 values: WireF64::wrap_all(&values),
-            },
-            FencedMutation::SetUserAttr { key, value } => Self::SetUserAttr { key, value },
-            FencedMutation::PutState { scope, blob } => Self::PutState {
+            }),
+            FencedMutation::SetUserAttr { key, value } => Ok(Self::SetUserAttr { key, value }),
+            FencedMutation::PutState { scope, blob } => Ok(Self::PutState {
                 scope: scope.into(),
                 blob: blob.into(),
-            },
-            FencedMutation::PutConstraints { scope, blob, arity } => Self::PutConstraints {
+            }),
+            FencedMutation::PutConstraints { scope, blob, arity } => Ok(Self::PutConstraints {
                 scope: scope.into(),
                 blob: blob.into(),
                 arity,
-            },
-            FencedMutation::Pause => Self::Pause,
+            }),
+            FencedMutation::Pause => Ok(Self::Pause),
             FencedMutation::PauseWithState {
                 sampler_state,
                 scheduler_state,
-            } => Self::PauseWithState {
+            } => Ok(Self::PauseWithState {
                 sampler_state: sampler_state.map(Into::into),
                 scheduler_state: scheduler_state.map(Into::into),
-            },
+            }),
+            _ => Err(Error::Unsupported(
+                "unsupported fenced mutation for lifecycle wire protocol".to_owned(),
+            )),
         }
     }
 }
@@ -1309,7 +1321,7 @@ pub(crate) struct LifecycleOperationId {
 
 impl LifecycleOperationId {
     /// Builds a V1 operation identity.
-    pub(crate) const fn v1(client: u64, sequence: u64) -> Self {
+    pub(crate) const fn new(client: u64, sequence: u64) -> Self {
         Self {
             version: LIFECYCLE_OPERATION_VERSION,
             client,
@@ -1604,12 +1616,14 @@ impl From<FailStaleRequest> for LifecycleV1Request {
     }
 }
 
-impl From<FencedMutationRequest> for LifecycleV1Request {
-    fn from(request: FencedMutationRequest) -> Self {
-        Self::FencedMutate {
+impl TryFrom<FencedMutationRequest> for LifecycleV1Request {
+    type Error = Error;
+
+    fn try_from(request: FencedMutationRequest) -> Result<Self> {
+        Ok(Self::FencedMutate {
             token: request.token.into(),
-            mutation: request.mutation.into(),
-        }
+            mutation: request.mutation.try_into()?,
+        })
     }
 }
 

@@ -59,6 +59,7 @@ use atune_core::study::{Direction, StudyConfig};
 use atune_core::trial::TrialState;
 use atune_core::trial::TrialTemplate;
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Command, Stdio};
@@ -137,7 +138,7 @@ struct Point {
 fn build_reference(dir: &TempDir) -> (PathBuf, u64, Vec<Point>) {
     let path = dir.join("reference.jsonl");
     let clock = Arc::new(ManualClock::new(1_000));
-    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let storage = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
     let header_len = journal_support::logical_len(&path);
 
     let study = storage
@@ -167,7 +168,7 @@ fn build_reference(dir: &TempDir) -> (PathBuf, u64, Vec<Point>) {
                 t,
                 &[(
                     "lr".to_owned(),
-                    Distribution::float(0.0, 1.0).unwrap(),
+                    Distribution::try_new_with_float(0.0, 1.0).unwrap(),
                     ParamValue::F64(f64::from(i) / 8.0),
                 )],
             )
@@ -212,7 +213,7 @@ fn truncating_at_every_offset_recovers_the_exact_prefix() {
     // Every byte offset within the last few records…
     let last_few = 4.min(n);
     let start = points[n - last_few].len.saturating_sub(1);
-    let mut offsets: std::collections::BTreeSet<u64> = (start..=total).collect();
+    let mut offsets: BTreeSet<u64> = (start..=total).collect();
     // …plus header-region offsets and scattered offsets deep in the file.
     offsets.insert(header_len);
     offsets.insert(header_len + 1);
@@ -232,12 +233,12 @@ fn truncating_at_every_offset_recovers_the_exact_prefix() {
 
         // (a) opening the truncated file must succeed.
         let clock = Arc::new(ManualClock::new(5_000));
-        let storage = JournalStorage::with_options(&path, options(&clock))
+        let storage = JournalStorage::try_new_with_options(&path, options(&clock))
             .unwrap_or_else(|err| panic!("truncation to {t} bytes (k={k}) failed to open: {err}"));
 
         if k == 0 {
             // Header only (or header + a torn first record): no study yet.
-            storage
+            let _ = storage
                 .study_config(StudyId::new(0))
                 .expect_err(&format!("truncation to {t} bytes should leave no study"));
             continue;
@@ -260,7 +261,7 @@ fn truncating_at_every_offset_recovers_the_exact_prefix() {
         );
         drop(storage);
 
-        let reopened = JournalStorage::with_options(&path, options(&clock)).unwrap();
+        let reopened = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
         let (deltas, _) = reopened.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
         assert_eq!(
             deltas.len(),
@@ -291,8 +292,8 @@ fn an_empty_file_becomes_a_fresh_journal() {
 
     // A zero-byte file is exactly what a worker that died between `create(2)`
     // and its first `write(2)` leaves. Opening initialises it as a new journal.
-    let storage = JournalStorage::open(&path).unwrap();
-    storage
+    let storage = JournalStorage::try_new(&path).unwrap();
+    let _ = storage
         .study_config(StudyId::new(0))
         .expect_err("no study yet");
     let study = storage.create_study(StudyConfig::new("fresh")).unwrap();
@@ -304,15 +305,15 @@ fn a_header_only_file_opens_to_an_empty_journal() {
     let dir = TempDir::new("header-only");
     let path = dir.join("study.jsonl");
     // Opening then dropping a fresh journal leaves exactly a header line.
-    drop(JournalStorage::open(&path).unwrap());
+    drop(JournalStorage::try_new(&path).unwrap());
     assert_eq!(
         std::fs::read_to_string(&path).unwrap().lines().count(),
         2,
         "a fresh v6 journal is a header and bounded empty head"
     );
 
-    let resumed = JournalStorage::open(&path).unwrap();
-    resumed
+    let resumed = JournalStorage::try_new(&path).unwrap();
+    let _ = resumed
         .study_config(StudyId::new(0))
         .expect_err("no study yet");
     let study = resumed.create_study(StudyConfig::new("later")).unwrap();
@@ -326,7 +327,7 @@ fn a_partial_header_is_a_clean_error() {
     // A header line cut off before its newline — a crash during the very first
     // write. This is what truncating below the header length looks like.
     std::fs::write(&path, br#"{"record":"header","format":1,"atune":"0.1"#).unwrap();
-    let err = JournalStorage::open(&path).unwrap_err();
+    let err = JournalStorage::try_new(&path).unwrap_err();
     let msg = err.to_string();
     assert!(
         msg.contains("missing or incomplete"),
@@ -343,7 +344,7 @@ fn a_newer_format_version_is_a_clean_error_not_a_panic() {
         b"{\"record\":\"header\",\"format\":999,\"atune\":\"99.0.0\",\"created_at_millis\":0,\"created_by\":0}\n",
     )
     .unwrap();
-    let err = JournalStorage::open(&path).unwrap_err();
+    let err = JournalStorage::try_new(&path).unwrap_err();
     let msg = err.to_string();
     assert!(
         msg.contains("newer atune") && msg.contains("999"),
@@ -371,14 +372,14 @@ fn garbage_bytes_in_the_middle_are_a_clean_error_not_a_panic() {
     let path = dir.join("study.jsonl");
     std::fs::write(&path, &corrupted).unwrap();
 
-    let err = JournalStorage::open(&path).unwrap_err();
+    let err = JournalStorage::try_new(&path).unwrap_err();
     let msg = err.to_string();
     assert!(
         msg.contains("bad record") || msg.contains("gap or a repeat"),
         "mid-file garbage must be a clean error, got: {msg}"
     );
     // And it never touched the good file it was copied from.
-    JournalStorage::open(&reference).unwrap();
+    JournalStorage::try_new(&reference).unwrap();
 }
 
 #[test]
@@ -389,7 +390,7 @@ fn a_sequence_gap_deep_in_the_file_is_a_clean_error() {
     let dir = TempDir::new("gap");
     let path = dir.join("study.jsonl");
     let clock = Arc::new(ManualClock::new(1_000));
-    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let storage = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
     let study = storage.create_study(StudyConfig::new("g")).unwrap();
     storage.create_trial(study, None).unwrap();
     drop(storage);
@@ -401,7 +402,7 @@ fn a_sequence_gap_deep_in_the_file_is_a_clean_error() {
     );
     std::fs::write(&path, &bytes).unwrap();
 
-    let err = JournalStorage::open(&path).unwrap_err();
+    let err = JournalStorage::try_new(&path).unwrap_err();
     assert!(err.to_string().contains("gap or a repeat"), "{err}");
 }
 
@@ -410,7 +411,7 @@ fn replay_rejects_a_transition_whose_from_is_not_current() {
     let dir = TempDir::new("semantic-transition-from");
     let path = dir.join("study.jsonl");
     let clock = Arc::new(ManualClock::new(1_000));
-    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let storage = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
     let study = storage.create_study(StudyConfig::new("semantic")).unwrap();
     let trial = storage.create_trial(study, None).unwrap();
     storage
@@ -426,7 +427,7 @@ fn replay_rejects_a_transition_whose_from_is_not_current() {
         transition["op"]["from"] = Value::String("Complete".to_owned());
     });
 
-    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    let error = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap_err();
     assert_replay_corruption(error, "from");
 }
 
@@ -435,7 +436,7 @@ fn replay_rejects_a_lifecycle_claim_whose_from_is_not_current() {
     let dir = TempDir::new("semantic-claim-from");
     let path = dir.join("study.jsonl");
     let clock = Arc::new(ManualClock::new(1_000));
-    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let storage = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
     let study = storage.create_study(StudyConfig::new("semantic")).unwrap();
     let lifecycle = storage.trial_lifecycle().unwrap();
     let reservation = match lifecycle
@@ -462,7 +463,7 @@ fn replay_rejects_a_lifecycle_claim_whose_from_is_not_current() {
         claim["op"]["from"] = Value::String("Running".to_owned());
     });
 
-    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    let error = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap_err();
     assert_replay_corruption(error, "claim applied to non-claimable");
 }
 
@@ -471,7 +472,7 @@ fn replay_rejects_an_illegal_transition_even_when_from_is_current() {
     let dir = TempDir::new("semantic-transition-illegal");
     let path = dir.join("study.jsonl");
     let clock = Arc::new(ManualClock::new(1_000));
-    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let storage = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
     let study = storage.create_study(StudyConfig::new("semantic")).unwrap();
     let trial = storage.create_trial(study, None).unwrap();
     storage
@@ -487,7 +488,7 @@ fn replay_rejects_an_illegal_transition_even_when_from_is_current() {
         transition["op"]["to"] = Value::String("Complete".to_owned());
     });
 
-    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    let error = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap_err();
     assert_replay_corruption(error, "illegal");
 }
 
@@ -496,7 +497,7 @@ fn replay_rejects_set_values_with_the_wrong_study_arity() {
     let dir = TempDir::new("semantic-values-arity");
     let path = dir.join("study.jsonl");
     let clock = Arc::new(ManualClock::new(1_000));
-    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let storage = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
     let study = storage
         .create_study(
             StudyConfig::new("semantic")
@@ -516,7 +517,7 @@ fn replay_rejects_set_values_with_the_wrong_study_arity() {
         values["op"]["values"] = serde_json::json!([0.25]);
     });
 
-    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    let error = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap_err();
     assert_replay_corruption(error, "set-values");
 }
 
@@ -537,7 +538,7 @@ fn replay_rejects_put_state_with_a_missing_owner_for_each_scope_kind() {
         let dir = TempDir::new(&format!("semantic-state-{tag}"));
         let path = dir.join("study.jsonl");
         let clock = Arc::new(ManualClock::new(1_000));
-        let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+        let storage = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
         let study = storage.create_study(StudyConfig::new("semantic")).unwrap();
         let trial = storage.create_trial(study, None).unwrap();
         let valid_scope = match &forged_scope {
@@ -563,7 +564,7 @@ fn replay_rejects_put_state_with_a_missing_owner_for_each_scope_kind() {
             state["op"]["scope"] = serde_json::to_value(&forged_scope).unwrap();
         });
 
-        let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+        let error = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap_err();
         assert_replay_corruption(error, "state scope");
     }
 }
@@ -573,14 +574,14 @@ fn replay_preserves_arbitrary_named_state_keys() {
     let dir = TempDir::new("semantic-state-named");
     let path = dir.join("study.jsonl");
     let clock = Arc::new(ManualClock::new(1_000));
-    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let storage = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
     let study = storage.create_study(StudyConfig::new("semantic")).unwrap();
     let scope = Scope::Named(study, "not-a-reserved-prefix".to_owned());
     let blob = StateBlob::new("semantic", 7, serde_json::json!({"ok": true}));
     storage.put_state(scope.clone(), blob.clone()).unwrap();
     drop(storage);
 
-    let reopened = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let reopened = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
     assert_eq!(reopened.get_state(scope).unwrap(), Some(blob));
 }
 
@@ -590,7 +591,7 @@ fn snapshot_reconstruction_rejects_wrong_final_value_arity() {
     let path = dir.join("study.jsonl");
     let snapshot_path = dir.join("study.jsonl.snapshot");
     let clock = Arc::new(ManualClock::new(1_000));
-    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let storage = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
     let study = storage
         .create_study(
             StudyConfig::new("semantic")
@@ -607,7 +608,7 @@ fn snapshot_reconstruction_rejects_wrong_final_value_arity() {
         snapshot["state"]["trials"][0]["trial"]["values"] = serde_json::json!([0.25]);
     });
 
-    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    let error = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap_err();
     assert_replay_corruption(error, "final value");
 }
 
@@ -617,7 +618,7 @@ fn snapshot_reconstruction_rejects_foreign_trial_ownership() {
     let path = dir.join("study.jsonl");
     let snapshot_path = dir.join("study.jsonl.snapshot");
     let clock = Arc::new(ManualClock::new(1_000));
-    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let storage = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
     let study = storage.create_study(StudyConfig::new("semantic")).unwrap();
     storage.create_trial(study, None).unwrap();
     storage.snapshot().unwrap();
@@ -627,7 +628,7 @@ fn snapshot_reconstruction_rejects_foreign_trial_ownership() {
         snapshot["state"]["trials"][0]["study"] = serde_json::json!(99);
     });
 
-    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    let error = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap_err();
     assert_replay_corruption(error, "study");
 }
 
@@ -637,7 +638,7 @@ fn snapshot_reconstruction_rejects_state_with_a_missing_owner() {
     let path = dir.join("study.jsonl");
     let snapshot_path = dir.join("study.jsonl.snapshot");
     let clock = Arc::new(ManualClock::new(1_000));
-    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let storage = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
     let study = storage.create_study(StudyConfig::new("semantic")).unwrap();
     storage
         .put_state(
@@ -652,8 +653,167 @@ fn snapshot_reconstruction_rejects_state_with_a_missing_owner() {
         snapshot["state"]["states"][0][0] = serde_json::json!({"Study": 99});
     });
 
-    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    let error = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap_err();
     assert_replay_corruption(error, "state scope");
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_running_managed_trial_without_owner() {
+    let dir = TempDir::new("semantic-snapshot-running-owner");
+    let path = dir.join("study.jsonl");
+    let snapshot_path = dir.join("study.jsonl.snapshot");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let storage = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
+    let study = storage.create_study(StudyConfig::new("semantic")).unwrap();
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("unbounded reservation must fit"),
+    };
+    let worker = WorkerId::new(7);
+    lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            worker,
+            1_000,
+        ))
+        .unwrap();
+    storage.snapshot().unwrap();
+    drop(storage);
+
+    let control = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
+    let observation = control
+        .trial_lifecycle()
+        .unwrap()
+        .observe(reservation.trial_id())
+        .unwrap();
+    assert_eq!(observation.state(), TrialState::Running);
+    assert_eq!(observation.owner(), Some(worker));
+    drop(control);
+
+    rewrite_snapshot(&snapshot_path, |snapshot| {
+        snapshot["state"]["lifecycle"][0]["owner"] = Value::Null;
+    });
+
+    let result = JournalStorage::try_new_with_options(&path, options(&clock));
+    match result {
+        Err(error) => assert_replay_corruption(error, "Running trial"),
+        Ok(_) => panic!("snapshot accepted a managed Running trial without an owner"),
+    }
+}
+
+#[test]
+fn snapshot_reconstruction_preserves_unmanaged_running_and_ownerless_managed_states() {
+    let dir = TempDir::new("semantic-snapshot-ownerless-states");
+    let path = dir.join("study.jsonl");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let storage = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
+    let study = storage.create_study(StudyConfig::new("semantic")).unwrap();
+    let legacy_running = storage.create_trial(study, None).unwrap();
+    assert!(
+        storage
+            .try_transition(legacy_running.id, TrialState::Waiting, TrialState::Running,)
+            .unwrap()
+    );
+
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let reserve =
+        |lifecycle: &dyn atune_core::storage::lifecycle::TrialLifecycleStorage| match lifecycle
+            .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+            .unwrap()
+        {
+            ReservationOutcome::Created(reservation) => reservation,
+            ReservationOutcome::Exhausted => panic!("unbounded reservation must fit"),
+        };
+    let waiting = reserve(lifecycle);
+    let paused = reserve(lifecycle);
+    let paused_token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(paused),
+            WorkerId::new(8),
+            1_000,
+        ))
+        .unwrap();
+    lifecycle
+        .fenced_mutate(FencedMutationRequest::new(
+            paused_token,
+            FencedMutation::Pause,
+        ))
+        .unwrap();
+    let terminal = reserve(lifecycle);
+    let terminal_token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(terminal),
+            WorkerId::new(9),
+            1_000,
+        ))
+        .unwrap();
+    lifecycle
+        .terminal(TerminalRequest::new(
+            terminal_token,
+            TerminalOutcome::Failed("fixture".to_owned()),
+        ))
+        .unwrap();
+    storage.snapshot().unwrap();
+    drop(storage);
+
+    let reopened = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
+    let lifecycle = reopened.trial_lifecycle().unwrap();
+    assert_eq!(
+        lifecycle.observe(waiting.trial_id()).unwrap().state(),
+        TrialState::Waiting
+    );
+    let paused_observation = lifecycle.observe(paused.trial_id()).unwrap();
+    assert_eq!(paused_observation.state(), TrialState::Paused);
+    assert_eq!(paused_observation.owner(), None);
+    let terminal_observation = lifecycle.observe(terminal.trial_id()).unwrap();
+    assert_eq!(terminal_observation.state(), TrialState::Failed);
+    assert_eq!(terminal_observation.owner(), None);
+    assert_eq!(
+        reopened.get_trial(legacy_running.id).unwrap().state,
+        TrialState::Running
+    );
+}
+
+#[test]
+fn legacy_snapshot_without_lifecycle_field_preserves_running_trial() {
+    let dir = TempDir::new("legacy-snapshot-no-lifecycle-field");
+    let path = dir.join("study.jsonl");
+    let snapshot_path = dir.join("study.jsonl.snapshot");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let storage = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
+    let study = storage.create_study(StudyConfig::new("legacy")).unwrap();
+    let trial = storage.create_trial(study, None).unwrap();
+    assert!(
+        storage
+            .try_transition(trial.id, TrialState::Waiting, TrialState::Running,)
+            .unwrap()
+    );
+    storage.snapshot().unwrap();
+    drop(storage);
+
+    rewrite_snapshot(&snapshot_path, |snapshot| {
+        snapshot["format"] = serde_json::json!(3);
+        assert!(
+            snapshot["state"]
+                .as_object_mut()
+                .unwrap()
+                .remove("lifecycle")
+                .is_some()
+        );
+    });
+    let snapshot: Value = serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
+    assert_eq!(snapshot["format"], 3);
+    assert!(snapshot["state"].get("lifecycle").is_none());
+
+    let reopened = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
+    assert_eq!(
+        reopened.get_trial(trial.id).unwrap().state,
+        TrialState::Running
+    );
 }
 
 #[test]
@@ -661,7 +821,7 @@ fn journal_persists_study_and_trial_user_attrs_through_snapshot_replay() {
     let dir = TempDir::new("user-attrs-replay");
     let path = dir.join("study.jsonl");
     let clock = Arc::new(ManualClock::new(1_000));
-    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let storage = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
     let study = storage.create_study(StudyConfig::new("attrs")).unwrap();
     let trial = storage.create_trial(study, None).unwrap();
     storage
@@ -680,11 +840,11 @@ fn journal_persists_study_and_trial_user_attrs_through_snapshot_replay() {
     assert!(
         std::fs::read_to_string(&path)
             .unwrap()
-            .contains("\"format\":6")
+            .contains("\"format\":7")
     );
     drop(storage);
 
-    let reopened = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let reopened = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
     assert_eq!(
         reopened.study_user_attrs(study).unwrap().get("dataset"),
         Some(&serde_json::json!({"sha": "def"}))
@@ -704,7 +864,7 @@ fn journal_rejects_reserved_user_attr_keys() {
     let dir = TempDir::new("user-attrs-reserved");
     let path = dir.join("study.jsonl");
     let clock = Arc::new(ManualClock::new(1_000));
-    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let storage = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
     let study = storage.create_study(StudyConfig::new("attrs")).unwrap();
     let trial = storage.create_trial(study, None).unwrap();
 
@@ -723,7 +883,7 @@ fn lifecycle_fenced_user_attrs_replay_through_the_journal() {
     let dir = TempDir::new("user-attrs-fenced");
     let path = dir.join("study.jsonl");
     let clock = Arc::new(ManualClock::new(1_000));
-    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let storage = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
     let study = storage.create_study(StudyConfig::new("attrs")).unwrap();
     let lifecycle = storage.trial_lifecycle().unwrap();
     let reservation = match lifecycle
@@ -761,7 +921,7 @@ fn lifecycle_fenced_user_attrs_replay_through_the_journal() {
         .unwrap();
     drop(storage);
 
-    let reopened = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let reopened = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
     let trial = reopened.get_trial(token.trial_id()).unwrap();
     assert_eq!(
         trial.user_attrs.get("owner"),
@@ -802,7 +962,8 @@ fn write_until_killed(path: &str, marker: &str, grace: u64) -> ! {
         .lock_grace_millis(grace)
         .lock_timeout_millis(10_000)
         .snapshot_every(None);
-    let storage = JournalStorage::with_options(path, options).expect("child opens the journal");
+    let storage =
+        JournalStorage::try_new_with_options(path, options).expect("child opens the journal");
     let study = StudyId::new(0); // the parent created it before spawning us.
 
     let mut written = 0_u64;
@@ -816,7 +977,7 @@ fn write_until_killed(path: &str, marker: &str, grace: u64) -> ! {
                 trial,
                 &[(
                     "lr".to_owned(),
-                    Distribution::float(0.0, 1.0).unwrap(),
+                    Distribution::try_new_with_float(0.0, 1.0).unwrap(),
                     ParamValue::F64(0.5),
                 )],
             )
@@ -848,7 +1009,7 @@ fn a_real_sigkill_child_leaves_a_recoverable_journal() {
 
     // The parent creates the study, then hands the file to a child worker.
     {
-        let parent = JournalStorage::with_options(
+        let parent = JournalStorage::try_new_with_options(
             &path,
             JournalOptions::new()
                 .worker(WorkerId::new(0))
@@ -904,7 +1065,7 @@ fn a_real_sigkill_child_leaves_a_recoverable_journal() {
     std::thread::sleep(Duration::from_millis(GRACE_MILLIS + 300));
 
     // The parent reopens with a matching (short) grace and recovers.
-    let recovered = JournalStorage::with_options(
+    let recovered = JournalStorage::try_new_with_options(
         &path,
         JournalOptions::new()
             .worker(WorkerId::new(0))
@@ -940,7 +1101,7 @@ fn a_real_sigkill_child_leaves_a_recoverable_journal() {
     assert_eq!(appended.number.get(), count as u64);
     drop(recovered);
 
-    let reopened = JournalStorage::open(&path).unwrap();
+    let reopened = JournalStorage::try_new(&path).unwrap();
     let (again, _) = reopened.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(
         again.len(),
@@ -984,7 +1145,7 @@ fn reopened_floats_are_bit_for_bit_identical() {
     ];
 
     let ids: Vec<_> = {
-        let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+        let storage = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
         let study = storage
             .create_study(StudyConfig::new("floats").with_seed(1))
             .unwrap();
@@ -992,7 +1153,7 @@ fn reopened_floats_are_bit_for_bit_identical() {
             .iter()
             .map(|&v| {
                 let rec = storage.create_trial(study, None).unwrap();
-                let dist = Distribution::float(-1e9, 1e9).unwrap();
+                let dist = Distribution::try_new_with_float(-1e9, 1e9).unwrap();
                 storage
                     .write_params(rec.id, &[("x".to_owned(), dist, ParamValue::F64(v))])
                     .unwrap();
@@ -1010,7 +1171,7 @@ fn reopened_floats_are_bit_for_bit_identical() {
     };
 
     // A genuinely fresh handle: replay from disk, nothing carried in memory.
-    let reopened = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let reopened = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
     for (id, expected) in ids {
         let trial = reopened.get_trial(id).unwrap();
         let stored_param = match trial.params.get("x") {
@@ -1062,7 +1223,7 @@ fn journal_with_an_outbox(
 ) -> (PathBuf, PathBuf) {
     let path = dir.join("study.jsonl");
     let snapshot_path = dir.join("study.jsonl.snapshot");
-    let storage = JournalStorage::with_options(&path, options(clock)).unwrap();
+    let storage = JournalStorage::try_new_with_options(&path, options(clock)).unwrap();
     let study = storage
         .create_study(
             StudyConfig::new("outbox")
@@ -1085,7 +1246,7 @@ fn journal_with_an_outbox(
             1_000,
         ))
         .unwrap();
-    let intent = FinalizationIntent::new().with_effect(OutboxEffectIntent::replacement(
+    let intent = FinalizationIntent::new().with_effect(OutboxEffectIntent::new_with_replacement(
         1,
         ReplacementSpec::new(TrialTemplate::default(), 1, Some(source)),
     ));
@@ -1122,7 +1283,7 @@ fn snapshot_reconstruction_rejects_an_outbox_for_an_unknown_trial() {
     rewrite_snapshot(&snapshot_path, |snapshot| {
         snapshot["state"]["outboxes"][0]["key"]["trial"] = serde_json::json!(99);
     });
-    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    let error = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap_err();
     assert_replay_corruption(error, "unknown trial");
 }
 
@@ -1138,7 +1299,7 @@ fn snapshot_reconstruction_rejects_a_repeated_outbox() {
             .unwrap()
             .push(first);
     });
-    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    let error = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap_err();
     assert_replay_corruption(error, "repeats the outbox");
 }
 
@@ -1152,7 +1313,7 @@ fn snapshot_reconstruction_rejects_an_outbox_completing_an_unknown_effect() {
             "effect": 7,
         }]);
     });
-    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    let error = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap_err();
     assert_replay_corruption(error, "unknown effect");
 }
 
@@ -1165,7 +1326,7 @@ fn snapshot_reconstruction_rejects_a_done_outbox_with_an_outstanding_effect() {
     rewrite_snapshot(&snapshot_path, |snapshot| {
         snapshot["state"]["outboxes"][0]["phase"] = serde_json::json!("Done");
     });
-    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    let error = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap_err();
     assert_replay_corruption(error, "effect(s) complete");
 }
 
@@ -1184,7 +1345,7 @@ fn snapshot_reconstruction_rejects_an_outbox_with_the_wrong_final_value_arity() 
     rewrite_snapshot(&snapshot_path, |snapshot| {
         snapshot["state"]["outboxes"][0]["terminal"]["Complete"] = serde_json::json!([0.25]);
     });
-    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    let error = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap_err();
     assert_replay_corruption(error, "final value");
 }
 
@@ -1201,7 +1362,7 @@ fn snapshot_reconstruction_rejects_a_replacement_for_an_unknown_outbox() {
             "trial": 0,
         }]);
     });
-    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    let error = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap_err();
     assert_replay_corruption(error, "unknown outbox");
 }
 
@@ -1219,6 +1380,6 @@ fn snapshot_reconstruction_rejects_a_replacement_whose_effect_is_incomplete() {
             "trial": 0,
         }]);
     });
-    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    let error = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap_err();
     assert_replay_corruption(error, "not marked complete");
 }

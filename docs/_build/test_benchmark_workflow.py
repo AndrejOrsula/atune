@@ -153,6 +153,9 @@ def _install_environment(tmp_path: Path) -> tuple[dict[str, str], Path, Path, Pa
         "FAKE_CARGO_DEFAULT_ROOT": str(tmp_path / "cargo default root"),
         "GITHUB_PATH": str(github_path),
         "GITHUB_OUTPUT": str(github_output),
+        # The three runner files bench.yml writes all come from here, never
+        # from the caller's environment, so the steps run the same off a runner.
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "github step summary"),
         # The stale executable must lose to the path published by the install
         # step, just as it would on a runner with an old ambient cargo install.
         "PATH": os.pathsep.join((str(stale_bin), str(fake_bin), os.defpath)),
@@ -233,6 +236,9 @@ def test_smoke_install_failure_is_optional_but_page_install_failure_is_required(
     assert "installed=false" in Path(smoke_environment["GITHUB_OUTPUT"]).read_text(
         encoding="utf-8"
     )
+    assert "Live benchmark skipped" in Path(
+        smoke_environment["GITHUB_STEP_SUMMARY"]
+    ).read_text(encoding="utf-8")
     assert not smoke_path.exists()
 
     page_environment, _, _, _ = _install_environment(tmp_path / "page")

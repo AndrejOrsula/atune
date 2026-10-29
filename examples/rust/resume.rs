@@ -46,7 +46,9 @@
 use std::path::{Path, PathBuf};
 
 use atune::id::{StudyId, TrialNumber};
-use atune::prelude::*;
+use atune::{
+    Budget, Error, FrozenTrial, Outcome, ParamValue, Result, Scale, Study, StudyConfig, TrialCtx,
+};
 
 /// The study's name.
 const STUDY: &str = "resume";
@@ -106,7 +108,7 @@ fn run_in_two_halves(path: &Path) -> Result<FrozenTrial> {
     {
         let study = Study::builder()
             .storage(atune::open_storage(&spec)?)
-            .budget(Budget::trials(SEGMENT))
+            .budget(Budget::new_with_trials(SEGMENT))
             .create(StudyConfig::new(STUDY).with_seed(SEED))?;
         study.optimize(evaluate)?;
         expect_count(&study, SEGMENT, "the first handle")?;
@@ -117,7 +119,7 @@ fn run_in_two_halves(path: &Path) -> Result<FrozenTrial> {
     // `trials(TRIALS)` means "run up to TRIALS", not "run TRIALS more".
     let study = Study::builder()
         .storage(atune::open_storage(&spec)?)
-        .budget(Budget::trials(TRIALS))
+        .budget(Budget::new_with_trials(TRIALS))
         .load(ONLY_STUDY)?;
     study.optimize(evaluate)?;
     expect_count(&study, TRIALS, "the resumed handle")?;
@@ -141,7 +143,7 @@ fn run_in_two_halves(path: &Path) -> Result<FrozenTrial> {
 /// Runs the same study once, in memory, as the control.
 fn run_uninterrupted() -> Result<FrozenTrial> {
     let study = Study::builder()
-        .budget(Budget::trials(TRIALS))
+        .budget(Budget::new_with_trials(TRIALS))
         .create(StudyConfig::new(STUDY).with_seed(SEED))?;
     study.optimize(evaluate)?;
     study

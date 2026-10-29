@@ -5,7 +5,6 @@ use core::fmt::Write as _;
 
 use atune::trial::TrialState;
 
-use super::esc;
 use crate::summary::{self, StudySummary};
 
 // ------------------------------------------------------------- chart geometry
@@ -138,28 +137,28 @@ pub(super) fn chart_svg(points: &[(f64, f64)], connect: bool) -> String {
         "<text x=\"{}\" y=\"{}\" text-anchor=\"start\">{}</text>",
         coord(plot_x(0.0)),
         coord(CHART_H - 14.0),
-        esc(&summary::format_f64(xmin)),
+        super::document::esc(&summary::format_f64(xmin)),
     );
     let _ = write!(
         svg,
         "<text x=\"{}\" y=\"{}\" text-anchor=\"end\">{}</text>",
         coord(plot_x(1.0)),
         coord(CHART_H - 14.0),
-        esc(&summary::format_f64(xmax)),
+        super::document::esc(&summary::format_f64(xmax)),
     );
     let _ = write!(
         svg,
         "<text x=\"{}\" y=\"{}\" text-anchor=\"end\">{}</text>",
         coord(M_LEFT - 8.0),
         coord(plot_y(0.0) + 4.0),
-        esc(&summary::format_f64(ymin)),
+        super::document::esc(&summary::format_f64(ymin)),
     );
     let _ = write!(
         svg,
         "<text x=\"{}\" y=\"{}\" text-anchor=\"end\">{}</text>",
         coord(M_LEFT - 8.0),
         coord(plot_y(1.0) + 4.0),
-        esc(&summary::format_f64(ymax)),
+        super::document::esc(&summary::format_f64(ymax)),
     );
     svg.push_str("</svg>");
     svg

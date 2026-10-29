@@ -1,6 +1,15 @@
 //! The priority chain: enqueued, single-valued and replayed values before sampling.
 
-use super::*;
+use super::support;
+use super::support::{CountingSampler, CountingStorage, WalkingSampler};
+use crate::clock::ManualClock;
+use crate::error::{Error, Result};
+use crate::objective::{Outcome, TrialCtx};
+use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
+use crate::study::{Budget, Study, StudyConfig};
+use crate::trial::TrialTemplate;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 // ------------------------------------------------------- the priority chain
 
@@ -8,15 +17,17 @@ use super::*;
 /// persisted with the distribution the objective supplied.
 #[test]
 fn an_enqueued_fixed_param_wins_over_sampling() {
-    let study = study(
+    let study = support::study(
         StudyConfig::new("enqueued")
             .with_seed(1)
-            .with_space(one_param_space()),
+            .with_space(support::one_param_space()),
     );
 
     let mut fixed = Assignment::new();
     fixed.insert("x", ParamValue::F64(0.125));
-    study.enqueue(TrialTemplate::fixed(fixed)).unwrap();
+    study
+        .enqueue(TrialTemplate::new_with_fixed_params(fixed))
+        .unwrap();
 
     let mut ctx = study.ask().unwrap().unwrap();
     let enqueued = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear).unwrap();
@@ -94,7 +105,7 @@ fn a_repeat_suggest_replays_the_recorded_value() {
 /// A categorical choice-set change is rejected; a log-flag change too.
 #[test]
 fn an_incompatible_repeat_suggest_is_rejected() {
-    let study = study(StudyConfig::new("incompatible").with_seed(7));
+    let study = support::study(StudyConfig::new("incompatible").with_seed(7));
     let mut ctx = study.ask().unwrap().unwrap();
 
     ctx.suggest_cat("opt", &["adam", "sgd"]).unwrap();
@@ -117,16 +128,16 @@ fn an_incompatible_repeat_suggest_is_rejected() {
 #[test]
 fn one_batch_write_covers_the_whole_relative_sample() {
     let counting = Arc::new(CountingStorage::new());
-    let space = SpaceSchema::new([
-        ParamSpec::new("a", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
-        ParamSpec::new("b", Distribution::int(1, 9).unwrap()).unwrap(),
-        ParamSpec::new("c", Distribution::boolean()).unwrap(),
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new("a", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
+        ParamSpec::try_new("b", Distribution::try_new_with_int(1, 9).unwrap()).unwrap(),
+        ParamSpec::try_new("c", Distribution::new_with_boolean()).unwrap(),
     ])
     .unwrap();
     let study = Study::builder()
         .storage(Arc::<CountingStorage>::clone(&counting))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new("batched").with_seed(11).with_space(space))
         .unwrap();
 
@@ -166,7 +177,7 @@ fn one_batch_write_covers_the_whole_relative_sample() {
 /// every distribution kind and both scales.
 #[test]
 fn every_suggested_value_is_in_its_support() {
-    let study = study(StudyConfig::new("supports").with_seed(13));
+    let study = support::study(StudyConfig::new("supports").with_seed(13));
     for _ in 0..16 {
         let mut ctx = study.ask().unwrap().unwrap();
         let linear = ctx.suggest_f64("f", -2.0..=3.5, Scale::Linear).unwrap();

@@ -102,9 +102,9 @@ impl StudyData {
                 )));
             }
         };
-        let reader = StudyReader::new(storage, study_id)?;
+        let reader = StudyReader::try_new(storage, study_id)?;
         let name = reader.config().name().to_owned();
-        Self::from_snapshot(name, display_source(spec), reader.snapshot())
+        Self::try_new(name, display_source(spec), reader.snapshot())
     }
 
     /// Builds the display model from one hydrated observation.
@@ -117,7 +117,7 @@ impl StudyData {
     /// # Errors
     ///
     /// An importance computation failure.
-    pub(crate) fn from_snapshot(
+    pub(crate) fn try_new(
         name: String,
         source: String,
         snapshot: &StudySnapshot,
@@ -331,7 +331,7 @@ mod tests {
     fn native_loader_keeps_constraints_on_the_canonical_view() {
         let dir = super::test_support::TempDir::new("constrained");
         let path = dir.join("study.atj");
-        let storage = Arc::new(JournalStorage::open(&path).unwrap());
+        let storage = Arc::new(JournalStorage::try_new(&path).unwrap());
         let study = Study::builder()
             .storage(Arc::<JournalStorage>::clone(&storage))
             .create(
@@ -401,9 +401,9 @@ mod tests {
     fn native_loader_retains_policy_only_parameter_names() {
         let dir = super::test_support::TempDir::new("policy-only");
         let path = dir.join("study.atj");
-        let storage = Arc::new(JournalStorage::open(&path).unwrap());
+        let storage = Arc::new(JournalStorage::try_new(&path).unwrap());
         let policy = SpacePolicy::new()
-            .insert("policy_only", Open::linear(0.0..=1.0))
+            .insert("policy_only", Open::new_with_linear(0.0..=1.0))
             .unwrap();
         let study = Study::builder()
             .storage(Arc::<JournalStorage>::clone(&storage))
@@ -433,7 +433,6 @@ mod tests {
     fn native_loader_reads_the_canonical_single_snapshot_without_mutation() {
         use super::test_support::copy_fixture;
         use atune::diagnose::Diagnosis;
-        use atune::importance::{normalized, param_importances_snapshot};
         use atune_core::id::{StudyId, TrialNumber};
         use atune_core::storage::{JournalStorage, Storage};
         use atune_core::study::StudyReader;
@@ -498,12 +497,15 @@ mod tests {
         assert_eq!(malformed.objective_value().map(<[f64]>::len), Some(2));
 
         let storage = Arc::new(
-            JournalStorage::open_read_only(fixture.path()).expect("open copied fixture read-only"),
+            JournalStorage::try_new_read_only(fixture.path())
+                .expect("open copied fixture read-only"),
         );
-        let reader = StudyReader::new(Arc::clone(&storage) as Arc<dyn Storage>, StudyId::new(0))
-            .expect("hydrate copied canonical fixture");
-        let expected_importances = normalized(
-            &param_importances_snapshot(reader.snapshot(), 0).expect("canonical importance"),
+        let reader =
+            StudyReader::try_new(Arc::clone(&storage) as Arc<dyn Storage>, StudyId::new(0))
+                .expect("hydrate copied canonical fixture");
+        let expected_importances = atune::importance::normalized(
+            &atune::importance::param_importances_snapshot(reader.snapshot(), 0)
+                .expect("canonical importance"),
         );
         assert_eq!(data.importances, expected_importances);
         assert!(
@@ -538,7 +540,7 @@ mod tests {
     fn native_loader_keeps_explicit_empty_and_absent_constraints_undeclared() {
         use super::test_support::copy_fixture;
         use atune_core::id::{StudyId, TrialId, TrialNumber};
-        use atune_core::pareto::constraint::{CONSTRAINT_BLOB_KIND, constraint_scope};
+        use atune_core::pareto::constraint::CONSTRAINT_BLOB_KIND;
         use atune_core::storage::{JournalStorage, SnapshotRequest, Storage};
         use atune_core::study::StudyReader;
 
@@ -560,23 +562,31 @@ mod tests {
         );
 
         let storage = Arc::new(
-            JournalStorage::open_read_only(fixture.path()).expect("open copied fixture read-only"),
+            JournalStorage::try_new_read_only(fixture.path())
+                .expect("open copied fixture read-only"),
         );
-        let reader = StudyReader::new(Arc::clone(&storage) as Arc<dyn Storage>, StudyId::new(0))
-            .expect("hydrate copied canonical fixture");
+        let reader =
+            StudyReader::try_new(Arc::clone(&storage) as Arc<dyn Storage>, StudyId::new(0))
+                .expect("hydrate copied canonical fixture");
         let raw = storage
             .read_snapshot(
                 &SnapshotRequest::new(StudyId::new(0)).with_trial_state_kind(CONSTRAINT_BLOB_KIND),
             )
             .expect("read canonical constraint state");
         assert!(
-            raw.state(&constraint_scope(StudyId::new(0), TrialId::new(42)))
-                .is_some(),
+            raw.state(&atune_core::pareto::constraint::constraint_scope(
+                StudyId::new(0),
+                TrialId::new(42),
+            ))
+            .is_some(),
             "explicit empty state remains persisted"
         );
         assert!(
-            raw.state(&constraint_scope(StudyId::new(0), TrialId::new(43)))
-                .is_none(),
+            raw.state(&atune_core::pareto::constraint::constraint_scope(
+                StudyId::new(0),
+                TrialId::new(43),
+            ))
+            .is_none(),
             "absent state remains absent"
         );
         assert!(reader.snapshot().view().get(TrialNumber::new(42)).is_some());

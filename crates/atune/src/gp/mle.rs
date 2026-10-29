@@ -1,6 +1,6 @@
 //! Marginal-likelihood hyperparameter fitting for the GP.
 //!
-//! `Gp::fit` uses **heuristic** hyperparameters — a median-pairwise
+//! `Gp::try_new` uses **heuristic** hyperparameters — a median-pairwise
 //! lengthscale, `σ_f² = 1`, a fixed `σ_n² = 1e-6` — which are cheap and
 //! deterministic but data-*ignorant*: the same lengthscale is used whether the
 //! objective surface is smooth or jagged. This fit replaces them with the values
@@ -51,10 +51,10 @@
 // Design provenance: the determinism contract — `docs/concepts/determinism.md`;
 // the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
 
-use super::kernel::{euclidean_distance, matern52, matern52_dlengthscale};
-use super::linalg::{Cholesky, count_as_f64, dot};
+use super::linalg::Cholesky;
 use super::logei::HALF_LN_2PI;
-use atune_core::seed::{rng_from_seed, seed_for_name};
+use super::{kernel, linalg};
+use atune_core::seed;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 
@@ -104,6 +104,7 @@ const LN_NOISE_MAX: f64 = 0.0;
 /// The default is [`Mle`](HyperFit::Mle); [`MedianHeuristic`](HyperFit::MedianHeuristic)
 /// keeps the exact heuristic behavior for an A/B comparison and as the fallback when a
 /// fit degenerates.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum HyperFit {
     /// Fit `(ℓ, σ_f², σ_n²)` by maximizing the log marginal likelihood.
@@ -136,7 +137,7 @@ fn pairwise_distances(inputs: &[Vec<f64>], n: usize) -> Vec<f64> {
     for (i, xi) in inputs.iter().enumerate() {
         for (j, xj) in inputs.iter().enumerate() {
             if let Some(slot) = dists.get_mut(i * n + j) {
-                *slot = euclidean_distance(xi, xj);
+                *slot = kernel::euclidean_distance(xi, xj);
             }
         }
     }
@@ -146,14 +147,14 @@ fn pairwise_distances(inputs: &[Vec<f64>], n: usize) -> Vec<f64> {
 /// The noise-free kernel matrix `K_f(ℓ, σ_f²)` (row-major) from precomputed
 /// distances.
 fn kernel_matrix(dists: &[f64], l: f64, sf2: f64) -> Vec<f64> {
-    dists.iter().map(|&r| matern52(r, l, sf2)).collect()
+    dists.iter().map(|&r| kernel::matern52(r, l, sf2)).collect()
 }
 
 /// The element-wise `∂K/∂ℓ` matrix (row-major) from precomputed distances.
 fn dkernel_dl_matrix(dists: &[f64], l: f64, sf2: f64) -> Vec<f64> {
     dists
         .iter()
-        .map(|&r| matern52_dlengthscale(r, l, sf2))
+        .map(|&r| kernel::matern52_dlengthscale(r, l, sf2))
         .collect()
 }
 
@@ -171,9 +172,11 @@ fn add_noise_diag(matrix: &mut [f64], n: usize, sn2: f64) {
 /// `M`, without forming any dense product.
 fn trace_term(alpha: &[f64], kinv: &[f64], m: &[f64], n: usize) -> f64 {
     let mut sum = 0.0;
-    for (i, (krow, mrow)) in kinv.chunks_exact(n).zip(m.chunks_exact(n)).enumerate() {
+    let matrix_rows_with_indices = kinv.chunks_exact(n).zip(m.chunks_exact(n)).enumerate();
+    for (i, (krow, mrow)) in matrix_rows_with_indices {
         let ai = alpha.get(i).copied().unwrap_or(0.0);
-        for (j, (&kij, &mij)) in krow.iter().zip(mrow.iter()).enumerate() {
+        let row_entries_with_indices = krow.iter().zip(mrow.iter()).enumerate();
+        for (j, (&kij, &mij)) in row_entries_with_indices {
             let aj = alpha.get(j).copied().unwrap_or(0.0);
             sum += ai.mul_add(aj, -kij) * mij;
         }
@@ -207,9 +210,9 @@ fn lml_value_dists(
     add_noise_diag(&mut k, n, sn2);
     let chol = Cholesky::factor(&k, n, 0.0)?;
     let alpha = chol.solve(targets);
-    let quad = dot(targets, &alpha);
+    let quad = linalg::dot(targets, &alpha);
     let logdet = chol.log_det();
-    Some(0.5f64.mul_add(-quad, -0.5 * logdet) - count_as_f64(n) * HALF_LN_2PI)
+    Some(0.5f64.mul_add(-quad, -0.5 * logdet) - linalg::count_as_f64(n) * HALF_LN_2PI)
 }
 
 /// The log marginal likelihood **and** its gradient in log-hyperparameters, from
@@ -234,9 +237,9 @@ fn lml_grad_dists(
     let chol = Cholesky::factor(&k, n, 0.0)?;
     let alpha = chol.solve(targets);
     let kinv = chol.inverse();
-    let quad = dot(targets, &alpha);
+    let quad = linalg::dot(targets, &alpha);
     let logdet = chol.log_det();
-    let lml = 0.5f64.mul_add(-quad, -0.5 * logdet) - count_as_f64(n) * HALF_LN_2PI;
+    let lml = 0.5f64.mul_add(-quad, -0.5 * logdet) - linalg::count_as_f64(n) * HALF_LN_2PI;
 
     let dkl = dkernel_dl_matrix(dists, l, sf2);
     let t_l = trace_term(&alpha, &kinv, &dkl, n);
@@ -396,7 +399,7 @@ fn line_search(
 /// multi-starts, so the returned hyperparameters never score below the heuristic.
 /// When no start strictly beats that floor the triple is returned **verbatim**
 /// (in linear space, not through a `exp(ln(x))` round-trip) — bit-identical to
-/// [`Gp::fit`](super::Gp::fit)'s hyperparameters, so the floor guarantee is exact
+/// [`Gp::try_new`](super::Gp::try_new)'s hyperparameters, so the floor guarantee is exact
 /// rather than exact-up-to-a-ULP. `seed` is the trial's sampler seed; the fit is a
 /// pure function of `(inputs, targets, median_l, seed)`.
 pub(crate) fn fit_hyperparameters(
@@ -411,7 +414,7 @@ pub(crate) fn fit_hyperparameters(
     // The exact heuristic point — the guaranteed floor for "MLE ≥ heuristic".
     // `best` is held in LINEAR (not log) space, seeded with the heuristic triple
     // VERBATIM, so if no start strictly beats the floor the fit returns exactly
-    // `(median_l, 1, 1e-6)` — bit-identical to `Gp::fit`'s hyperparameters, not a
+    // `(median_l, 1, 1e-6)` — bit-identical to `Gp::try_new`'s hyperparameters, not a
     // `exp(ln(x))` round-trip that drifts ~1 ULP and would break the "never scores
     // below the heuristic" guarantee at its own floor.
     let heuristic_signal = super::SIGNAL_VARIANCE;
@@ -429,7 +432,7 @@ pub(crate) fn fit_hyperparameters(
     .unwrap_or(f64::NEG_INFINITY);
 
     // Seeded multi-start: the heuristic point (clamped) plus space-filling draws.
-    let mut rng = rng_from_seed(seed_for_name(seed, MLE_STREAM));
+    let mut rng = seed::rng_from_seed(seed::seed_for_name(seed, MLE_STREAM));
     let mut starts: Vec<[f64; 3]> = Vec::with_capacity(NUM_STARTS);
     starts.push(clamp_to_box(heuristic_log));
     for _ in 1..NUM_STARTS {
@@ -690,7 +693,7 @@ mod tests {
         // The fallback returns the heuristic triple in LINEAR space verbatim, not
         // through `exp(ln(x))`, because that round-trip is lossy: were `best` still
         // held in log space, the fallback would build the GP at `exp(ln(1e-6))`,
-        // ~2 ULP off `1e-6` and NOT bit-identical to `Gp::fit`, so its LML would not
+        // ~2 ULP off `1e-6` and NOT bit-identical to `Gp::try_new`, so its LML would not
         // sit exactly on the floor the "never below the heuristic" guarantee is
         // stated against. This pins the round-trip hazard the fix removes. (The
         // branch is practically unreachable — the optimizer improves σ_f²/σ_n² on

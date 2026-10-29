@@ -55,7 +55,7 @@
 //! while `log_h` stays finite.
 // Design provenance: the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
 
-use super::erfcx::erfcx;
+use super::erfcx as erfcx_functions;
 use atune_core::study::Direction;
 
 /// `½·ln(2π)`, the additive constant of `ln φ`.
@@ -118,7 +118,7 @@ pub fn log_std_normal_cdf(z: f64) -> f64 {
     } else if z > -1.0 {
         (0.5 * libm::erfc(-z / SQRT2)).ln()
     } else {
-        (0.5 * erfcx(-z / SQRT2)).ln() - 0.5 * z * z
+        (0.5 * erfcx_functions::erfcx(-z / SQRT2)).ln() - 0.5 * z * z
     }
 }
 
@@ -177,7 +177,7 @@ pub fn log_h(u: f64) -> f64 {
         // Middle: h(u) = φ(u)·(1 − |u|·√(π/2)·erfcx(|u|/√2)); for u ≤ -1 the
         // parenthesized quantity is in (0, 1), so its log is a valid log1mexp.
         // `-u = |u|` here, so erfcx sees a positive argument ≥ 1/√2.
-        let inner = (erfcx(-u / SQRT2) * u.abs()).ln() + HALF_LN_PI_2;
+        let inner = (erfcx_functions::erfcx(-u / SQRT2) * u.abs()).ln() + HALF_LN_PI_2;
         log_std_normal_pdf(u) + log1mexp(inner)
     } else {
         // Asymptote: h(u) ~ φ(u)/u², so log_h ~ log φ(u) − 2·ln|u|.

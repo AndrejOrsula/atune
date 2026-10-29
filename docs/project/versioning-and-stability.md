@@ -73,17 +73,111 @@ Within version 1 the contract only grows: a new pinned item, other than a
 variant of one of the exhaustive enums below, or a signature that accepts more
 than it did, is an ordinary change. Removing, renaming or
 moving a pinned item, or changing it so that a call that compiled before no
-longer does, is a breaking change to the contract. It ships as version 2 *next
-to* version 1, with the old path kept, deprecated, until Oniro has migrated.
+longer does, is a breaking change to the contract. Version 1 is preserved as a
+historical fixture; it does not require the old API to keep resolving after a
+version 2 break.
+
+Version 2 of the Oniro facade contract records the breaking API migration. It also removes the
+first-party `atune::prelude` and `atune_core::prelude` modules; use explicit
+imports from the facade root or the module that owns each item. The crate-root
+and module re-exports remain available. Fallible storage and
+reader constructors now use `try_new` names: `JournalStorage::{open,
+with_options, open_read_only, open_read_only_with,
+open_read_only_with_options}` map to `try_new`, `try_new_with_options`,
+`try_new_read_only`, and `try_new_read_only_with_options`; `SqliteStorage`
+replaces `open`, `with_options`, `open_read_only`, `open_read_only_with`,
+`in_memory`, and `in_memory_with` with `try_new`, `try_new_with_options`,
+`try_new_read_only`, `try_new_read_only_with_options`, `try_new_in_memory`,
+and `try_new_in_memory_with_options`. `RemoteStorage::connect` becomes
+`try_new`; `connect_observer` and its `connect_read_only` alias become the
+single `try_new_with_observer` constructor; `serve_embedded` becomes
+`try_new_embedded`. The role-selection helper remains private.
+`StudyReader::load` is replaced by `StudyReader::try_new`.
+`RestartMode::shrink_perturb` and `MedianPruner::percentile` are replaced by
+`RestartMode::try_new_with_shrink_perturb` and
+`MedianPruner::try_new_with_percentile`. GP fitting factories likewise changed:
+`Gp::fit`, `fit_mle`, and `fit_map` are now `try_new`, `try_new_with_mle`, and
+`try_new_with_map`; `TvGp::fit` and `fit_noisy` are now `try_new` and
+`try_new_with_noise`. The affected search-space constructors also use fallible
+`try_new` names. There are no compatibility shims for the old names.
+
+Infallible static factories use `new` or descriptive `new_with_*` names:
+`Budget::unbounded` and `Budget::trials` became `Budget::new` and
+`Budget::new_with_trials`; `RetryPolicy::none` and `RetryPolicy::times` became
+`RetryPolicy::new` and `RetryPolicy::new_with_max_retries`; `Mabc::ucb_default`
+and `Mabc::ucb` became `Mabc::new` and `Mabc::new_with_ucb`; and
+`Qmc::halton` became `Qmc::new_with_halton`. `SpaceSchema::empty` became
+`SpaceSchema::new`. `Open::{log, linear, around, around_int}` became
+`Open::{new_with_log, new_with_linear, new_with_around, new_with_around_int}`;
+`TrialTemplate::fixed` and `TrialTemplate::fork` became
+`TrialTemplate::new_with_fixed_params` and
+`TrialTemplate::new_with_parent_and_mutation`. `MemStorage`'s `with_clock`
+factory became `new_with_clock`. `Perturb::factors` became
+`Perturb::new_with_factors`.
+
+The remaining public named constructor changes are `Point::unconstrained` to
+`Point::new_with_unconstrained`; `AshaPruner::from_ladder`,
+`MedianPruner::variance_aware`, and `ReplicateFan::from_tune` to
+`new_with_ladder`, `new_with_variance_aware`, and `new_with_tune`;
+`OutboxEffectIntent::{resume, replacement}` and `OutboxPageRequest::defaults`
+to `new_with_resume`, `new_with_replacement`, and `new_with_defaults`; and
+`TrialMeta::derive` to `TrialMeta::new_with_study_seed`.
+
+The redundant `from_parts` aliases on `FinalizationToken`,
+`FinalizationObservation`, `TrialReservation`, `TrialOwnerToken`, and
+`LeaseObservation` were removed; their existing `new` constructors remain.
+`OutboxKey` now implements `From<TrialOwnerToken>` by forwarding to
+`OutboxKey::from_token`, which remains available.
+
+The DSL parser results are named records: `parse_named` returns
+`NamedDistribution { name, distribution }`, `parse_growing` returns
+`GrowingDistribution { distribution, open }`, and
+`parse_schema_growing` plus `parse_schema_lines_growing` return
+`GrowingSchema { schema, policy }`. These records are `#[non_exhaustive]`, so
+downstream patterns must allow future fields. Evolving `Decision`, `Command`,
+`SamplerChoice`, diagnosis `Rule`, and `IncumbentPoint` are also
+`#[non_exhaustive]`; error types carry type-level `#[must_use]`. Poisoned
+mutex contents are never inspected or repaired: calls that need the protected
+state return typed errors, while cleanup skips inaccessible state. These are
+the owner's one-time authorization for the breaking changes: Oniro must
+migrate its source to the v2 paths before changing its pin to the v2 producer
+revision. The next compatible minor release containing this break must be
+`0.2.0`; this note does not change the current workspace version or authorize a
+release.
+
+The same v2 migration gives `ParamWrite` named `name`, `distribution`, and
+`value` fields, while its serde representation stays the historical
+three-element tuple. `Storage::write_params` remains tuple-based. The float and
+integer options constructors accept `Scale` instead of `log: bool`; the
+serialized `Distribution` variants still carry `log: bool`. `FencedMutation`
+is `#[non_exhaustive]`, so downstream matches need a wildcard arm. Any future
+mutation that an adapter cannot represent must return `Error::Unsupported`
+before applying or sending it. External conversions that can encounter a
+future variant are fallible with `TryFrom`. Current mutation wire variants
+remain unchanged.
+
+Protocol records and vocabularies declared in `storage::*` intentionally support
+literal construction and exhaustive matching by backend authors. A future field or
+variant change requires a coordinated migration of every in-tree backend,
+wire conversion, conformance suite and affected consumer contract, with an
+explicit downstream migration handoff before a consumer changes its producer
+pin. This policy covers the storage API, snapshot, lifecycle, import, outbox
+and finalization records; it does not make their fields immutable or permit
+unversioned serialized changes. Evolving algorithm choices and model/report
+outputs use `#[non_exhaustive]` instead. In particular, shared trial model records
+(`FrozenTrial`, `TrialRecord`, `TrialTemplate`, `TrialDelta`) use their public
+constructors even when carried by a storage method. Diagnosis records provide
+constructors for custom renderers and synthetic reports. Fixed scalar IDs, Boolean/geometry
+vocabularies and statistical coefficient records retain their closed shapes.
 
 The contract is narrower than it may look:
 
 - It is still a pre-1.0 promise between two repositories with one owner, not
   the semantic-versioning guarantee 1.0 will make. Everything outside the list
   may change with a minor bump.
-- Only the listed module paths are pinned. The crate-root and prelude aliases
-  (`atune::Study`, `atune::Tpe`, `use atune::prelude::*`) are conveniences and
-  may move.
+- Only the listed module paths are pinned. The crate-root aliases
+  (`atune::Study`, `atune::Tpe`) are conveniences and may move; the facade and
+  core preludes were removed as part of the version 2 Oniro facade contract migration.
 - The pinned enums without `#[non_exhaustive]` (`Direction`, `TrialState`,
   `Distribution`, `ParamValue`, `Aggregate`, `Pairing`, `RestartMode`,
   `StudyLoadOutcome` and `pb2::Explore`) gain no variant and no

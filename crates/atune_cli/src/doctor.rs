@@ -30,7 +30,6 @@
 //! same persisted policy; raw-view callers without policy data remain
 //! policy-free.
 
-use core::fmt::Write as _;
 use std::io;
 
 use atune::auto_sampler::SamplerChoice;
@@ -67,13 +66,20 @@ pub(crate) fn doctor(args: &DoctorArgs) -> CliResult<()> {
     let sampler = args.sampler.map(sampler_choice);
     let diagnosis = Diagnosis::compute_snapshot(snapshot, sampler);
     match args.format {
-        OutputFormat::Text => print!("{}", text_report(&diagnosis)),
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&diagnosis)?),
+        OutputFormat::Text => common::write_stdout(&text_report(&diagnosis))?,
+        OutputFormat::Json => {
+            common::write_stdout(&format!("{}\n", serde_json::to_string_pretty(&diagnosis)?))?;
+        }
     }
     summary::emit_observer_status(snapshot.consistency(), study.pending_finalizations());
     if !diagnosis.findings.is_empty() {
-        // An undelivered report must not masquerade as a findings exit.
-        io::Write::flush(&mut io::stdout())?;
+        // An undelivered report must not masquerade as a findings exit; a
+        // closed downstream pipe counts as delivered, as in `write_stdout`.
+        if let Err(error) = io::Write::flush(&mut io::stdout())
+            && error.kind() != io::ErrorKind::BrokenPipe
+        {
+            return Err(error.into());
+        }
         std::process::exit(3);
     }
     Ok(())
@@ -149,6 +155,8 @@ fn text_report(diagnosis: &Diagnosis) -> String {
 /// `Not checked:` heading, so an empty findings list never reads as an
 /// all-clear it is not.
 fn unchecked_block(unchecked: &[Unchecked]) -> String {
+    use core::fmt::Write as _;
+
     let mut out = String::from("Not checked:\n");
     for check in unchecked {
         let _ = writeln!(
@@ -170,6 +178,8 @@ fn unchecked_block(unchecked: &[Unchecked]) -> String {
 /// give the headline, so the evidence sentence — already a complete,
 /// self-contained statement about the study — becomes the headline instead.
 fn finding_block(finding: &Finding) -> String {
+    use core::fmt::Write as _;
+
     let mut out = String::new();
     match &finding.parameter {
         Some(name) => {
@@ -195,9 +205,8 @@ fn finding_block(finding: &Finding) -> String {
 mod tests {
     //! Snapshot tests for both renderers (the renderer contract gate): the exact
     //! bytes a user or a `jq` pipeline sees, pinned — not field asserts,
-    //! which `diagnose/tests.rs` already has. The `Diagnosis` values are
-    //! hand-built because the renderer's contract is over the *shape*, and a
-    //! computed one would re-test the rules instead of the rendering.
+    //! which `diagnose/tests.rs` already has. Diagnosis values use the public
+    //! constructors intended for synthetic reports.
 
     use atune::diagnose::{Diagnosis, Finding, Fix, Rule, Unchecked};
     use atune::space::Side;
@@ -205,49 +214,49 @@ mod tests {
     use super::text_report;
 
     fn boundary_finding() -> Finding {
-        Finding {
-            parameter: Some("x".to_owned()),
-            message: "x's upper bound (uniform(0, 100)) is crowded: 100% of the top 6 trial(s) \
-                      sit in the outer band, including the best trial"
+        Finding::new(
+            Some("x".to_owned()),
+            "x's upper bound (uniform(0, 100)) is crowded: 100% of the top 6 trial(s) \
+             sit in the outer band, including the best trial"
                 .to_owned(),
-            fix: Fix {
-                description: "widen x's upper bound and re-run — the suggested range roughly \
-                              doubles the span on that side"
+            Fix::new(
+                "widen x's upper bound and re-run — the suggested range roughly \
+                 doubles the span on that side"
                     .to_owned(),
-                param_line: Some("x=uniform(0, 200)".to_owned()),
-            },
-            rule: Rule::BoundaryPressure {
+                Some("x=uniform(0, 200)".to_owned()),
+            ),
+            Rule::BoundaryPressure {
                 side: Side::High,
                 pressure: 1.0,
             },
-        }
+        )
     }
 
     fn study_level_finding() -> Finding {
-        Finding {
-            parameter: None,
-            message: "8 completed trial(s) is below the 50 the configured sampler wants before \
-                      its model is trustworthy"
+        Finding::new(
+            None,
+            "8 completed trial(s) is below the 50 the configured sampler wants before \
+             its model is trustworthy"
                 .to_owned(),
-            fix: Fix {
-                description: "give the study a larger budget, or pick a cheaper sampler".to_owned(),
-                param_line: None,
-            },
-            rule: Rule::BudgetStarved {
+            Fix::new(
+                "give the study a larger budget, or pick a cheaper sampler".to_owned(),
+                None,
+            ),
+            Rule::BudgetStarved {
                 completed: 8,
                 needed: 50,
             },
-        }
+        )
     }
 
     #[test]
     fn the_text_report_snapshot_is_exact() {
-        let diagnosis = Diagnosis {
-            completed: 24,
-            insufficient_data: false,
-            findings: vec![boundary_finding(), study_level_finding()],
-            unchecked: vec![],
-        };
+        let diagnosis = Diagnosis::new(
+            24,
+            false,
+            vec![boundary_finding(), study_level_finding()],
+            vec![],
+        );
         let expected = "\
 24 completed trial(s), 2 finding(s) that likely cost you budget:
 
@@ -264,22 +273,12 @@ mod tests {
 
     #[test]
     fn the_clean_and_insufficient_text_snapshots_are_exact() {
-        let clean = Diagnosis {
-            completed: 20,
-            insufficient_data: false,
-            findings: vec![],
-            unchecked: vec![],
-        };
+        let clean = Diagnosis::new(20, false, vec![], vec![]);
         assert_eq!(
             text_report(&clean),
             "20 completed trial(s) checked: nothing looks like it is costing you budget\n"
         );
-        let too_few = Diagnosis {
-            completed: 3,
-            insufficient_data: true,
-            findings: vec![],
-            unchecked: vec![],
-        };
+        let too_few = Diagnosis::new(3, true, vec![], vec![]);
         assert_eq!(
             text_report(&too_few),
             "too few trials to say anything yet (3 completed; atune doctor needs at least 8)\n"
@@ -291,12 +290,7 @@ mod tests {
         // The stable-JSON contract a CI sweep scripts against: measurements
         // live inside `rule`, tagged by `kind` — exactly what the how-to's
         // `jq` examples read. A shape change here is a breaking change.
-        let diagnosis = Diagnosis {
-            completed: 24,
-            insufficient_data: false,
-            findings: vec![boundary_finding()],
-            unchecked: vec![],
-        };
+        let diagnosis = Diagnosis::new(24, false, vec![boundary_finding()], vec![]);
         let expected = r#"{
   "completed": 24,
   "insufficient_data": false,
@@ -322,9 +316,11 @@ mod tests {
     fn sampler_unchecked() -> Vec<Unchecked> {
         ["SamplerMismatch", "BudgetStarved"]
             .into_iter()
-            .map(|kind| Unchecked {
-                kind,
-                reason: "needs the study's configured sampler, which was not given".to_owned(),
+            .map(|kind| {
+                Unchecked::new(
+                    kind,
+                    "needs the study's configured sampler, which was not given".to_owned(),
+                )
             })
             .collect()
     }
@@ -334,17 +330,12 @@ mod tests {
     /// without findings, and the JSON carries them under `unchecked`.
     #[test]
     fn skipped_rules_are_named_instead_of_an_all_clear() {
-        let mut unchecked = vec![Unchecked {
-            kind: "Inert",
-            reason: "needs at least 32 completed trials (20 so far)".to_owned(),
-        }];
+        let mut unchecked = vec![Unchecked::new(
+            "Inert",
+            "needs at least 32 completed trials (20 so far)".to_owned(),
+        )];
         unchecked.extend(sampler_unchecked());
-        let clean = Diagnosis {
-            completed: 20,
-            insufficient_data: false,
-            findings: vec![],
-            unchecked: unchecked.clone(),
-        };
+        let clean = Diagnosis::new(20, false, vec![], unchecked.clone());
         assert_eq!(
             text_report(&clean),
             "\
@@ -356,12 +347,7 @@ Not checked:
 "
         );
 
-        let found = Diagnosis {
-            completed: 24,
-            insufficient_data: false,
-            findings: vec![boundary_finding()],
-            unchecked: sampler_unchecked(),
-        };
+        let found = Diagnosis::new(24, false, vec![boundary_finding()], sampler_unchecked());
         let text = text_report(&found);
         assert!(
             text.ends_with(

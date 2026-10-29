@@ -9,9 +9,9 @@ use atune::study::{Study, StudyConfig};
 
 fn populate(path: &Path) {
     let storage: Arc<dyn Storage> = if path.extension().is_some_and(|ext| ext == "db") {
-        Arc::new(atune::sqlite::SqliteStorage::open(path).unwrap())
+        Arc::new(atune::sqlite::SqliteStorage::try_new(path).unwrap())
     } else {
-        Arc::new(JournalStorage::open(path).unwrap())
+        Arc::new(JournalStorage::try_new(path).unwrap())
     };
     let study = Study::builder()
         .storage(storage)

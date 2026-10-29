@@ -10,13 +10,10 @@ use super::{
     OutboxPhase, OutboxRecord, ParamEntry, ParamValue, ParamValueRepr, RenewRequest,
     ReplacementOutcome, ReservationOutcome, Result, Scope, StateBlob, StudyId, TerminalOutcome,
     TerminalOutcomeOp, TerminalRequest, TrialId, TrialNumber, TrialOwnerToken, TrialReservation,
-    TrialState, TrialTemplateRepr, WorkerId, corrupt, is_reserved_finalization_scope,
-    mutation_replaces_canonical_state, named_trial_scope_id, no_study, no_trial, outbox_write_kind,
-    overflow, plan_lifecycle, read_finalization_observation, unsupported,
-    validate_finalization_access, validate_replayed_transition, validate_replayed_values,
-    validate_state_owner,
+    TrialState, TrialTemplateRepr, WorkerId,
 };
-use crate::storage::lifecycle::ParamWrite;
+use crate::storage::lifecycle::{ParamWrite, ReserveAndCreateRequest};
+use crate::storage::{finalization, lifecycle};
 
 impl JournalState {
     /// The study of a trial that may still be written to.
@@ -26,9 +23,12 @@ impl JournalState {
     /// number must have room to advance.
     pub(crate) fn writable(&self, trial: TrialId, what: &str) -> Result<StudyId> {
         if self.lifecycle.contains_key(&trial) {
-            return Err(unsupported(what));
+            return Err(super::unsupported(what));
         }
-        let entry = self.trials.get(&trial).ok_or_else(|| no_trial(trial))?;
+        let entry = self
+            .trials
+            .get(&trial)
+            .ok_or_else(|| super::no_trial(trial))?;
         if entry.trial.state.is_finished() {
             return Err(Error::Conflict(format!(
                 "{what}: {trial} is {:?} and finished trials are immutable",
@@ -41,11 +41,14 @@ impl JournalState {
 
     /// Checks that `study`'s sequence number can still advance.
     pub(crate) fn reserve_seq(&self, study: StudyId) -> Result<()> {
-        let entry = self.studies.get(&study).ok_or_else(|| no_study(study))?;
+        let entry = self
+            .studies
+            .get(&study)
+            .ok_or_else(|| super::no_study(study))?;
         entry
             .seq
             .checked_add(1)
-            .ok_or_else(|| overflow("sequence"))?;
+            .ok_or_else(|| super::overflow("sequence"))?;
         Ok(())
     }
 
@@ -55,7 +58,7 @@ impl JournalState {
         match scope {
             Scope::Trial(trial) if self.lifecycle.contains_key(trial) => Some(*trial),
             Scope::Named(study, name) => {
-                let trial = named_trial_scope_id(name)?;
+                let trial = lifecycle::named_trial_scope_id(name)?;
                 let entry = self.trials.get(&trial)?;
                 (entry.study == *study && self.lifecycle.contains_key(&trial)).then_some(trial)
             }
@@ -67,13 +70,13 @@ impl JournalState {
     /// trials as the public capability contract requires.
     pub(super) fn lifecycle_entry(&self, trial: TrialId) -> Result<LifecycleEntry> {
         if !self.trials.contains_key(&trial) {
-            return Err(no_trial(trial));
+            return Err(super::no_trial(trial));
         }
         self.lifecycle
             .get(&trial)
             .copied()
             .filter(|entry| entry.managed)
-            .ok_or_else(|| unsupported("trial lifecycle operation"))
+            .ok_or_else(|| super::unsupported("trial lifecycle operation"))
     }
 
     /// Tests an owner/epoch token without changing state.
@@ -82,7 +85,7 @@ impl JournalState {
         let trial = self
             .trials
             .get(&token.trial_id())
-            .ok_or_else(|| no_trial(token.trial_id()))?;
+            .ok_or_else(|| super::no_trial(token.trial_id()))?;
         Ok(trial.trial.state == TrialState::Running
             && life.owner == Some(token.worker())
             && life.epoch == token.epoch())
@@ -92,10 +95,10 @@ impl JournalState {
     pub(crate) fn params_to_repr(params: &[ParamWrite]) -> Vec<ParamEntry> {
         params
             .iter()
-            .map(|(name, dist, value)| ParamEntry {
-                name: name.clone(),
-                dist: dist.clone(),
-                value: ParamValueRepr::from(*value),
+            .map(|param| ParamEntry {
+                name: param.name.clone(),
+                dist: param.distribution.clone(),
+                value: ParamValueRepr::from(param.value),
             })
             .collect()
     }
@@ -104,24 +107,28 @@ impl JournalState {
     pub(crate) fn params_from_repr(params: &[ParamEntry]) -> Vec<ParamWrite> {
         params
             .iter()
-            .map(|entry| {
-                (
-                    entry.name.clone(),
-                    entry.dist.clone(),
-                    ParamValue::from(entry.value),
-                )
+            .map(|entry| ParamWrite {
+                name: entry.name.clone(),
+                distribution: entry.dist.clone(),
+                value: ParamValue::from(entry.value),
             })
             .collect()
     }
 
     /// Validates and returns the next study-local sequence for a trial.
     pub(crate) fn next_seq_for(&self, trial: TrialId) -> Result<u64> {
-        let entry = self.trials.get(&trial).ok_or_else(|| no_trial(trial))?;
+        let entry = self
+            .trials
+            .get(&trial)
+            .ok_or_else(|| super::no_trial(trial))?;
         let study = self
             .studies
             .get(&entry.study)
-            .ok_or_else(|| no_study(entry.study))?;
-        study.seq.checked_add(1).ok_or_else(|| overflow("sequence"))
+            .ok_or_else(|| super::no_study(entry.study))?;
+        study
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| super::overflow("sequence"))
     }
 
     pub(crate) fn lifecycle_facts<'a>(
@@ -131,11 +138,14 @@ impl JournalState {
         outbox: Option<&'a OutboxRecord>,
         effect_targets: &'a [LifecycleEffectTarget],
     ) -> Result<LifecycleFacts<'a>> {
-        let entry = self.trials.get(&trial).ok_or_else(|| no_trial(trial))?;
+        let entry = self
+            .trials
+            .get(&trial)
+            .ok_or_else(|| super::no_trial(trial))?;
         let study = self
             .studies
             .get(&entry.study)
-            .ok_or_else(|| no_study(entry.study))?;
+            .ok_or_else(|| super::no_study(entry.study))?;
         let life = self.lifecycle.get(&trial);
         Ok(LifecycleFacts::new(
             LifecycleTrialFacts::new(
@@ -197,12 +207,12 @@ impl JournalState {
     /// Plans one atomic lifecycle reservation and creation.
     pub(crate) fn plan_lifecycle_reserve(
         &self,
-        request: &crate::storage::lifecycle::ReserveAndCreateRequest,
+        request: &ReserveAndCreateRequest,
     ) -> Result<(Option<Op>, ReservationOutcome)> {
         let study = self
             .studies
             .get(&request.study)
-            .ok_or_else(|| no_study(request.study))?;
+            .ok_or_else(|| super::no_study(request.study))?;
         let created = u64::try_from(study.trials.len())
             .map_err(|_| Error::Storage("trial count does not fit in u64".into()))?;
         if request.max_trials.is_some_and(|limit| created >= limit) {
@@ -211,13 +221,15 @@ impl JournalState {
         let number = study.next_number;
         number
             .checked_add(1)
-            .ok_or_else(|| overflow("trial number"))?;
+            .ok_or_else(|| super::overflow("trial number"))?;
         study
             .seq
             .checked_add(1)
-            .ok_or_else(|| overflow("sequence"))?;
+            .ok_or_else(|| super::overflow("sequence"))?;
         let raw_id = self.next_trial;
-        raw_id.checked_add(1).ok_or_else(|| overflow("trial id"))?;
+        raw_id
+            .checked_add(1)
+            .ok_or_else(|| super::overflow("trial id"))?;
         let trial = TrialId::new(raw_id);
         let reservation = TrialReservation::new(trial);
         Ok((
@@ -240,7 +252,10 @@ impl JournalState {
     ) -> Result<(Option<Op>, bool)> {
         let trial = request.reservation.trial_id();
         let life = self.lifecycle_entry(trial)?;
-        let current = self.trials.get(&trial).ok_or_else(|| no_trial(trial))?;
+        let current = self
+            .trials
+            .get(&trial)
+            .ok_or_else(|| super::no_trial(trial))?;
         if current.trial.state != TrialState::Waiting || life.owner.is_some() {
             return Ok((None, false));
         }
@@ -272,7 +287,7 @@ impl JournalState {
             });
         let (epoch, heartbeat_seq) = {
             let facts = self.lifecycle_facts(trial, &states, None, &[])?;
-            let plan = plan_lifecycle(&facts, LifecycleRequest::Claim(&request))?;
+            let plan = lifecycle::plan_lifecycle(&facts, LifecycleRequest::Claim(&request))?;
             let LifecyclePlan::Claim {
                 epoch,
                 heartbeat_seq,
@@ -317,11 +332,11 @@ impl JournalState {
             .lifecycle
             .get(&trial)
             .copied()
-            .ok_or_else(|| unsupported("renew"))?;
+            .ok_or_else(|| super::unsupported("renew"))?;
         let heartbeat_seq = life
             .heartbeat_seq
             .checked_add(1)
-            .ok_or_else(|| overflow("heartbeat sequence"))?;
+            .ok_or_else(|| super::overflow("heartbeat sequence"))?;
         self.next_seq_for(trial)?;
         let observation = LeaseObservation::new(
             trial,
@@ -350,7 +365,10 @@ impl JournalState {
     ) -> Result<(Option<Op>, bool)> {
         let observation = request.observation;
         let trial = observation.trial_id();
-        let current = self.trials.get(&trial).ok_or_else(|| no_trial(trial))?;
+        let current = self
+            .trials
+            .get(&trial)
+            .ok_or_else(|| super::no_trial(trial))?;
         let existing_outbox = observation
             .owner()
             .and_then(|owner| {
@@ -369,7 +387,7 @@ impl JournalState {
         let states = self.lifecycle_states(scopes);
         let plan = {
             let facts = self.lifecycle_facts(trial, &states, existing_outbox.as_ref(), &targets)?;
-            plan_lifecycle(&facts, LifecycleRequest::FailStale(request))?
+            lifecycle::plan_lifecycle(&facts, LifecycleRequest::FailStale(request))?
         };
         match plan {
             LifecyclePlan::StaleRaceLost => return Ok((None, false)),
@@ -414,16 +432,19 @@ impl JournalState {
         finalization_owner: Option<FinalizationToken>,
     ) -> Result<Op> {
         let trial = request.token.trial_id();
-        let current = self.trials.get(&trial).ok_or_else(|| no_trial(trial))?;
+        let current = self
+            .trials
+            .get(&trial)
+            .ok_or_else(|| super::no_trial(trial))?;
         if finalization_owner.is_some() {
-            validate_finalization_access(
+            super::validate_finalization_access(
                 self,
                 current.study,
                 finalization_owner,
                 FinalizationWriteKind::Owned,
             )?;
-        } else if mutation_replaces_canonical_state(&request.mutation) {
-            validate_finalization_access(
+        } else if super::mutation_replaces_canonical_state(&request.mutation) {
+            super::validate_finalization_access(
                 self,
                 current.study,
                 None,
@@ -454,7 +475,7 @@ impl JournalState {
         let states = self.lifecycle_states(scopes);
         {
             let facts = self.lifecycle_facts(trial, &states, None, &[])?;
-            let _ = plan_lifecycle(&facts, LifecycleRequest::Fenced(&request))?;
+            let _ = lifecycle::plan_lifecycle(&facts, LifecycleRequest::Fenced(&request))?;
         }
         let mutation = match request.mutation {
             FencedMutation::WriteParams(params) => FencedMutationOp::WriteParams {
@@ -520,16 +541,19 @@ impl JournalState {
         finalization_owner: Option<FinalizationToken>,
     ) -> Result<(Op, OutboxKey)> {
         let trial = request.token.trial_id();
-        let current = self.trials.get(&trial).ok_or_else(|| no_trial(trial))?;
+        let current = self
+            .trials
+            .get(&trial)
+            .ok_or_else(|| super::no_trial(trial))?;
         if finalization_owner.is_some() {
-            validate_finalization_access(
+            super::validate_finalization_access(
                 self,
                 current.study,
                 finalization_owner,
                 FinalizationWriteKind::Owned,
             )?;
         } else if intent.sampler_state.is_some() || intent.scheduler_state.is_some() {
-            validate_finalization_access(
+            super::validate_finalization_access(
                 self,
                 current.study,
                 None,
@@ -549,7 +573,7 @@ impl JournalState {
         let states = self.lifecycle_states(scopes);
         let key = {
             let facts = self.lifecycle_facts(trial, &states, existing_outbox.as_ref(), &targets)?;
-            let plan = plan_lifecycle(
+            let plan = lifecycle::plan_lifecycle(
                 &facts,
                 LifecycleRequest::Terminal {
                     request: &request,
@@ -615,9 +639,9 @@ impl JournalState {
         let trial = self
             .trials
             .get(&request.key.trial_id())
-            .ok_or_else(|| no_trial(request.key.trial_id()))?;
+            .ok_or_else(|| super::no_trial(request.key.trial_id()))?;
         if finalization_owner.is_some() {
-            validate_finalization_access(
+            super::validate_finalization_access(
                 self,
                 trial.study,
                 finalization_owner,
@@ -636,7 +660,7 @@ impl JournalState {
         let plan = {
             let facts =
                 self.lifecycle_facts(request.key.trial_id(), &states, Some(&record), &targets)?;
-            plan_lifecycle(&facts, LifecycleRequest::AdvanceOutbox(&request))?
+            lifecycle::plan_lifecycle(&facts, LifecycleRequest::AdvanceOutbox(&request))?
         };
         let LifecyclePlan::AdvanceOutbox { phase, changed } = plan else {
             return Err(Error::Storage("outbox planner returned wrong plan".into()));
@@ -645,7 +669,12 @@ impl JournalState {
             return Ok((None, phase));
         }
         if finalization_owner.is_none() {
-            validate_finalization_access(self, trial.study, None, outbox_write_kind(&request))?;
+            super::validate_finalization_access(
+                self,
+                trial.study,
+                None,
+                super::outbox_write_kind(&request),
+            )?;
         }
         Ok((
             Some(Op::OutboxAdvance {
@@ -729,7 +758,7 @@ impl JournalState {
         let source = self
             .trials
             .get(&effect_key.outbox().trial_id())
-            .ok_or_else(|| no_trial(effect_key.outbox().trial_id()))?;
+            .ok_or_else(|| super::no_trial(effect_key.outbox().trial_id()))?;
         let next_scope =
             crate::storage::replacement_scope(source.study, TrialId::new(self.next_trial));
         let states = self.lifecycle_states([next_scope]);
@@ -741,7 +770,7 @@ impl JournalState {
                 Some(record),
                 &targets,
             )?;
-            plan_lifecycle(&facts, LifecycleRequest::CreateReplacement(effect_key))?
+            lifecycle::plan_lifecycle(&facts, LifecycleRequest::CreateReplacement(effect_key))?
         };
         let (trial, number, _metadata) = match plan {
             LifecyclePlan::ReplacementExhausted => {
@@ -785,7 +814,7 @@ impl JournalState {
     ) -> Result<Op> {
         let states = self.lifecycle_states([request.scope.clone()]);
         let facts = self.lifecycle_facts(request.trial, &states, None, &[])?;
-        let plan = plan_lifecycle(&facts, LifecycleRequest::FinalizedState(&request))?;
+        let plan = lifecycle::plan_lifecycle(&facts, LifecycleRequest::FinalizedState(&request))?;
         debug_assert!(matches!(plan, LifecyclePlan::FinalizedState));
         Ok(Op::LifecycleFinalizedState {
             trial: request.trial,
@@ -813,14 +842,14 @@ impl JournalState {
                 && record.key.epoch() == repr.epoch
                 && match_key.replace(record.key).is_some()
             {
-                return Err(corrupt(&format!(
+                return Err(super::corrupt(&format!(
                     "legacy outbox key {}/{} is ambiguous",
                     repr.trial, repr.epoch
                 )));
             }
         }
         match_key.ok_or_else(|| {
-            corrupt(&format!(
+            super::corrupt(&format!(
                 "legacy outbox key {}/{} has no durable record",
                 repr.trial, repr.epoch
             ))
@@ -870,6 +899,12 @@ impl JournalState {
     )]
     pub(crate) fn apply(&mut self, op: &Op, at: u64, worker: WorkerId) -> Result<()> {
         match op {
+            // Replay replaces the whole state with a base (`Log`); as a change
+            // to an existing state it has no meaning.
+            Op::Base { .. } => Err(Error::Storage(
+                "journal: a base record replaces the state; it cannot be applied as a change"
+                    .into(),
+            )),
             Op::CreateStudy { study, config } => self.apply_create_study(*study, config),
             Op::CreateTrial {
                 study,
@@ -885,7 +920,7 @@ impl JournalState {
                 Some(worker),
             ),
             Op::Transition { trial, from, to } => {
-                validate_replayed_transition(self, *trial, *from, *to)?;
+                super::validate_replayed_transition(self, *trial, *from, *to)?;
                 let finished_at = to.is_finished().then_some(at);
                 self.edit(*trial, |record| {
                     record.state = *to;
@@ -923,7 +958,7 @@ impl JournalState {
                 })
             }
             Op::SetValues { trial, values } => {
-                validate_replayed_values(self, *trial, values.len())?;
+                super::validate_replayed_values(self, *trial, values.len())?;
                 let values = JsonF64::unwrap_all(values);
                 self.edit(*trial, |record| record.values = Some(values))
             }
@@ -941,16 +976,17 @@ impl JournalState {
             }
             Op::PutState { scope, blob } => {
                 if let Some(trial) = self.managed_trial_for_scope(scope) {
-                    return Err(corrupt(&format!(
+                    return Err(super::corrupt(&format!(
                         "ordinary put-state was recorded for lifecycle-managed {trial}"
                     )));
                 }
-                validate_state_owner(self, scope)?;
+                super::validate_state_owner(self, scope)?;
                 if let Scope::Named(study, _) = scope
-                    && is_reserved_finalization_scope(scope, *study)
+                    && finalization::is_reserved_finalization_scope(scope, *study)
                 {
-                    read_finalization_observation(*study, Some(blob))
-                        .map_err(|error| corrupt(&format!("finalization claim state: {error}")))?;
+                    finalization::read_finalization_observation(*study, Some(blob)).map_err(
+                        |error| super::corrupt(&format!("finalization claim state: {error}")),
+                    )?;
                 }
                 self.states.insert(scope.clone(), blob.clone());
                 Ok(())

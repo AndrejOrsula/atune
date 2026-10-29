@@ -35,7 +35,7 @@
     reason = "an integration test may unwrap and averages a handful of seeds"
 )]
 
-use atune_bench::{Problem, SamplerKind, optimize};
+use atune_bench::{Problem, SamplerKind};
 use atune_core::sampler::{Sampler, Tpe};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -64,7 +64,7 @@ const BASELINE_ABS: f64 = 1e-6;
 fn mean_final(kind: SamplerKind, problem: &Problem, budget: usize, seeds: u64) -> f64 {
     let total: f64 = (0..seeds)
         .map(|seed| {
-            optimize(&*kind.build(), problem, seed, budget)
+            atune_bench::optimize(&*kind.build(), problem, seed, budget)
                 .unwrap()
                 .final_best()
         })
@@ -77,9 +77,9 @@ fn mean_final(kind: SamplerKind, problem: &Problem, budget: usize, seeds: u64) -
 #[test]
 fn every_sampler_run_is_byte_identical_across_repeats() {
     for kind in SamplerKind::ALL {
-        for problem in [Problem::sphere(3), Problem::branin()] {
-            let a = optimize(&*kind.build(), &problem, 5, 64).unwrap();
-            let b = optimize(&*kind.build(), &problem, 5, 64).unwrap();
+        for problem in [Problem::new_with_sphere(3), Problem::new_with_branin()] {
+            let a = atune_bench::optimize(&*kind.build(), &problem, 5, 64).unwrap();
+            let b = atune_bench::optimize(&*kind.build(), &problem, 5, 64).unwrap();
             assert_eq!(
                 a,
                 b,
@@ -116,9 +116,9 @@ fn every_sampler_run_is_byte_identical_across_repeats() {
 ///   reproduce.
 #[test]
 fn quality_ordering() {
-    let sphere = Problem::sphere(2);
-    let shifted = Problem::shifted_sphere(2);
-    let branin = Problem::branin();
+    let sphere = Problem::new_with_sphere(2);
+    let shifted = Problem::new_with_shifted_sphere(2);
+    let branin = Problem::new_with_branin();
 
     let random = |p: &Problem| mean_final(SamplerKind::Random, p, BUDGET, SEEDS);
     let sobol = |p: &Problem| mean_final(SamplerKind::Sobol, p, BUDGET, SEEDS);
@@ -185,12 +185,12 @@ fn baseline_cases() -> Vec<(String, Problem, MakeSampler)> {
     for (prefix, build) in [("tpe", default), ("tpe-legacy", legacy_tpe)] {
         cases.push((
             format!("{prefix}/sphere2d/seed0"),
-            Problem::sphere(2),
+            Problem::new_with_sphere(2),
             build,
         ));
         cases.push((
             format!("{prefix}/shifted_sphere2d/seed0"),
-            Problem::shifted_sphere(2),
+            Problem::new_with_shifted_sphere(2),
             build,
         ));
     }
@@ -207,7 +207,7 @@ fn compute_baseline() -> BTreeMap<String, Vec<f64>> {
     baseline_cases()
         .into_iter()
         .map(|(key, problem, build)| {
-            let curve = optimize(&*build(), &problem, 0, BUDGET).unwrap();
+            let curve = atune_bench::optimize(&*build(), &problem, 0, BUDGET).unwrap();
             (key, curve.values().to_vec())
         })
         .collect()
@@ -217,7 +217,7 @@ fn compute_baseline() -> BTreeMap<String, Vec<f64>> {
 fn tpe_curve_is_no_worse_than_the_pinned_baseline() {
     let path = baseline_path();
 
-    if std::env::var_os("ATUNE_BENCH_BLESS").is_some() {
+    if bless_requested() {
         let baseline = compute_baseline();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut json = serde_json::to_string_pretty(&baseline).unwrap();
@@ -240,7 +240,7 @@ fn tpe_curve_is_no_worse_than_the_pinned_baseline() {
         let expected = baseline
             .get(&key)
             .unwrap_or_else(|| panic!("baseline is missing case `{key}`; re-bless"));
-        let curve = optimize(&*build(), &problem, 0, BUDGET).unwrap();
+        let curve = atune_bench::optimize(&*build(), &problem, 0, BUDGET).unwrap();
         let actual = curve.values();
         assert_eq!(
             actual.len(),
@@ -262,4 +262,28 @@ fn tpe_curve_is_no_worse_than_the_pinned_baseline() {
             );
         }
     }
+}
+
+/// The switch that rewrites this file's golden: set it to `1`.
+const BENCH_BLESS: &str = "ATUNE_BENCH_BLESS";
+
+/// Whether [`BENCH_BLESS`] asks this run to rewrite the golden.
+///
+/// Any value but `1` fails, and so does blessing under CI: a leaked or
+/// mistyped variable must not turn a golden gate into a pass that compares
+/// nothing.
+fn bless_requested() -> bool {
+    let Some(value) = std::env::var_os(BENCH_BLESS) else {
+        return false;
+    };
+    assert!(
+        value == "1",
+        "{BENCH_BLESS} must be unset or 1, not {}",
+        value.display()
+    );
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "{BENCH_BLESS}=1 rewrites a committed golden; CI compares and never blesses"
+    );
+    true
 }

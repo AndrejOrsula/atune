@@ -22,9 +22,8 @@
     reason = "tests compare test-derived floats exactly"
 )]
 
-use super::rules::variable_params;
 use super::{Diagnosis, Finding, Fix, INERT_THRESHOLD, MIN_TRIALS_FOR_INERT, Rule, Unchecked};
-use crate::auto_sampler::{SamplerChoice, auto_sampler_choice};
+use crate::auto_sampler::SamplerChoice;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::space::{Distribution, ParamSpec, ParamValue, Side, SpaceSchema};
 use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyView};
@@ -80,7 +79,7 @@ fn find<'a>(
 #[test]
 fn snapshot_diagnosis_uses_the_hydrated_population() {
     let study = Study::builder()
-        .budget(Budget::trials(8))
+        .budget(Budget::new_with_trials(8))
         .create(StudyConfig::new("snapshot-diagnosis"))
         .unwrap();
     study
@@ -105,7 +104,7 @@ fn snapshot_diagnosis_uses_the_hydrated_population() {
 /// noise — no rule is even evaluated.
 #[test]
 fn insufficient_data_below_the_trial_floor() {
-    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let trials: Vec<FrozenTrial> = (0..5)
         .map(|i| {
             complete(
@@ -131,7 +130,7 @@ fn insufficient_data_below_the_trial_floor() {
 /// gets no findings at all, even though every rule had enough data to fire.
 #[test]
 fn empty_diagnosis_when_nothing_is_wrong() {
-    let dist = Distribution::float(-10.0, 10.0).unwrap();
+    let dist = Distribution::try_new_with_float(-10.0, 10.0).unwrap();
     let mut trials = Vec::new();
     for i in 0_u64..40 {
         let x = -10.0 + (i as f64) * (20.0 / 39.0);
@@ -148,11 +147,11 @@ fn empty_diagnosis_when_nothing_is_wrong() {
     // this exact realised shape, whichever optional samplers happen to be
     // compiled in -- computed the same way `diagnose` computes it internally,
     // rather than hard-coding a specific `SamplerChoice`.
-    let mut expected_space = SpaceSchema::empty();
+    let mut expected_space = SpaceSchema::new();
     expected_space.declare("x", dist).unwrap();
-    let configured = auto_sampler_choice(
+    let configured = crate::auto_sampler::auto_sampler_choice(
         &expected_space,
-        &Budget::trials(40),
+        &Budget::new_with_trials(40),
         &[Direction::Minimize],
         &atune_core::space::SpacePolicy::new(),
     )
@@ -184,7 +183,7 @@ fn empty_diagnosis_when_nothing_is_wrong() {
 /// names it with the count it needs, ahead of the sampler rules.
 #[test]
 fn inert_below_its_floor_is_reported_unchecked() {
-    let dist = Distribution::float(-10.0, 10.0).unwrap();
+    let dist = Distribution::try_new_with_float(-10.0, 10.0).unwrap();
     let trials: Vec<FrozenTrial> = (0_u64..16)
         .map(|i| {
             let x = -10.0 + f64::from(u32::try_from(i).unwrap()) * (20.0 / 15.0);
@@ -229,19 +228,30 @@ fn inert_below_its_floor_is_reported_unchecked() {
 /// parameter that must survive the filter.
 #[test]
 fn a_new_rule_written_against_variable_params_inherits_the_guard_for_free() {
-    let mut space = SpaceSchema::empty();
+    let mut space = SpaceSchema::new();
     space
-        .declare("pinned", Distribution::float(0.95, 0.95).unwrap())
+        .declare(
+            "pinned",
+            Distribution::try_new_with_float(0.95, 0.95).unwrap(),
+        )
         .unwrap();
     space
-        .declare("single_choice", Distribution::cat_labels(["only"]).unwrap())
+        .declare(
+            "single_choice",
+            Distribution::try_new_with_categorical_labels(["only"]).unwrap(),
+        )
         .unwrap();
     space
-        .declare("variable", Distribution::float(0.0, 1.0).unwrap())
+        .declare(
+            "variable",
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+        )
         .unwrap();
 
     // The hypothetical new rule's entire body, guard-free by construction.
-    let seen: Vec<&str> = variable_params(&space).map(ParamSpec::name).collect();
+    let seen: Vec<&str> = super::rules::variable_params(&space)
+        .map(ParamSpec::name)
+        .collect();
 
     assert_eq!(
         seen,
@@ -260,7 +270,7 @@ fn a_new_rule_written_against_variable_params_inherits_the_guard_for_free() {
 /// 2, not 1.
 #[test]
 fn boundary_pressure_fires_when_the_top_set_crowds_the_upper_bound() {
-    let dist = Distribution::float(0.0, 100.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 100.0).unwrap();
     let mut trials = Vec::new();
     for i in 0_u64..16 {
         let objective = f64::from(u32::try_from(i).unwrap());
@@ -307,7 +317,7 @@ fn boundary_pressure_fires_when_the_top_set_crowds_the_upper_bound() {
 /// bound fires even though `StudyView::best` is always `None` here.
 #[test]
 fn boundary_pressure_fires_for_a_multi_objective_study_without_a_best_trial() {
-    let dist = Distribution::float(0.0, 100.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 100.0).unwrap();
     let mut trials = Vec::new();
     // A Pareto front along the two objectives; every front member records
     // `lr` deep in the upper band, so pressure(High) = 1.0 over the whole
@@ -349,7 +359,7 @@ fn boundary_pressure_fires_for_a_multi_objective_study_without_a_best_trial() {
 /// created in practice, so this closes a loop the module could otherwise
 /// draw against its own advice.
 ///
-/// Uses `Distribution::float(0.95, 0.95)` deliberately, not an
+/// Uses `Distribution::try_new_with_float(0.95, 0.95)` deliberately, not an
 /// `int(5, 5)`: this is the case `Distribution::is_single_valued` does
 /// *not* catch (`cardinality()` is architecturally `None` for any
 /// continuous float, pinned or not), which is why the guard is `is_pinned`
@@ -368,7 +378,7 @@ fn boundary_pressure_fires_for_a_multi_objective_study_without_a_best_trial() {
 /// fixture draws no finding of any kind.
 #[test]
 fn boundary_pressure_never_fires_for_a_pinned_parameter() {
-    let pinned = Distribution::float(0.95, 0.95).unwrap();
+    let pinned = Distribution::try_new_with_float(0.95, 0.95).unwrap();
     let trials: Vec<FrozenTrial> = (0_u64..8)
         .map(|i| {
             complete(
@@ -394,7 +404,7 @@ fn boundary_pressure_never_fires_for_a_pinned_parameter() {
 /// factor-of-2 window: `Interior` fires and reports that window.
 #[test]
 fn interior_fires_on_a_concentrated_top_set_with_no_boundary_pressure() {
-    let dist = Distribution::float(0.0, 100.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 100.0).unwrap();
     let mut trials = Vec::new();
     for i in 0_u64..10 {
         let objective = f64::from(u32::try_from(i).unwrap());
@@ -462,7 +472,7 @@ fn interior_fires_on_a_concentrated_top_set_with_no_boundary_pressure() {
 /// is the third time the same feedback loop has surfaced in this module.
 #[test]
 fn interior_never_fires_for_a_pinned_parameter() {
-    let pinned = Distribution::float(0.95, 0.95).unwrap();
+    let pinned = Distribution::try_new_with_float(0.95, 0.95).unwrap();
     let trials: Vec<FrozenTrial> = (0_u64..8)
         .map(|i| {
             complete(
@@ -499,7 +509,7 @@ fn interior_never_fires_for_a_pinned_parameter() {
 /// top set to have recorded it -- 1 of 8 does not qualify.
 #[test]
 fn interior_requires_at_least_half_the_top_set_to_have_recorded_the_parameter() {
-    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let mut trials = Vec::new();
     for i in 0_u64..32 {
         let objective = f64::from(u32::try_from(i).unwrap());
@@ -525,7 +535,7 @@ fn interior_requires_at_least_half_the_top_set_to_have_recorded_the_parameter() 
 
 #[test]
 fn one_member_top_set_does_not_trigger_interior() {
-    let dist = Distribution::float(0.0, 100.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 100.0).unwrap();
     let trial = complete(0, vec![1.0], &[("x", ParamValue::F64(50.0), dist)]);
     let view = view_of(vec![Direction::Minimize], vec![trial]);
     let diagnosis = Diagnosis::compute(&view, Some(SamplerChoice::Random));
@@ -559,7 +569,7 @@ fn one_member_top_set_does_not_trigger_interior() {
 /// adds a finding here shows up as a failure.
 #[test]
 fn scale_mismatch_advises_log_when_the_top_set_spans_decades() {
-    let dist = Distribution::float(0.0001, 100.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0001, 100.0).unwrap();
     let mut trials = Vec::new();
     for i in 0_u64..10 {
         let objective = f64::from(u32::try_from(i).unwrap());
@@ -630,7 +640,7 @@ fn scale_mismatch_advises_log_when_the_top_set_spans_decades() {
 /// up as a test failure instead of silently passing.
 #[test]
 fn scale_mismatch_advises_linear_when_a_wide_log_range_is_actually_narrow() {
-    let dist = Distribution::float_log(1.0, 10000.0).unwrap();
+    let dist = Distribution::try_new_with_log_float(1.0, 10000.0).unwrap();
     let mut trials = Vec::new();
     for i in 0_u64..10 {
         let objective = f64::from(u32::try_from(i).unwrap());
@@ -676,7 +686,7 @@ fn scale_mismatch_advises_linear_when_a_wide_log_range_is_actually_narrow() {
 /// `log` even though the top set otherwise qualifies.
 #[test]
 fn scale_mismatch_suppresses_log_advice_on_a_stepped_float() {
-    let dist = Distribution::float_step(1.0, 1000.0, 1.0).unwrap();
+    let dist = Distribution::try_new_with_stepped_float(1.0, 1000.0, 1.0).unwrap();
     let mut trials = Vec::new();
     for i in 0_u64..10 {
         let objective = f64::from(u32::try_from(i).unwrap());
@@ -713,7 +723,7 @@ fn scale_mismatch_suppresses_log_advice_on_a_stepped_float() {
 /// qualifying ratio.
 #[test]
 fn scale_mismatch_suppresses_log_advice_on_a_stepped_int() {
-    let dist = Distribution::int_step(5, 1000, 5).unwrap();
+    let dist = Distribution::try_new_with_stepped_int(5, 1000, 5).unwrap();
     let mut trials = Vec::new();
     for i in 0_u64..10 {
         let objective = f64::from(u32::try_from(i).unwrap());
@@ -755,7 +765,7 @@ fn scale_mismatch_suppresses_log_advice_on_a_stepped_int() {
 /// `pressure(Low) = 1 / 8 = 0.125 < 0.5`).
 #[test]
 fn scale_mismatch_requires_at_least_half_the_top_set_to_have_recorded_the_parameter() {
-    let dist = Distribution::float(0.0001, 10.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0001, 10.0).unwrap();
     let mut trials = Vec::new();
     for i in 0_u64..32 {
         let objective = f64::from(u32::try_from(i).unwrap());
@@ -785,8 +795,8 @@ fn scale_mismatch_requires_at_least_half_the_top_set_to_have_recorded_the_parame
 /// trial's value.
 #[test]
 fn inert_fires_for_a_parameter_that_never_mattered() {
-    let important_dist = Distribution::int(0, 31).unwrap();
-    let noise_dist = Distribution::int(0, 31).unwrap();
+    let important_dist = Distribution::try_new_with_int(0, 31).unwrap();
+    let noise_dist = Distribution::try_new_with_int(0, 31).unwrap();
     let mut trials = Vec::new();
     for i in 0_i64..32 {
         let objective = i as f64; // "important" drives the objective directly
@@ -836,8 +846,8 @@ fn inert_fires_for_a_parameter_that_never_mattered() {
 /// looks on the trials that did record it.
 #[test]
 fn inert_never_fires_for_a_parameter_absent_from_some_trials() {
-    let important_dist = Distribution::int(0, 31).unwrap();
-    let sometimes_dist = Distribution::int(0, 31).unwrap();
+    let important_dist = Distribution::try_new_with_int(0, 31).unwrap();
+    let sometimes_dist = Distribution::try_new_with_int(0, 31).unwrap();
     let mut trials = Vec::new();
     for i in 0_i64..32 {
         let objective = i as f64;
@@ -876,8 +886,8 @@ fn inert_never_fires_for_a_parameter_absent_from_some_trials() {
 /// would otherwise qualify -- importance over a handful of trials is noise.
 #[test]
 fn inert_requires_its_own_trial_floor() {
-    let important_dist = Distribution::int(0, 9).unwrap();
-    let noise_dist = Distribution::int(0, 9).unwrap();
+    let important_dist = Distribution::try_new_with_int(0, 9).unwrap();
+    let noise_dist = Distribution::try_new_with_int(0, 9).unwrap();
     let mut trials = Vec::new();
     for i in 0_i64..10 {
         let objective = i as f64;
@@ -915,7 +925,7 @@ fn inert_requires_its_own_trial_floor() {
 /// closed for `boundary_pressure` -- the module advises pinning a parameter,
 /// then complains about the parameter it just told the user to pin.
 ///
-/// `gae_lambda` is pinned via `Distribution::float(0.95, 0.95)` on every
+/// `gae_lambda` is pinned via `Distribution::try_new_with_float(0.95, 0.95)` on every
 /// trial, deliberately not an `int` (the case `is_single_valued` already
 /// catches). 64 trials, not 32: a pinned continuous float's *computed*
 /// PED-ANOVA importance is not exactly zero -- the top-set and region
@@ -936,8 +946,8 @@ fn inert_requires_its_own_trial_floor() {
 /// The complete diagnosis is empty now.
 #[test]
 fn inert_never_fires_for_a_pinned_continuous_float() {
-    let important = Distribution::int(0, 63).unwrap();
-    let pinned = Distribution::float(0.95, 0.95).unwrap();
+    let important = Distribution::try_new_with_int(0, 63).unwrap();
+    let pinned = Distribution::try_new_with_float(0.95, 0.95).unwrap();
     let mut trials = Vec::new();
     for i in 0_i64..64 {
         trials.push(complete(
@@ -966,7 +976,7 @@ fn inert_never_fires_for_a_pinned_continuous_float() {
 /// configuring it is a robust, feature-independent mismatch fixture.
 #[test]
 fn sampler_mismatch_fires_when_the_configured_sampler_disagrees() {
-    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let trials: Vec<FrozenTrial> = (0_u64..10)
         .map(|i| {
             complete(
@@ -1005,11 +1015,38 @@ fn sampler_mismatch_fires_when_the_configured_sampler_disagrees() {
     );
 }
 
+#[cfg(feature = "cmaes")]
+#[test]
+fn sampler_mismatch_does_not_treat_completed_trials_as_the_budget() {
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
+    let trials: Vec<FrozenTrial> = (0_u64..10)
+        .map(|i| {
+            let value = f64::from(u32::try_from(i).unwrap());
+            let names: Vec<_> = (0..12).map(|index| format!("x{index}")).collect();
+            let params: Vec<_> = names
+                .iter()
+                .map(|name| (name.as_str(), ParamValue::F64(0.5), dist.clone()))
+                .collect();
+            complete(i, vec![value], &params)
+        })
+        .collect();
+    let view = view_of(vec![Direction::Minimize], trials);
+    let diagnosis = Diagnosis::compute(&view, Some(SamplerChoice::Tpe));
+    assert!(
+        diagnosis.findings.iter().any(|finding| matches!(
+            finding.rule,
+            Rule::SamplerMismatch { ref suggested, .. } if suggested == "Cmaes"
+        )),
+        "the recommendation must use the stable shape route, not the ten completed trials: {:#?}",
+        diagnosis.findings
+    );
+}
+
 /// When the caller does not know the configured sampler, `SamplerMismatch`
 /// stays silent rather than guessing.
 #[test]
 fn sampler_mismatch_is_silent_without_a_known_sampler() {
-    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let trials: Vec<FrozenTrial> = (0_u64..10)
         .map(|i| {
             complete(
@@ -1038,7 +1075,7 @@ fn sampler_mismatch_is_silent_without_a_known_sampler() {
 /// however few trials have completed.
 #[test]
 fn budget_starved_is_silent_for_a_stateless_sampler() {
-    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let trials: Vec<FrozenTrial> = (0_u64..8)
         .map(|i| {
             complete(
@@ -1066,7 +1103,7 @@ fn budget_starved_is_silent_for_a_stateless_sampler() {
 /// enough trials to clear the gate is exactly enough to satisfy `Tpe` too.
 #[test]
 fn budget_starved_is_silent_once_the_generic_floor_is_cleared() {
-    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let trials: Vec<FrozenTrial> = (0_u64..8)
         .map(|i| {
             complete(
@@ -1116,7 +1153,7 @@ fn budget_starved_is_silent_once_the_generic_floor_is_cleared() {
 #[cfg(feature = "gp")]
 #[test]
 fn budget_starved_fires_below_a_dimension_scaled_floor_gpei() {
-    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let trials: Vec<FrozenTrial> = (0_u64..10)
         .map(|i| {
             complete(
@@ -1158,7 +1195,7 @@ fn budget_starved_fires_below_a_dimension_scaled_floor_gpei() {
 #[cfg(feature = "cmaes")]
 #[test]
 fn budget_starved_fires_below_a_dimension_scaled_floor_cmaes() {
-    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let trials: Vec<FrozenTrial> = (0_u64..40)
         .map(|i| {
             complete(
@@ -1197,7 +1234,7 @@ fn budget_starved_fires_below_a_dimension_scaled_floor_cmaes() {
 /// `snake_case` convention elsewhere).
 #[test]
 fn json_shape_is_stable() {
-    let dist = Distribution::float(0.0, 100.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 100.0).unwrap();
     let mut trials = Vec::new();
     for i in 0_u64..16 {
         let objective = f64::from(u32::try_from(i).unwrap());
@@ -1251,24 +1288,23 @@ fn fix_and_rule_serialize_standalone() {
 /// one case per support shape, plus the refusals that keep it advice-safe.
 #[test]
 fn widened_doubles_the_span_in_the_right_coordinates() {
-    use super::rules::widened;
-    let widen = |dist: &Distribution, side| widened(dist, side).unwrap();
+    let widen = |dist: &Distribution, side| super::rules::widened(dist, side).unwrap();
 
     // Linear float: the span doubles on the crowded side only.
-    let lin = Distribution::float(0.0, 100.0).unwrap();
+    let lin = Distribution::try_new_with_float(0.0, 100.0).unwrap();
     assert_eq!(
         widen(&lin, Side::High),
-        Distribution::float(0.0, 200.0).unwrap()
+        Distribution::try_new_with_float(0.0, 200.0).unwrap()
     );
     assert_eq!(
         widen(&lin, Side::Low),
-        Distribution::float(-100.0, 100.0).unwrap()
+        Distribution::try_new_with_float(-100.0, 100.0).unwrap()
     );
 
     // Log float: the *ratio* doubles, not the span (the big-step caveat).
     // Compared with a relative tolerance: the doubled bound is a product of
     // inexact decimals, so bit-exactness would pin `0.01 * 1000`'s rounding.
-    let log = Distribution::float_log(1e-5, 1e-2).unwrap();
+    let log = Distribution::try_new_with_log_float(1e-5, 1e-2).unwrap();
     let close = |a: f64, b: f64| ((a - b) / b).abs() < 1e-12;
     match widen(&log, Side::High) {
         Distribution::Float {
@@ -1297,20 +1333,20 @@ fn widened_doubles_the_span_in_the_right_coordinates() {
 
     // Stepped float: the delta is whole steps, so the grid keeps its anchor
     // (a fractional delta would re-anchor it under recorded values).
-    let stepped = Distribution::float_step(0.0, 1.0, 0.25).unwrap();
+    let stepped = Distribution::try_new_with_stepped_float(0.0, 1.0, 0.25).unwrap();
     assert_eq!(
         widen(&stepped, Side::High),
-        Distribution::float_step(0.0, 2.0, 0.25).unwrap()
+        Distribution::try_new_with_stepped_float(0.0, 2.0, 0.25).unwrap()
     );
     assert_eq!(
         widen(&stepped, Side::Low),
-        Distribution::float_step(-1.0, 1.0, 0.25).unwrap()
+        Distribution::try_new_with_stepped_float(-1.0, 1.0, 0.25).unwrap()
     );
 
     // Stepped int: `int_step(0, 10, 3)` supports {0, 3, 6, 9}; the delta is
     // a whole number of steps rounded away, so every supported value stays
     // supported after growth in either direction.
-    let grid = Distribution::int_step(0, 10, 3).unwrap();
+    let grid = Distribution::try_new_with_stepped_int(0, 10, 3).unwrap();
     let grown_low = widen(&grid, Side::Low);
     for v in [0_i64, 3, 6, 9] {
         assert!(
@@ -1320,20 +1356,20 @@ fn widened_doubles_the_span_in_the_right_coordinates() {
     }
 
     // Log int: ratio-doubled, rounded away, at least one whole step.
-    let log_int = Distribution::int_log(1, 1000).unwrap();
+    let log_int = Distribution::try_new_with_log_int(1, 1000).unwrap();
     assert_eq!(
         widen(&log_int, Side::High),
-        Distribution::int_log(1, 1_000_000).unwrap()
+        Distribution::try_new_with_log_int(1, 1_000_000).unwrap()
     );
     // A minimal log range still moves by at least one.
-    let tight = Distribution::int_log(4, 5).unwrap();
+    let tight = Distribution::try_new_with_log_int(4, 5).unwrap();
     match widen(&tight, Side::High) {
         Distribution::Int { high, .. } => assert!(high >= 6, "high = {high}"),
         other => panic!("unexpected shape {other:?}"),
     }
 
     // Refusals: overflow near i64::MAX, and categorical/boolean supports.
-    let huge = Distribution::int(i64::MAX - 8, i64::MAX).unwrap();
-    assert!(widened(&huge, Side::High).is_none());
-    assert!(widened(&Distribution::boolean(), Side::High).is_none());
+    let huge = Distribution::try_new_with_int(i64::MAX - 8, i64::MAX).unwrap();
+    assert!(super::rules::widened(&huge, Side::High).is_none());
+    assert!(super::rules::widened(&Distribution::new_with_boolean(), Side::High).is_none());
 }

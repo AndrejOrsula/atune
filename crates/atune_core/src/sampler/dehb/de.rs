@@ -25,7 +25,9 @@ use serde::{Deserialize, Serialize};
 /// Both keep the offspring inside the unit hypercube; they differ in *how* they
 /// treat an overshoot, which changes the exploration behaviour at the edges of
 /// the space.
+/// This enum may gain variants; downstream matches must handle unknown variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum BoundaryFix {
     /// Clamp to the nearer bound (`< 0 → 0`, `> 1 → 1`). The default: cheap,
     /// deterministic, and it never draws randomness, but it piles probability

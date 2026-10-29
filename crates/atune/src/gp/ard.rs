@@ -41,8 +41,8 @@
 //! parameters.
 // Design provenance: the determinism contract — `docs/concepts/determinism.md`.
 
-use super::kernel::{axis_squared_difference, matern52_squared, matern52_squared_derivative};
-use super::linalg::{Cholesky, dot};
+use super::linalg::Cholesky;
+use super::{kernel, linalg};
 
 /// The noise-variance floor, Optuna's `prior.DEFAULT_MINIMUM_NOISE_VAR`.
 pub(crate) const MINIMUM_NOISE: f64 = 1e-6;
@@ -88,7 +88,7 @@ pub(crate) struct MapFit {
 
 impl MapFit {
     /// Optuna's all-ones default: `w = 1`, `σ_f² = 1`, `σ_n² = 1`.
-    pub(crate) fn default_for(dim: usize) -> Self {
+    pub(crate) fn new(dim: usize) -> Self {
         Self {
             inverse_squared_lengthscales: vec![1.0; dim],
             signal_variance: 1.0,
@@ -98,13 +98,13 @@ impl MapFit {
 }
 
 /// The data and kernel shape one fit runs over.
-struct Problem<'a> {
+struct Problem<'training_data> {
     /// The unit-space training inputs.
-    inputs: &'a [Vec<f64>],
+    inputs: &'training_data [Vec<f64>],
     /// The standardized targets.
-    targets: &'a [f64],
+    targets: &'training_data [f64],
     /// The categorical mask (empty means every axis continuous).
-    categorical: &'a [bool],
+    categorical: &'training_data [bool],
     /// The input dimension.
     dim: usize,
     /// The number of training points.
@@ -162,7 +162,9 @@ impl Problem<'_> {
             .zip(b.iter())
             .zip(weights.iter())
             .enumerate()
-            .map(|(d, ((x, y), w))| w * axis_squared_difference(*x, *y, self.is_categorical(d)))
+            .map(|(d, ((x, y), w))| {
+                w * kernel::axis_squared_difference(*x, *y, self.is_categorical(d))
+            })
             .sum()
     }
 
@@ -179,7 +181,7 @@ impl Problem<'_> {
                 } else {
                     self.scaled_distance(&params.weights, i, j)
                 };
-                let kij = params.signal * matern52_squared(sij);
+                let kij = params.signal * kernel::matern52_squared(sij);
                 for (a, b) in [(i, j), (j, i)] {
                     if let Some(slot) = s.get_mut(a * n + b) {
                         *slot = sij;
@@ -264,19 +266,20 @@ impl Problem<'_> {
                 let cij = ai.mul_add(aj, -kinv.get(i * n + j).copied().unwrap_or(0.0));
                 let sij = s.get(i * n + j).copied().unwrap_or(0.0);
                 // The symmetric (i, j) and (j, i) halves: ½·2 = 1.
-                signal_term += cij * params.signal * matern52_squared(sij);
-                let coefficient = cij * params.signal * matern52_squared_derivative(sij);
+                signal_term += cij * params.signal * kernel::matern52_squared(sij);
+                let coefficient = cij * params.signal * kernel::matern52_squared_derivative(sij);
                 if let (Some(a), Some(b)) = (self.inputs.get(i), self.inputs.get(j)) {
-                    for (d, ((x, y), slot)) in
-                        a.iter().zip(b.iter()).zip(per_dim.iter_mut()).enumerate()
-                    {
-                        *slot +=
-                            coefficient * axis_squared_difference(*x, *y, self.is_categorical(d));
+                    let dimensions_with_inputs_and_gradient =
+                        a.iter().zip(b.iter()).zip(per_dim.iter_mut()).enumerate();
+                    for (d, ((x, y), slot)) in dimensions_with_inputs_and_gradient {
+                        *slot += coefficient
+                            * kernel::axis_squared_difference(*x, *y, self.is_categorical(d));
                     }
                 }
             }
         }
-        for (d, (term, w)) in per_dim.iter().zip(&params.weights).enumerate() {
+        let dimensions_with_terms_and_weights = per_dim.iter().zip(&params.weights).enumerate();
+        for (d, (term, w)) in dimensions_with_terms_and_weights {
             let slot = if self.shared { 0 } else { d };
             if let Some(g) = grad.get_mut(slot) {
                 *g += term * w;
@@ -317,21 +320,22 @@ fn lbfgs_direction(g: &[f64], history: &[(Vec<f64>, Vec<f64>)]) -> Vec<f64> {
     let mut q = g.to_vec();
     let mut alphas = Vec::with_capacity(history.len());
     for (s, y) in history.iter().rev() {
-        let rho = 1.0 / dot(y, s);
-        let a = rho * dot(s, &q);
+        let rho = 1.0 / linalg::dot(y, s);
+        let a = rho * linalg::dot(s, &q);
         for (qi, yi) in q.iter_mut().zip(y) {
             *qi -= a * yi;
         }
         alphas.push((rho, a));
     }
     if let Some((s, y)) = history.last() {
-        let gamma = dot(s, y) / dot(y, y);
+        let gamma = linalg::dot(s, y) / linalg::dot(y, y);
         for qi in &mut q {
             *qi *= gamma;
         }
     }
-    for ((s, y), (rho, a)) in history.iter().zip(alphas.iter().rev()) {
-        let b = rho * dot(y, &q);
+    let history_with_reverse_alphas = history.iter().zip(alphas.iter().rev());
+    for ((s, y), (rho, a)) in history_with_reverse_alphas {
+        let b = rho * linalg::dot(y, &q);
         for (qi, si) in q.iter_mut().zip(s) {
             *qi += (a - b) * si;
         }
@@ -356,7 +360,7 @@ fn minimize(problem: &Problem<'_>, x0: Vec<f64>) -> Option<Vec<f64>> {
             break;
         }
         let mut direction = lbfgs_direction(&g, &history);
-        let slope = dot(&g, &direction);
+        let slope = linalg::dot(&g, &direction);
         if slope.is_nan() || slope >= 0.0 {
             // Not a descent direction (stale curvature): restart from −g.
             history.clear();
@@ -379,7 +383,7 @@ fn minimize(problem: &Problem<'_>, x0: Vec<f64>) -> Option<Vec<f64>> {
             project(&mut candidate);
             let moved: Vec<f64> = candidate.iter().zip(&x).map(|(c, xi)| c - xi).collect();
             if let Some(fc) = problem.loss(&candidate)
-                && fc <= ARMIJO.mul_add(dot(&g, &moved), f)
+                && fc <= ARMIJO.mul_add(linalg::dot(&g, &moved), f)
             {
                 accepted = Some((candidate, fc));
                 break;
@@ -394,7 +398,7 @@ fn minimize(problem: &Problem<'_>, x0: Vec<f64>) -> Option<Vec<f64>> {
         };
         let s: Vec<f64> = candidate.iter().zip(&x).map(|(c, xi)| c - xi).collect();
         let y: Vec<f64> = gc.iter().zip(&g).map(|(a, b)| a - b).collect();
-        if dot(&s, &y) > CURVATURE_FLOOR {
+        if linalg::dot(&s, &y) > CURVATURE_FLOOR {
             if history.len() == HISTORY {
                 history.remove(0);
             }
@@ -415,7 +419,7 @@ fn minimize(problem: &Problem<'_>, x0: Vec<f64>) -> Option<Vec<f64>> {
 ///
 /// `shared` ties every dimension to one inverse squared lengthscale (the
 /// mixed-space kernel without ARD). Deterministic in its inputs; on a start the
-/// Cholesky cannot factor it returns [`MapFit::default_for`].
+/// Cholesky cannot factor it returns [`MapFit::new`].
 pub(crate) fn fit_map(
     inputs: &[Vec<f64>],
     targets: &[f64],
@@ -425,7 +429,7 @@ pub(crate) fn fit_map(
     let dim = inputs.first().map_or(0, Vec::len);
     let n = targets.len();
     if n == 0 || inputs.len() != n || dim == 0 {
-        return MapFit::default_for(dim);
+        return MapFit::new(dim);
     }
     let problem = Problem {
         inputs,
@@ -443,7 +447,7 @@ pub(crate) fn fit_map(
         *slot = 0.99f64.mul_add(-MINIMUM_NOISE, 1.0).ln();
     }
     let Some(raw) = minimize(&problem, x0) else {
-        return MapFit::default_for(dim);
+        return MapFit::new(dim);
     };
     let params = problem.unpack(&raw);
     MapFit {
@@ -598,8 +602,8 @@ mod tests {
     /// Degenerate input returns Optuna's all-ones default rather than panicking.
     #[test]
     fn degenerate_input_returns_the_default() {
-        assert_eq!(fit_map(&[], &[], &[], false), MapFit::default_for(0));
+        assert_eq!(fit_map(&[], &[], &[], false), MapFit::new(0));
         let fit = fit_map(&[vec![0.5, 0.5]], &[0.0, 1.0], &[], false);
-        assert_eq!(fit, MapFit::default_for(2));
+        assert_eq!(fit, MapFit::new(2));
     }
 }

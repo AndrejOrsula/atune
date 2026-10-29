@@ -4,9 +4,10 @@
 //! Re-exported through `crate::space`; nothing here measures or grows.
 
 use crate::error::{Error, Result};
-use crate::space::Distribution;
+use crate::space::{Distribution, Scale};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::collections::btree_map::Iter;
 use std::ops::{RangeFrom, RangeInclusive, RangeToInclusive};
 
 // ------------------------------------------------------- policy vocabulary
@@ -31,7 +32,7 @@ pub enum Sides {
     Both,
 }
 
-/// How [`Open::around`]'s seed is derived from a center value -- the DSL's
+/// How [`Open::new_with_around`]'s seed is derived from a center value -- the DSL's
 /// `around`, one function name covering both scales via which keyword it is
 /// given.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -49,7 +50,9 @@ pub enum Spread {
 ///
 /// Declared here because replay, widening, and study events share this stable
 /// policy vocabulary.
+/// This enum may gain variants; downstream matches must handle unknown variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum GrowthReason {
     /// A bound moved outward: the top set was crowding it.
     Crowding,
@@ -112,8 +115,8 @@ impl From<RangeToInclusive<f64>> for LimitBound {
 /// One parameter's declared growth policy: the seed it starts from, which
 /// side(s) may move, and the numbers that govern and bound that movement.
 ///
-/// Also the ergonomic builder: [`Open::log`], [`Open::linear`],
-/// [`Open::around`], then [`Open::up`] / [`Open::down`] / [`Open::limit`] /
+/// Also the ergonomic builder: [`Open::new_with_log`], [`Open::new_with_linear`],
+/// [`Open::new_with_around`], then [`Open::up`] / [`Open::down`] / [`Open::limit`] /
 /// [`Open::factor`] / [`Open::max_expansions`]. Every setter is infallible
 /// and merely records what it is told -- nothing is validated eagerly, and no
 /// growth decision is made by the builder. Call [`Open::validate`] to check the
@@ -122,15 +125,15 @@ impl From<RangeToInclusive<f64>> for LimitBound {
 /// ```
 /// use atune_core::space::{Open, Spread};
 ///
-/// let lr = Open::log(1e-5..=1e-2).up().limit(..=1.0);
+/// let lr = Open::new_with_log(1e-5..=1e-2).up().limit(..=1.0);
 /// lr.validate().unwrap();
 ///
-/// let width = Open::around(256.0, Spread::Times(2.0)).down();
+/// let width = Open::new_with_around(256.0, Spread::Times(2.0)).down();
 /// width.validate().unwrap();
 ///
 /// // A degenerate seed cannot grow -- caught by `validate`, not by
 /// // the builder itself.
-/// let degenerate = Open::linear(0.5..=0.5);
+/// let degenerate = Open::new_with_linear(0.5..=0.5);
 /// degenerate.validate().unwrap_err();
 /// ```
 ///
@@ -215,8 +218,8 @@ impl From<Open> for OpenRepr {
 /// use atune_core::space::{Open, SpacePolicy};
 ///
 /// let policy = SpacePolicy::new()
-///     .insert("lr", Open::log(1e-5..=1e-2).up().limit(..=1.0))?
-///     .insert("width", Open::linear(64.0..=512.0).down())?;
+///     .insert("lr", Open::new_with_log(1e-5..=1e-2).up().limit(..=1.0))?
+///     .insert("width", Open::new_with_linear(64.0..=512.0).down())?;
 ///
 /// assert!(policy.get("lr").is_some());
 /// assert_eq!(policy.get("batch_size"), None);
@@ -274,10 +277,8 @@ impl SpacePolicy {
 
 impl<'a> IntoIterator for &'a SpacePolicy {
     type Item = (&'a str, &'a Open);
-    type IntoIter = core::iter::Map<
-        std::collections::btree_map::Iter<'a, String, Open>,
-        fn((&'a String, &'a Open)) -> (&'a str, &'a Open),
-    >;
+    type IntoIter =
+        core::iter::Map<Iter<'a, String, Open>, fn((&'a String, &'a Open)) -> (&'a str, &'a Open)>;
 
     /// Every `(name, policy)` pair, in name order, as [`SpacePolicy::iter`].
     fn into_iter(self) -> Self::IntoIter {
@@ -294,14 +295,14 @@ impl Open {
     ///
     /// This is what a caller that already has a [`Distribution`] -- an
     /// integer range, a stepped float, a log integer -- reaches for;
-    /// [`Open::log`], [`Open::linear`] and [`Open::around`] are sugar over
+    /// [`Open::new_with_log`], [`Open::new_with_linear`] and [`Open::new_with_around`] are sugar over
     /// this for the common continuous-float cases. Nothing is validated
     /// eagerly -- see [`Open::validate`].
     ///
     /// A stepped `seed` is routed back through its own validated
     /// constructor first, so a hand-built, off-grid `high` (legal per
     /// [`Distribution::validate`], but never reachable through
-    /// [`Distribution::float_step`]/[`Distribution::int_step`]) is snapped
+    /// [`Distribution::try_new_with_stepped_float`]/[`Distribution::try_new_with_stepped_int`]) is snapped
     /// onto the grid here rather than surviving until the next
     /// deserialization does it instead -- see `renormalize_seed`, below. An
     /// already-invalid seed is left exactly as given, so
@@ -319,11 +320,11 @@ impl Open {
 
     /// An open seed sampled uniformly in the logarithm of the value, over
     /// `range` -- sugar for [`Open::new`] with a logarithmic
-    /// [`Distribution::Float`]. Mirrors [`Distribution::float_log`]'s
+    /// [`Distribution::Float`]. Mirrors [`Distribution::try_new_with_log_float`]'s
     /// bounds without its up-front validation; call [`Open::validate`] to
     /// check the result.
     #[must_use]
-    pub fn log(range: RangeInclusive<f64>) -> Self {
+    pub fn new_with_log(range: RangeInclusive<f64>) -> Self {
         let (low, high) = range.into_inner();
         Self::new(Distribution::Float {
             low,
@@ -336,7 +337,7 @@ impl Open {
     /// An open seed sampled uniformly over `range` -- sugar for
     /// [`Open::new`] with a linear [`Distribution::Float`].
     #[must_use]
-    pub fn linear(range: RangeInclusive<f64>) -> Self {
+    pub fn new_with_linear(range: RangeInclusive<f64>) -> Self {
         let (low, high) = range.into_inner();
         Self::new(Distribution::Float {
             low,
@@ -352,7 +353,7 @@ impl Open {
     /// `[center / f, center * f]`. [`Spread::Plus`] is additive and samples
     /// linearly: `[center - d, center + d]`.
     #[must_use]
-    pub fn around(center: f64, spread: Spread) -> Self {
+    pub fn new_with_around(center: f64, spread: Spread) -> Self {
         let (low, high, log) = match spread {
             Spread::Times(factor) => (center / factor, center * factor, true),
             Spread::Plus(delta) => (center - delta, center + delta, false),
@@ -365,7 +366,7 @@ impl Open {
         })
     }
 
-    /// [`Open::around`]'s integer twin: an open **integer** seed centered at
+    /// [`Open::new_with_around`]'s integer twin: an open **integer** seed centered at
     /// `center`, spread by `spread`. [`Spread::Times`] samples
     /// logarithmically over `[center / f, center * f]`; [`Spread::Plus`]
     /// linearly over `[center - d, center + d]`. Fractional bounds round
@@ -380,7 +381,7 @@ impl Open {
     /// refused. Saturating instead would manufacture a legal-looking
     /// `i64::MAX` bound out of an `inf` the user never meant.
     #[must_use]
-    pub fn around_int(center: i64, spread: Spread) -> Self {
+    pub fn new_with_around_int(center: i64, spread: Spread) -> Self {
         /// `2^53`, the edge of `f64`'s exact-integer window.
         const EXACT: i64 = 1 << 53;
         #[expect(
@@ -492,7 +493,7 @@ impl Open {
     ///   [`Distribution::validate`]: both bounds finite (and, for a stepped
     ///   float, a finite positive step), `low <= high`, and a strictly
     ///   positive `low` when logarithmic. This is also where a non-finite
-    ///   [`Spread`] is caught: [`Open::around`] bakes `Spread`'s value into
+    ///   [`Spread`] is caught: [`Open::new_with_around`] bakes `Spread`'s value into
     ///   the seed's bounds before `Open` ever stores it, so an infinite or
     ///   `NaN` `Spread` surfaces here as a non-finite seed bound, not as a
     ///   separate rule ([`Error::InvalidSpace`]);
@@ -516,11 +517,11 @@ impl Open {
     /// use atune_core::space::Open;
     ///
     /// // factor == 1.0 moves no bound while still consuming an expansion.
-    /// let no_op_factor = Open::linear(0.0..=1.0).factor(1.0);
+    /// let no_op_factor = Open::new_with_linear(0.0..=1.0).factor(1.0);
     /// assert!(matches!(no_op_factor.validate(), Err(Error::InvalidSpace(_))));
     ///
     /// // A ceiling below the seed's own high excludes the seed.
-    /// let bad_limit = Open::log(1e-5..=1e-2).limit(..=1e-3);
+    /// let bad_limit = Open::new_with_log(1e-5..=1e-2).limit(..=1e-3);
     /// assert!(matches!(bad_limit.validate(), Err(Error::InvalidSpace(_))));
     /// ```
     pub fn validate(&self) -> Result<()> {
@@ -592,12 +593,12 @@ impl Open {
     //
     // Used by `space::dsl`'s growing entry points (`render_growing` reads
     // `sides`/`limit_low`/`limit_high`; `parse_growing`'s `around(...)` form
-    // reads `seed` back out of `Open::around` rather than re-deriving its
+    // reads `seed` back out of `Open::new_with_around` rather than re-deriving its
     // center/spread arithmetic). The growth replay reads `factor` and
     // `max_expansions` through their dedicated accessors below.
 
     /// The seed this policy grows from: what was first declared (or, for
-    /// [`Open::around`], what it computed), before any growth. Immutable once
+    /// [`Open::new_with_around`], what it computed), before any growth. Immutable once
     /// declared; study policy registration enforces write-once equality.
     #[must_use]
     pub fn seed(&self) -> &Distribution {
@@ -644,15 +645,15 @@ impl Open {
 /// copy while deserialization validates and normalizes. Without this,
 /// [`Open::new`] could store a hand-built, off-grid `Distribution` --
 /// legal per [`Distribution::validate`], which does not check grid
-/// alignment, but never reachable through [`Distribution::float_step`]/
-/// [`Distribution::int_step`] -- and that value would then fail to equal
+/// alignment, but never reachable through [`Distribution::try_new_with_stepped_float`]/
+/// [`Distribution::try_new_with_stepped_int`] -- and that value would then fail to equal
 /// itself across a serde round trip: serialize keeps the off-grid `high`
 /// verbatim, deserialize snaps it onto the grid via `Distribution`'s own
 /// repr. The write-once resume comparison would then report a policy
 /// changed when the user never touched it.
 ///
 /// An already-invalid seed (non-finite, `low > high`, …) is returned
-/// unchanged: [`Distribution::new_float`]/[`Distribution::new_int`] refuse
+/// unchanged: [`Distribution::try_new_with_float_options`]/[`Distribution::try_new_with_int_options`] refuse
 /// it, and this function's job is normalization, not validation --
 /// [`Open::validate`] is what reports an invalid seed, via
 /// [`Distribution::validate`].
@@ -663,7 +664,13 @@ fn renormalize_seed(seed: Distribution) -> Distribution {
             high,
             log,
             step,
-        } => Distribution::new_float(low, high, log, step).unwrap_or(Distribution::Float {
+        } => Distribution::try_new_with_float_options(
+            low,
+            high,
+            if log { Scale::Log } else { Scale::Linear },
+            step,
+        )
+        .unwrap_or(Distribution::Float {
             low,
             high,
             log,
@@ -674,7 +681,13 @@ fn renormalize_seed(seed: Distribution) -> Distribution {
             high,
             log,
             step,
-        } => Distribution::new_int(low, high, log, step).unwrap_or(Distribution::Int {
+        } => Distribution::try_new_with_int_options(
+            low,
+            high,
+            if log { Scale::Log } else { Scale::Linear },
+            step,
+        )
+        .unwrap_or(Distribution::Int {
             low,
             high,
             log,
@@ -762,11 +775,12 @@ mod tests {
     #[test]
     fn open_validate_rejects_categorical_and_boolean_seeds() {
         assert!(matches!(
-            Open::new(Distribution::boolean()).validate(),
+            Open::new(Distribution::new_with_boolean()).validate(),
             Err(Error::Unsupported(_))
         ));
         assert!(matches!(
-            Open::new(Distribution::cat_labels(["a", "b"]).unwrap()).validate(),
+            Open::new(Distribution::try_new_with_categorical_labels(["a", "b"]).unwrap())
+                .validate(),
             Err(Error::Unsupported(_))
         ));
     }
@@ -774,7 +788,7 @@ mod tests {
     /// `self.seed.validate()?` (bullet 0) is what catches a malformed
     /// seed -- a non-finite bound, an inverted range, a non-positive `log`
     /// low -- and it is also where a non-finite [`Spread`] surfaces, since
-    /// [`Open::around`] bakes `Spread`'s value into the seed's bounds
+    /// [`Open::new_with_around`] bakes `Spread`'s value into the seed's bounds
     /// before `Open` ever stores it. None of these four shapes is caught by
     /// any other rule: `growable_bounds`'s zero-span check does not fire
     /// for any of them (`NaN == x` is always `false`, and none of the other
@@ -785,24 +799,24 @@ mod tests {
     fn open_validate_rejects_a_seed_that_fails_distribution_validate() {
         // A NaN seed bound, written directly.
         assert!(matches!(
-            Open::linear(f64::NAN..=1.0).validate(),
+            Open::new_with_linear(f64::NAN..=1.0).validate(),
             Err(Error::InvalidSpace(_))
         ));
         // A non-finite bound reached through `Spread`, not written directly
         // -- every float in a policy must be finite, `limit` **and**
         // `Spread` included.
         assert!(matches!(
-            Open::around(1.0, Spread::Times(f64::INFINITY)).validate(),
+            Open::new_with_around(1.0, Spread::Times(f64::INFINITY)).validate(),
             Err(Error::InvalidSpace(_))
         ));
         // A logarithmic seed whose low bound is not strictly positive.
         assert!(matches!(
-            Open::log(-1.0..=1.0).validate(),
+            Open::new_with_log(-1.0..=1.0).validate(),
             Err(Error::InvalidSpace(_))
         ));
         // An inverted range (`low > high`).
         assert!(matches!(
-            Open::linear(5.0..=1.0).validate(),
+            Open::new_with_linear(5.0..=1.0).validate(),
             Err(Error::InvalidSpace(_))
         ));
     }
@@ -813,7 +827,7 @@ mod tests {
     #[test]
     fn open_validate_rejects_zero_span_seeds() {
         assert!(matches!(
-            Open::linear(0.95..=0.95).validate(),
+            Open::new_with_linear(0.95..=0.95).validate(),
             Err(Error::InvalidSpace(_))
         ));
         assert!(matches!(
@@ -838,7 +852,7 @@ mod tests {
         ));
         // A non-zero span of the same shapes must NOT be refused for this
         // reason (sanity check that the rule is not over-firing).
-        Open::linear(0.0..=1.0).validate().unwrap();
+        Open::new_with_linear(0.0..=1.0).validate().unwrap();
     }
 
     /// `factor` must be finite and strictly greater than `1.0`.
@@ -855,25 +869,30 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    Open::linear(0.0..=1.0).factor(bad).validate(),
+                    Open::new_with_linear(0.0..=1.0).factor(bad).validate(),
                     Err(Error::InvalidSpace(_))
                 ),
                 "factor {bad} should have been refused"
             );
         }
-        Open::linear(0.0..=1.0).factor(2.0).validate().unwrap();
+        Open::new_with_linear(0.0..=1.0)
+            .factor(2.0)
+            .validate()
+            .unwrap();
     }
 
     /// `max_expansions` is capped at 64 -- 64 itself is fine, 65 is
     /// refused.
     #[test]
     fn open_validate_rejects_max_expansions_above_64() {
-        Open::linear(0.0..=1.0)
+        Open::new_with_linear(0.0..=1.0)
             .max_expansions(64)
             .validate()
             .expect("max_expansions 64 is valid");
         assert!(matches!(
-            Open::linear(0.0..=1.0).max_expansions(65).validate(),
+            Open::new_with_linear(0.0..=1.0)
+                .max_expansions(65)
+                .validate(),
             Err(Error::InvalidSpace(_))
         ));
     }
@@ -903,12 +922,12 @@ mod tests {
         }
 
         for bound in [
-            Open::linear(0.0..=1.0).limit(f64::NAN..),
-            Open::linear(0.0..=1.0).limit(..=f64::NAN),
-            Open::linear(0.0..=1.0).limit(f64::INFINITY..),
-            Open::linear(0.0..=1.0).limit(..=f64::NEG_INFINITY),
-            Open::linear(0.0..=1.0).limit(f64::NEG_INFINITY..),
-            Open::linear(0.0..=1.0).limit(..=f64::INFINITY),
+            Open::new_with_linear(0.0..=1.0).limit(f64::NAN..),
+            Open::new_with_linear(0.0..=1.0).limit(..=f64::NAN),
+            Open::new_with_linear(0.0..=1.0).limit(f64::INFINITY..),
+            Open::new_with_linear(0.0..=1.0).limit(..=f64::NEG_INFINITY),
+            Open::new_with_linear(0.0..=1.0).limit(f64::NEG_INFINITY..),
+            Open::new_with_linear(0.0..=1.0).limit(..=f64::INFINITY),
         ] {
             let message = invalid_space_message(&bound);
             assert!(
@@ -925,18 +944,24 @@ mod tests {
     fn open_validate_rejects_a_limit_that_excludes_the_seed() {
         // loguniform(1e-5, 1e-2, open, limit=..=1e-3): `Open::validate`'s own example.
         assert!(matches!(
-            Open::log(1e-5..=1e-2).limit(..=1e-3).validate(),
+            Open::new_with_log(1e-5..=1e-2).limit(..=1e-3).validate(),
             Err(Error::InvalidSpace(_))
         ));
         // Symmetric on the low side: a floor above the seed's own low.
         assert!(matches!(
-            Open::linear(1.0..=10.0).limit(2.0..).validate(),
+            Open::new_with_linear(1.0..=10.0).limit(2.0..).validate(),
             Err(Error::InvalidSpace(_))
         ));
         // A limit that sits exactly on the seed's own bound is attainable,
         // not excluding -- `..=` means the limit is reachable.
-        Open::log(1e-5..=1e-2).limit(..=1e-2).validate().unwrap();
-        Open::linear(1.0..=10.0).limit(1.0..).validate().unwrap();
+        Open::new_with_log(1e-5..=1e-2)
+            .limit(..=1e-2)
+            .validate()
+            .unwrap();
+        Open::new_with_linear(1.0..=10.0)
+            .limit(1.0..)
+            .validate()
+            .unwrap();
     }
 
     /// A limit whose side contradicts the declared `Sides` is
@@ -945,31 +970,37 @@ mod tests {
     fn open_validate_rejects_a_limit_that_contradicts_sides() {
         assert!(
             matches!(
-                Open::linear(0.0..=1.0).up().limit(-1.0..).validate(),
+                Open::new_with_linear(0.0..=1.0)
+                    .up()
+                    .limit(-1.0..)
+                    .validate(),
                 Err(Error::InvalidSpace(_))
             ),
             "sides only permits the high side to grow, but a low limit was set"
         );
         assert!(
             matches!(
-                Open::linear(0.0..=1.0).down().limit(..=2.0).validate(),
+                Open::new_with_linear(0.0..=1.0)
+                    .down()
+                    .limit(..=2.0)
+                    .validate(),
                 Err(Error::InvalidSpace(_))
             ),
             "sides only permits the low side to grow, but a high limit was set"
         );
         // The matching side is never a contradiction.
-        Open::linear(0.0..=1.0)
+        Open::new_with_linear(0.0..=1.0)
             .up()
             .limit(..=2.0)
             .validate()
             .expect("matching high limit is valid");
-        Open::linear(0.0..=1.0)
+        Open::new_with_linear(0.0..=1.0)
             .down()
             .limit(-1.0..)
             .validate()
             .expect("matching low limit is valid");
         // `Sides::Both` never contradicts either limit.
-        Open::linear(0.0..=1.0)
+        Open::new_with_linear(0.0..=1.0)
             .limit(-1.0..)
             .limit(..=2.0)
             .validate()
@@ -980,7 +1011,7 @@ mod tests {
     /// side, `factor = 2.0`, `max_expansions = 8`.
     #[test]
     fn open_defaults_match_the_spec() {
-        let open = Open::linear(0.0..=1.0);
+        let open = Open::new_with_linear(0.0..=1.0);
         assert_eq!(
             open,
             Open {
@@ -1005,7 +1036,7 @@ mod tests {
     /// -- no hidden extra state, no default drift.
     #[test]
     fn open_builder_matches_the_struct_literal_it_sugars() {
-        let built = Open::log(1e-5..=1e-2).up().limit(..=1.0);
+        let built = Open::new_with_log(1e-5..=1e-2).up().limit(..=1.0);
         let literal = Open {
             seed: Distribution::Float {
                 low: 1e-5,
@@ -1024,7 +1055,7 @@ mod tests {
         assert_eq!(built, literal);
 
         // `.limit()` merges across two calls rather than overwriting.
-        let both_limits = Open::linear(0.0..=1.0).limit(-1.0..).limit(..=2.0);
+        let both_limits = Open::new_with_linear(0.0..=1.0).limit(-1.0..).limit(..=2.0);
         assert_eq!(
             both_limits.limit,
             Limit {
@@ -1043,7 +1074,7 @@ mod tests {
         // literals: `3e-4 / 10.0` is one ULP away from the decimal `3e-5`,
         // and `Open`'s equality is exact (every float finite, no
         // tolerance).
-        let times = Open::around(3e-4, Spread::Times(10.0));
+        let times = Open::new_with_around(3e-4, Spread::Times(10.0));
         assert_eq!(
             times,
             Open {
@@ -1061,7 +1092,7 @@ mod tests {
         );
         times.validate().unwrap();
 
-        let plus = Open::around(0.99, Spread::Plus(0.009));
+        let plus = Open::new_with_around(0.99, Spread::Plus(0.009));
         assert_eq!(
             plus,
             Open {
@@ -1086,14 +1117,14 @@ mod tests {
     #[test]
     fn open_round_trips_through_serde_for_every_shape() {
         let shapes = [
-            Open::log(1e-5..=1e-2).up().limit(..=1.0),
-            Open::linear(0.0..=1.0).down().limit(-1.0..),
-            Open::around(3e-4, Spread::Times(10.0)),
-            Open::around(0.99, Spread::Plus(0.009)),
-            Open::new(Distribution::int_log(1, 1000).unwrap())
+            Open::new_with_log(1e-5..=1e-2).up().limit(..=1.0),
+            Open::new_with_linear(0.0..=1.0).down().limit(-1.0..),
+            Open::new_with_around(3e-4, Spread::Times(10.0)),
+            Open::new_with_around(0.99, Spread::Plus(0.009)),
+            Open::new(Distribution::try_new_with_log_int(1, 1000).unwrap())
                 .up()
                 .limit(..=1_000_000.0),
-            Open::new(Distribution::int_step(0, 512, 8).unwrap()).factor(1.5),
+            Open::new(Distribution::try_new_with_stepped_int(0, 512, 8).unwrap()).factor(1.5),
         ];
         for open in shapes {
             open.validate().expect("fixture must itself be valid");
@@ -1179,7 +1210,7 @@ mod tests {
     /// array, and an absent side serializes as `null` -- never `inf`.
     #[test]
     fn open_limit_serializes_as_a_named_low_high_object() {
-        let open = Open::log(1e-5..=1e-2).up().limit(..=1.0);
+        let open = Open::new_with_log(1e-5..=1e-2).up().limit(..=1.0);
         let value: serde_json::Value = serde_json::to_value(&open).unwrap();
         assert_eq!(
             value["limit"],
@@ -1191,7 +1222,7 @@ mod tests {
     /// malformed declaration cannot enter a policy silently.
     #[test]
     fn space_policy_insert_validates_before_storing() {
-        let bad = Open::linear(0.5..=0.5); // zero span
+        let bad = Open::new_with_linear(0.5..=0.5); // zero span
         assert!(matches!(
             SpacePolicy::new().insert("lr", bad),
             Err(Error::InvalidSpace(_))
@@ -1200,7 +1231,7 @@ mod tests {
 
     #[test]
     fn space_policy_get_finds_what_was_inserted() {
-        let lr = Open::log(1e-5..=1e-2).up().limit(..=1.0);
+        let lr = Open::new_with_log(1e-5..=1e-2).up().limit(..=1.0);
         let policy = SpacePolicy::new().insert("lr", lr.clone()).unwrap();
         assert_eq!(policy.get("lr"), Some(&lr));
         assert_eq!(policy.get("width"), None);
@@ -1211,11 +1242,14 @@ mod tests {
     #[test]
     fn space_policy_round_trips_through_serde() {
         let policy = SpacePolicy::new()
-            .insert("lr", Open::log(1e-5..=1e-2).up().limit(..=1.0))
+            .insert("lr", Open::new_with_log(1e-5..=1e-2).up().limit(..=1.0))
             .unwrap()
-            .insert("width", Open::around(256.0, Spread::Times(2.0)))
+            .insert("width", Open::new_with_around(256.0, Spread::Times(2.0)))
             .unwrap()
-            .insert("momentum", Open::linear(0.9..=0.99).down().limit(0.5..))
+            .insert(
+                "momentum",
+                Open::new_with_linear(0.9..=0.99).down().limit(0.5..),
+            )
             .unwrap();
 
         let json = serde_json::to_string(&policy).unwrap();
@@ -1310,11 +1344,11 @@ mod tests {
     #[test]
     fn space_policy_len_counts_distinct_open_names() {
         let policy = SpacePolicy::new()
-            .insert("lr", Open::linear(0.0..=1.0))
+            .insert("lr", Open::new_with_linear(0.0..=1.0))
             .unwrap()
-            .insert("lr", Open::linear(0.0..=2.0))
+            .insert("lr", Open::new_with_linear(0.0..=2.0))
             .unwrap()
-            .insert("wd", Open::linear(0.0..=1.0))
+            .insert("wd", Open::new_with_linear(0.0..=1.0))
             .unwrap();
         assert_eq!(policy.len(), 2, "a repeated name replaces, it does not add");
         assert_eq!(policy.len(), policy.iter().count());

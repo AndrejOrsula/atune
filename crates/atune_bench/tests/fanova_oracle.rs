@@ -36,9 +36,6 @@
 
 use std::collections::BTreeMap;
 
-use atune::importance::param_importances;
-use atune_bench::fanova_ranking;
-use atune_core::seed::rng_from_seed;
 use atune_core::space::{Assignment, Distribution, ParamValue};
 use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialState};
@@ -117,8 +114,8 @@ fn assert_dominant(kind: &str, ranking: &[(String, f64)], expected: &str) {
 /// tail that must not be asserted.
 #[test]
 fn fanova_and_ped_anova_agree_the_dominant_numeric_ranks_first() {
-    let mut rng = rng_from_seed(20240724);
-    let unit = Distribution::float(0.0, 1.0).unwrap();
+    let mut rng = atune_core::seed::rng_from_seed(20240724);
+    let unit = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let dists: BTreeMap<String, Distribution> = ["x1", "x2", "x3"]
         .into_iter()
         .map(|name| (name.to_owned(), unit.clone()))
@@ -138,8 +135,8 @@ fn fanova_and_ped_anova_agree_the_dominant_numeric_ranks_first() {
     }
     let view = view_of(trials);
 
-    let ped = param_importances(&view, 0).unwrap();
-    let forest = fanova_ranking(&view, 0).unwrap();
+    let ped = atune::importance::param_importances(&view, 0).unwrap();
+    let forest = atune_bench::fanova_ranking(&view, 0).unwrap();
     report("numeric", &ped, &forest);
 
     assert_eq!(ped.len(), 3, "all three parameters are assessed");
@@ -168,9 +165,9 @@ fn fanova_and_ped_anova_agree_the_dominant_numeric_ranks_first() {
 /// numeric `x` first and agree; the `algo`/`z` tail is only printed.
 #[test]
 fn fanova_and_ped_anova_agree_the_dominant_numeric_ranks_first_with_a_categorical_present() {
-    let mut rng = rng_from_seed(0xC0FFEE);
-    let algo = Distribution::cat_labels(["adam", "sgd", "rmsprop"]).unwrap();
-    let unit = Distribution::float(0.0, 1.0).unwrap();
+    let mut rng = atune_core::seed::rng_from_seed(0xC0FFEE);
+    let algo = Distribution::try_new_with_categorical_labels(["adam", "sgd", "rmsprop"]).unwrap();
+    let unit = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let mut dists = BTreeMap::new();
     dists.insert("x".to_owned(), unit.clone());
     dists.insert("algo".to_owned(), algo);
@@ -191,8 +188,8 @@ fn fanova_and_ped_anova_agree_the_dominant_numeric_ranks_first_with_a_categorica
     }
     let view = view_of(trials);
 
-    let ped = param_importances(&view, 0).unwrap();
-    let forest = fanova_ranking(&view, 0).unwrap();
+    let ped = atune::importance::param_importances(&view, 0).unwrap();
+    let forest = atune_bench::fanova_ranking(&view, 0).unwrap();
     report("categorical-present", &ped, &forest);
 
     assert_eq!(ped.len(), 3, "all three parameters are assessed");

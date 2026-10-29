@@ -61,7 +61,7 @@ impl Axis {
 ///
 /// # Construction is fallible
 ///
-/// [`Grid::new`] refuses, rather than allocating, when the space cannot be
+/// [`Grid::try_new`] refuses, rather than allocating, when the space cannot be
 /// enumerated:
 ///
 /// | Space | Result |
@@ -79,13 +79,13 @@ impl Axis {
 /// use atune_core::sampler::Grid;
 /// use atune_core::space::{Distribution, ParamSpec, ParamValue, SpaceSchema};
 ///
-/// let space = SpaceSchema::new([
-///     ParamSpec::new("opt", Distribution::cat_labels(["adam", "sgd"]).unwrap()).unwrap(),
-///     ParamSpec::new("amp", Distribution::boolean()).unwrap(),
+/// let space = SpaceSchema::try_new([
+///     ParamSpec::try_new("opt", Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap()).unwrap(),
+///     ParamSpec::try_new("amp", Distribution::new_with_boolean()).unwrap(),
 /// ])
 /// .unwrap();
 ///
-/// let grid = Grid::new(space).unwrap();
+/// let grid = Grid::try_new(space).unwrap();
 /// assert_eq!(grid.points(), 4);
 ///
 /// // `amp` is declared last, so it varies fastest.
@@ -121,7 +121,7 @@ impl Grid {
     /// if the product of the cardinalities does. Nothing is allocated before
     /// those checks pass, so an accidentally unbounded space costs an error and
     /// not the process.
-    pub fn new(space: SpaceSchema) -> Result<Self> {
+    pub fn try_new(space: SpaceSchema) -> Result<Self> {
         // Refuse *before* allocating: `cardinality` is arithmetic on counts.
         let points = space.cardinality().ok_or_else(|| {
             let offender = space
@@ -260,7 +260,7 @@ fn admit(value: ParamValue, dist: &Distribution) -> Option<ParamValue> {
 
 impl super::Sampler for Grid {
     /// `true`: the grid is an enumeration of the space snapshotted in
-    /// [`Grid::new`], so a bound that grows mid-study would change the
+    /// [`Grid::try_new`], so a bound that grows mid-study would change the
     /// grid's cardinality underneath the trial-number-to-point mapping.
     fn snapshots_space(&self) -> bool {
         true
@@ -392,10 +392,14 @@ mod tests {
 
     /// `a` (3 values) × `b` (2) × `c` (3) = 18 points.
     fn small_space() -> SpaceSchema {
-        SpaceSchema::new([
-            ParamSpec::new("a", Distribution::int(0, 2).unwrap()).unwrap(),
-            ParamSpec::new("b", Distribution::boolean()).unwrap(),
-            ParamSpec::new("c", Distribution::cat_labels(["x", "y", "z"]).unwrap()).unwrap(),
+        SpaceSchema::try_new([
+            ParamSpec::try_new("a", Distribution::try_new_with_int(0, 2).unwrap()).unwrap(),
+            ParamSpec::try_new("b", Distribution::new_with_boolean()).unwrap(),
+            ParamSpec::try_new(
+                "c",
+                Distribution::try_new_with_categorical_labels(["x", "y", "z"]).unwrap(),
+            )
+            .unwrap(),
         ])
         .unwrap()
     }
@@ -405,7 +409,7 @@ mod tests {
     }
 
     fn meta(number: u64) -> TrialMeta {
-        TrialMeta::derive(TrialId::new(number + 1), TrialNumber::new(number), 42)
+        TrialMeta::new_with_study_seed(TrialId::new(number + 1), TrialNumber::new(number), 42)
     }
 
     fn expected(a: i64, b: bool, c: u32) -> Assignment {
@@ -422,12 +426,12 @@ mod tests {
 
     #[test]
     fn a_continuous_parameter_is_refused() {
-        let space = SpaceSchema::new([
-            ParamSpec::new("ok", Distribution::boolean()).unwrap(),
-            ParamSpec::new("lr", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+        let space = SpaceSchema::try_new([
+            ParamSpec::try_new("ok", Distribution::new_with_boolean()).unwrap(),
+            ParamSpec::try_new("lr", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
         ])
         .unwrap();
-        let err = Grid::new(space).unwrap_err();
+        let err = Grid::try_new(space).unwrap_err();
         assert!(
             matches!(&err, Error::InvalidSpace(msg) if msg.contains("lr")),
             "got {err:?}"
@@ -437,28 +441,30 @@ mod tests {
     #[test]
     fn an_oversized_product_is_refused_without_allocating() {
         // 2^21 points from 21 booleans: each axis is tiny, the product is not.
-        let space = SpaceSchema::new(
-            (0..21).map(|i| ParamSpec::new(format!("b{i}"), Distribution::boolean()).unwrap()),
-        )
+        let space = SpaceSchema::try_new((0..21).map(|i| {
+            ParamSpec::try_new(format!("b{i}"), Distribution::new_with_boolean()).unwrap()
+        }))
         .unwrap();
         assert_eq!(space.cardinality(), Some(1 << 21));
-        let err = Grid::new(space).unwrap_err();
+        let err = Grid::try_new(space).unwrap_err();
         assert!(
             matches!(&err, Error::InvalidSpace(msg) if msg.contains("exceeds the ceiling")),
             "got {err:?}"
         );
 
         // And a single unbounded axis is refused too.
-        let wide = SpaceSchema::new([
-            ParamSpec::new("n", Distribution::int(0, i64::MAX).unwrap()).unwrap()
-        ])
+        let wide = SpaceSchema::try_new([ParamSpec::try_new(
+            "n",
+            Distribution::try_new_with_int(0, i64::MAX).unwrap(),
+        )
+        .unwrap()])
         .unwrap();
-        assert!(matches!(Grid::new(wide), Err(Error::InvalidSpace(_))));
+        assert!(matches!(Grid::try_new(wide), Err(Error::InvalidSpace(_))));
     }
 
     #[test]
     fn an_empty_schema_has_exactly_one_point() {
-        let grid = Grid::new(SpaceSchema::empty()).unwrap();
+        let grid = Grid::try_new(SpaceSchema::new()).unwrap();
         assert_eq!(grid.points(), 1);
         assert!(grid.point_at(0).unwrap().is_empty());
         assert!(matches!(grid.point_at(1), Err(Error::SpaceExhausted)));
@@ -471,7 +477,7 @@ mod tests {
     #[test]
     fn the_grid_is_covered_exactly_once() {
         let space = small_space();
-        let grid = Grid::new(space.clone()).unwrap();
+        let grid = Grid::try_new(space.clone()).unwrap();
         assert_eq!(grid.points(), 18);
 
         let mut seen = BTreeSet::new();
@@ -500,7 +506,7 @@ mod tests {
     /// contract: trial `n` must keep getting grid point `n`.
     #[test]
     fn the_mixed_radix_mapping_is_pinned() {
-        let grid = Grid::new(small_space()).unwrap();
+        let grid = Grid::try_new(small_space()).unwrap();
         // radices: a = 3 (most significant), b = 2, c = 3 (fastest).
         assert_eq!(grid.point_at(0).unwrap(), expected(0, false, 0));
         assert_eq!(grid.point_at(1).unwrap(), expected(0, false, 1));
@@ -514,7 +520,7 @@ mod tests {
     #[test]
     fn exhaustion_starts_exactly_at_the_last_point() {
         let space = small_space();
-        let grid = Grid::new(space.clone()).unwrap();
+        let grid = Grid::try_new(space.clone()).unwrap();
         let view = view(Some(space.clone()));
 
         grid.point_at(17).unwrap();
@@ -531,7 +537,12 @@ mod tests {
             Err(Error::SpaceExhausted)
         ));
         assert!(matches!(
-            grid.sample_independent(&view, &meta(18), "a", &Distribution::int(0, 2).unwrap()),
+            grid.sample_independent(
+                &view,
+                &meta(18),
+                "a",
+                &Distribution::try_new_with_int(0, 2).unwrap()
+            ),
             Err(Error::SpaceExhausted)
         ));
     }
@@ -541,7 +552,7 @@ mod tests {
     #[test]
     fn sampling_reproduces_the_grid_point() {
         let space = small_space();
-        let grid = Grid::new(space.clone()).unwrap();
+        let grid = Grid::try_new(space.clone()).unwrap();
         let view = view(Some(space.clone()));
 
         for number in 0..grid.points() {
@@ -560,10 +571,13 @@ mod tests {
     #[test]
     fn the_inferred_space_is_the_configured_one() {
         let space = small_space();
-        let grid = Grid::new(space.clone()).unwrap();
+        let grid = Grid::try_new(space.clone()).unwrap();
         // Even when the study declares something else entirely.
         let other =
-            SpaceSchema::new([ParamSpec::new("z", Distribution::boolean()).unwrap()]).unwrap();
+            SpaceSchema::try_new([
+                ParamSpec::try_new("z", Distribution::new_with_boolean()).unwrap()
+            ])
+            .unwrap();
         assert_eq!(
             grid.infer_relative_space(&view(Some(other))).unwrap(),
             space
@@ -575,9 +589,9 @@ mod tests {
     #[test]
     fn parameters_outside_the_grid_fall_back_to_the_uniform_draw() {
         let space = small_space();
-        let grid = Grid::new(space.clone()).unwrap();
+        let grid = Grid::try_new(space.clone()).unwrap();
         let view = view(Some(space.clone()));
-        let outside = Distribution::float_log(1e-5, 1e-1).unwrap();
+        let outside = Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap();
 
         for number in 0..grid.points() {
             let trial = meta(number);
@@ -615,10 +629,10 @@ mod tests {
     #[test]
     fn a_drifted_distribution_falls_back_rather_than_returning_an_illegal_value() {
         let space = small_space();
-        let grid = Grid::new(space).unwrap();
+        let grid = Grid::try_new(space).unwrap();
         let view = view(None);
         // The grid's `a` runs 0..=2; this caller only accepts 10..=12.
-        let narrowed = Distribution::int(10, 12).unwrap();
+        let narrowed = Distribution::try_new_with_int(10, 12).unwrap();
         for number in 0..grid.points() {
             let value = grid
                 .sample_independent(&view, &meta(number), "a", &narrowed)
@@ -630,9 +644,12 @@ mod tests {
     /// `sample_relative` must bind exactly the space it was handed.
     #[test]
     fn sampling_binds_exactly_the_requested_space() {
-        let grid = Grid::new(small_space()).unwrap();
+        let grid = Grid::try_new(small_space()).unwrap();
         let subset =
-            SpaceSchema::new([ParamSpec::new("b", Distribution::boolean()).unwrap()]).unwrap();
+            SpaceSchema::try_new([
+                ParamSpec::try_new("b", Distribution::new_with_boolean()).unwrap()
+            ])
+            .unwrap();
         let params = grid
             .sample_relative(&view(None), &meta(3), &subset)
             .unwrap();
@@ -643,7 +660,7 @@ mod tests {
     #[test]
     fn reseeding_moves_nothing_and_the_sampler_is_object_safe() {
         let space = small_space();
-        let grid = Grid::new(space.clone()).unwrap();
+        let grid = Grid::try_new(space.clone()).unwrap();
         let before = grid.sample_relative(&view(None), &meta(7), &space).unwrap();
         grid.reseed(999);
         let after = grid.sample_relative(&view(None), &meta(7), &space).unwrap();
@@ -661,12 +678,20 @@ mod tests {
     /// of steps) must enumerate on-grid values only.
     #[test]
     fn stepped_float_axes_stay_on_their_grid() {
-        let space = SpaceSchema::new([
-            ParamSpec::new("f", Distribution::float_step(0.0, 11.0, 3.0).unwrap()).unwrap(),
-            ParamSpec::new("g", Distribution::float_step(0.0, 0.7, 0.1).unwrap()).unwrap(),
+        let space = SpaceSchema::try_new([
+            ParamSpec::try_new(
+                "f",
+                Distribution::try_new_with_stepped_float(0.0, 11.0, 3.0).unwrap(),
+            )
+            .unwrap(),
+            ParamSpec::try_new(
+                "g",
+                Distribution::try_new_with_stepped_float(0.0, 0.7, 0.1).unwrap(),
+            )
+            .unwrap(),
         ])
         .unwrap();
-        let grid = Grid::new(space.clone()).unwrap();
+        let grid = Grid::try_new(space.clone()).unwrap();
         assert_eq!(grid.points(), 4 * 8);
         for index in 0..grid.points() {
             let params = grid.point_at(index).unwrap();

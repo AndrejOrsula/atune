@@ -4,11 +4,10 @@
 // the single transform layer — `docs/concepts/search-spaces.md`.
 
 use crate::error::Result;
-use crate::seed::{rng_from_seed, seed_for_name};
+use crate::seed;
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use crate::study::StudyView;
 use crate::trial::TrialMeta;
-use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
 #[cfg(test)]
 use std::collections::BTreeMap;
@@ -89,15 +88,15 @@ use std::collections::BTreeMap;
 /// use atune_core::study::StudyView;
 /// use atune_core::trial::TrialMeta;
 ///
-/// let space = SpaceSchema::new([
-///     ParamSpec::new("lr", Distribution::float_log(1e-5, 1e-1).unwrap()).unwrap(),
-///     ParamSpec::new("layers", Distribution::int(1, 8).unwrap()).unwrap(),
+/// let space = SpaceSchema::try_new([
+///     ParamSpec::try_new("lr", Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap()).unwrap(),
+///     ParamSpec::try_new("layers", Distribution::try_new_with_int(1, 8).unwrap()).unwrap(),
 /// ])
 /// .unwrap();
 ///
 /// let sampler = Random::new();
 /// let view = StudyView::new(atune_core::id::StudyId::new(0), vec![], Some(space.clone()));
-/// let trial = TrialMeta::derive(TrialId::new(1), TrialNumber::new(7), 42);
+/// let trial = TrialMeta::new_with_study_seed(TrialId::new(1), TrialNumber::new(7), 42);
 ///
 /// let params = sampler.sample_relative(&view, &trial, &space).unwrap();
 /// let lr = params.get("lr").unwrap();
@@ -133,7 +132,7 @@ impl Random {
     /// distribution is malformed — propagated verbatim from
     /// [`Distribution::from_unit`].
     pub fn draw(&self, base: u64, name: &str, dist: &Distribution) -> Result<ParamValue> {
-        let mut rng = rng_from_seed(seed_for_name(base, name));
+        let mut rng = seed::rng_from_seed(seed::seed_for_name(base, name));
         dist.from_unit(unit_coordinate(dist, &mut rng))
     }
 }
@@ -145,6 +144,8 @@ impl Random {
 /// [`Distribution::from_unit`] is **affine** in the coordinate, because
 /// inverting a cell index through a non-affine map does not produce that cell.
 fn unit_coordinate(dist: &Distribution, rng: &mut ChaCha8Rng) -> f64 {
+    use rand::RngExt;
+
     // A logarithmic numeric support has a `cardinality` (it counts the linear
     // step grid) but an exponential `from_unit`, so a cell centre is not the
     // coordinate of that cell: the draw would miss values and never reach
@@ -168,6 +169,35 @@ fn unit_coordinate(dist: &Distribution, rng: &mut ChaCha8Rng) -> f64 {
     }
 }
 
+/// Maps a stratified unit coordinate `u` in `[0, 1]` onto `dist` so that the
+/// support's points get equal shares of the unit interval.
+///
+/// This is [`unit_coordinate`]'s rule for a coordinate that is not drawn here,
+/// such as a low-discrepancy point: an affine discrete support takes the
+/// centre of the cell `floor(u * count)`, so its endpoints are not halved by
+/// `from_unit`'s rounding, and every other support keeps `u`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "u is clamped to [0, 1] and the cell index to count - 1 before the conversion"
+)]
+pub(crate) fn cell_coordinate(dist: &Distribution, u: f64) -> f64 {
+    if matches!(
+        dist,
+        Distribution::Float { log: true, .. } | Distribution::Int { log: true, .. }
+    ) {
+        return u;
+    }
+    match dist.cardinality() {
+        Some(count) if count > 0 && u.is_finite() => {
+            let cell = ((u.clamp(0.0, 1.0) * count as f64).floor() as u64).min(count - 1);
+            cell_centre(cell, count)
+        }
+        _ => u,
+    }
+}
+
 /// The centre of cell `index` of `count` equal cells: `(index + 0.5) / count`.
 ///
 /// Mirrors the private helper of the transform layer, which is what
@@ -188,7 +218,7 @@ fn cell_centre(index: u64, count: u64) -> f64 {
 fn intersection_space(study: &StudyView) -> Result<SpaceSchema> {
     let mut visible = study.visible();
     let Some(first) = visible.next() else {
-        return Ok(SpaceSchema::empty());
+        return Ok(SpaceSchema::new());
     };
 
     let mut common: BTreeMap<&str, &Distribution> = first
@@ -209,7 +239,7 @@ fn intersection_space(study: &StudyView) -> Result<SpaceSchema> {
         });
     }
 
-    let mut schema = SpaceSchema::empty();
+    let mut schema = SpaceSchema::new();
     for (name, dist) in common {
         schema.declare(name, dist.clone())?;
     }
@@ -336,49 +366,70 @@ mod tests {
     /// range, a one-choice categorical, and extreme integer bounds.
     fn every_kind() -> Vec<(&'static str, Distribution)> {
         vec![
-            ("cont", Distribution::float(-2.5, 6.0).unwrap()),
-            ("log", Distribution::float_log(1e-5, 1e-1).unwrap()),
+            ("cont", Distribution::try_new_with_float(-2.5, 6.0).unwrap()),
+            (
+                "log",
+                Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
+            ),
             (
                 "step_exact",
-                Distribution::float_step(0.0, 1.0, 0.25).unwrap(),
+                Distribution::try_new_with_stepped_float(0.0, 1.0, 0.25).unwrap(),
             ),
             (
                 "step_ragged",
-                Distribution::float_step(0.0, 11.0, 3.0).unwrap(),
+                Distribution::try_new_with_stepped_float(0.0, 11.0, 3.0).unwrap(),
             ),
             (
                 "step_ragged2",
-                Distribution::float_step(-3.25, 4.0, 0.7).unwrap(),
+                Distribution::try_new_with_stepped_float(-3.25, 4.0, 0.7).unwrap(),
             ),
-            ("step_tol", Distribution::float_step(0.0, 0.7, 0.1).unwrap()),
+            (
+                "step_tol",
+                Distribution::try_new_with_stepped_float(0.0, 0.7, 0.1).unwrap(),
+            ),
             // A grid finer than `f64` can index. Every value it draws must
             // still satisfy `contains` — this one used to fail 2000 of 2000
             // sampled values, which made every trial of such a study
             // unwritable through `MemStorage::write_params`.
             (
                 "step_unindexable",
-                Distribution::float_step(0.0, 1.0, 1e-320).unwrap(),
+                Distribution::try_new_with_stepped_float(0.0, 1.0, 1e-320).unwrap(),
             ),
-            ("degenerate", Distribution::float(2.5, 2.5).unwrap()),
-            ("ints", Distribution::int(-7, 7).unwrap()),
-            ("int_log", Distribution::int_log(1, 1024).unwrap()),
-            ("int_step", Distribution::int_step(0, 10, 3).unwrap()),
-            ("int_wide", Distribution::int(i64::MIN, i64::MAX).unwrap()),
-            ("one_int", Distribution::int(4, 4).unwrap()),
+            (
+                "degenerate",
+                Distribution::try_new_with_float(2.5, 2.5).unwrap(),
+            ),
+            ("ints", Distribution::try_new_with_int(-7, 7).unwrap()),
+            (
+                "int_log",
+                Distribution::try_new_with_log_int(1, 1024).unwrap(),
+            ),
+            (
+                "int_step",
+                Distribution::try_new_with_stepped_int(0, 10, 3).unwrap(),
+            ),
+            (
+                "int_wide",
+                Distribution::try_new_with_int(i64::MIN, i64::MAX).unwrap(),
+            ),
+            ("one_int", Distribution::try_new_with_int(4, 4).unwrap()),
             (
                 "cat",
-                Distribution::cat_labels(["adam", "sgd", "rmsprop"]).unwrap(),
+                Distribution::try_new_with_categorical_labels(["adam", "sgd", "rmsprop"]).unwrap(),
             ),
-            ("one_cat", Distribution::cat_labels(["only"]).unwrap()),
-            ("flag", Distribution::boolean()),
+            (
+                "one_cat",
+                Distribution::try_new_with_categorical_labels(["only"]).unwrap(),
+            ),
+            ("flag", Distribution::new_with_boolean()),
         ]
     }
 
     fn full_space() -> SpaceSchema {
-        SpaceSchema::new(
+        SpaceSchema::try_new(
             every_kind()
                 .into_iter()
-                .map(|(name, dist)| ParamSpec::new(name, dist).unwrap()),
+                .map(|(name, dist)| ParamSpec::try_new(name, dist).unwrap()),
         )
         .unwrap()
     }
@@ -388,7 +439,7 @@ mod tests {
     }
 
     fn meta(study_seed: u64, number: u64) -> TrialMeta {
-        TrialMeta::derive(
+        TrialMeta::new_with_study_seed(
             TrialId::new(number + 1),
             TrialNumber::new(number),
             study_seed,
@@ -473,19 +524,35 @@ mod tests {
         let sampler = Random::new();
         let trial = meta(11, 5);
 
-        let base = SpaceSchema::new([
-            ParamSpec::new("lr", Distribution::float_log(1e-5, 1e-1).unwrap()).unwrap(),
-            ParamSpec::new("batch", Distribution::int_log(16, 512).unwrap()).unwrap(),
-            ParamSpec::new("amp", Distribution::boolean()).unwrap(),
+        let base = SpaceSchema::try_new([
+            ParamSpec::try_new(
+                "lr",
+                Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
+            )
+            .unwrap(),
+            ParamSpec::try_new(
+                "batch",
+                Distribution::try_new_with_log_int(16, 512).unwrap(),
+            )
+            .unwrap(),
+            ParamSpec::try_new("amp", Distribution::new_with_boolean()).unwrap(),
         ])
         .unwrap();
 
         // The same three parameters, reordered, with a fourth added and with
         // one of the originals removed.
-        let edited = SpaceSchema::new([
-            ParamSpec::new("amp", Distribution::boolean()).unwrap(),
-            ParamSpec::new("gamma", Distribution::float(0.9, 0.999).unwrap()).unwrap(),
-            ParamSpec::new("lr", Distribution::float_log(1e-5, 1e-1).unwrap()).unwrap(),
+        let edited = SpaceSchema::try_new([
+            ParamSpec::try_new("amp", Distribution::new_with_boolean()).unwrap(),
+            ParamSpec::try_new(
+                "gamma",
+                Distribution::try_new_with_float(0.9, 0.999).unwrap(),
+            )
+            .unwrap(),
+            ParamSpec::try_new(
+                "lr",
+                Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
+            )
+            .unwrap(),
         ])
         .unwrap();
 
@@ -510,7 +577,7 @@ mod tests {
     #[test]
     fn finite_supports_are_covered_without_endpoint_starvation() {
         let sampler = Random::new();
-        let dist = Distribution::int(0, 4).unwrap();
+        let dist = Distribution::try_new_with_int(0, 4).unwrap();
         let mut counts = [0_u32; 5];
         for number in 0..5_000_u64 {
             let value = sampler
@@ -578,7 +645,7 @@ mod tests {
         const TRIALS: u64 = 20_000;
 
         for (low, high) in [(1_i64, 3), (2, 8), (16, 512)] {
-            let dist = Distribution::int_log(low, high).expect("valid log int");
+            let dist = Distribution::try_new_with_log_int(low, high).expect("valid log int");
             // `swept_values` also asserts `contains` on every single draw.
             let seen = swept_values(&dist, TRIALS);
             let ints: Vec<i64> = seen.iter().filter_map(ParamValue::as_i64).collect();
@@ -612,7 +679,7 @@ mod tests {
     /// draw a cell index, and must likewise reach every value.
     #[test]
     fn linear_finite_supports_reach_every_value() {
-        let ints = Distribution::int(-3, 4).unwrap();
+        let ints = Distribution::try_new_with_int(-3, 4).unwrap();
         assert_eq!(
             swept_values(&ints, 2_000).len(),
             8,
@@ -621,18 +688,19 @@ mod tests {
         assert!(swept_values(&ints, 2_000).contains(&ParamValue::I64(-3)));
         assert!(swept_values(&ints, 2_000).contains(&ParamValue::I64(4)));
 
-        let stepped = Distribution::int_step(0, 9, 3).unwrap();
+        let stepped = Distribution::try_new_with_stepped_int(0, 9, 3).unwrap();
         assert_eq!(swept_values(&stepped, 2_000).len(), 4);
         assert!(swept_values(&stepped, 2_000).contains(&ParamValue::I64(9)));
 
-        let cat = Distribution::cat_labels(["adam", "sgd", "rmsprop"]).unwrap();
+        let cat =
+            Distribution::try_new_with_categorical_labels(["adam", "sgd", "rmsprop"]).unwrap();
         assert_eq!(
             swept_values(&cat, 2_000),
             vec![ParamValue::Cat(0), ParamValue::Cat(1), ParamValue::Cat(2)],
             "every choice, including the last, must be reachable"
         );
 
-        let flag = Distribution::boolean();
+        let flag = Distribution::new_with_boolean();
         assert_eq!(
             swept_values(&flag, 2_000),
             vec![ParamValue::Bool(false), ParamValue::Bool(true)]
@@ -777,20 +845,23 @@ mod tests {
                     3 => TrialState::Pruned,
                     _ => TrialState::Complete,
                 };
-                let mut params = vec![("z", Distribution::int(0, 10).unwrap())];
+                let mut params = vec![("z", Distribution::try_new_with_int(0, 10).unwrap())];
                 if (number + round) % 3 != 0 {
                     params.push((
                         "a",
-                        Distribution::float(0.0, f64::from(u32::try_from(number + 1).unwrap()))
-                            .unwrap(),
+                        Distribution::try_new_with_float(
+                            0.0,
+                            f64::from(u32::try_from(number + 1).unwrap()),
+                        )
+                        .unwrap(),
                     ));
                 }
                 params.push((
                     "kind",
                     if (number + round) % 7 == 0 {
-                        Distribution::boolean()
+                        Distribution::new_with_boolean()
                     } else {
-                        Distribution::int(0, 10).unwrap()
+                        Distribution::try_new_with_int(0, 10).unwrap()
                     },
                 ));
                 study.upsert(trial_with(number, state, &params));
@@ -804,8 +875,8 @@ mod tests {
         // The result must use the earliest visible trial's bounds even when
         // that trial becomes visible last.
         let mut study = view(None);
-        let later = Distribution::float(0.0, 20.0).unwrap();
-        let earlier = Distribution::float(-5.0, 5.0).unwrap();
+        let later = Distribution::try_new_with_float(0.0, 20.0).unwrap();
+        let earlier = Distribution::try_new_with_float(-5.0, 5.0).unwrap();
         study.upsert(trial_with(9, TrialState::Complete, &[("x", later)]));
         study.upsert(trial_with(
             0,
@@ -827,7 +898,7 @@ mod tests {
         let mut empty = trial_with(2, TrialState::Complete, &[]);
         empty
             .distributions
-            .insert(String::new(), Distribution::boolean());
+            .insert(String::new(), Distribution::new_with_boolean());
         study.upsert(empty);
         assert!(Random.infer_relative_space(&study).unwrap().is_empty());
         // Validation is deferred until a name survives, like the full scan.
@@ -835,17 +906,17 @@ mod tests {
         let mut record = trial_with(0, TrialState::Complete, &[]);
         record
             .distributions
-            .insert(String::new(), Distribution::boolean());
+            .insert(String::new(), Distribution::new_with_boolean());
         invalid.upsert(record);
-        Random.infer_relative_space(&invalid).unwrap_err();
+        let _ = Random.infer_relative_space(&invalid).unwrap_err();
         invalid.upsert(trial_with(1, TrialState::Complete, &[]));
         assert!(Random.infer_relative_space(&invalid).unwrap().is_empty());
     }
 
     #[test]
     fn an_inferred_space_is_the_intersection_of_the_visible_trials() {
-        let float = Distribution::float(0.0, 1.0).unwrap();
-        let ints = Distribution::int(0, 10).unwrap();
+        let float = Distribution::try_new_with_float(0.0, 1.0).unwrap();
+        let ints = Distribution::try_new_with_int(0, 10).unwrap();
 
         let mut study = view(None);
         assert!(
@@ -898,8 +969,8 @@ mod tests {
             4,
             TrialState::Complete,
             &[
-                ("a", Distribution::float(-5.0, 5.0).unwrap()),
-                ("b", Distribution::int_log(1, 10).unwrap()),
+                ("a", Distribution::try_new_with_float(-5.0, 5.0).unwrap()),
+                ("b", Distribution::try_new_with_log_int(1, 10).unwrap()),
             ],
         ));
         let inferred = Random::new().infer_relative_space(&study).unwrap();
@@ -919,7 +990,7 @@ mod tests {
     /// view: the view iterates by trial number, and so must the result.
     #[test]
     fn inference_is_independent_of_insertion_order() {
-        let float = Distribution::float(0.0, 1.0).unwrap();
+        let float = Distribution::try_new_with_float(0.0, 1.0).unwrap();
         let params: Vec<(&str, Distribution)> =
             vec![("z", float.clone()), ("a", float.clone()), ("m", float)];
 
@@ -960,7 +1031,7 @@ mod tests {
     #[test]
     fn the_sampler_is_usable_behind_a_trait_object() {
         let sampler: std::sync::Arc<dyn Sampler> = std::sync::Arc::new(Random::new());
-        let dist = Distribution::boolean();
+        let dist = Distribution::new_with_boolean();
         let value = sampler
             .sample_independent(&view(None), &meta(0, 0), "flag", &dist)
             .unwrap();

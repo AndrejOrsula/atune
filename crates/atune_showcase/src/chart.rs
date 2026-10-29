@@ -373,16 +373,16 @@ mod tests {
     #[test]
     fn the_trial_axis_grows_past_the_default_budget() {
         let config = |budget| {
-            RunConfig::demo(
+            RunConfig::new_with_demo(
                 Problem::Rastrigin,
                 SamplerChoice::Random,
                 SchedulerChoice::None,
             )
             .with_budget(budget)
         };
-        assert_eq!(axis_last(&Controller::new(config(24)).unwrap()), 23);
-        assert_eq!(axis_last(&Controller::new(config(100)).unwrap()), 99);
-        let mut large = Controller::new(config(100_000)).unwrap();
+        assert_eq!(axis_last(&Controller::try_new(config(24)).unwrap()), 23);
+        assert_eq!(axis_last(&Controller::try_new(config(100)).unwrap()), 99);
+        let mut large = Controller::try_new(config(100_000)).unwrap();
         assert_eq!(axis_last(&large), 99);
         large.start();
         while large.records().len() < 150 && large.tick() {}
@@ -413,7 +413,7 @@ mod tests {
 
     #[test]
     fn both_charts_paint_a_scheduled_run() {
-        let mut controller = Controller::new(RunConfig::demo(
+        let mut controller = Controller::try_new(RunConfig::new_with_demo(
             Problem::Rosenbrock,
             SamplerChoice::Tpe,
             SchedulerChoice::Asha,

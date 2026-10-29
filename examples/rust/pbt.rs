@@ -58,8 +58,10 @@
 
 use std::sync::Arc;
 
-use atune::prelude::*;
 use atune::scheduler::Pbt;
+use atune::{
+    Budget, Error, FrozenTrial, Outcome, ParamValue, Result, Scale, Study, StudyConfig, TrialCtx,
+};
 
 /// The study's name, which is also the parity block's `study` field.
 const STUDY: &str = "pbt";
@@ -194,10 +196,10 @@ fn main() -> Result<()> {
     // --8<-- [start:study]
     let study = Study::builder()
         .parallelism(THREADS)
-        .budget(Budget::trials(TRIALS))
+        .budget(Budget::new_with_trials(TRIALS))
         // Rank every INTERVAL units; Jaderberg defaults for the rest (the bottom
         // 20% exploit a random member of the top 20%, perturbing by 0.8 / 1.2).
-        .scheduler(Arc::new(Pbt::new(u64::from(INTERVAL))?))
+        .scheduler(Arc::new(Pbt::try_new(u64::from(INTERVAL))?))
         .create(StudyConfig::new(STUDY).with_seed(SEED))?;
 
     study.optimize(train)?;

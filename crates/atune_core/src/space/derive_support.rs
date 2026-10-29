@@ -79,9 +79,9 @@ use crate::space::{Assignment, SpaceSchema};
 ///
 /// impl Space for Toy {
 ///     fn schema() -> Result<SpaceSchema> {
-///         let mut schema = SpaceSchema::empty();
-///         schema.declare("lr", Distribution::float_log(1e-5, 1e-2)?)?;
-///         schema.declare("epochs", Distribution::int(1, 16)?)?;
+///         let mut schema = SpaceSchema::new();
+///         schema.declare("lr", Distribution::try_new_with_log_float(1e-5, 1e-2)?)?;
+///         schema.declare("epochs", Distribution::try_new_with_int(1, 16)?)?;
 ///         Ok(schema)
 ///     }
 ///

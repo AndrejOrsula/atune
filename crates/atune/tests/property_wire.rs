@@ -444,7 +444,7 @@ fn wire_floats() -> impl Strategy<Value = f64> {
 fn wire_param(raw: u8) -> (String, Distribution, ParamValue) {
     (
         "lr".to_owned(),
-        Distribution::float(0.0, 1.0).unwrap(),
+        Distribution::try_new_with_float(0.0, 1.0).unwrap(),
         ParamValue::F64(f64::from(raw) / 255.0),
     )
 }
@@ -495,7 +495,7 @@ proptest! {
         let (backend, proxy) = fixture(recipe);
 
         // Even `connect` is under test: frame 0 is the handshake.
-        let Ok(client) = RemoteStorage::connect(proxy.addr()) else {
+        let Ok(client) = RemoteStorage::try_new(proxy.addr()) else {
             return Ok(());
         };
 
@@ -637,7 +637,7 @@ proptest! {
         reports in prop::collection::vec((0u64..8, prop::collection::vec(wire_floats(), 0..3)), 0..5),
     ) {
         let (backend, proxy) = fixture(Recipe { nth: 255, mutation: Mutation::None });
-        let client = RemoteStorage::connect(proxy.addr())
+        let client = RemoteStorage::try_new(proxy.addr())
             .map_err(|err| TestCaseError::fail(format!("an untouched handshake must succeed: {err}")))?;
 
         let directions = vec![atune_core::study::Direction::Minimize; objectives.len()];
@@ -812,7 +812,7 @@ fn a_surplus_response_frame_must_not_make_a_later_call_return_another_calls_ok()
         nth: 1,
         mutation: Mutation::Duplicate,
     });
-    let client = RemoteStorage::connect(proxy.addr()).expect("the first handshake frame is valid");
+    let client = RemoteStorage::try_new(proxy.addr()).expect("the first handshake frame is valid");
 
     // The scripted answers below are what the *server* produces for this
     // sequence. The first call consumes the duplicated response; the second

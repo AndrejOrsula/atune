@@ -16,15 +16,13 @@
 use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::id::{StudyId, WorkerId};
-use crate::pareto::{
-    CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, TrialConstraints, constraint_scope,
-};
+use crate::pareto::{CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, TrialConstraints};
 use crate::storage::outbox::OutboxKey;
 use crate::storage::{
     AbandonRequest, ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest,
     FinalizationAcquireRequest, FinalizationIntent, FinalizationToken, OutboxAdvanceRequest,
-    OutboxPhase, ReservationOutcome, ReserveAndCreateRequest, StateBlob, Storage, TerminalOutcome,
-    TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+    OutboxPhase, ParamWrite, ReservationOutcome, ReserveAndCreateRequest, StateBlob, Storage,
+    TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
 };
 use crate::telemetry::OperationId;
 use crate::trial::{FrozenTrial, TrialState};
@@ -96,7 +94,11 @@ fn append_owned(
             let distribution = trial.distributions.get(name).ok_or_else(|| {
                 Error::Conflict(format!("history parameter {name:?} has no distribution"))
             })?;
-            Ok((name.clone(), distribution.clone(), *value))
+            Ok(ParamWrite {
+                name: name.clone(),
+                distribution: distribution.clone(),
+                value: *value,
+            })
         })
         .collect::<Result<Vec<_>>>()?;
     let reservation =
@@ -174,7 +176,7 @@ fn write_history(
             FencedMutationRequest::new(
                 token,
                 FencedMutation::PutConstraints {
-                    scope: constraint_scope(study, token.trial_id()),
+                    scope: crate::pareto::constraint_scope(study, token.trial_id()),
                     blob,
                     arity,
                 },
@@ -262,9 +264,10 @@ mod tests {
         let mut trial =
             FrozenTrial::new(TrialId::new(9), TrialNumber::new(9), StudyId::new(9), 123);
         trial.state = state;
-        trial
-            .distributions
-            .insert("x".into(), Distribution::float(0.0, 1.0).unwrap());
+        trial.distributions.insert(
+            "x".into(),
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+        );
         trial.params.insert("x", ParamValue::F64(0.25));
         trial.intermediates = vec![(1, vec![0.5]), (3, vec![0.375])];
         trial
@@ -292,7 +295,7 @@ mod tests {
         assert_eq!(stored.intermediates, trial.intermediates);
         assert_eq!(stored.user_attrs["note"], serde_json::json!("kept"));
         let constraints = storage
-            .get_state(constraint_scope(study, TrialId::new(0)))
+            .get_state(crate::pareto::constraint_scope(study, TrialId::new(0)))
             .unwrap()
             .expect("constraint blob");
         assert!(constraints.is(CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION));
@@ -375,10 +378,10 @@ mod tests {
 
         let trial = source(TrialState::Complete);
         {
-            let storage = JournalStorage::open(&path).unwrap();
+            let storage = JournalStorage::try_new(&path).unwrap();
             append_and_check(&storage, &trial);
         }
-        let reopened = JournalStorage::open(&path).unwrap();
+        let reopened = JournalStorage::try_new(&path).unwrap();
         let stored = reopened.get_trial(TrialId::new(0)).unwrap();
         assert_eq!(stored.state, TrialState::Complete);
         assert_eq!(stored.values, Some(vec![0.125]));
@@ -386,7 +389,10 @@ mod tests {
         assert_eq!(stored.intermediates, trial.intermediates);
         assert!(
             reopened
-                .get_state(constraint_scope(stored.study, TrialId::new(0)))
+                .get_state(crate::pareto::constraint_scope(
+                    stored.study,
+                    TrialId::new(0)
+                ))
                 .unwrap()
                 .is_some()
         );

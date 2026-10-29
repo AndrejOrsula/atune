@@ -319,7 +319,7 @@ fn ask_then_tell_do_one_scripted_round() {
         "sampled value {value} in range"
     );
 
-    let storage = JournalStorage::open(&study).unwrap();
+    let storage = JournalStorage::try_new(&study).unwrap();
     assert_eq!(
         storage
             .study_config(atune::atune_core::id::StudyId::new(0))
@@ -344,6 +344,10 @@ fn ask_then_tell_do_one_scripted_round() {
 
 /// A pointer publish failure retires the live owner instead of stranding it.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "the fault hook exists only in debug builds"
+)]
 fn failed_session_publish_leaves_no_running_trial() {
     let dir = TempDir::new().unwrap();
     let study = journal(&dir, "pointer-fault.atj");
@@ -408,6 +412,10 @@ fn failed_suggest_preserves_a_recoverable_session() {
 
 /// A token fault before the pointer can be published terminalizes the claim.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "the fault hook exists only in debug builds"
+)]
 fn failed_handoff_token_leaves_no_running_trial() {
     let dir = TempDir::new().unwrap();
     let study = journal(&dir, "token-fault.atj");
@@ -446,7 +454,7 @@ fn scripted_cli_rejects_an_external_scheduler_before_trial_creation() {
 
     let dir = TempDir::new().unwrap();
     let study = journal(&dir, "external-pruner.atj");
-    let storage = Arc::new(JournalStorage::open(&study).unwrap());
+    let storage = Arc::new(JournalStorage::try_new(&study).unwrap());
     Study::builder()
         .storage(storage)
         .scheduler(Arc::new(ExternalPruner))
@@ -467,7 +475,7 @@ fn scripted_cli_rejects_an_external_scheduler_before_trial_creation() {
 fn scripted_cli_rejects_a_legacy_ambiguous_scheduler() {
     let dir = TempDir::new().unwrap();
     let study = journal(&dir, "legacy-scheduler.atj");
-    let storage = JournalStorage::open(&study).unwrap();
+    let storage = JournalStorage::try_new(&study).unwrap();
     storage
         .create_study(StudyConfig::new("legacy-scheduler"))
         .unwrap();
@@ -493,7 +501,7 @@ fn malformed_session_fails_loudly_before_creation() {
         .failure()
         .stderr(predicates::str::contains("json"));
     assert_eq!(
-        JournalStorage::open_read_only(&study)
+        JournalStorage::try_new_read_only(&study)
             .unwrap()
             .ops()
             .unwrap(),
@@ -516,7 +524,7 @@ fn bare_trial_environment_is_refused() {
         .stderr(predicates::str::contains("incomplete scripted handoff"))
         .stderr(predicates::str::contains("ATUNE_STUDY"));
     assert_eq!(
-        JournalStorage::open_read_only(&study)
+        JournalStorage::try_new_read_only(&study)
             .unwrap()
             .ops()
             .unwrap(),
@@ -1363,4 +1371,106 @@ fn an_open_ask_declares_and_a_closed_respelling_is_refused() {
         .args(["lr", "loguniform(1e-5, 1e-2, open=up)"])
         .assert()
         .success();
+}
+
+/// Concurrent standalone asks leave one running trial, named by the pointer:
+/// a loser of the pointer race retires the trial it claimed.
+#[test]
+fn concurrent_standalone_asks_leave_one_running_trial() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "concurrent-ask.atj");
+    atune()
+        .args(["ask", "--study", &study, "x", "uniform(0,1)"])
+        .assert()
+        .success();
+    atune()
+        .args(["tell", "--study", &study, "0.5"])
+        .assert()
+        .success();
+
+    let children: Vec<_> = (0..8)
+        .map(|_| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_atune"))
+                .args(["ask", "--study", &study, "x", "uniform(0,1)"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn atune ask")
+        })
+        .collect();
+    for mut child in children {
+        child.wait().expect("wait for atune ask");
+    }
+
+    let trials = trials_json(&study);
+    let running: Vec<_> = trials
+        .iter()
+        .filter(|trial| trial["state"] == "running")
+        .collect();
+    assert_eq!(running.len(), 1, "{trials:#?}");
+    let pointer: Value =
+        serde_json::from_str(&std::fs::read_to_string(session(&study)).unwrap()).unwrap();
+    assert_eq!(pointer["trial"], running[0]["id"], "{trials:#?}");
+}
+
+/// A pipe whose read end is already closed: every write to it fails with
+/// `EPIPE`, deterministically.
+fn closed_pipe() -> std::io::PipeWriter {
+    let (reader, writer) = std::io::pipe().expect("create a pipe");
+    drop(reader);
+    writer
+}
+
+/// A closed stdout leaves every printing command's exit code what it is with
+/// stdout discarded, with no broken-pipe error, and a closed stderr leaves
+/// `tell` at exit 0 once its trial is recorded.
+#[test]
+fn a_closed_pipe_ends_each_printing_command_quietly() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "closed-pipe.atj");
+    atune()
+        .args(["ask", "--study", &study, "x", "uniform(0,1)"])
+        .assert()
+        .success();
+    atune()
+        .args(["tell", "--study", &study, "0.25"])
+        .assert()
+        .success();
+
+    for args in [
+        vec!["recipe", "--study", &study, "--trial", "0"],
+        vec!["export", "--study", &study],
+        vec!["trials", "--study", &study],
+        vec!["best", "--study", &study],
+        vec!["doctor", "--study", &study],
+    ] {
+        let run = |stdout: std::process::Stdio| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_atune"))
+                .args(&args)
+                .stdout(stdout)
+                .output()
+                .expect("run atune")
+        };
+        let discarded = run(std::process::Stdio::null());
+        let closed = run(closed_pipe().into());
+        let stderr = String::from_utf8_lossy(&closed.stderr);
+        assert_eq!(
+            closed.status.code(),
+            discarded.status.code(),
+            "{args:?}: {stderr}"
+        );
+        assert!(!stderr.contains("Broken pipe"), "{args:?}: {stderr}");
+    }
+
+    atune()
+        .args(["ask", "--study", &study, "x", "uniform(0,1)"])
+        .assert()
+        .success();
+    let told = std::process::Command::new(env!("CARGO_BIN_EXE_atune"))
+        .args(["tell", "--study", &study, "0.5"])
+        .stderr(closed_pipe())
+        .output()
+        .expect("run atune tell");
+    assert!(told.status.success(), "{:?}", told.status);
+    assert_eq!(trials_json(&study)[1]["state"], "complete");
 }

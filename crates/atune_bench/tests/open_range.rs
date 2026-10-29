@@ -53,18 +53,17 @@
 //! `Random` misplaced rows stay identical to fixed — evidence about
 //! detection, not a loss.
 
-use atune::atune_core::id::StudyId;
-use atune::atune_core::space::{
-    Assignment, GrowthReason, GrowthReplay, Open, ParamSpec, SpacePolicy, SpaceSchema, dsl,
-    widen_with,
-};
-use atune::atune_core::study::{Direction, StudyView};
-use atune::atune_core::trial::TrialState;
 use atune::auto_sampler::SamplerChoice;
 use atune::diagnose::{Diagnosis, Rule};
-use atune_bench::harness::{record, suggest};
 use atune_bench::problem::Problem;
 use atune_bench::sampler::SamplerKind;
+use atune_core::id::StudyId;
+use atune_core::space::{
+    Assignment, GrowthReason, GrowthReplay, Open, ParamSpec, SpacePolicy, SpaceSchema, dsl,
+};
+use atune_core::study::{Direction, StudyView};
+use atune_core::trial::TrialState;
+use atune_core::{Error, Result};
 
 const STUDY: StudyId = StudyId::new(0);
 const BUDGET: usize = 150;
@@ -103,7 +102,7 @@ struct Observation {
 fn view_of(schema: &SpaceSchema, history: &[Observation]) -> StudyView {
     let mut view = StudyView::new(STUDY, vec![Direction::Minimize], Some(schema.clone()));
     for obs in history {
-        record(
+        atune_bench::harness::record(
             &mut view,
             &obs.schema,
             obs.number,
@@ -119,11 +118,21 @@ fn view_of(schema: &SpaceSchema, history: &[Observation]) -> StudyView {
 /// public surfaces a user pastes through: the finding's rendered `--param`
 /// spec, parsed by the real DSL. Returns the widened schema and how many
 /// bounds moved.
-fn apply_boundary_findings(schema: &SpaceSchema, diagnosis: &Diagnosis) -> (SpaceSchema, usize) {
+fn apply_boundary_findings(
+    schema: &SpaceSchema,
+    diagnosis: &Diagnosis,
+) -> Result<(SpaceSchema, usize)> {
     let mut widened: Vec<(String, String)> = Vec::new();
     for finding in &diagnosis.findings {
-        if !matches!(finding.rule, Rule::BoundaryPressure { .. }) {
-            continue;
+        match &finding.rule {
+            Rule::BoundaryPressure { .. } => (),
+            Rule::GrowthStopped { .. }
+            | Rule::ScaleMismatch { .. }
+            | Rule::Inert { .. }
+            | Rule::Interior { .. }
+            | Rule::SamplerMismatch { .. }
+            | Rule::BudgetStarved { .. } => continue,
+            _ => return Err(Error::Unsupported("unsupported diagnosis rule".into())),
         }
         let Some(param_line) = &finding.fix.param_line else {
             continue;
@@ -134,7 +143,7 @@ fn apply_boundary_findings(schema: &SpaceSchema, diagnosis: &Diagnosis) -> (Spac
         widened.push((name.to_owned(), spec.to_owned()));
     }
     if widened.is_empty() {
-        return (schema.clone(), 0);
+        return Ok((schema.clone(), 0));
     }
     let moved = widened.len();
     let specs: Vec<ParamSpec> = schema
@@ -144,14 +153,14 @@ fn apply_boundary_findings(schema: &SpaceSchema, diagnosis: &Diagnosis) -> (Spac
                 .iter()
                 .find(|(name, _)| name == spec.name())
                 .map(|(_, text)| dsl::parse(text).expect("a Try line re-parses"));
-            ParamSpec::new(
+            ParamSpec::try_new(
                 spec.name().to_owned(),
                 replacement.unwrap_or_else(|| spec.distribution().clone()),
             )
             .unwrap()
         })
         .collect();
-    (SpaceSchema::new(specs).unwrap(), moved)
+    Ok((SpaceSchema::try_new(specs).unwrap(), moved))
 }
 
 /// Every parameter of `declared` opened on both sides with the default
@@ -186,7 +195,7 @@ fn run_arm(
     choice: SamplerChoice,
     seed: u64,
     strategy: Strategy,
-) -> RunOutcome {
+) -> Result<RunOutcome> {
     let sampler = kind.build();
     let declared = problem.schema().unwrap();
     let policy = match strategy {
@@ -209,16 +218,16 @@ fn run_arm(
             // the view the sampler reads, exactly as the manual arm's paste
             // does.
             replay.advance(&view);
-            let live = widen_with(&replay, &policy, declared.clone()).unwrap();
+            let live = atune_core::space::widen_with(&replay, &policy, declared.clone()).unwrap();
             if live != schema {
                 schema = live;
                 view = view_of(&schema, &history);
             }
         }
         let number = n as u64;
-        let params = suggest(&*sampler, &view, seed, number).unwrap();
+        let params = atune_bench::harness::suggest(&*sampler, &view, seed, number).unwrap();
         let value = problem.eval(&params);
-        record(
+        atune_bench::harness::record(
             &mut view,
             &schema,
             number,
@@ -243,7 +252,7 @@ fn run_arm(
         // there is no budget left to act on a final-round finding.
         if strategy == Strategy::Manual && (n + 1) % ROUND == 0 && n + 1 < BUDGET {
             let diagnosis = Diagnosis::compute(&view, Some(choice));
-            let (wider, moved) = apply_boundary_findings(&schema, &diagnosis);
+            let (wider, moved) = apply_boundary_findings(&schema, &diagnosis)?;
             if moved > 0 {
                 schema = wider;
                 moved_total += moved;
@@ -259,11 +268,11 @@ fn run_arm(
             .filter(|decision| matches!(decision.reason, GrowthReason::Crowding))
             .count();
     }
-    RunOutcome {
+    Ok(RunOutcome {
         gap: best - problem.optimum(),
         moved: moved_total,
         hit,
-    }
+    })
 }
 
 /// Median over the (small, odd-length) per-seed results.
@@ -318,16 +327,16 @@ fn summarize(runs: &[RunOutcome], fixed: &[RunOutcome]) -> ArmSummary {
     }
 }
 
-fn compare(problem: &Problem, kind: SamplerKind, choice: SamplerChoice) -> Comparison {
-    let arm = |strategy| -> Vec<RunOutcome> {
+fn compare(problem: &Problem, kind: SamplerKind, choice: SamplerChoice) -> Result<Comparison> {
+    let arm = |strategy| -> Result<Vec<RunOutcome>> {
         SEEDS
             .iter()
             .map(|&seed| run_arm(problem, kind, choice, seed, strategy))
             .collect()
     };
-    let fixed = arm(Strategy::Fixed);
-    let manual = arm(Strategy::Manual);
-    let policy = arm(Strategy::Policy);
+    let fixed = arm(Strategy::Fixed)?;
+    let manual = arm(Strategy::Manual)?;
+    let policy = arm(Strategy::Policy)?;
     if std::env::var_os("ATUNE_BENCH_HITS").is_some() {
         let hits =
             |runs: &[RunOutcome]| -> Vec<Option<u64>> { runs.iter().map(|run| run.hit).collect() };
@@ -339,11 +348,11 @@ fn compare(problem: &Problem, kind: SamplerKind, choice: SamplerChoice) -> Compa
             hits(&policy),
         );
     }
-    Comparison {
+    Ok(Comparison {
         manual: summarize(&manual, &fixed),
         policy: summarize(&policy, &fixed),
         fixed: summarize(&fixed, &fixed),
-    }
+    })
 }
 
 #[test]
@@ -354,12 +363,18 @@ fn compare(problem: &Problem, kind: SamplerKind, choice: SamplerChoice) -> Compa
 fn automated_growth_matches_the_manual_loop_and_costs_nothing_on_control() {
     let arms: [(Problem, bool); 6] = [
         // (problem, optimum inside the seed box?)
-        (Problem::sphere(2), true),
-        (Problem::sphere(2).with_offsets(vec![8.0, 8.0]), false),
-        (Problem::log_sphere_centered(1, 1e-3, 1e3), true),
-        (Problem::log_sphere_displaced(1, 1e-4, 1e-1), false),
-        (Problem::rastrigin(2), true),
-        (Problem::rastrigin(2).with_offsets(vec![8.0, 8.0]), false),
+        (Problem::new_with_sphere(2), true),
+        (
+            Problem::new_with_sphere(2).with_offsets(vec![8.0, 8.0]),
+            false,
+        ),
+        (Problem::new_with_log_sphere_centered(1, 1e-3, 1e3), true),
+        (Problem::new_with_log_sphere_displaced(1, 1e-4, 1e-1), false),
+        (Problem::new_with_rastrigin(2), true),
+        (
+            Problem::new_with_rastrigin(2).with_offsets(vec![8.0, 8.0]),
+            false,
+        ),
     ];
     let samplers = [
         (SamplerKind::Tpe, SamplerChoice::Tpe),
@@ -379,7 +394,7 @@ fn automated_growth_matches_the_manual_loop_and_costs_nothing_on_control() {
     );
     for (problem, optimum_inside) in &arms {
         for (kind, choice) in samplers {
-            let result = compare(problem, kind, choice);
+            let result = compare(problem, kind, choice).unwrap();
             let arm = if *optimum_inside {
                 "control"
             } else {

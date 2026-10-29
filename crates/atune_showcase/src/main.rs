@@ -19,8 +19,7 @@ fn main() {
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> std::process::ExitCode {
     use atune_showcase::controller::{
-        Controller, DEFAULT_BUDGET, DEFAULT_SEED, RunConfig, SamplerChoice, SchedulerChoice,
-        Status, clamp_budget,
+        Controller, DEFAULT_BUDGET, DEFAULT_SEED, RunConfig, SamplerChoice, SchedulerChoice, Status,
     };
     use atune_showcase::landscape::Landscape;
     use atune_showcase::problem::Problem;
@@ -41,7 +40,8 @@ fn main() -> std::process::ExitCode {
                 Ok(())
             }
             "--seed" => number("--seed").map(|value| seed = value),
-            "--budget" => number("--budget").map(|value| budget = clamp_budget(value)),
+            "--budget" => number("--budget")
+                .map(|value| budget = atune_showcase::controller::clamp_budget(value)),
             "--run" => args
                 .next()
                 .map(|key| only.push(key))
@@ -55,18 +55,18 @@ fn main() -> std::process::ExitCode {
     }
     let problems = Problem::BUILT_IN
         .into_iter()
-        .chain([Problem::custom(Landscape::default_landscape())]);
+        .chain([Problem::new_with_custom(Landscape::new())]);
     for problem in problems {
         for sampler in SamplerChoice::ALL {
             for scheduler in SchedulerChoice::ALL {
-                let config = RunConfig::demo(problem.clone(), sampler, scheduler)
+                let config = RunConfig::new_with_demo(problem.clone(), sampler, scheduler)
                     .with_seed(seed)
                     .with_budget(budget);
                 let key = config.key();
                 if !only.is_empty() && !only.contains(&key) {
                     continue;
                 }
-                let mut controller = match Controller::new(config.clone()) {
+                let mut controller = match Controller::try_new(config.clone()) {
                     Ok(controller) => controller,
                     Err(error) => {
                         eprintln!("{key}: {error}");

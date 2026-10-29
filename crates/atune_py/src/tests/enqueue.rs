@@ -2,7 +2,7 @@
 
 use pyo3::prelude::*;
 
-use super::run;
+use super::support;
 
 /// 36. `Study.enqueue` makes the enqueued configuration the next
 ///     trial's parameters, ahead of anything the sampler would have drawn.
@@ -16,7 +16,7 @@ use super::run;
 fn enqueue_fixes_the_next_trials_parameters() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"enqueue_config",
             cr#"
@@ -97,7 +97,7 @@ not_a_choice = outcome(lambda: cat_study.enqueue({"opt": "rmsprop"}))
 fn callback_enqueue_reaches_the_next_trial_of_the_active_run() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"callback_enqueue_active_run",
             cr#"
@@ -137,7 +137,7 @@ active_values = seen[:]
 fn queue_retains_unconsumed_templates_after_stop_and_error() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"queue_retention",
             cr#"
@@ -202,7 +202,7 @@ study.tell(trial, manual_value)
 fn enqueue_matches_categorical_label_and_scalar_type() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"enqueue_categorical_type",
             cr#"

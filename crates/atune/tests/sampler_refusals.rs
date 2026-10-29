@@ -14,9 +14,12 @@ use atune::{Budget, Error, Study, StudyConfig};
 use atune_core::space::{Open, SpacePolicy};
 
 /// The space the snapshotting sampler is built over — discrete, so
-/// `Grid::new` accepts it.
+/// `Grid::try_new` accepts it.
 fn grid_space() -> SpaceSchema {
-    SpaceSchema::new([ParamSpec::new("k", Distribution::int(0, 4).unwrap()).unwrap()]).unwrap()
+    SpaceSchema::try_new([
+        ParamSpec::try_new("k", Distribution::try_new_with_int(0, 4).unwrap()).unwrap(),
+    ])
+    .unwrap()
 }
 
 /// The refusal criterion, exactly as production applies it: clause 1 is
@@ -36,9 +39,9 @@ fn registry() -> Vec<(&'static str, Arc<dyn Sampler>)> {
         ("Random", Arc::new(Random::new())),
         ("Qmc", Arc::new(Qmc::new())),
         ("Tpe", Arc::new(Tpe::new())),
-        ("Grid", Arc::new(Grid::new(grid_space()).unwrap())),
+        ("Grid", Arc::new(Grid::try_new(grid_space()).unwrap())),
         ("Nsga2", Arc::new(Nsga2::new())),
-        ("Dehb", Arc::new(Dehb::new(1, 9).unwrap())),
+        ("Dehb", Arc::new(Dehb::try_new(1, 9).unwrap())),
     ];
     #[cfg(feature = "gp")]
     all.push(("GpEi", Arc::new(atune::sampler::GpEi::default())));
@@ -79,12 +82,15 @@ fn the_refusal_criterion_partitions_the_built_ins() {
 #[test]
 fn a_bound_coupled_sampler_is_refused_at_create() {
     let policy = SpacePolicy::new()
-        .insert("k", Open::new(Distribution::int(0, 4).unwrap()).up())
+        .insert(
+            "k",
+            Open::new(Distribution::try_new_with_int(0, 4).unwrap()).up(),
+        )
         .unwrap();
     let refused_at_create: Vec<(&str, Arc<dyn Sampler>)> = vec![
-        ("Grid", Arc::new(Grid::new(grid_space()).unwrap())),
+        ("Grid", Arc::new(Grid::try_new(grid_space()).unwrap())),
         ("Nsga2", Arc::new(Nsga2::new())),
-        ("Dehb", Arc::new(Dehb::new(1, 9).unwrap())),
+        ("Dehb", Arc::new(Dehb::try_new(1, 9).unwrap())),
         #[cfg(feature = "cmaes")]
         ("Cmaes", Arc::new(atune::sampler::Cmaes::new())),
     ];
@@ -92,7 +98,7 @@ fn a_bound_coupled_sampler_is_refused_at_create() {
         let err = Study::builder()
             .sampler(sampler)
             .policy(policy.clone())
-            .budget(Budget::trials(4))
+            .budget(Budget::new_with_trials(4))
             .create(StudyConfig::new(format!("refuse-{name}")).with_space(grid_space()))
             .err()
             .unwrap_or_else(|| panic!("`{name}` with an open space must not create"));
@@ -106,7 +112,7 @@ fn a_bound_coupled_sampler_is_refused_at_create() {
     Study::builder()
         .sampler(Arc::new(Tpe::new()))
         .policy(policy)
-        .budget(Budget::trials(4))
+        .budget(Budget::new_with_trials(4))
         .create(StudyConfig::new("allow-tpe").with_space(grid_space()))
         .expect("Tpe recomputes from history and must be allowed");
 }

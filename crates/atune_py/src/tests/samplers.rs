@@ -2,7 +2,7 @@
 
 use pyo3::prelude::*;
 
-use super::run;
+use super::support;
 
 /// 10. Each of `Qmc`/`Dehb`/`CmaEs` drives a small single-objective study, and
 ///     `Nsga2` a two-objective one, without error.
@@ -10,7 +10,7 @@ use super::run;
 fn new_samplers_each_drive_a_study() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"new_samplers",
             cr#"
@@ -59,7 +59,7 @@ n_front = len(study.best_trials)
 fn tpe_linear_split_and_bandwidth_keywords_change_the_trajectory() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"tpe_linear_split",
             cr#"
@@ -112,7 +112,7 @@ moves = moves and (joint(atune.samplers.Tpe(**{**earlier, "sharpening": True}))
 fn opt_in_keywords_bind_and_keep_their_defaults() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"track56_keywords",
             cr#"
@@ -250,7 +250,7 @@ n_hssp = len(hssp.trials)
 fn gp_and_cma_opt_ins_change_the_trajectory() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"gp_cma_effects",
             cr#"
@@ -331,7 +331,7 @@ gp_optuna_search_moves = (params(atune.samplers.GpEi(ard=True), bowl, 20)
 fn nsga3_and_its_reference_points_change_the_trajectory() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"nsga3_effects",
             cr#"
@@ -398,7 +398,7 @@ fn cma_warm_start_and_auto_cost_budget_bind() {
     );
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"cma_warm_auto_budget",
             cr#"
@@ -476,7 +476,7 @@ zero_differs = auto_zero != auto_default
 fn a_sampler_seed_raises_and_names_the_study_seed() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"sampler_seed",
             cr#"
@@ -535,7 +535,7 @@ n_trials = len(study.trials)
 fn the_grid_sampler_enumerates_the_space_it_is_given() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"grid_sampler",
             cr#"

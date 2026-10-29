@@ -50,8 +50,7 @@
 )]
 
 use atune::pb2::{TvGp, TvKernel};
-use atune_bench::pb2_bench::{control_pb2, drift_problem, run_pb2, tuned_pb2};
-use atune_bench::pbt_bench::{ScheduleProblem, run_pbt, tuned_pbt};
+use atune_bench::pbt_bench::ScheduleProblem;
 
 /// The seeds every quality claim is checked over — a wide sweep, so the mean
 /// margin and win-rate are a real distribution with headroom below the asserted
@@ -93,7 +92,7 @@ fn tv_kernel_golden() {
 fn tv_gp_posterior_and_ucb_golden() {
     // (t, θ, y): (0,[0.2],1.0), (1,[0.8],-0.5), (2,[0.5],0.3); ε=0.2, ℓ=0.4,
     // σ_f²=1.0, σ_n²=1e-6.
-    let gp = TvGp::with_hyperparameters(
+    let gp = TvGp::try_new_with_hyperparameters(
         &[0.0, 1.0, 2.0],
         &[vec![0.2], vec![0.8], vec![0.5]],
         &[1.0, -0.5, 0.3],
@@ -141,18 +140,26 @@ fn sweep(run: impl Fn(u64) -> f64) -> Arm {
 /// regression-bite: PB2 with the GP turned off collapses to PBT's level.
 #[test]
 fn pb2_beats_random_pbt_because_of_the_gp_bandit() {
-    let problem = drift_problem();
-    let gp = tuned_pb2().unwrap();
-    let control = control_pb2().unwrap(); // PB2 with the GP-UCB step OFF
-    let pbt = tuned_pbt().unwrap();
+    let problem = atune_bench::pb2_bench::drift_problem();
+    let gp = atune_bench::pb2_bench::tuned_pb2().unwrap();
+    let control = atune_bench::pb2_bench::control_pb2().unwrap(); // PB2 with the GP-UCB step OFF
+    let pbt = atune_bench::pbt_bench::tuned_pbt().unwrap();
 
-    let gp_arm = sweep(|seed| run_pb2(&problem, &gp, BUDGET, seed).unwrap().best_progress);
-    let control_arm = sweep(|seed| {
-        run_pb2(&problem, &control, BUDGET, seed)
+    let gp_arm = sweep(|seed| {
+        atune_bench::pb2_bench::run_pb2(&problem, &gp, BUDGET, seed)
             .unwrap()
             .best_progress
     });
-    let pbt_arm = sweep(|seed| run_pbt(&problem, &pbt, BUDGET, seed).unwrap().best_progress);
+    let control_arm = sweep(|seed| {
+        atune_bench::pb2_bench::run_pb2(&problem, &control, BUDGET, seed)
+            .unwrap()
+            .best_progress
+    });
+    let pbt_arm = sweep(|seed| {
+        atune_bench::pbt_bench::run_pbt(&problem, &pbt, BUDGET, seed)
+            .unwrap()
+            .best_progress
+    });
 
     let gp_wins = gp_arm
         .values
@@ -224,12 +231,16 @@ fn pb2_beats_random_pbt_because_of_the_gp_bandit() {
 #[test]
 fn on_slow_drift_the_gp_advantage_vanishes() {
     let problem = ScheduleProblem::default(); // slow drift
-    let gp = tuned_pb2().unwrap();
-    let control = control_pb2().unwrap();
+    let gp = atune_bench::pb2_bench::tuned_pb2().unwrap();
+    let control = atune_bench::pb2_bench::control_pb2().unwrap();
 
-    let gp_arm = sweep(|seed| run_pb2(&problem, &gp, BUDGET, seed).unwrap().best_progress);
+    let gp_arm = sweep(|seed| {
+        atune_bench::pb2_bench::run_pb2(&problem, &gp, BUDGET, seed)
+            .unwrap()
+            .best_progress
+    });
     let control_arm = sweep(|seed| {
-        run_pb2(&problem, &control, BUDGET, seed)
+        atune_bench::pb2_bench::run_pb2(&problem, &control, BUDGET, seed)
             .unwrap()
             .best_progress
     });
@@ -256,10 +267,10 @@ fn on_slow_drift_the_gp_advantage_vanishes() {
 /// same lineage and the same discovered schedule — bit-for-bit on this platform.
 #[test]
 fn pb2_is_deterministic_same_seed() {
-    let problem = drift_problem();
-    let pb2 = tuned_pb2().unwrap();
-    let first = run_pb2(&problem, &pb2, BUDGET, 3).unwrap();
-    let second = run_pb2(&problem, &pb2, BUDGET, 3).unwrap();
+    let problem = atune_bench::pb2_bench::drift_problem();
+    let pb2 = atune_bench::pb2_bench::tuned_pb2().unwrap();
+    let first = atune_bench::pb2_bench::run_pb2(&problem, &pb2, BUDGET, 3).unwrap();
+    let second = atune_bench::pb2_bench::run_pb2(&problem, &pb2, BUDGET, 3).unwrap();
     assert_eq!(first, second, "single-worker PB2 must be reproducible");
     assert_eq!(first.best_number, second.best_number, "same winner");
     assert_eq!(
@@ -281,8 +292,14 @@ fn pb2_is_deterministic_same_seed() {
 /// end-to-end fork/checkpoint path is exercised, not mocked.
 #[test]
 fn pb2_forks_and_assembles_a_schedule() {
-    let problem = drift_problem();
-    let report = run_pb2(&problem, &tuned_pb2().unwrap(), BUDGET, 3).unwrap();
+    let problem = atune_bench::pb2_bench::drift_problem();
+    let report = atune_bench::pb2_bench::run_pb2(
+        &problem,
+        &atune_bench::pb2_bench::tuned_pb2().unwrap(),
+        BUDGET,
+        3,
+    )
+    .unwrap();
     assert_eq!(report.members.len(), usize::try_from(BUDGET).unwrap());
     assert!(
         report.forks >= 20,
@@ -317,10 +334,10 @@ fn pb2_forks_and_assembles_a_schedule() {
 /// little to act on here.
 #[test]
 fn d104_fixes_are_measured_on_the_drift_problem() {
-    let problem = drift_problem();
-    let base = tuned_pb2().unwrap();
+    let problem = atune_bench::pb2_bench::drift_problem();
+    let base = atune_bench::pb2_bench::tuned_pb2().unwrap();
     let base_arm = sweep(|seed| {
-        run_pb2(&problem, &base, BUDGET, seed)
+        atune_bench::pb2_bench::run_pb2(&problem, &base, BUDGET, seed)
             .unwrap()
             .best_progress
     });
@@ -352,7 +369,11 @@ fn d104_fixes_are_measured_on_the_drift_problem() {
         base_arm.mean
     );
     for (name, pb2) in arms {
-        let arm = sweep(|seed| run_pb2(&problem, &pb2, BUDGET, seed).unwrap().best_progress);
+        let arm = sweep(|seed| {
+            atune_bench::pb2_bench::run_pb2(&problem, &pb2, BUDGET, seed)
+                .unwrap()
+                .best_progress
+        });
         let wins = arm
             .values
             .iter()
@@ -365,10 +386,12 @@ fn d104_fixes_are_measured_on_the_drift_problem() {
             arm.values.len()
         );
         assert!(arm.values.iter().all(|v| v.is_finite()), "{name}: finite");
-        let again = run_pb2(&problem, &pb2, BUDGET, 7).unwrap().best_progress;
+        let again = atune_bench::pb2_bench::run_pb2(&problem, &pb2, BUDGET, 7)
+            .unwrap()
+            .best_progress;
         assert_eq!(
             again.to_bits(),
-            run_pb2(&problem, &pb2, BUDGET, 7)
+            atune_bench::pb2_bench::run_pb2(&problem, &pb2, BUDGET, 7)
                 .unwrap()
                 .best_progress
                 .to_bits(),

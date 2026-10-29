@@ -23,17 +23,17 @@ use atune_core::OperationId;
 use atune_core::clock::{Clock, ManualClock};
 use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::pareto::constraint::{
-    CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, TrialConstraints, constraint_scope,
+    CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, TrialConstraints,
 };
 use atune_core::seed_protocol::{
-    FAN_BLOB_KIND, FAN_BLOB_VERSION, ReplicateFan, ReplicateResult, SeedProtocol, fan_scope,
+    FAN_BLOB_KIND, FAN_BLOB_VERSION, ReplicateFan, ReplicateResult, SeedProtocol,
 };
 use atune_core::space::{Distribution, ParamValue, SpaceSchema};
 use atune_core::storage::finalization::FinalizationAcquireRequest;
 use atune_core::storage::{
     ClaimRequest, ClaimTarget, Durability, FencedMutation, FencedMutationRequest,
     FinalizationIntent, JournalOptions, JournalStorage, OutboxAdvanceRequest, OutboxPhase,
-    ReservationOutcome, ReserveAndCreateRequest, SnapshotRequest, StateBlob, Storage,
+    ParamWrite, ReservationOutcome, ReserveAndCreateRequest, SnapshotRequest, StateBlob, Storage,
     TerminalOutcome, TerminalRequest,
 };
 use atune_core::study::{Direction, Study, StudyConfig, StudyReader};
@@ -55,16 +55,18 @@ fn fixture_path(name: &str) -> PathBuf {
 }
 
 fn canonical_space() -> SpaceSchema {
-    SpaceSchema::new([
-        atune_core::space::ParamSpec::new("x", Distribution::int(0, 9).unwrap()).unwrap(),
-        atune_core::space::ParamSpec::new("y", Distribution::int(0, 9).unwrap()).unwrap(),
+    SpaceSchema::try_new([
+        atune_core::space::ParamSpec::try_new("x", Distribution::try_new_with_int(0, 9).unwrap())
+            .unwrap(),
+        atune_core::space::ParamSpec::try_new("y", Distribution::try_new_with_int(0, 9).unwrap())
+            .unwrap(),
     ])
     .unwrap()
 }
 
 fn journal(path: &Path, clock: &Arc<ManualClock>) -> Arc<JournalStorage> {
     Arc::new(
-        JournalStorage::with_options(
+        JournalStorage::try_new_with_options(
             path,
             JournalOptions::new()
                 .worker(WorkerId::new(7))
@@ -132,7 +134,10 @@ fn raw_complete(
         .expect("finish raw fixture trial");
     if let Some(values) = constraints {
         storage
-            .put_state(constraint_scope(study, record.id), constraint_blob(values))
+            .put_state(
+                atune_core::pareto::constraint::constraint_scope(study, record.id),
+                constraint_blob(values),
+            )
             .expect("write raw fixture constraints");
     }
     record.id
@@ -218,12 +223,16 @@ fn build_single(path: &Path) {
                     1_000_000,
                 )
                 .with_params(vec![
-                    ("x".to_owned(), x_dist.clone(), ParamValue::I64(0)),
-                    (
-                        "y".to_owned(),
-                        y_dist.clone(),
-                        ParamValue::I64(i64::try_from(number).unwrap()),
-                    ),
+                    ParamWrite {
+                        name: "x".to_owned(),
+                        distribution: x_dist.clone(),
+                        value: ParamValue::I64(0),
+                    },
+                    ParamWrite {
+                        name: "y".to_owned(),
+                        distribution: y_dist.clone(),
+                        value: ParamValue::I64(i64::try_from(number).unwrap()),
+                    },
                 ]),
             )
             .expect("claim managed fixture trial");
@@ -233,14 +242,17 @@ fn build_single(path: &Path) {
             .fenced_mutate(FencedMutationRequest::new(
                 token,
                 FencedMutation::PutConstraints {
-                    scope: constraint_scope(study, token.trial_id()),
+                    scope: atune_core::pareto::constraint::constraint_scope(
+                        study,
+                        token.trial_id(),
+                    ),
                     blob: constraint_blob(constraints.clone()),
                     arity: 1,
                 },
             ))
             .expect("managed fixture constraints");
         let base = if number == 0 { -100.0 } else { 0.0 };
-        let fan = ReplicateFan::from_tune(
+        let fan = ReplicateFan::new_with_tune(
             (0..2)
                 .map(|replicate| {
                     let mut result = ReplicateResult::new(
@@ -257,7 +269,7 @@ fn build_single(path: &Path) {
             .fenced_mutate(FencedMutationRequest::new(
                 token,
                 FencedMutation::PutState {
-                    scope: fan_scope(study, token.trial_id()),
+                    scope: atune_core::seed_protocol::fan_scope(study, token.trial_id()),
                     blob: StateBlob::encode(FAN_BLOB_KIND, FAN_BLOB_VERSION, &fan).unwrap(),
                 },
             ))
@@ -469,9 +481,9 @@ fn assert_fixture_matches_manifest(expectation: &StudyExpectation) {
     let copied = temp.join(&expectation.file);
     std::fs::copy(&source, &copied).expect("copy canonical fixture before reading");
     let storage = Arc::new(
-        JournalStorage::open_read_only(&copied).expect("open canonical fixture read-only"),
+        JournalStorage::try_new_read_only(&copied).expect("open canonical fixture read-only"),
     );
-    let reader = StudyReader::new(
+    let reader = StudyReader::try_new(
         Arc::clone(&storage) as Arc<dyn Storage>,
         StudyId::new(expectation.study_id),
     )
@@ -533,7 +545,7 @@ fn assert_fixture_matches_manifest(expectation: &StudyExpectation) {
         let trial = reader.view().get((*number).into()).unwrap();
         assert_eq!(trial.constraints, [] as [f64; 0]);
         assert!(
-            raw.state(&constraint_scope(
+            raw.state(&atune_core::pareto::constraint::constraint_scope(
                 StudyId::new(expectation.study_id),
                 TrialId::new(*number)
             ))
@@ -544,7 +556,7 @@ fn assert_fixture_matches_manifest(expectation: &StudyExpectation) {
         let trial = reader.view().get((*number).into()).unwrap();
         assert_eq!(trial.constraints, [] as [f64; 0]);
         assert!(
-            raw.state(&constraint_scope(
+            raw.state(&atune_core::pareto::constraint::constraint_scope(
                 StudyId::new(expectation.study_id),
                 TrialId::new(*number)
             ))
@@ -610,7 +622,7 @@ fn canonical_fixture_bytes_reproduce_from_public_writers() {
     );
     assert_same_bytes(&multi, &multi_again, "multi fixture is not deterministic");
 
-    if std::env::var_os("ATUNE_BLESS_CANONICAL_FIXTURES").is_some() {
+    if bless_requested() {
         std::fs::create_dir_all(fixture_dir()).expect("create canonical fixture directory");
         std::fs::write(fixture_path("single.atj"), &single)
             .expect("write canonical single fixture");
@@ -653,4 +665,28 @@ fn canonical_fixture_sources_are_not_mutated_by_reading() {
             "read-only hydration must not mutate the checked-in source"
         );
     }
+}
+
+/// The switch that rewrites this file's golden: set it to `1`.
+const BLESS_CANONICAL_FIXTURES: &str = "ATUNE_BLESS_CANONICAL_FIXTURES";
+
+/// Whether [`BLESS_CANONICAL_FIXTURES`] asks this run to rewrite the golden.
+///
+/// Any value but `1` fails, and so does blessing under CI: a leaked or
+/// mistyped variable must not turn a golden gate into a pass that compares
+/// nothing.
+fn bless_requested() -> bool {
+    let Some(value) = std::env::var_os(BLESS_CANONICAL_FIXTURES) else {
+        return false;
+    };
+    assert!(
+        value == "1",
+        "{BLESS_CANONICAL_FIXTURES} must be unset or 1, not {}",
+        value.display()
+    );
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "{BLESS_CANONICAL_FIXTURES}=1 rewrites a committed golden; CI compares and never blesses"
+    );
+    true
 }

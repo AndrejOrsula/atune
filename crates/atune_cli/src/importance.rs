@@ -9,8 +9,6 @@
 //! on stderr; the table itself remains unchanged. The heavy lifting lives in
 //! [`atune::importance`]; this module is the CLI shell around it.
 
-use core::fmt::Write as _;
-
 use crate::cli::ImportanceArgs;
 use crate::common::{self, CliResult};
 use crate::summary;
@@ -35,7 +33,7 @@ pub(crate) fn importance(args: &ImportanceArgs) -> CliResult<()> {
     } else {
         atune::normalized(&raw)
     };
-    print!("{}", importance_table(&importances, args.raw));
+    common::write_stdout(&importance_table(&importances, args.raw))?;
     summary::emit_observer_status(study.consistency(), study.pending_finalizations());
     Ok(())
 }
@@ -47,6 +45,8 @@ pub(crate) fn importance(args: &ImportanceArgs) -> CliResult<()> {
 /// ranking — a study with no shared search space across its completed trials —
 /// prints a one-line notice instead of an empty table.
 fn importance_table(importances: &[(String, f64)], raw: bool) -> String {
+    use core::fmt::Write as _;
+
     if importances.is_empty() {
         return "no parameter importances: the study has no completed trials with a shared \
                 search space yet\n"

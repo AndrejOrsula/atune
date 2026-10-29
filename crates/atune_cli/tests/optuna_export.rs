@@ -49,7 +49,7 @@ fn suggest_all(ctx: &mut atune::TrialCtx<'_>) {
 /// pruned trial (value = last intermediate), and a failed trial (with an error).
 /// Drops the write handle on return so a reader can open the journal.
 fn populate_single_objective(path: &Path) {
-    let storage = Arc::new(JournalStorage::open(path).unwrap());
+    let storage = Arc::new(JournalStorage::try_new(path).unwrap());
     let cfg = StudyConfig::new(SINGLE_NAME)
         .with_seed(7)
         .with_directions([Direction::Minimize])
@@ -83,7 +83,7 @@ fn populate_single_objective(path: &Path) {
 
 /// Builds a two-objective study: two complete trials with `[loss, reward]`.
 fn populate_multi_objective(path: &Path) {
-    let storage = Arc::new(JournalStorage::open(path).unwrap());
+    let storage = Arc::new(JournalStorage::try_new(path).unwrap());
     let cfg = StudyConfig::new(MULTI_NAME)
         .with_seed(1)
         .with_directions([Direction::Minimize, Direction::Maximize])
@@ -101,8 +101,8 @@ fn populate_multi_objective(path: &Path) {
 
 /// Loads the study in `path` read-only, as the CLI does.
 fn load(path: &Path) -> StudyReader {
-    let storage = Arc::new(JournalStorage::open_read_only(path).unwrap());
-    StudyReader::load(storage, STUDY_ID).unwrap()
+    let storage = Arc::new(JournalStorage::try_new_read_only(path).unwrap());
+    StudyReader::try_new(storage, STUDY_ID).unwrap()
 }
 
 /// Exports a study to an in-memory op log, parsed one op per line.
@@ -435,7 +435,9 @@ fn optuna_5_0_constrained_journal_and_rdb_resume_without_warnings() {
     use atune::storage::MemStorage;
 
     let clock = Arc::new(ManualClock::new(1_609_459_200_123));
-    let storage = Arc::new(MemStorage::with_clock(Arc::<ManualClock>::clone(&clock)));
+    let storage = Arc::new(MemStorage::new_with_clock(Arc::<ManualClock>::clone(
+        &clock,
+    )));
     let study = Study::builder()
         .storage(storage)
         .clock(Arc::<ManualClock>::clone(&clock))

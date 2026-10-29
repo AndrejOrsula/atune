@@ -16,7 +16,7 @@
 //!   ([`Controller::cmaes_distribution`]).
 
 use atune::gp::{Gp, MAX_TRAIN};
-use atune::prelude::{Direction, ParamValue};
+use atune::{Direction, ParamValue};
 
 use crate::controller::{Controller, SamplerChoice, SchedulerChoice, SearchDistribution};
 
@@ -114,21 +114,23 @@ impl Belief {
     /// [`MAX_TRAIN`]. For CARBS's two-objective study the value is the first
     /// objective.
     #[must_use]
-    pub fn fit(controller: &Controller) -> Option<Self> {
+    pub fn new(controller: &Controller) -> Option<Self> {
         let (inputs, targets) = training_data(controller);
-        Self::from_training_data(&inputs, &targets)
+        Self::new_with_training_data(&inputs, &targets)
     }
 
     /// Fits GP-EI's collected training pairs without accessing a controller.
     /// Returns `None` for fewer than [`MIN_POINTS`], mismatched lengths, or
     /// a failed fit. Inputs must be unit-square points.
     #[must_use]
-    pub fn from_training_data(inputs: &[Vec<f64>], targets: &[f64]) -> Option<Self> {
+    pub fn new_with_training_data(inputs: &[Vec<f64>], targets: &[f64]) -> Option<Self> {
         if inputs.len() < MIN_POINTS || inputs.len() != targets.len() {
             return None;
         }
         let best = targets.iter().copied().fold(f64::INFINITY, f64::min);
-        Gp::fit(inputs, targets).ok().map(|gp| Self { gp, best })
+        Gp::try_new(inputs, targets)
+            .ok()
+            .map(|gp| Self { gp, best })
     }
 
     /// How many trials the model was fitted to.
@@ -176,7 +178,7 @@ impl Belief {
     }
 }
 
-/// GP-EI's training pairs for the controller's study (see [`Belief::fit`]).
+/// GP-EI's training pairs for the controller's study (see [`Belief::new`]).
 #[must_use]
 pub fn training_data(controller: &Controller) -> (Vec<Vec<f64>>, Vec<f64>) {
     let mut inputs = Vec::new();
@@ -276,8 +278,12 @@ mod tests {
     use crate::problem::Problem;
 
     fn run(sampler: SamplerChoice, scheduler: SchedulerChoice, trials: usize) -> Controller {
-        let mut controller =
-            Controller::new(RunConfig::demo(Problem::Rastrigin, sampler, scheduler)).unwrap();
+        let mut controller = Controller::try_new(RunConfig::new_with_demo(
+            Problem::Rastrigin,
+            sampler,
+            scheduler,
+        ))
+        .unwrap();
         controller.start();
         while controller.records().len() < trials && controller.tick() {}
         controller
@@ -293,15 +299,15 @@ mod tests {
 
     #[test]
     fn the_model_needs_three_completed_trials() {
-        assert!(Belief::fit(&run(SamplerChoice::Random, SchedulerChoice::None, 2)).is_none());
-        let belief = Belief::fit(&run(SamplerChoice::Random, SchedulerChoice::None, 3)).unwrap();
+        assert!(Belief::new(&run(SamplerChoice::Random, SchedulerChoice::None, 2)).is_none());
+        let belief = Belief::new(&run(SamplerChoice::Random, SchedulerChoice::None, 3)).unwrap();
         assert_eq!(belief.points(), 3);
     }
 
     #[test]
     fn the_model_interpolates_its_completed_trials() {
         let controller = run(SamplerChoice::GpEi, SchedulerChoice::None, 20);
-        let belief = Belief::fit(&controller).unwrap();
+        let belief = Belief::new(&controller).unwrap();
         assert_eq!(belief.points(), 20);
         let problem = &controller.config().problem;
         let values = controller.records().iter().map(|record| record.value);
@@ -341,7 +347,7 @@ mod tests {
             .filter(|record| record.outcome == crate::controller::TrialOutcome::Complete)
             .count();
         assert!(complete < 40, "ASHA pruned nothing");
-        assert_eq!(Belief::fit(&controller).unwrap().points(), complete);
+        assert_eq!(Belief::new(&controller).unwrap().points(), complete);
     }
 
     #[test]
@@ -363,13 +369,13 @@ mod tests {
         // 25 from 241 on.
         // The cap needs more than the page's default budget of trials.
         for (trials, expected) in [(10, 1), (11, 2), (20, 2), (21, 3), (64, 7), (250, 25)] {
-            let config = RunConfig::demo(
+            let config = RunConfig::new_with_demo(
                 Problem::Rastrigin,
                 SamplerChoice::Tpe,
                 SchedulerChoice::None,
             )
             .with_budget(u64::try_from(trials).unwrap());
-            let mut controller = Controller::new(config).unwrap();
+            let mut controller = Controller::try_new(config).unwrap();
             controller.start();
             while controller.records().len() < trials && controller.tick() {}
             let good = tpe_good(&controller).unwrap();
@@ -389,10 +395,11 @@ mod tests {
         assert!(
             run(SamplerChoice::Random, SchedulerChoice::None, 5)
                 .cmaes_distribution()
+                .unwrap()
                 .is_none()
         );
         let controller = run(SamplerChoice::Cmaes, SchedulerChoice::None, 30);
-        let distribution = controller.cmaes_distribution().unwrap();
+        let distribution = controller.cmaes_distribution().unwrap().unwrap();
         assert!(distribution.generation >= 1);
         let [[a, b], [c, d]] = distribution.covariance;
         assert!((b - c).abs() < 1e-12 && a > 0.0 && d > 0.0 && a * d - b * c > 0.0);

@@ -2,7 +2,7 @@
 
 use pyo3::prelude::*;
 
-use super::run;
+use super::support;
 
 /// 5. The manual `ask`/`tell` round-trip drives the study and updates
 ///    `best_trial`.
@@ -10,7 +10,7 @@ use super::run;
 fn ask_tell_round_trip() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"ask_tell",
             cr#"
@@ -48,7 +48,7 @@ n_trials = len(study.trials)
 fn manual_tell_records_terminal_states() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"manual_tell",
             cr#"
@@ -77,7 +77,7 @@ errors = [s.error for s in study.trials if s.state == "failed"]
 fn manual_tell_rejects_wrong_trial_without_losing_the_parked_operation() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"manual_tell_identity",
             cr#"
@@ -121,7 +121,7 @@ right_state = right.trials[0].state
 fn failed_manual_tell_keeps_the_operation_retryable() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"manual_tell_retry",
             cr#"
@@ -159,7 +159,7 @@ values = study.trials[0].values
 fn wrong_thread_drop_finalizes_parked_trial() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"wrong_thread_drop",
             cr#"
@@ -211,7 +211,7 @@ after = [trial.state for trial in reopened.trials]
 fn wrong_thread_trial_drop_allows_same_study_to_continue() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"wrong_thread_trial_drop",
             cr#"
@@ -249,7 +249,7 @@ states = [trial.state for trial in study.trials]
 fn ask_tell_recovery_releases_owner_after_retry() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"ask_tell_recovery_owner",
             cr#"
@@ -303,7 +303,7 @@ states = [trial.state for trial in study.trials]
 fn expired_trial_raises_atune_error() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"expired_trial",
             cr#"

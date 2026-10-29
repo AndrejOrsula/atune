@@ -17,9 +17,9 @@ single fixed configuration. They are a *schedule*, discovered while training.
 
 {{ code_block("pbt", section="study") }}
 
-`Pbt::new(interval)` ranks the population every `interval` resource units. The
-rest are Jaderberg's defaults: the bottom fifth exploits a random member of the
-top fifth, and perturbation multiplies a copied scalar by 0.8 or 1.2.
+`Pbt::try_new(interval)?` ranks the population every `interval` resource units.
+The rest are Jaderberg's defaults: the bottom fifth exploits a random member of
+the top fifth, and perturbation multiplies a copied scalar by 0.8 or 1.2.
 
 Nothing else about the study changes. PBT is a `Scheduler`, so it attaches exactly
 where a pruner would — the difference is what it may return. A pruner can say
@@ -148,8 +148,9 @@ the donor's state changes. `Pb2` takes the same setting. Both fork by default.
 - `RestartMode::Fresh` — the child gets the donor's mutated configuration and
   no checkpoint, so it re-initializes from scratch. It has no parent link; its
   lineage record is what names the donor.
-- `RestartMode::shrink_perturb(shrink, noise)` — the child loads the donor's
-  checkpoint like a fork, then shrinks the weights by `shrink` (in `(0, 1]`)
+- `RestartMode::try_new_with_shrink_perturb(shrink, noise)?` — the child loads
+  the donor's checkpoint like a fork, then shrinks the weights by `shrink` (in
+  `(0, 1]`)
   and adds noise of scale `noise` (finite, non-negative).
 
 atune never touches weights, so the objective applies the restart. In Rust,

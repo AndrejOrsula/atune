@@ -5,6 +5,7 @@ use atune_core::objective::TrialCtx;
 use atune_core::study::{Budget, Study, StudyConfig, StudyEvent, StudyObserver};
 use atune_core::trial::TrialState;
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 #[test]
 fn observer_receives_ordered_committed_lifecycle_events() {
@@ -17,7 +18,7 @@ fn observer_receives_ordered_committed_lifecycle_events() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .observer(observer)
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new("observed"))
         .unwrap();
     study
@@ -57,19 +58,47 @@ fn observer_receives_ordered_committed_lifecycle_events() {
 }
 
 #[test]
-fn observer_panics_do_not_change_study_results() {
-    let observer: Arc<dyn StudyObserver> = Arc::new(|_: &StudyEvent| {
-        panic!("observer failure");
+fn observer_panic_propagates_after_trial_start_commits() {
+    let committed_events = Arc::new(Mutex::new(Vec::new()));
+    let collected = Arc::clone(&committed_events);
+    let observer: Arc<dyn StudyObserver> = Arc::new(move |event: &StudyEvent| {
+        if matches!(
+            event,
+            StudyEvent::TrialStateChanged {
+                from: TrialState::Waiting,
+                to: TrialState::Running,
+                ..
+            }
+        ) {
+            collected.lock().unwrap().push(*event);
+            panic!("observer failure");
+        }
     });
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .observer(observer)
-        .budget(Budget::trials(1))
-        .create(StudyConfig::new("isolated-observer"))
+        .budget(Budget::new_with_trials(1))
+        .create(StudyConfig::new("panicking-observer"))
         .unwrap();
 
-    study
-        .optimize(|_: &mut TrialCtx<'_>| Ok(2.0.into()))
-        .unwrap();
+    let outcome = thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let _ = study.ask();
+            })
+            .join()
+    });
+    assert!(
+        outcome.is_err(),
+        "observer panic must reach the thread join"
+    );
     assert_eq!(study.trial_count().unwrap(), 1);
+    assert!(matches!(
+        committed_events.lock().unwrap().as_slice(),
+        [StudyEvent::TrialStateChanged {
+            from: TrialState::Waiting,
+            to: TrialState::Running,
+            ..
+        }]
+    ));
 }

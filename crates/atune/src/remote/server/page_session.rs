@@ -7,7 +7,7 @@ use atune_core::id::StudyId;
 use atune_core::storage::StorageSnapshot;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 /// One immutable read snapshot retained while a client walks its pages.
@@ -140,7 +140,7 @@ pub(super) struct PageSessionCache {
 }
 
 impl PageSessionCache {
-    pub(super) fn with_limits(
+    pub(super) fn new_with_limits(
         incarnation: u64,
         max_entries: usize,
         max_bytes: usize,
@@ -184,8 +184,10 @@ impl PageSessionCache {
         data: PageSessionData,
         bytes: usize,
     ) -> Result<(PageToken, PageSessionBorrow)> {
-        let progress = PageSessionProgress::for_data(&data);
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let progress = PageSessionProgress::new(&data);
+        let mut state = self.state.lock().map_err(|_| {
+            Error::Storage("remote page-session cache state is poisoned".to_owned())
+        })?;
         if bytes > state.max_bytes {
             return Err(Error::Storage(format!(
                 "remote page session exceeds the {}-byte encoded accounting bound",
@@ -263,9 +265,11 @@ impl PageSessionCache {
         }
     }
 
-    pub(super) fn remove(&self, token: PageToken) -> Option<Arc<PageSession>> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        Self::remove_locked(&mut state, token)
+    pub(super) fn remove(&self, token: PageToken) -> Result<Option<Arc<PageSession>>> {
+        let mut state = self.state.lock().map_err(|_| {
+            Error::Storage("remote page-session cache state is poisoned".to_owned())
+        })?;
+        Ok(Self::remove_locked(&mut state, token))
     }
 
     fn remove_locked(state: &mut PageSessionState, token: PageToken) -> Option<Arc<PageSession>> {
@@ -291,7 +295,9 @@ impl PageSessionCache {
     }
 
     pub(super) fn borrow(&self, token: PageToken) -> Result<PageSessionBorrow> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock().map_err(|_| {
+            Error::Storage("remote page-session cache state is poisoned".to_owned())
+        })?;
         if token.server_incarnation != state.incarnation {
             return Err(Error::Storage(
                 "remote page session belongs to another server incarnation".to_owned(),
@@ -333,30 +339,32 @@ impl PageSessionCache {
     }
 
     fn release_accounting(&self, session: &PageSession) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        Self::release_accounting_locked(&mut state, session);
+        // Final-borrow cleanup is best-effort: never inspect poisoned cache
+        // state. The accounting remains retained until the cache is dropped.
+        if let Ok(mut state) = self.state.lock() {
+            Self::release_accounting_locked(&mut state, session);
+        }
     }
 
     #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
+    pub(super) fn len(&self) -> Result<usize> {
         self.state
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .sessions
-            .len()
+            .map(|state| state.sessions.len())
+            .map_err(|_| Error::Storage("remote page-session cache state is poisoned".to_owned()))
     }
 
     #[cfg(test)]
-    pub(super) fn bytes(&self) -> usize {
+    pub(super) fn bytes(&self) -> Result<usize> {
         self.state
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .bytes
+            .map(|state| state.bytes)
+            .map_err(|_| Error::Storage("remote page-session cache state is poisoned".to_owned()))
     }
 }
 
 impl PageSessionProgress {
-    fn for_data(data: &PageSessionData) -> Self {
+    fn new(data: &PageSessionData) -> Self {
         match data {
             PageSessionData::Trial { .. } => Self::Trial { next_from: 0 },
             PageSessionData::Sync { start_cursor, .. } => Self::Sync {
@@ -375,6 +383,12 @@ impl PageSessionProgress {
 }
 
 impl PageSession {
+    pub(super) fn lock_progress(&self) -> Result<MutexGuard<'_, PageSessionProgress>> {
+        self.progress
+            .lock()
+            .map_err(|_| Error::Storage("remote page-session progress is poisoned".to_owned()))
+    }
+
     fn release_accounting(&self) {
         if let Some(cache) = self.cache.upgrade() {
             cache.release_accounting(self);
@@ -389,7 +403,8 @@ mod tests {
     use atune_core::error::Error;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
     use atune_core::trial::FrozenTrial;
-    use std::sync::PoisonError;
+    use std::sync::Arc;
+    use std::thread;
     use std::time::{Duration, Instant};
 
     fn trial_data(id: u64) -> PageSessionData {
@@ -403,7 +418,7 @@ mod tests {
     fn mass_expiry_is_one_order_scan_and_keeps_live_sessions_with_exact_bytes() {
         const SESSIONS: u64 = 128;
         let ttl = Duration::from_mins(1);
-        let cache = PageSessionCache::with_limits(9, 128, usize::MAX, ttl);
+        let cache = PageSessionCache::new_with_limits(9, 128, usize::MAX, ttl);
         let charge = |id: u64| 16 + usize::try_from(id).expect("small test id");
         let tokens: Vec<_> = (0..SESSIONS)
             .map(|id| {
@@ -419,9 +434,10 @@ mod tests {
         let later = Instant::now()
             .checked_add(ttl * 2)
             .expect("two TTLs from now is a representable instant");
-        let mut state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = cache.state.lock().expect("healthy page-session state");
         let mut live_bytes = 0_usize;
-        for (id, token) in (0..SESSIONS).zip(&tokens).skip(1).step_by(2) {
+        let live_sessions = (0..SESSIONS).zip(&tokens).skip(1).step_by(2);
+        for (id, token) in live_sessions {
             state
                 .sessions
                 .get_mut(token)
@@ -448,13 +464,64 @@ mod tests {
         drop(state);
 
         drop(lease);
-        assert_eq!(cache.bytes(), live_bytes, "the last borrower releases");
+        assert_eq!(
+            cache.bytes().expect("healthy cache"),
+            live_bytes,
+            "the last borrower releases"
+        );
         cache
             .borrow(tokens[1])
             .expect("a live session stays borrowable");
         assert!(matches!(
             cache.borrow(tokens[2]),
             Err(Error::Storage(message)) if message.contains("expired or was evicted")
+        ));
+    }
+
+    #[test]
+    fn poisoned_cache_operations_fail_and_borrow_drop_skips_accounting() {
+        let cache = PageSessionCache::new_with_limits(9, 2, 1024, Duration::from_mins(1));
+        let token = cache.insert(trial_data(1), 32).expect("session fits");
+        let lease = cache.borrow(token).expect("session borrows");
+        let poisoner = Arc::clone(&cache);
+        assert!(
+            thread::spawn(move || {
+                let _state = poisoner.state.lock().expect("initially healthy");
+                panic!("poison cache state");
+            })
+            .join()
+            .is_err()
+        );
+
+        assert!(matches!(
+            cache.borrow(token),
+            Err(Error::Storage(message)) if message.contains("poisoned")
+        ));
+        assert!(matches!(
+            cache.remove(token),
+            Err(Error::Storage(message)) if message.contains("poisoned")
+        ));
+        drop(lease);
+    }
+
+    #[test]
+    fn poisoned_progress_returns_typed_error() {
+        let cache = PageSessionCache::new_with_limits(9, 2, 1024, Duration::from_mins(1));
+        let token = cache.insert(trial_data(2), 32).expect("session fits");
+        let lease = cache.borrow(token).expect("session borrows");
+        let poisoner = Arc::clone(&lease.session);
+        assert!(
+            thread::spawn(move || {
+                let _progress = poisoner.progress.lock().expect("initially healthy");
+                panic!("poison page progress");
+            })
+            .join()
+            .is_err()
+        );
+
+        assert!(matches!(
+            lease.lock_progress(),
+            Err(Error::Storage(message)) if message.contains("progress is poisoned")
         ));
     }
 }

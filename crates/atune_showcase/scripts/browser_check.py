@@ -245,6 +245,35 @@ def launch_chrome(chrome: str, port: int, profile: Path) -> subprocess.Popen[byt
     )
 
 
+class BrowserPage(DevTools):
+    """A page target whose owning browser context is disposed on disconnect."""
+
+    def __init__(
+        self,
+        websocket: str,
+        expected_port: int,
+        browser: DevTools,
+        context_id: str,
+    ) -> None:
+        super().__init__(websocket, expected_port)
+        self._browser = browser
+        self._context_id = context_id
+        self._context_disposed = False
+
+    def disconnect(self) -> None:
+        if self._context_disposed:
+            return
+        try:
+            super().disconnect()
+        except OSError:
+            pass
+        self._browser.call(
+            "Target.disposeBrowserContext",
+            {"browserContextId": self._context_id},
+        )
+        self._context_disposed = True
+
+
 class Browser:
     def __init__(self, cdp_port: int, origin: str, timeout: float) -> None:
         self.port = cdp_port
@@ -260,7 +289,8 @@ class Browser:
         width: int = 1280,
         height: int = 800,
         media: list[dict[str, str]] | None = None,
-    ) -> DevTools:
+        before_navigation_script: str | None = None,
+    ) -> BrowserPage:
         context = self.browser.call(
             "Target.createBrowserContext",
             {
@@ -268,29 +298,52 @@ class Browser:
                 "originsWithUniversalNetworkAccess": [self.origin],
             },
         )["result"]["browserContextId"]
-        target = self.browser.call(
-            "Target.createTarget", {"url": "about:blank", "browserContextId": context}
-        )["result"]["targetId"]
-        page = DevTools(
-            websocket_url(self.port, time.monotonic() + self.timeout, target), self.port
-        )
-        page.call("Page.enable")
-        page.call("Runtime.enable")
-        page.call(
-            "Emulation.setDeviceMetricsOverride",
-            {
-                "width": width,
-                "height": height,
-                "deviceScaleFactor": 1,
-                "mobile": width < 600,
-                "screenWidth": width,
-                "screenHeight": height,
-            },
-        )
-        if media:
-            page.call("Emulation.setEmulatedMedia", {"features": media})
-        page.call("Page.navigate", {"url": self.origin + path})
-        return page
+        page: DevTools | None = None
+        try:
+            target = self.browser.call(
+                "Target.createTarget",
+                {"url": "about:blank", "browserContextId": context},
+            )["result"]["targetId"]
+            page = BrowserPage(
+                websocket_url(self.port, time.monotonic() + self.timeout, target),
+                self.port,
+                self.browser,
+                context,
+            )
+            page.call("Page.enable")
+            page.call("Runtime.enable")
+            page.call(
+                "Emulation.setDeviceMetricsOverride",
+                {
+                    "width": width,
+                    "height": height,
+                    "deviceScaleFactor": 1,
+                    "mobile": width < 600,
+                    "screenWidth": width,
+                    "screenHeight": height,
+                },
+            )
+            if media:
+                page.call("Emulation.setEmulatedMedia", {"features": media})
+            if before_navigation_script:
+                page.call(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    {"source": before_navigation_script},
+                )
+            page.call("Page.navigate", {"url": self.origin + path})
+            return page
+        except BaseException:
+            try:
+                if page is not None:
+                    page.disconnect()
+                else:
+                    self.browser.call(
+                        "Target.disposeBrowserContext",
+                        {"browserContextId": context},
+                    )
+            except Exception:
+                pass
+            raise
 
 
 def wait_for(page: DevTools, expression: str, timeout: float, what: str) -> object:
@@ -1462,6 +1515,160 @@ def scenario_model_fallback(browser: Browser, out: Path, timeout: float) -> dict
     return {"worker": worker, "inline": inline}
 
 
+def scenario_renderer_startup_failure(
+    browser: Browser, timeout: float, out: Path | None = None
+) -> dict:
+    """A failed WebGL startup disables app actions and keeps its error terminal."""
+
+    block_webgl = """
+      (() => {
+        const original = HTMLCanvasElement.prototype.getContext;
+        window.__atune_blocked_webgl = [];
+        HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+          if (typeof type === "string" && ["webgl2", "webgl"].includes(type.toLowerCase())) {
+            window.__atune_blocked_webgl.push(type.toLowerCase());
+            return null;
+          }
+          return original.call(this, type, ...args);
+        };
+      })();
+    """
+    page = browser.page(
+        VERSION_PATH,
+        before_navigation_script=block_webgl,
+    )
+    controls = [
+        "atune-toggle",
+        "atune-step",
+        "atune-reset",
+        "atune-function",
+        "atune-sampler",
+        "atune-scheduler",
+        "atune-budget",
+        "atune-seed",
+        "atune-random-seed",
+        "atune-pace",
+        "atune-map",
+        "atune-chart",
+        "atune-contours",
+        "atune-formula",
+        "atune-apply",
+        "atune-brush",
+        "atune-brush-size",
+        "atune-copy",
+    ]
+    try:
+        wait_for(
+            page,
+            "document.getElementById('atune-status')?.textContent.includes('unavailable right now')",
+            timeout,
+            "renderer startup failure status",
+        )
+        before = page.evaluate(
+            "(() => { const root = document.getElementById('atune-showcase'); "
+            "const by = id => document.getElementById(id); return {"
+            "status: by('atune-status').textContent, state: root.dataset.state, "
+            "trials: root.dataset.trials, run: root.dataset.run, "
+            "generation: root.dataset.generation, digest: root.dataset.digest, "
+            "failed: root.dataset.atuneStartupFailed, ready: by('atune_canvas').dataset.atuneReady ?? null, "
+            "blocked: window.__atune_blocked_webgl, "
+            "disabled: "
+            + json.dumps(controls)
+            + ".map(id => [id, by(id)?.disabled ?? null]), "
+            "themeDisabled: document.querySelector('[data-demo-theme-toggle]')?.disabled ?? null, "
+            "console: by('atune-console-errors').textContent}; })()"
+        )
+        check(
+            isinstance(before, dict)
+            and "unavailable right now" in str(before.get("status")),
+            f"blocked WebGL startup did not report unavailable: {before!r}",
+        )
+        check(
+            set(before["blocked"]) == {"webgl2", "webgl"},
+            f"did not block both WebGL contexts: {before!r}",
+        )
+        check(
+            before["failed"] == "true"
+            and before["ready"] is None
+            and before["state"] == "ready"
+            and before["trials"] == "0",
+            f"startup failure did not remain terminal before input: {before!r}",
+        )
+        check(
+            all(disabled is True for _id, disabled in before["disabled"]),
+            f"app controls remained enabled after startup failure: {before['disabled']!r}",
+        )
+        check(
+            before["themeDisabled"] is False,
+            "startup failure disabled the demo-kit theme toggle",
+        )
+        page.evaluate(
+            "(() => { const by = id => document.getElementById(id); "
+            + "const original = Object.fromEntries("
+            + json.dumps(controls)
+            + ".map(id => [id, by(id)?.value])); "
+            + "for (const id of ['atune-function','atune-sampler','atune-scheduler','atune-map','atune-chart','atune-brush','atune-brush-size']) { "
+            + "const el=by(id); if (el?.options?.length > 1) el.value=el.options[1].value; "
+            + "el?.dispatchEvent(new Event('change',{bubbles:true})); } "
+            + "for (const id of ['atune-budget','atune-seed']) { const el=by(id); if(el) el.value='123'; el?.dispatchEvent(new Event('change',{bubbles:true})); } "
+            + "const pace=by('atune-pace'); if(pace) pace.value='1'; pace?.dispatchEvent(new Event('input',{bubbles:true})); "
+            + "const contours=by('atune-contours'); if(contours) contours.checked=!contours.checked; contours?.dispatchEvent(new Event('change',{bubbles:true})); "
+            + "const formula=by('atune-formula'); if(formula) formula.value='x*x'; formula?.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true})); "
+            + "for (const id of ['atune-toggle','atune-step','atune-reset','atune-random-seed','atune-apply','atune-copy']) by(id)?.dispatchEvent(new MouseEvent('click',{bubbles:true})); "
+            + "for (const [id,value] of Object.entries(original)) if(by(id) && value !== undefined) by(id).value=value; "
+            + "return true; })()"
+        )
+        after = page.evaluate(
+            "(() => { const root = document.getElementById('atune-showcase'); "
+            "const by = id => document.getElementById(id); return {"
+            "status: by('atune-status').textContent, state: root.dataset.state, "
+            "trials: root.dataset.trials, run: root.dataset.run, "
+            "generation: root.dataset.generation, digest: root.dataset.digest, "
+            "failed: root.dataset.atuneStartupFailed, ready: by('atune_canvas').dataset.atuneReady ?? null, "
+            "disabled: "
+            + json.dumps(controls)
+            + ".map(id => [id, by(id)?.disabled ?? null]), "
+            "themeDisabled: document.querySelector('[data-demo-theme-toggle]')?.disabled ?? null, "
+            "console: by('atune-console-errors').textContent}; })()"
+        )
+        check(
+            all(
+                before.get(key) == after.get(key)
+                for key in (
+                    "status",
+                    "state",
+                    "trials",
+                    "run",
+                    "generation",
+                    "digest",
+                    "failed",
+                    "ready",
+                )
+            ),
+            f"startup state or error changed after synthetic app actions: before={before!r} after={after!r}",
+        )
+        check(
+            all(disabled is True for _id, disabled in after["disabled"]),
+            f"app controls became enabled after synthetic actions: {after['disabled']!r}",
+        )
+        check(
+            after["themeDisabled"] is False,
+            "startup failure disabled the demo-kit theme toggle",
+        )
+        check(
+            "WebGL isn't supported" in str(after["console"]),
+            f"renderer error was not recorded in console UI: {after['console']!r}",
+        )
+        results = {"before": before, "after": after}
+        if out is not None:
+            results["capture"] = capture(
+                page, out, "renderer-startup-failure", (1280, 800)
+            )
+        return results
+    finally:
+        page.disconnect()
+
+
 def renderer(page: DevTools) -> dict[str, object]:
     """The renderer identity of the demo canvas's own WebGL2 context."""
 
@@ -1702,6 +1909,17 @@ def scenario_narrow(browser: Browser, expect: str, out: Path, timeout: float) ->
                 ".map(e => e.id || e.tagName)"
             )
             check(cut == [], f"{width}px: controls cut off: {cut}")
+            title_lines = page.evaluate(
+                "(() => { const h1 = document.querySelector('header h1');"
+                " const lines = node => { const range = document.createRange();"
+                " range.selectNodeContents(node); return new Set([...range.getClientRects()]"
+                ".map(r => Math.round(r.top))).size; };"
+                " return {name: lines(h1.firstChild), subtitle: lines(h1.querySelector('span'))}; })()"
+            )
+            check(
+                title_lines == {"name": 1, "subtitle": 1},
+                f"{width}px: the title wraps: {title_lines}",
+            )
             panels = [
                 plot(page, name)
                 for name in ("plot", "modelPlot", "chartPlot", "policyPlot")
@@ -1976,6 +2194,9 @@ def main() -> int:
         report: dict[str, object] = {}
         try:
             browser = Browser(cdp_port, f"http://127.0.0.1:{http_port}", args.timeout)
+            report["renderer_startup_failure"] = scenario_renderer_startup_failure(
+                browser, args.timeout, args.out
+            )
             runs = scenario_runs(browser, host, args.out, args.timeout)
             report["runs"] = runs
             report["pause_resume_reset"] = scenario_pause_resume_reset(
@@ -2009,6 +2230,14 @@ def main() -> int:
             report["models"] = scenario_models(browser, args.out, args.timeout)
             report["model_fallback"] = scenario_model_fallback(
                 browser, args.out, args.timeout
+            )
+            remaining_contexts = browser.browser.call("Target.getBrowserContexts")[
+                "result"
+            ]["browserContextIds"]
+            report["remaining_browser_contexts"] = len(remaining_contexts)
+            check(
+                not remaining_contexts,
+                f"browser contexts remain after scenarios: {remaining_contexts}",
             )
             report["result"] = "passed"
         except Failure as error:

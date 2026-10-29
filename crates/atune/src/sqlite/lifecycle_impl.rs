@@ -10,15 +10,14 @@ use super::{
     SqliteStorage, StudyId, TerminalOutcome, TerminalRequest, TrialId, TrialLifecycleStorage,
     TrialLock, TrialOwnerToken, TrialReservation, TrialState, WorkerId, advance_outbox_tx,
     fenced_mutate_tx, fenced_params, finalization_blob, finalization_scope, find_effect,
-    insert_outbox, lifecycle_effect_targets, lifecycle_entry, lifecycle_facts, lifecycle_row,
-    lifecycle_seen, lifecycle_states, list_outbox_page_tx, missing_outbox, next_trial_id,
-    outbox_record, overflow, plan_finalization_acquire, plan_finalization_release,
+    lifecycle_effect_targets, lifecycle_entry, lifecycle_facts, lifecycle_seen, lifecycle_states,
+    list_outbox_page_tx, next_trial_id, plan_finalization_acquire, plan_finalization_release,
     plan_finalization_renew, plan_lifecycle, put_constraints, put_param_batch, put_report,
-    put_state_row, put_trial_user_attr, put_values, read_finalization_observation,
-    replacement_scope, reserve_lifecycle_trial_tx, sql, study_row, terminal_with_intent_tx, to_i64,
-    to_json, to_u64, token_matches, touch, trial_state_row, update_outbox,
-    validate_finalization_write,
+    put_state_row, put_values, read_finalization_observation, replacement_scope,
+    reserve_lifecycle_trial_tx, study_row, terminal_with_intent_tx, token_matches, touch,
+    trial_state_row, validate_finalization_write,
 };
+use super::{encode, lifecycle, outbox};
 use atune_core::storage::OutboxEffectKey;
 use rusqlite::OptionalExtension;
 
@@ -39,7 +38,7 @@ impl TrialLifecycleStorage for SqliteStorage {
             study_row(tx, request.study)?;
             let current = finalization_blob(tx, request.study)?;
             let (replacement, token) = plan_finalization_acquire(current.as_ref(), request)?;
-            let data = to_json("finalization claim state", &replacement.data)?;
+            let data = encode::to_json("finalization claim state", &replacement.data)?;
             put_state_row(tx, &finalization_scope(request.study), &replacement, &data)?;
             Ok(token)
         })
@@ -50,7 +49,7 @@ impl TrialLifecycleStorage for SqliteStorage {
             study_row(tx, token.study())?;
             let current = finalization_blob(tx, token.study())?;
             let (replacement, observation) = plan_finalization_renew(current.as_ref(), token)?;
-            let data = to_json("finalization claim state", &replacement.data)?;
+            let data = encode::to_json("finalization claim state", &replacement.data)?;
             put_state_row(tx, &finalization_scope(token.study()), &replacement, &data)?;
             Ok(observation)
         })
@@ -61,7 +60,7 @@ impl TrialLifecycleStorage for SqliteStorage {
             study_row(tx, token.study())?;
             let current = finalization_blob(tx, token.study())?;
             let (replacement, ()) = plan_finalization_release(current.as_ref(), token)?;
-            let data = to_json("finalization claim state", &replacement.data)?;
+            let data = encode::to_json("finalization claim state", &replacement.data)?;
             put_state_row(tx, &finalization_scope(token.study()), &replacement, &data)
         })
     }
@@ -102,9 +101,13 @@ impl TrialLifecycleStorage for SqliteStorage {
                            SELECT 1 FROM trial_lifecycle
                            WHERE trial = ?3 AND owner IS NULL
                        )",
-                    rusqlite::params![request.reason, to_i64(finished_at), to_i64(trial.get())],
+                    rusqlite::params![
+                        request.reason,
+                        encode::to_i64(finished_at),
+                        encode::to_i64(trial.get())
+                    ],
                 )
-                .map_err(|err| sql("abandoning a lifecycle reservation", &err))?;
+                .map_err(|err| encode::sql("abandoning a lifecycle reservation", &err))?;
             if changed == 0 {
                 return Ok(false);
             }
@@ -120,8 +123,8 @@ impl TrialLifecycleStorage for SqliteStorage {
     fn observe(&self, trial: TrialId) -> Result<LeaseObservation> {
         self.read(|tx| {
             let current = trial_state_row(tx, trial)?;
-            let lifecycle = lifecycle_row(tx, trial)?;
-            Ok(LeaseObservation::from_parts(
+            let lifecycle = lifecycle::lifecycle_row(tx, trial)?;
+            Ok(LeaseObservation::new(
                 trial,
                 current.state,
                 lifecycle.and_then(|row| row.owner),
@@ -165,10 +168,18 @@ impl TrialLifecycleStorage for SqliteStorage {
             let state_data = request
                 .state
                 .as_ref()
-                .map(|(_, blob)| to_json("a lifecycle state blob", &blob.data))
+                .map(|(_, blob)| encode::to_json("a lifecycle state blob", &blob.data))
                 .transpose()?;
 
-            put_param_batch(tx, current.study, trial, &request.params)?;
+            put_param_batch(
+                tx,
+                current.study,
+                trial,
+                request
+                    .params
+                    .iter()
+                    .map(|param| (&param.name, &param.distribution, &param.value)),
+            )?;
             if let Some((scope, blob)) = &request.state {
                 put_state_row(
                     tx,
@@ -190,13 +201,13 @@ impl TrialLifecycleStorage for SqliteStorage {
                            WHERE trial = ?3 AND owner IS NULL
                        )",
                     rusqlite::params![
-                        to_i64(request.worker.get()),
-                        to_i64(request.heartbeat_millis),
-                        to_i64(trial.get()),
+                        encode::to_i64(request.worker.get()),
+                        encode::to_i64(request.heartbeat_millis),
+                        encode::to_i64(trial.get()),
                         expected.as_str(),
                     ],
                 )
-                .map_err(|err| sql("claiming a lifecycle trial", &err))?;
+                .map_err(|err| encode::sql("claiming a lifecycle trial", &err))?;
             if changed == 0 {
                 return Err(Error::LeaseLost);
             }
@@ -206,13 +217,13 @@ impl TrialLifecycleStorage for SqliteStorage {
                      SET owner = ?1, epoch = ?2, heartbeat_seq = ?3
                      WHERE trial = ?4 AND owner IS NULL",
                     rusqlite::params![
-                        to_i64(request.worker.get()),
-                        to_i64(next_epoch),
-                        to_i64(next_heartbeat_seq),
-                        to_i64(trial.get()),
+                        encode::to_i64(request.worker.get()),
+                        encode::to_i64(next_epoch),
+                        encode::to_i64(next_heartbeat_seq),
+                        encode::to_i64(trial.get()),
                     ],
                 )
-                .map_err(|err| sql("recording the lifecycle claim", &err))?;
+                .map_err(|err| encode::sql("recording the lifecycle claim", &err))?;
             if metadata_changed == 0 {
                 return Err(Error::LeaseLost);
             }
@@ -222,11 +233,7 @@ impl TrialLifecycleStorage for SqliteStorage {
             };
             touch(tx, trial, &lock)?;
 
-            Ok(TrialOwnerToken::from_parts(
-                trial,
-                request.worker,
-                next_epoch,
-            ))
+            Ok(TrialOwnerToken::new(trial, request.worker, next_epoch))
         })
     }
 
@@ -240,7 +247,7 @@ impl TrialLifecycleStorage for SqliteStorage {
             let next_heartbeat_seq = lifecycle
                 .heartbeat_seq
                 .checked_add(1)
-                .ok_or_else(|| overflow("heartbeat sequence"))?;
+                .ok_or_else(|| encode::overflow("heartbeat sequence"))?;
             let changed = tx
                 .execute(
                     "UPDATE trial SET heartbeat_millis = ?1
@@ -250,13 +257,13 @@ impl TrialLifecycleStorage for SqliteStorage {
                            WHERE trial = ?2 AND owner = ?3 AND epoch = ?4
                        )",
                     rusqlite::params![
-                        to_i64(request.heartbeat_millis),
-                        to_i64(request.token.trial_id().get()),
-                        to_i64(request.token.worker().get()),
-                        to_i64(request.token.epoch()),
+                        encode::to_i64(request.heartbeat_millis),
+                        encode::to_i64(request.token.trial_id().get()),
+                        encode::to_i64(request.token.worker().get()),
+                        encode::to_i64(request.token.epoch()),
                     ],
                 )
-                .map_err(|err| sql("renewing a lifecycle heartbeat", &err))?;
+                .map_err(|err| encode::sql("renewing a lifecycle heartbeat", &err))?;
             if changed == 0 {
                 return Err(Error::LeaseLost);
             }
@@ -265,13 +272,13 @@ impl TrialLifecycleStorage for SqliteStorage {
                     "UPDATE trial_lifecycle SET heartbeat_seq = ?1
                      WHERE trial = ?2 AND owner = ?3 AND epoch = ?4",
                     rusqlite::params![
-                        to_i64(next_heartbeat_seq),
-                        to_i64(request.token.trial_id().get()),
-                        to_i64(request.token.worker().get()),
-                        to_i64(request.token.epoch()),
+                        encode::to_i64(next_heartbeat_seq),
+                        encode::to_i64(request.token.trial_id().get()),
+                        encode::to_i64(request.token.worker().get()),
+                        encode::to_i64(request.token.epoch()),
                     ],
                 )
-                .map_err(|err| sql("recording a renewed heartbeat", &err))?;
+                .map_err(|err| encode::sql("recording a renewed heartbeat", &err))?;
             if metadata_changed == 0 {
                 return Err(Error::LeaseLost);
             }
@@ -280,7 +287,7 @@ impl TrialLifecycleStorage for SqliteStorage {
                 row: study_row(tx, current.study)?,
             };
             touch(tx, request.token.trial_id(), &lock)?;
-            Ok(LeaseObservation::from_parts(
+            Ok(LeaseObservation::new(
                 request.token.trial_id(),
                 TrialState::Running,
                 Some(request.token.worker()),
@@ -327,7 +334,7 @@ impl TrialLifecycleStorage for SqliteStorage {
                 .owner()
                 .map(|owner| OutboxKey::new(trial, owner, observation.epoch()));
             let existing_outbox = existing_key
-                .map(|key| outbox_record(tx, key))
+                .map(|key| outbox::outbox_record(tx, key))
                 .transpose()?
                 .flatten();
             let stale_request =
@@ -374,13 +381,13 @@ impl TrialLifecycleStorage for SqliteStorage {
                      WHERE id = ?3 AND state = ?4 AND heartbeat_millis = ?5",
                     rusqlite::params![
                         &reason,
-                        to_i64(finished_at),
-                        to_i64(trial.get()),
+                        encode::to_i64(finished_at),
+                        encode::to_i64(trial.get()),
                         observation.state().as_str(),
-                        to_i64(heartbeat),
+                        encode::to_i64(heartbeat),
                     ],
                 )
-                .map_err(|err| sql("failing a stale lifecycle trial", &err))?;
+                .map_err(|err| encode::sql("failing a stale lifecycle trial", &err))?;
             if changed == 0 {
                 return Ok(false);
             }
@@ -389,22 +396,22 @@ impl TrialLifecycleStorage for SqliteStorage {
                     "UPDATE trial_lifecycle SET owner = NULL
                      WHERE trial = ?1 AND owner = ?2 AND epoch = ?3 AND heartbeat_seq = ?4",
                     rusqlite::params![
-                        to_i64(trial.get()),
-                        to_i64(owner.get()),
-                        to_i64(observation.epoch()),
-                        to_i64(observation.heartbeat_seq()),
+                        encode::to_i64(trial.get()),
+                        encode::to_i64(owner.get()),
+                        encode::to_i64(observation.epoch()),
+                        encode::to_i64(observation.heartbeat_seq()),
                     ],
                 )
-                .map_err(|err| sql("clearing a stale lifecycle owner", &err))?;
+                .map_err(|err| encode::sql("clearing a stale lifecycle owner", &err))?;
             if metadata_changed == 0 {
                 return Err(Error::LeaseLost);
             }
             if let Some(state) = &intent.sampler_state {
-                let data = to_json("a stale-failure sampler state", &state.data)?;
+                let data = encode::to_json("a stale-failure sampler state", &state.data)?;
                 put_state_row(tx, &Scope::Sampler(current.study), state, &data)?;
             }
             if let Some(state) = &intent.scheduler_state {
-                let data = to_json("a stale-failure scheduler state", &state.data)?;
+                let data = encode::to_json("a stale-failure scheduler state", &state.data)?;
                 put_state_row(tx, &Scope::Scheduler(current.study), state, &data)?;
             }
             let lock = TrialLock {
@@ -412,7 +419,7 @@ impl TrialLifecycleStorage for SqliteStorage {
                 row: study_row(tx, current.study)?,
             };
             touch(tx, trial, &lock)?;
-            insert_outbox(
+            outbox::insert_outbox(
                 tx,
                 &OutboxRecord {
                     key,
@@ -431,6 +438,7 @@ impl TrialLifecycleStorage for SqliteStorage {
         reason = "all mutation variants must share one SQLite owner check and transaction"
     )]
     fn fenced_mutate(&self, request: FencedMutationRequest) -> Result<()> {
+        lifecycle::validate_fenced_mutation(&request.mutation)?;
         self.write(|tx| {
             let trial = request.token.trial_id();
             let current = trial_state_row(tx, trial)?;
@@ -471,6 +479,11 @@ impl TrialLifecycleStorage for SqliteStorage {
                 | FencedMutation::Report { .. }
                 | FencedMutation::SetUserAttr { .. }
                 | FencedMutation::Pause => Vec::new(),
+                _ => {
+                    return Err(Error::Unsupported(
+                        "unsupported fenced mutation for SQLite storage".to_owned(),
+                    ));
+                }
             };
             let states = lifecycle_states(tx, scopes)?;
             let seen = lifecycle_seen(tx, current.study, fenced_params(&request.mutation))?;
@@ -489,7 +502,14 @@ impl TrialLifecycleStorage for SqliteStorage {
 
             let applied_pause = match request.mutation {
                 FencedMutation::WriteParams(batch) => {
-                    put_param_batch(tx, current.study, trial, &batch)?;
+                    put_param_batch(
+                        tx,
+                        current.study,
+                        trial,
+                        batch
+                            .iter()
+                            .map(|param| (&param.name, &param.distribution, &param.value)),
+                    )?;
                     false
                 }
                 FencedMutation::Report { step, values } => {
@@ -497,11 +517,11 @@ impl TrialLifecycleStorage for SqliteStorage {
                     false
                 }
                 FencedMutation::SetUserAttr { key, value } => {
-                    put_trial_user_attr(tx, trial, &key, value)?;
+                    lifecycle::put_trial_user_attr(tx, trial, &key, value)?;
                     false
                 }
                 FencedMutation::PutState { scope, blob } => {
-                    let data = to_json("a lifecycle state blob", &blob.data)?;
+                    let data = encode::to_json("a lifecycle state blob", &blob.data)?;
                     put_state_row(tx, &scope, &blob, &data)?;
                     false
                 }
@@ -520,12 +540,12 @@ impl TrialLifecycleStorage for SqliteStorage {
                                    WHERE trial = ?1 AND owner = ?2 AND epoch = ?3
                                )",
                             rusqlite::params![
-                                to_i64(trial.get()),
-                                to_i64(request.token.worker().get()),
-                                to_i64(request.token.epoch()),
+                                encode::to_i64(trial.get()),
+                                encode::to_i64(request.token.worker().get()),
+                                encode::to_i64(request.token.epoch()),
                             ],
                         )
-                        .map_err(|err| sql("pausing a lifecycle trial", &err))?;
+                        .map_err(|err| encode::sql("pausing a lifecycle trial", &err))?;
                     if changed == 0 {
                         return Err(Error::LeaseLost);
                     }
@@ -534,12 +554,12 @@ impl TrialLifecycleStorage for SqliteStorage {
                             "UPDATE trial_lifecycle SET owner = NULL
                              WHERE trial = ?1 AND owner = ?2 AND epoch = ?3",
                             rusqlite::params![
-                                to_i64(trial.get()),
-                                to_i64(request.token.worker().get()),
-                                to_i64(request.token.epoch()),
+                                encode::to_i64(trial.get()),
+                                encode::to_i64(request.token.worker().get()),
+                                encode::to_i64(request.token.epoch()),
                             ],
                         )
-                        .map_err(|err| sql("clearing a paused lifecycle owner", &err))?;
+                        .map_err(|err| encode::sql("clearing a paused lifecycle owner", &err))?;
                     if metadata_changed == 0 {
                         return Err(Error::LeaseLost);
                     }
@@ -550,11 +570,11 @@ impl TrialLifecycleStorage for SqliteStorage {
                     scheduler_state,
                 } => {
                     if let Some(state) = sampler_state {
-                        let data = to_json("a pause sampler state", &state.data)?;
+                        let data = encode::to_json("a pause sampler state", &state.data)?;
                         put_state_row(tx, &Scope::Sampler(current.study), &state, &data)?;
                     }
                     if let Some(state) = scheduler_state {
-                        let data = to_json("a pause scheduler state", &state.data)?;
+                        let data = encode::to_json("a pause scheduler state", &state.data)?;
                         put_state_row(tx, &Scope::Scheduler(current.study), &state, &data)?;
                     }
                     let changed = tx
@@ -566,12 +586,12 @@ impl TrialLifecycleStorage for SqliteStorage {
                                    WHERE trial = ?1 AND owner = ?2 AND epoch = ?3
                                )",
                             rusqlite::params![
-                                to_i64(trial.get()),
-                                to_i64(request.token.worker().get()),
-                                to_i64(request.token.epoch()),
+                                encode::to_i64(trial.get()),
+                                encode::to_i64(request.token.worker().get()),
+                                encode::to_i64(request.token.epoch()),
                             ],
                         )
-                        .map_err(|err| sql("pausing a lifecycle trial with state", &err))?;
+                        .map_err(|err| encode::sql("pausing a lifecycle trial with state", &err))?;
                     if changed == 0 {
                         return Err(Error::LeaseLost);
                     }
@@ -580,16 +600,21 @@ impl TrialLifecycleStorage for SqliteStorage {
                             "UPDATE trial_lifecycle SET owner = NULL
                              WHERE trial = ?1 AND owner = ?2 AND epoch = ?3",
                             rusqlite::params![
-                                to_i64(trial.get()),
-                                to_i64(request.token.worker().get()),
-                                to_i64(request.token.epoch()),
+                                encode::to_i64(trial.get()),
+                                encode::to_i64(request.token.worker().get()),
+                                encode::to_i64(request.token.epoch()),
                             ],
                         )
-                        .map_err(|err| sql("clearing a paused lifecycle owner", &err))?;
+                        .map_err(|err| encode::sql("clearing a paused lifecycle owner", &err))?;
                     if metadata_changed == 0 {
                         return Err(Error::LeaseLost);
                     }
                     true
+                }
+                _ => {
+                    return Err(Error::Unsupported(
+                        "unsupported fenced mutation for SQLite storage".to_owned(),
+                    ));
                 }
             };
             debug_assert_eq!(planned_pause, applied_pause);
@@ -628,7 +653,7 @@ impl TrialLifecycleStorage for SqliteStorage {
                 )?;
             }
             let key = OutboxKey::from_token(request.token);
-            let existing_outbox = outbox_record(tx, key)?;
+            let existing_outbox = outbox::outbox_record(tx, key)?;
             let targets = lifecycle_effect_targets(tx, &intent.effects)?;
             let mut scopes = Vec::new();
             if intent.sampler_state.is_some() {
@@ -661,11 +686,11 @@ impl TrialLifecycleStorage for SqliteStorage {
             }
 
             if let Some(state) = &intent.sampler_state {
-                let data = to_json("a terminal sampler state", &state.data)?;
+                let data = encode::to_json("a terminal sampler state", &state.data)?;
                 put_state_row(tx, &Scope::Sampler(current.study), state, &data)?;
             }
             if let Some(state) = &intent.scheduler_state {
-                let data = to_json("a terminal scheduler state", &state.data)?;
+                let data = encode::to_json("a terminal scheduler state", &state.data)?;
                 put_state_row(tx, &Scope::Scheduler(current.study), state, &data)?;
             }
 
@@ -679,10 +704,10 @@ impl TrialLifecycleStorage for SqliteStorage {
                                WHERE trial = ?2 AND owner = ?3 AND epoch = ?4
                            )",
                     rusqlite::params![
-                        to_i64(finished_at),
-                        to_i64(trial.get()),
-                        to_i64(request.token.worker().get()),
-                        to_i64(request.token.epoch()),
+                        encode::to_i64(finished_at),
+                        encode::to_i64(trial.get()),
+                        encode::to_i64(request.token.worker().get()),
+                        encode::to_i64(request.token.epoch()),
                     ],
                 ),
                 TerminalOutcome::Pruned => tx.execute(
@@ -693,10 +718,10 @@ impl TrialLifecycleStorage for SqliteStorage {
                                WHERE trial = ?2 AND owner = ?3 AND epoch = ?4
                            )",
                     rusqlite::params![
-                        to_i64(finished_at),
-                        to_i64(trial.get()),
-                        to_i64(request.token.worker().get()),
-                        to_i64(request.token.epoch()),
+                        encode::to_i64(finished_at),
+                        encode::to_i64(trial.get()),
+                        encode::to_i64(request.token.worker().get()),
+                        encode::to_i64(request.token.epoch()),
                     ],
                 ),
                 TerminalOutcome::Failed(reason) => tx.execute(
@@ -709,14 +734,14 @@ impl TrialLifecycleStorage for SqliteStorage {
                            )",
                     rusqlite::params![
                         reason,
-                        to_i64(finished_at),
-                        to_i64(trial.get()),
-                        to_i64(request.token.worker().get()),
-                        to_i64(request.token.epoch()),
+                        encode::to_i64(finished_at),
+                        encode::to_i64(trial.get()),
+                        encode::to_i64(request.token.worker().get()),
+                        encode::to_i64(request.token.epoch()),
                     ],
                 ),
             }
-            .map_err(|err| sql("committing a lifecycle terminal state", &err))?;
+            .map_err(|err| encode::sql("committing a lifecycle terminal state", &err))?;
             if changed == 0 {
                 return Err(Error::LeaseLost);
             }
@@ -725,12 +750,12 @@ impl TrialLifecycleStorage for SqliteStorage {
                     "UPDATE trial_lifecycle SET owner = NULL
                      WHERE trial = ?1 AND owner = ?2 AND epoch = ?3",
                     rusqlite::params![
-                        to_i64(trial.get()),
-                        to_i64(request.token.worker().get()),
-                        to_i64(request.token.epoch()),
+                        encode::to_i64(trial.get()),
+                        encode::to_i64(request.token.worker().get()),
+                        encode::to_i64(request.token.epoch()),
                     ],
                 )
-                .map_err(|err| sql("clearing a terminal lifecycle owner", &err))?;
+                .map_err(|err| encode::sql("clearing a terminal lifecycle owner", &err))?;
             if metadata_changed == 0 {
                 return Err(Error::LeaseLost);
             }
@@ -739,7 +764,7 @@ impl TrialLifecycleStorage for SqliteStorage {
                 row: study_row(tx, current.study)?,
             };
             touch(tx, trial, &lock)?;
-            insert_outbox(
+            outbox::insert_outbox(
                 tx,
                 &OutboxRecord {
                     key,
@@ -765,8 +790,8 @@ impl TrialLifecycleStorage for SqliteStorage {
 
     fn advance_outbox(&self, request: OutboxAdvanceRequest) -> Result<OutboxPhase> {
         self.write(|tx| {
-            let Some(record) = outbox_record(tx, request.key)? else {
-                return Err(missing_outbox(tx, request.key)?);
+            let Some(record) = outbox::outbox_record(tx, request.key)? else {
+                return Err(outbox::missing_outbox(tx, request.key)?);
             };
             let trial = trial_state_row(tx, request.key.trial_id())?;
             // Replaying an already-passed or done phase is a legacy-safe
@@ -817,12 +842,12 @@ impl TrialLifecycleStorage for SqliteStorage {
             }
             let mut record = record;
             if let Some(state) = &request.sampler_state {
-                let data = to_json("a finalization sampler state", &state.data)?;
+                let data = encode::to_json("a finalization sampler state", &state.data)?;
                 put_state_row(tx, &Scope::Sampler(trial.study), state, &data)?;
                 record.intent.sampler_state = Some(state.clone());
             }
             if let Some(state) = &request.scheduler_state {
-                let data = to_json("a finalization scheduler state", &state.data)?;
+                let data = encode::to_json("a finalization scheduler state", &state.data)?;
                 put_state_row(tx, &Scope::Scheduler(trial.study), state, &data)?;
                 record.intent.scheduler_state = Some(state.clone());
             }
@@ -837,7 +862,7 @@ impl TrialLifecycleStorage for SqliteStorage {
                 }
             }
             record.phase = phase;
-            update_outbox(tx, &record)?;
+            outbox::update_outbox(tx, &record)?;
             Ok(record.phase)
         })
     }
@@ -856,33 +881,46 @@ impl TrialLifecycleStorage for SqliteStorage {
     }
 
     fn get_outbox(&self, key: OutboxKey) -> Result<Option<OutboxRecord>> {
-        self.read(|tx| outbox_record(tx, key))
+        self.read(|tx| outbox::outbox_record(tx, key))
     }
 
     fn list_outbox(&self) -> Result<Vec<OutboxRecord>> {
+        // One ordered scan of whole rows, not a key scan plus one read per
+        // key.
         self.read(|tx| {
             let mut statement = tx
                 .prepare(
-                    "SELECT trial, worker, epoch
+                    "SELECT trial, worker, epoch, phase, terminal, intent, completed_effects
                      FROM outbox ORDER BY trial ASC, worker ASC, epoch ASC",
                 )
-                .map_err(|err| sql("listing finalization outboxes", &err))?;
-            let keys = statement
+                .map_err(|err| encode::sql("listing finalization outboxes", &err))?;
+            let rows = statement
                 .query_map([], |row| {
-                    Ok(OutboxKey::new(
-                        TrialId::new(to_u64(row.get::<_, i64>(0)?)),
-                        WorkerId::new(to_u64(row.get::<_, i64>(1)?)),
-                        to_u64(row.get::<_, i64>(2)?),
+                    let key = OutboxKey::new(
+                        TrialId::new(encode::to_u64(row.get::<_, i64>(0)?)),
+                        WorkerId::new(encode::to_u64(row.get::<_, i64>(1)?)),
+                        encode::to_u64(row.get::<_, i64>(2)?),
+                    );
+                    Ok((
+                        key,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
                     ))
                 })
-                .map_err(|err| sql("listing finalization outbox keys", &err))?
+                .map_err(|err| encode::sql("listing finalization outbox rows", &err))?
                 .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|err| sql("reading finalization outbox keys", &err))?;
-            keys.into_iter()
-                .map(|key| {
-                    outbox_record(tx, key)?.ok_or_else(|| {
-                        Error::Storage(format!("sqlite: outbox {key:?} disappeared during listing"))
-                    })
+                .map_err(|err| encode::sql("reading finalization outbox rows", &err))?;
+            rows.into_iter()
+                .map(|(key, phase, terminal, intent, completed_effects)| {
+                    outbox::decode_outbox_record(
+                        key,
+                        &phase,
+                        &terminal,
+                        &intent,
+                        &completed_effects,
+                    )
                 })
                 .collect()
         })
@@ -894,8 +932,8 @@ impl TrialLifecycleStorage for SqliteStorage {
 
     fn complete_outbox_effect(&self, request: OutboxEffectCompletion) -> Result<()> {
         self.write(|tx| {
-            let Some(mut record) = outbox_record(tx, request.key.outbox())? else {
-                return Err(missing_outbox(tx, request.key.outbox())?);
+            let Some(mut record) = outbox::outbox_record(tx, request.key.outbox())? else {
+                return Err(outbox::missing_outbox(tx, request.key.outbox())?);
             };
             let effect = find_effect(&record, request.key)?;
             if record.completed_effects.contains(&request.key) {
@@ -907,15 +945,15 @@ impl TrialLifecycleStorage for SqliteStorage {
                         "SELECT replacement_trial FROM outbox_replacement
                          WHERE trial = ?1 AND worker = ?2 AND epoch = ?3 AND effect = ?4",
                         rusqlite::params![
-                            to_i64(request.key.outbox().trial_id().get()),
-                            to_i64(request.key.outbox().worker().get()),
-                            to_i64(request.key.outbox().epoch()),
+                            encode::to_i64(request.key.outbox().trial_id().get()),
+                            encode::to_i64(request.key.outbox().worker().get()),
+                            encode::to_i64(request.key.outbox().epoch()),
                             i64::from(request.key.effect_id()),
                         ],
                         |row| row.get(0),
                     )
                     .optional()
-                    .map_err(|err| sql("checking replacement effect completion", &err))?;
+                    .map_err(|err| encode::sql("checking replacement effect completion", &err))?;
                 if found.is_none() {
                     return Err(Error::Conflict(
                         "replacement effect must be completed by create_replacement".into(),
@@ -923,7 +961,7 @@ impl TrialLifecycleStorage for SqliteStorage {
                 }
             }
             record.completed_effects.push(request.key);
-            update_outbox(tx, &record)
+            outbox::update_outbox(tx, &record)
         })
     }
 
@@ -934,8 +972,8 @@ impl TrialLifecycleStorage for SqliteStorage {
     fn create_replacement(&self, effect_key: OutboxEffectKey) -> Result<ReplacementOutcome> {
         let now = self.options.clock.now_millis();
         self.write(|tx| {
-            let Some(mut record) = outbox_record(tx, effect_key.outbox())? else {
-                return Err(missing_outbox(tx, effect_key.outbox())?);
+            let Some(mut record) = outbox::outbox_record(tx, effect_key.outbox())? else {
+                return Err(outbox::missing_outbox(tx, effect_key.outbox())?);
             };
             let effect = find_effect(&record, effect_key)?.clone();
             let existing: Option<i64> = tx
@@ -943,19 +981,19 @@ impl TrialLifecycleStorage for SqliteStorage {
                     "SELECT replacement_trial FROM outbox_replacement
                      WHERE trial = ?1 AND worker = ?2 AND epoch = ?3 AND effect = ?4",
                     rusqlite::params![
-                        to_i64(effect_key.outbox().trial_id().get()),
-                        to_i64(effect_key.outbox().worker().get()),
-                        to_i64(effect_key.outbox().epoch()),
+                        encode::to_i64(effect_key.outbox().trial_id().get()),
+                        encode::to_i64(effect_key.outbox().worker().get()),
+                        encode::to_i64(effect_key.outbox().epoch()),
                         i64::from(effect_key.effect_id()),
                     ],
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(|err| sql("reading replacement effect idempotency", &err))?;
+                .map_err(|err| encode::sql("reading replacement effect idempotency", &err))?;
             if let Some(trial) = existing {
-                return Ok(ReplacementOutcome::AlreadyCreated(
-                    TrialReservation::from_parts(TrialId::new(to_u64(trial))),
-                ));
+                return Ok(ReplacementOutcome::AlreadyCreated(TrialReservation::new(
+                    TrialId::new(encode::to_u64(trial)),
+                )));
             }
             let source = trial_state_row(tx, effect_key.outbox().trial_id())?;
             let next_scope = replacement_scope(source.study, TrialId::new(next_trial_id(tx)?));
@@ -1014,24 +1052,24 @@ impl TrialLifecycleStorage for SqliteStorage {
                 ));
             }
             let replacement_scope = replacement_scope(source.study, reservation.trial_id());
-            let data = to_json("replacement metadata", &replacement_state.data)?;
+            let data = encode::to_json("replacement metadata", &replacement_state.data)?;
             put_state_row(tx, &replacement_scope, &replacement_state, &data)?;
             tx.execute(
                 "INSERT INTO outbox_replacement
                     (trial, worker, epoch, effect, replacement_trial)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 rusqlite::params![
-                    to_i64(effect_key.outbox().trial_id().get()),
-                    to_i64(effect_key.outbox().worker().get()),
-                    to_i64(effect_key.outbox().epoch()),
+                    encode::to_i64(effect_key.outbox().trial_id().get()),
+                    encode::to_i64(effect_key.outbox().worker().get()),
+                    encode::to_i64(effect_key.outbox().epoch()),
                     i64::from(effect_key.effect_id()),
-                    to_i64(reservation.trial_id().get()),
+                    encode::to_i64(reservation.trial_id().get()),
                 ],
             )
-            .map_err(|err| sql("recording replacement effect idempotency", &err))?;
+            .map_err(|err| encode::sql("recording replacement effect idempotency", &err))?;
             if !record.completed_effects.contains(&effect_key) {
                 record.completed_effects.push(effect_key);
-                update_outbox(tx, &record)?;
+                outbox::update_outbox(tx, &record)?;
             }
             Ok(ReplacementOutcome::Created(reservation))
         })
@@ -1045,7 +1083,7 @@ impl TrialLifecycleStorage for SqliteStorage {
             let facts = lifecycle_facts(tx, request.trial, &seen, &states, None, &[])?;
             let plan = plan_lifecycle(&facts, LifecycleRequest::FinalizedState(&request))?;
             debug_assert!(matches!(plan, LifecyclePlan::FinalizedState));
-            let data = to_json("a finalized state blob", &request.blob.data)?;
+            let data = encode::to_json("a finalized state blob", &request.blob.data)?;
             put_state_row(tx, &request.scope, &request.blob, &data)
         })
     }

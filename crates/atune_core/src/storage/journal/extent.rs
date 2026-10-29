@@ -1,11 +1,9 @@
 //! Journal v6 immutable data extents and bounded publication heads.
 
-use super::{
-    admission::{self, JournalLimits},
-    durable_dir,
-    lock::FileLock,
-    sibling,
-};
+use super::admission;
+use super::admission::JournalLimits;
+use super::durable_dir;
+use super::lock::FileLock;
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
@@ -134,7 +132,7 @@ pub(super) fn read(
 ) -> Result<(Extent, Vec<u8>)> {
     validate_pointer(pointer)?;
     limits.check_u64_journal_bytes(pointer.len.saturating_sub(METADATA_BYTES as u64))?;
-    let mut file = File::open(sibling(path, ".d").join(&pointer.file)).map_err(corrupt)?;
+    let mut file = File::open(super::sibling(path, ".d").join(&pointer.file)).map_err(corrupt)?;
     if file.metadata().map_err(corrupt)?.len() < pointer.offset + pointer.len {
         return Err(corrupt("short committed extent"));
     }
@@ -164,8 +162,8 @@ impl DataWriter {
         Ok(self.file.metadata().map_err(corrupt)?.len() == self.offset)
     }
 
-    pub fn create(path: &Path, lock: &FileLock) -> Result<Self> {
-        let directory = sibling(path, ".d");
+    pub fn try_new(path: &Path, lock: &FileLock) -> Result<Self> {
+        let directory = super::sibling(path, ".d");
         std::fs::create_dir_all(&directory).map_err(corrupt)?;
         // The generation-bearing ticket plus a process-local counter names an
         // exclusive writer file. A collision never opens an existing file.
@@ -239,9 +237,9 @@ impl DataWriter {
         }
         self.file.sync_all().map_err(corrupt)?;
         if !self.introduced {
-            durable_dir::sync_containing_dir(&sibling(path, ".d").join(&self.name))
+            durable_dir::sync_containing_dir(&super::sibling(path, ".d").join(&self.name))
                 .map_err(corrupt)?;
-            durable_dir::sync_containing_dir(&sibling(path, ".d")).map_err(corrupt)?;
+            durable_dir::sync_containing_dir(&super::sibling(path, ".d")).map_err(corrupt)?;
             self.introduced = true;
         }
         self.offset = next;

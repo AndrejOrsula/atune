@@ -9,7 +9,7 @@
 //! is simply flat), and it needs nothing this `wasm32`-clean crate cannot
 //! have.
 
-use super::{P, norm};
+use super::shared::P;
 use atune_core::space::Distribution;
 use atune_core::study::StudyView;
 
@@ -76,10 +76,13 @@ pub(crate) struct BoundsGeometry {
     reason = "trial numbers shown in a GUI are far within f64's exact-integer range"
 )]
 pub(crate) fn bounds_geometry(series: &[BoundsAt]) -> BoundsGeometry {
-    let (x_lo, x_hi) = super::bounds(series.iter().map(|b| b.number as f64));
-    let (y_lo, y_hi) = super::bounds(series.iter().flat_map(|b| [b.low, b.high]));
+    let (x_lo, x_hi) = super::shared::bounds(series.iter().map(|b| b.number as f64));
+    let (y_lo, y_hi) = super::shared::bounds(series.iter().flat_map(|b| [b.low, b.high]));
     let place = |b: &BoundsAt, value: f64| {
-        P::new(norm(b.number as f64, x_lo, x_hi), norm(value, y_lo, y_hi))
+        P::new(
+            super::shared::norm(b.number as f64, x_lo, x_hi),
+            super::shared::norm(value, y_lo, y_hi),
+        )
     };
     BoundsGeometry {
         lows: series.iter().map(|b| place(b, b.low)).collect(),
@@ -109,9 +112,10 @@ mod tests {
         trial.state = TrialState::Complete;
         trial.values = Some(vec![1.0]);
         trial.params.insert("x", ParamValue::F64(1.0));
-        trial
-            .distributions
-            .insert("x".to_owned(), Distribution::float(0.0, high).unwrap());
+        trial.distributions.insert(
+            "x".to_owned(),
+            Distribution::try_new_with_float(0.0, high).unwrap(),
+        );
         trial
     }
 
@@ -158,7 +162,7 @@ mod tests {
         let mut t = trial(0, 10.0);
         t.distributions.insert(
             "algo".to_owned(),
-            Distribution::cat_labels(["a", "b"]).unwrap(),
+            Distribution::try_new_with_categorical_labels(["a", "b"]).unwrap(),
         );
         view.upsert(t);
         assert_eq!(bounds_series(&view, "algo"), [] as [BoundsAt; 0]);

@@ -1,7 +1,7 @@
 //! The per-wrapper slot that serializes Python study mutations.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use pyo3::prelude::*;
 
@@ -41,7 +41,10 @@ impl ActiveRunSlot {
 
     /// Claims the slot, or refuses a nested/competing mutation.
     pub(crate) fn acquire(self: &Arc<Self>) -> PyResult<ActiveRunGuard> {
-        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut active = self
+            .active
+            .lock()
+            .map_err(|_| super::poisoned_ownership_state())?;
         if active.is_some() {
             return Err(active_run_error());
         }
@@ -57,7 +60,10 @@ impl ActiveRunSlot {
 
     /// Refuses a mutation while another run owns the slot.
     pub(crate) fn ensure_idle(&self) -> PyResult<()> {
-        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let active = self
+            .active
+            .lock()
+            .map_err(|_| super::poisoned_ownership_state())?;
         if active.is_some() {
             Err(active_run_error())
         } else {
@@ -66,11 +72,15 @@ impl ActiveRunSlot {
     }
 
     /// Requests stop for the current run, if one exists.
-    pub(crate) fn stop(&self) {
-        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+    pub(crate) fn stop(&self) -> PyResult<()> {
+        let active = self
+            .active
+            .lock()
+            .map_err(|_| super::poisoned_ownership_state())?;
         if let Some(state) = active.as_ref() {
             state.stop.store(true, Ordering::SeqCst);
         }
+        Ok(())
     }
 }
 
@@ -83,11 +93,9 @@ impl ActiveRunGuard {
 
 impl Drop for ActiveRunGuard {
     fn drop(&mut self) {
-        let mut active = self
-            .slot
-            .active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let Ok(mut active) = self.slot.active.lock() else {
+            return;
+        };
         if active
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, &self.state))
@@ -102,4 +110,33 @@ pub(crate) fn active_run_error() -> PyErr {
     AtuneError::new_err(
         "a Study mutation is already running: nested optimize(), ask(), tell(), or reevaluate() is not allowed",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ActiveRunSlot;
+
+    #[test]
+    fn poisoned_active_run_is_reported_and_drop_skips_the_slot() {
+        let slot = ActiveRunSlot::new();
+        let guard = slot.acquire().expect("healthy slot can be claimed");
+        std::thread::scope(|scope| {
+            let poisoner = scope.spawn(|| {
+                let _active = slot.active.lock().expect("slot starts healthy");
+                panic!("inject active-run poison");
+            });
+            assert!(
+                poisoner.join().is_err(),
+                "poisoning thread panics under lock"
+            );
+        });
+
+        assert!(slot.acquire().is_err(), "acquire reports poisoned state");
+        assert!(
+            slot.ensure_idle().is_err(),
+            "idle check reports poisoned state"
+        );
+        assert!(slot.stop().is_err(), "stop reports poisoned state");
+        drop(guard);
+    }
 }

@@ -9,7 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use serde_json::{Map, Value};
 
-use crate::convert::categorical_value;
+use crate::convert;
 
 /// Converts the parameters currently resolved by a live context into the
 /// Python dict shape shared with [`FrozenTrial.params`](crate::frozen::FrozenTrial).
@@ -29,7 +29,7 @@ pub(crate) fn params_dict<'py>(
                     _ => None,
                 });
                 let resolved = match choices {
-                    Some(choices) => categorical_value(py, choices, *index)?,
+                    Some(choices) => convert::categorical_value(py, choices, *index)?,
                     None => None,
                 };
                 match resolved {
@@ -58,7 +58,7 @@ pub(crate) fn categorical_column<'py>(
                     _ => None,
                 });
                 let resolved = match choices {
-                    Some(choices) => categorical_value(py, choices, *index)?,
+                    Some(choices) => convert::categorical_value(py, choices, *index)?,
                     None => None,
                 };
                 match resolved {

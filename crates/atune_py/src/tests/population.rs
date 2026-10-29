@@ -2,13 +2,13 @@
 
 use pyo3::prelude::*;
 
-use super::run;
+use super::support;
 
 #[test]
 fn population_bindings_validate_construction_and_restore() {
     crate::init_python();
     Python::attach(|py| {
-        run(
+        support::run(
             py,
             c"population_validation",
             c"
@@ -103,10 +103,18 @@ fn assert_population_params(params: &Bound<'_, PyAny>, expected: &atune_facade::
 }
 
 fn population_test_space() -> atune_facade::space::SpaceSchema {
-    use atune_facade::space::{Distribution, ParamSpec, SpaceSchema};
-    SpaceSchema::new(vec![
-        ParamSpec::new("x", Distribution::new_float(0.01, 1.0, true, None).unwrap()).unwrap(),
-        ParamSpec::new("k", Distribution::new_int(2, 8, false, 2).unwrap()).unwrap(),
+    use atune_facade::space::{Distribution, ParamSpec, Scale, SpaceSchema};
+    SpaceSchema::try_new(vec![
+        ParamSpec::try_new(
+            "x",
+            Distribution::try_new_with_float_options(0.01, 1.0, Scale::Log, None).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new(
+            "k",
+            Distribution::try_new_with_int_options(2, 8, Scale::Linear, 2).unwrap(),
+        )
+        .unwrap(),
     ])
     .unwrap()
 }
@@ -158,7 +166,7 @@ fn inrun_python_loop_matches_rust_and_snapshot_continuation() {
     use atune_facade::pb2::{Explore, InRunPopulation};
     crate::init_python();
     Python::attach(|py| {
-        let module = run(py, c"inrun_python_parity", INRUN_PYTHON_LOOP);
+        let module = support::run(py, c"inrun_python_parity", INRUN_PYTHON_LOOP);
         for (label, explore) in [("pb2", Explore::Pb2), ("perturb", Explore::Perturb)] {
             let mut rust = InRunPopulation::builder(population_test_space(), 4)
                 .explore(explore)
@@ -285,7 +293,7 @@ fn ipbt_python_loop_applies_actions_matches_rust_and_restores() {
     use serde_json::json;
     crate::init_python();
     Python::attach(|py| {
-        let module = run(py, c"ipbt_python_parity", IPBT_PYTHON_LOOP);
+        let module = support::run(py, c"ipbt_python_parity", IPBT_PYTHON_LOOP);
         let mut rust = Ipbt::builder(population_test_space(), 4, 32.0, 1.0)
             .patience(1)
             .slow_window(2)
@@ -314,6 +322,7 @@ fn ipbt_python_loop_applies_actions_matches_rust_and_restores() {
                 Action::Reinit { slot, shrink, perturb } => json!({"kind": "reinit", "slot": slot, "shrink": shrink, "perturb": perturb}),
                 Action::Retire { slot } => json!({"kind": "retire", "slot": slot}),
                 Action::Archive { slot, restart } => json!({"kind": "archive", "slot": slot, "restart": restart}),
+                _ => panic!("unsupported IPBT action in parity fixture: {action:?}"),
             }).collect();
             assert_eq!(
                 crate::dto::json_from_py(&row.get_item(1).unwrap()).unwrap(),
@@ -336,6 +345,7 @@ fn ipbt_python_loop_applies_actions_matches_rust_and_restores() {
                 atune_facade::pb2::Best::Archived { restart, fitness } => {
                     json!({"kind": "archived", "restart": restart, "fitness": fitness})
                 }
+                other => panic!("unsupported IPBT best checkpoint in parity fixture: {other:?}"),
             };
             assert_eq!(
                 crate::dto::json_from_py(&row.get_item(4).unwrap()).unwrap(),

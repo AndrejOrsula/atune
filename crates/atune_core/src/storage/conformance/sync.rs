@@ -1,9 +1,7 @@
 //! Incremental `sync` conformance checks: cursors, deltas, paging, and
 //! interleaved writers.
 
-#[cfg(all(feature = "system", not(target_family = "wasm")))]
-use super::fail;
-use super::{expect_ok, expect_true, float_param, new_trial, single_objective};
+use super::support;
 #[cfg(all(feature = "system", not(target_family = "wasm")))]
 use crate::error::Result;
 use crate::id::StudyId;
@@ -19,7 +17,7 @@ use crate::trial::TrialState;
 /// the way, and returns the new cursor.
 fn fold(check: &str, storage: &dyn Storage, study: StudyId, view: &mut StudyView) -> Cursor {
     let before = view.cursor();
-    let (deltas, cursor) = expect_ok(
+    let (deltas, cursor) = support::expect_ok(
         check,
         "sync must succeed for an existing study",
         storage.sync(study, before),
@@ -30,7 +28,7 @@ fn fold(check: &str, storage: &dyn Storage, study: StudyId, view: &mut StudyView
     // after its predecessor.
     let mut previous = before.get();
     for delta in &deltas {
-        expect_true(
+        support::expect_true(
             check,
             "sync returns deltas strictly after the cursor, in strictly increasing sequence order",
             delta.seq > previous,
@@ -40,27 +38,27 @@ fn fold(check: &str, storage: &dyn Storage, study: StudyId, view: &mut StudyView
             ),
         );
         previous = delta.seq;
-        expect_true(
+        support::expect_true(
             check,
             "every delta belongs to the study that was synced",
             delta.trial.study == study,
             &format!("delta for {}", delta.trial.study),
         );
     }
-    expect_true(
+    support::expect_true(
         check,
         "the returned cursor is monotone",
         cursor >= before,
         &format!("cursor moved from {before} to {cursor}"),
     );
-    expect_true(
+    support::expect_true(
         check,
         "the returned cursor covers every delta it returned",
         deltas.last().is_none_or(|delta| cursor.get() >= delta.seq),
         &format!("cursor {cursor} does not cover the last delta"),
     );
 
-    expect_ok(
+    support::expect_ok(
         check,
         "the folded deltas must apply to a view",
         view.apply(deltas, cursor),
@@ -73,7 +71,7 @@ fn fold(check: &str, storage: &dyn Storage, study: StudyId, view: &mut StudyView
 pub fn check_sync_returns_deltas_after_the_cursor(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     const CHECK: &str = "check_sync_returns_deltas_after_the_cursor";
     let storage = new_storage();
-    let study = single_objective(CHECK, storage.as_ref(), "sync");
+    let study = support::single_objective(CHECK, storage.as_ref(), "sync");
 
     let mut incremental = StudyView::new(study, vec![Direction::Minimize], None);
     fold(CHECK, storage.as_ref(), study, &mut incremental);
@@ -81,33 +79,36 @@ pub fn check_sync_returns_deltas_after_the_cursor(new_storage: &dyn Fn() -> Box<
     // Build a small history, folding after every step.
     let mut trials = Vec::new();
     for _ in 0..4 {
-        let trial = new_trial(CHECK, storage.as_ref(), study);
+        let trial = support::new_trial(CHECK, storage.as_ref(), study);
         trials.push(trial);
         fold(CHECK, storage.as_ref(), study, &mut incremental);
     }
     for (index, trial) in trials.iter().enumerate() {
-        expect_ok(
+        support::expect_ok(
             CHECK,
             "Waiting -> Running",
             storage.try_transition(*trial, TrialState::Waiting, TrialState::Running),
         );
-        expect_ok(
+        support::expect_ok(
             CHECK,
             "write_params must be accepted",
             #[expect(clippy::cast_precision_loss, reason = "a test index below 2^53")]
-            storage.write_params(*trial, &[float_param("lr", 0.0, 1.0, index as f64 / 8.0)]),
+            storage.write_params(
+                *trial,
+                &[support::float_param("lr", 0.0, 1.0, index as f64 / 8.0)],
+            ),
         );
-        expect_ok(
+        support::expect_ok(
             CHECK,
             "report must be accepted",
             storage.report(*trial, 1, &[0.5]),
         );
-        expect_ok(
+        support::expect_ok(
             CHECK,
             "set_values must be accepted",
             storage.set_values(*trial, &[0.5]),
         );
-        expect_ok(
+        support::expect_ok(
             CHECK,
             "Running -> Complete",
             storage.try_transition(*trial, TrialState::Running, TrialState::Complete),
@@ -120,19 +121,19 @@ pub fn check_sync_returns_deltas_after_the_cursor(new_storage: &dyn Fn() -> Box<
     fold(CHECK, storage.as_ref(), study, &mut full);
     let folded: Vec<_> = incremental.all().cloned().collect();
     let reread: Vec<_> = full.all().cloned().collect();
-    expect_true(
+    support::expect_true(
         CHECK,
         "folding increments must reproduce a full re-read from Cursor::BEGIN",
         folded == reread,
         &format!("incremental: {folded:?}\n             full: {reread:?}"),
     );
-    expect_true(
+    support::expect_true(
         CHECK,
         "Cursor::BEGIN returns the whole study",
         reread.len() == trials.len(),
         &format!("{} trials created, {} returned", trials.len(), reread.len()),
     );
-    expect_true(
+    support::expect_true(
         CHECK,
         "the synced snapshots carry the writes that produced them",
         reread.iter().all(|trial| {
@@ -151,27 +152,29 @@ pub fn check_sync_returns_deltas_after_the_cursor(new_storage: &dyn Fn() -> Box<
 fn check_sync_pages_after_cursor(check: &str, storage: &dyn Storage, study: StudyId) {
     // Coalesce updates to older records after a nonzero cursor, in an order
     // different from trial-number order. An unrelated study must not leak in.
-    let active: Vec<_> = (0..5).map(|_| new_trial(check, storage, study)).collect();
-    let (_, before) = expect_ok(
+    let active: Vec<_> = (0..5)
+        .map(|_| support::new_trial(check, storage, study))
+        .collect();
+    let (_, before) = support::expect_ok(
         check,
         "sync before updates",
         storage.sync(study, Cursor::BEGIN),
     );
-    let other = single_objective(check, storage, "other-sync");
-    new_trial(check, storage, other);
+    let other = support::single_objective(check, storage, "other-sync");
+    support::new_trial(check, storage, other);
     for index in [4_usize, 1, 3, 1, 4] {
-        expect_ok(
+        support::expect_ok(
             check,
             "heartbeat older trial",
             storage.heartbeat(active[index], 42),
         );
-        expect_ok(
+        support::expect_ok(
             check,
             "report older trial",
             storage.report(active[index], 1, &[0.25]),
         );
     }
-    let (full, head) = expect_ok(
+    let (full, head) = support::expect_ok(
         check,
         "full after updates",
         storage.sync(study, Cursor::BEGIN),
@@ -180,7 +183,7 @@ fn check_sync_pages_after_cursor(check: &str, storage: &dyn Storage, study: Stud
         .iter()
         .filter(|delta| delta.seq > before.get())
         .collect();
-    expect_true(
+    support::expect_true(
         check,
         "only three distinct records changed",
         expected.len() == 3,
@@ -190,12 +193,12 @@ fn check_sync_pages_after_cursor(check: &str, storage: &dyn Storage, study: Stud
         let mut cursor = before;
         let mut paged = Vec::new();
         for _ in 0..=active.len() {
-            let page = expect_ok(
+            let page = support::expect_ok(
                 check,
                 "page after nonzero cursor",
                 storage.sync_limited(study, cursor, page_size),
             );
-            expect_true(
+            support::expect_true(
                 check,
                 "bounded page and strict sequence order",
                 (page_size == 0 || page.deltas.len() <= page_size)
@@ -203,7 +206,7 @@ fn check_sync_pages_after_cursor(check: &str, storage: &dyn Storage, study: Stud
                     && page.deltas.windows(2).all(|pair| pair[0].seq < pair[1].seq),
                 &format!("{page:?}"),
             );
-            expect_true(
+            support::expect_true(
                 check,
                 "continuations advance",
                 !page.more || page.cursor > cursor,
@@ -215,7 +218,7 @@ fn check_sync_pages_after_cursor(check: &str, storage: &dyn Storage, study: Stud
                 break;
             }
         }
-        expect_true(
+        support::expect_true(
             check,
             "pages after cursor equal the filtered full feed",
             cursor == head
@@ -234,23 +237,24 @@ fn check_sync_pages_after_cursor(check: &str, storage: &dyn Storage, study: Stud
 pub fn check_sync_at_head_is_empty_and_idempotent(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     const CHECK: &str = "check_sync_at_head_is_empty_and_idempotent";
     let storage = new_storage();
-    let study = single_objective(CHECK, storage.as_ref(), "head");
-    new_trial(CHECK, storage.as_ref(), study);
+    let study = support::single_objective(CHECK, storage.as_ref(), "head");
+    support::new_trial(CHECK, storage.as_ref(), study);
 
-    let (_, head) = expect_ok(
+    let (_, head) = support::expect_ok(
         CHECK,
         "sync must succeed",
         storage.sync(study, Cursor::BEGIN),
     );
     for round in 0..3 {
-        let (deltas, cursor) = expect_ok(CHECK, "sync must succeed", storage.sync(study, head));
-        expect_true(
+        let (deltas, cursor) =
+            support::expect_ok(CHECK, "sync must succeed", storage.sync(study, head));
+        support::expect_true(
             CHECK,
             "a sync at the head returns nothing",
             deltas.is_empty(),
             &format!("round {round}: {} deltas", deltas.len()),
         );
-        expect_true(
+        support::expect_true(
             CHECK,
             "the cursor equals the input exactly when there is nothing new",
             cursor == head,
@@ -264,22 +268,22 @@ pub fn check_sync_at_head_is_empty_and_idempotent(new_storage: &dyn Fn() -> Box<
 pub fn check_sync_tolerates_a_cursor_from_the_future(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     const CHECK: &str = "check_sync_tolerates_a_cursor_from_the_future";
     let storage = new_storage();
-    let study = single_objective(CHECK, storage.as_ref(), "future");
-    new_trial(CHECK, storage.as_ref(), study);
+    let study = support::single_objective(CHECK, storage.as_ref(), "future");
+    support::new_trial(CHECK, storage.as_ref(), study);
 
     for far in [Cursor::new(u64::MAX), Cursor::new(u64::MAX / 2)] {
-        let (deltas, cursor) = expect_ok(
+        let (deltas, cursor) = support::expect_ok(
             CHECK,
             "a cursor beyond the study's head must not be an error",
             storage.sync(study, far),
         );
-        expect_true(
+        support::expect_true(
             CHECK,
             "nothing is strictly after a cursor from the future",
             deltas.is_empty(),
             &format!("{} deltas after {far}", deltas.len()),
         );
-        expect_true(
+        support::expect_true(
             CHECK,
             "the returned cursor never moves backwards, even for a bogus input",
             cursor >= far,
@@ -295,49 +299,49 @@ pub fn check_sync_coalesces_latest_snapshot_per_changed_trial(
 ) {
     const CHECK: &str = "check_sync_coalesces_latest_snapshot_per_changed_trial";
     let storage = new_storage();
-    let study = single_objective(CHECK, storage.as_ref(), "coalesced-deltas");
+    let study = support::single_objective(CHECK, storage.as_ref(), "coalesced-deltas");
 
-    let (_, cursor) = expect_ok(
+    let (_, cursor) = support::expect_ok(
         CHECK,
         "sync must succeed",
         storage.sync(study, Cursor::BEGIN),
     );
 
-    let first = new_trial(CHECK, storage.as_ref(), study);
+    let first = support::new_trial(CHECK, storage.as_ref(), study);
 
-    expect_ok(
+    support::expect_ok(
         CHECK,
         "Waiting -> Running",
         storage.try_transition(first, TrialState::Waiting, TrialState::Running),
     );
-    expect_ok(
+    support::expect_ok(
         CHECK,
         "write_params",
-        storage.write_params(first, &[float_param("lr", 0.0, 1.0, 0.5)]),
+        storage.write_params(first, &[support::float_param("lr", 0.0, 1.0, 0.5)]),
     );
-    expect_ok(CHECK, "report", storage.report(first, 1, &[0.5]));
-    expect_ok(CHECK, "set_values", storage.set_values(first, &[0.5]));
-    expect_ok(CHECK, "heartbeat", storage.heartbeat(first, 99));
-    expect_ok(CHECK, "set_error", storage.set_error(first, "note"));
+    support::expect_ok(CHECK, "report", storage.report(first, 1, &[0.5]));
+    support::expect_ok(CHECK, "set_values", storage.set_values(first, &[0.5]));
+    support::expect_ok(CHECK, "heartbeat", storage.heartbeat(first, 99));
+    support::expect_ok(CHECK, "set_error", storage.set_error(first, "note"));
 
     // Interleave a second trial, then mutate the first again. The feed is one
     // latest snapshot per changed trial, ordered by each trial's last change.
-    let second = new_trial(CHECK, storage.as_ref(), study);
-    expect_ok(CHECK, "second heartbeat", storage.heartbeat(second, 7));
-    expect_ok(
+    let second = support::new_trial(CHECK, storage.as_ref(), study);
+    support::expect_ok(CHECK, "second heartbeat", storage.heartbeat(second, 7));
+    support::expect_ok(
         CHECK,
         "first heartbeat again",
         storage.heartbeat(first, 100),
     );
 
-    let (deltas, next) = expect_ok(CHECK, "coalesced sync", storage.sync(study, cursor));
-    expect_true(
+    let (deltas, next) = support::expect_ok(CHECK, "coalesced sync", storage.sync(study, cursor));
+    support::expect_true(
         CHECK,
         "many unseen mutations coalesce to one complete snapshot per changed trial",
         deltas.len() == 2,
         &format!("expected 2 changed trials, got {deltas:?}"),
     );
-    expect_true(
+    support::expect_true(
         CHECK,
         "deltas are ordered by each trial's latest mutation",
         deltas.first().is_some_and(|delta| delta.trial.id == second)
@@ -345,7 +349,7 @@ pub fn check_sync_coalesces_latest_snapshot_per_changed_trial(
         &format!("{deltas:?}"),
     );
     let latest_first = deltas.iter().find(|delta| delta.trial.id == first);
-    expect_true(
+    support::expect_true(
         CHECK,
         "the coalesced snapshot contains every accepted write",
         latest_first.is_some_and(|delta| {
@@ -357,15 +361,15 @@ pub fn check_sync_coalesces_latest_snapshot_per_changed_trial(
         }),
         &format!("{latest_first:?}"),
     );
-    expect_true(
+    support::expect_true(
         CHECK,
         "the cursor advances to cover all coalesced mutations",
         next > cursor && deltas.last().is_some_and(|delta| next.get() >= delta.seq),
         &format!("{cursor} -> {next}, {deltas:?}"),
     );
 
-    let (empty, same) = expect_ok(CHECK, "head sync", storage.sync(study, next));
-    expect_true(
+    let (empty, same) = support::expect_ok(CHECK, "head sync", storage.sync(study, next));
+    support::expect_true(
         CHECK,
         "repeating at the returned cursor is empty and idempotent",
         empty.is_empty() && same == next,
@@ -386,24 +390,24 @@ fn fold_paged_sync(
     let mut folded = Vec::new();
     let mut pages = 0_usize;
     loop {
-        let page = expect_ok(
+        let page = support::expect_ok(
             check,
             "paged sync must succeed",
             storage.sync_limited(study, cursor, page_size),
         );
-        expect_true(
+        support::expect_true(
             check,
             "a page never exceeds its bound",
             page.deltas.len() <= page_size,
             &format!("{page_size} -> {}", page.deltas.len()),
         );
-        expect_true(
+        support::expect_true(
             check,
             "the page cursor is monotone",
             page.cursor >= cursor,
             &format!("{cursor} -> {}", page.cursor),
         );
-        expect_true(
+        support::expect_true(
             check,
             "a truncated page still hands out work",
             !page.more || !page.deltas.is_empty(),
@@ -413,7 +417,7 @@ fn fold_paged_sync(
         cursor = page.cursor;
         folded.extend(page.deltas);
         pages += 1;
-        expect_true(
+        support::expect_true(
             check,
             "paging terminates",
             pages <= trials + 2,
@@ -435,12 +439,12 @@ fn check_exactly_full_pages_are_complete(
     full: &[crate::trial::TrialDelta],
     head: Cursor,
 ) {
-    let exact = expect_ok(
+    let exact = support::expect_ok(
         check,
         "sync_limited(exact) must succeed",
         storage.sync_limited(study, Cursor::BEGIN, full.len()),
     );
-    expect_true(
+    support::expect_true(
         check,
         "an exactly full page is not marked as truncated",
         !exact.more && exact.cursor == head && exact.deltas.len() == full.len(),
@@ -449,12 +453,12 @@ fn check_exactly_full_pages_are_complete(
     let [.., before_last, last_delta] = full else {
         return;
     };
-    let last = expect_ok(
+    let last = support::expect_ok(
         check,
         "sync_limited(last) must succeed",
         storage.sync_limited(study, Cursor::new(before_last.seq), 1),
     );
-    expect_true(
+    support::expect_true(
         check,
         "an exactly full last page is not marked as truncated",
         !last.more
@@ -474,22 +478,22 @@ pub fn check_sync_limited_pages_fold_to_one_full_sync(new_storage: &dyn Fn() -> 
     const CHECK: &str = "check_sync_limited_pages_fold_to_one_full_sync";
     const TRIALS: usize = 5;
     let storage = new_storage();
-    let study = single_objective(CHECK, storage.as_ref(), "paged-sync");
+    let study = support::single_objective(CHECK, storage.as_ref(), "paged-sync");
 
     for index in 0..TRIALS {
-        let trial = new_trial(CHECK, storage.as_ref(), study);
+        let trial = support::new_trial(CHECK, storage.as_ref(), study);
         let nth = u64::try_from(index).unwrap_or(0);
         // Mutate each trial more than once so coalescing is exercised too.
-        expect_ok(CHECK, "heartbeat", storage.heartbeat(trial, 10 + nth));
-        expect_ok(
+        support::expect_ok(CHECK, "heartbeat", storage.heartbeat(trial, 10 + nth));
+        support::expect_ok(
             CHECK,
             "report",
             storage.report(trial, 1, &[f64::from(1_u8)]),
         );
     }
 
-    let (full, head) = expect_ok(CHECK, "full sync", storage.sync(study, Cursor::BEGIN));
-    expect_true(
+    let (full, head) = support::expect_ok(CHECK, "full sync", storage.sync(study, Cursor::BEGIN));
+    support::expect_true(
         CHECK,
         "the unbounded feed has one snapshot per trial",
         full.len() == TRIALS,
@@ -497,12 +501,12 @@ pub fn check_sync_limited_pages_fold_to_one_full_sync(new_storage: &dyn Fn() -> 
     );
 
     // An unbounded page is exactly a full sync, and never claims more.
-    let unbounded = expect_ok(
+    let unbounded = support::expect_ok(
         CHECK,
         "sync_limited(0) must succeed",
         storage.sync_limited(study, Cursor::BEGIN, 0),
     );
-    expect_true(
+    support::expect_true(
         CHECK,
         "max_trials == 0 is the unbounded feed",
         !unbounded.more
@@ -517,12 +521,12 @@ pub fn check_sync_limited_pages_fold_to_one_full_sync(new_storage: &dyn Fn() -> 
     );
 
     // A bound larger than the feed does not invent a continuation.
-    let roomy = expect_ok(
+    let roomy = support::expect_ok(
         CHECK,
         "sync_limited(large) must succeed",
         storage.sync_limited(study, Cursor::BEGIN, TRIALS + 1),
     );
-    expect_true(
+    support::expect_true(
         CHECK,
         "a page that fits is not marked as truncated",
         !roomy.more && roomy.cursor == head && roomy.deltas.len() == TRIALS,
@@ -533,7 +537,7 @@ pub fn check_sync_limited_pages_fold_to_one_full_sync(new_storage: &dyn Fn() -> 
     // Page it a few sizes at a time and fold.
     for page_size in [1_usize, 2, TRIALS] {
         let (folded, cursor) = fold_paged_sync(CHECK, storage.as_ref(), study, page_size, TRIALS);
-        expect_true(
+        support::expect_true(
             CHECK,
             "folding the pages reproduces the unbounded feed exactly",
             folded.len() == full.len()
@@ -543,7 +547,7 @@ pub fn check_sync_limited_pages_fold_to_one_full_sync(new_storage: &dyn Fn() -> 
                     .all(|(paged, whole)| paged.seq == whole.seq && paged.trial == whole.trial),
             &format!("page_size={page_size}: {folded:?} vs {full:?}"),
         );
-        expect_true(
+        support::expect_true(
             CHECK,
             "the final page lands on the head cursor",
             cursor == head,
@@ -552,12 +556,12 @@ pub fn check_sync_limited_pages_fold_to_one_full_sync(new_storage: &dyn Fn() -> 
     }
 
     // Paging at the head is empty, idempotent and never claims more.
-    let at_head = expect_ok(
+    let at_head = support::expect_ok(
         CHECK,
         "paged head sync",
         storage.sync_limited(study, head, 1),
     );
-    expect_true(
+    support::expect_true(
         CHECK,
         "a bounded sync at the head is empty and idempotent",
         at_head.deltas.is_empty() && !at_head.more && at_head.cursor == head,
@@ -582,7 +586,7 @@ pub fn check_sync_survives_interleaved_writers(new_storage: &dyn Fn() -> Box<dyn
         const MAX_SPINS: usize = 1_000_000;
 
         let storage: Arc<dyn Storage> = Arc::from(new_storage());
-        let study = single_objective(CHECK, storage.as_ref(), "interleaved");
+        let study = support::single_objective(CHECK, storage.as_ref(), "interleaved");
         let barrier = Arc::new(Barrier::new(WRITERS + 1));
         let done = Arc::new(AtomicUsize::new(0));
 
@@ -605,7 +609,7 @@ pub fn check_sync_survives_interleaved_writers(new_storage: &dyn Fn() -> Box<dyn
                         .try_transition(trial, TrialState::Waiting, TrialState::Running)
                         .unwrap_or_else(|err| panic!("[{CHECK}] try_transition: {err:?}"));
                     assert!(won, "[{CHECK}] a private trial's first transition must win");
-                    run(storage.write_params(trial, &[float_param("lr", 0.0, 1.0, 0.5)]));
+                    run(storage.write_params(trial, &[support::float_param("lr", 0.0, 1.0, 0.5)]));
                     run(storage.report(trial, 1, &[0.5]));
                     run(storage.heartbeat(trial, 1));
                     run(storage.set_values(trial, &[0.5]));
@@ -626,7 +630,7 @@ pub fn check_sync_survives_interleaved_writers(new_storage: &dyn Fn() -> Box<dyn
             fold(CHECK, storage.as_ref(), study, &mut view);
             spins += 1;
             if spins > MAX_SPINS {
-                fail(
+                support::fail(
                     CHECK,
                     "writers must finish in bounded time",
                     "reader spun without the writers finishing",
@@ -636,7 +640,7 @@ pub fn check_sync_survives_interleaved_writers(new_storage: &dyn Fn() -> Box<dyn
         }
         for handle in handles {
             handle.join().unwrap_or_else(|_| {
-                fail(CHECK, "a writer must not panic", "writer thread panicked")
+                support::fail(CHECK, "a writer must not panic", "writer thread panicked")
             });
         }
         fold(CHECK, storage.as_ref(), study, &mut view);
@@ -646,13 +650,13 @@ pub fn check_sync_survives_interleaved_writers(new_storage: &dyn Fn() -> Box<dyn
 
         let folded: Vec<_> = view.all().cloned().collect();
         let reread: Vec<_> = full.all().cloned().collect();
-        expect_true(
+        support::expect_true(
             CHECK,
             "an incremental reader converges on the same study a full re-read reports",
             folded == reread,
             &format!("{} incremental vs {} full", folded.len(), reread.len()),
         );
-        expect_true(
+        support::expect_true(
             CHECK,
             "every trial every writer created is visible, exactly once, and complete",
             folded.len() == WRITERS * PER_WRITER

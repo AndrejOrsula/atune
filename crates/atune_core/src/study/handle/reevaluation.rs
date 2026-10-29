@@ -1,15 +1,18 @@
 use super::{
     Assignment, BTreeMap, Error, FinalReport, FinalizedStateRequest, FrozenTrial, Objective,
     Outcome, ReevalEntry, ReplicateResult, Result, SpaceSchema, Study, StudySnapshot, StudyView,
-    TEST_SEED_PREALLOC_CAP, TrialCtx, TrialId, TrialRuntime, WriteScope, evaluate, overfit_gap,
+    TrialCtx, TrialId, TrialRuntime, WriteScope,
 };
-use crate::pareto::{Point, quality_cmp, worst_constraints};
+use crate::pareto::Point;
 use crate::space::Distribution;
 use crate::study::Recipe;
 use crate::study::estimate::{
     ESTIMATE_STATE, EstimateRecord, EstimateSource, Evaluation, TrialEstimates,
 };
 use crate::telemetry::OperationId;
+
+/// Largest test-seed replicate count preallocated by one call.
+const TEST_SEED_PREALLOC_CAP: usize = 1024;
 
 impl Study {
     // ---------------------------------------------------------- reevaluation
@@ -262,7 +265,7 @@ impl Study {
                 f64::NAN
             };
 
-            test_constraints.push(worst_constraints(
+            test_constraints.push(crate::pareto::constraint::worst_constraints(
                 &replicates
                     .iter()
                     .map(|replicate| replicate.constraints.as_slice())
@@ -279,7 +282,7 @@ impl Study {
                 number: trial.number,
                 tune_value,
                 test_value,
-                overfit_gap: overfit_gap(direction, tune_value, test_value),
+                overfit_gap: crate::seed_protocol::overfit_gap(direction, tune_value, test_value),
             });
         }
 
@@ -372,14 +375,18 @@ impl Study {
         };
         match evaluation {
             Evaluation::Checkpoint => {
-                let (latest, _) = self.checkpoint_origin(trial.id)?;
-                Ok(latest.map(|(step, reference)| ReplayPlan {
-                    parent: Some((step, reference.clone())),
-                    source: Source::Estimate(
-                        evaluation,
-                        EstimateSource::Checkpoint { step, reference },
-                    ),
-                    ..configuration()
+                let latest = self.checkpoint_origin(trial.id)?.latest;
+                Ok(latest.map(|checkpoint| {
+                    let step = checkpoint.step;
+                    let reference = checkpoint.reference;
+                    ReplayPlan {
+                        parent: Some((step, reference.clone())),
+                        source: Source::Estimate(
+                            evaluation,
+                            EstimateSource::Checkpoint { step, reference },
+                        ),
+                        ..configuration()
+                    }
                 }))
             }
             Evaluation::Recipe => {
@@ -481,7 +488,7 @@ impl Study {
                 sampler: &*self.sampler,
                 scheduler: &*self.scheduler,
                 view: view.clone(),
-                space: SpaceSchema::empty(),
+                space: SpaceSchema::new(),
                 relative: Assignment::new(),
                 fixed: plan.fixed.clone(),
                 resolved: Assignment::new(),
@@ -519,7 +526,7 @@ impl Study {
                 .protocol
                 .test_seed(self.config.seed(), trial.number.get(), replicate);
             ctx.begin_replicate(replicate, seed, None, None);
-            let result = evaluate(objective, &mut ctx);
+            let result = super::optimize::evaluate(objective, &mut ctx);
             let captured = ctx.take_replicate_capture();
             let constraints = ctx.take_replicate_constraints().unwrap_or_default();
             // A failed test replicate has no objective vector to preserve, so
@@ -614,7 +621,7 @@ fn test_best(
         .filter(|(_, (entry, _))| !entry.test_value.is_nan())
         .min_by(
             |(a_rank, (a, a_constraints)), (b_rank, (b, b_constraints))| {
-                quality_cmp(
+                crate::pareto::quality_cmp(
                     Point::new(core::slice::from_ref(&a.test_value), a_constraints),
                     *a_rank as u64,
                     Point::new(core::slice::from_ref(&b.test_value), b_constraints),
@@ -648,7 +655,7 @@ fn canonical_order(
         b.objective_value().unwrap_or(&[]),
         b.declared_constraints().unwrap_or(&[]),
     );
-    quality_cmp(
+    crate::pareto::quality_cmp(
         a_point,
         a.number.get(),
         b_point,

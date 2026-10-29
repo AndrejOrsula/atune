@@ -178,32 +178,32 @@ fn param_entry(param: u8, raw: u8, shape: ParamShape) -> (String, Distribution, 
         // float arm is shared with `("lr", Canonical)`: for `"units"` those
         // same bytes are the clash, for `"lr"` they are the canonical write.
         (2, ParamShape::Incompatible) | (0, ParamShape::Canonical) => (
-            Distribution::float(0.0, 1.0).unwrap(),
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
             ParamValue::F64(unit),
         ),
         (_, ParamShape::Incompatible) => (
-            Distribution::int(0, 10).unwrap(),
+            Distribution::try_new_with_int(0, 10).unwrap(),
             ParamValue::I64(i64::from(raw % 11)),
         ),
         // Bound drift: same kind, wider range, value in the widened part.
         (0, ParamShape::Drifted) => (
-            Distribution::float(-1.0, 2.0).unwrap(),
+            Distribution::try_new_with_float(-1.0, 2.0).unwrap(),
             ParamValue::F64(unit.mul_add(3.0, -1.0)),
         ),
         (1, ParamShape::Canonical) => (
-            Distribution::float_log(1e-6, 1e-1).unwrap(),
+            Distribution::try_new_with_log_float(1e-6, 1e-1).unwrap(),
             ParamValue::F64(1e-6 * 10f64.powi(i32::from(raw % 6))),
         ),
         (1, ParamShape::Drifted) => (
-            Distribution::float_log(1e-8, 1.0).unwrap(),
+            Distribution::try_new_with_log_float(1e-8, 1.0).unwrap(),
             ParamValue::F64(1e-8 * 10f64.powi(i32::from(raw % 9))),
         ),
         (2, ParamShape::Canonical) => (
-            Distribution::int(1, 128).unwrap(),
+            Distribution::try_new_with_int(1, 128).unwrap(),
             ParamValue::I64(i64::from(1 + raw % 128)),
         ),
         (2, ParamShape::Drifted) => (
-            Distribution::int(1, 512).unwrap(),
+            Distribution::try_new_with_int(1, 512).unwrap(),
             ParamValue::I64(i64::from(raw) * 2 + 1),
         ),
         // A categorical's choice *set* is part of its identity, so a "drifted"
@@ -211,11 +211,12 @@ fn param_entry(param: u8, raw: u8, shape: ParamShape) -> (String, Distribution, 
         // it: the gate must not confuse a widened numeric bound with a widened
         // choice list.
         (3, ParamShape::Canonical) => (
-            Distribution::cat_labels(["adam", "sgd", "rmsprop"]).unwrap(),
+            Distribution::try_new_with_categorical_labels(["adam", "sgd", "rmsprop"]).unwrap(),
             ParamValue::Cat(u32::from(raw % 3)),
         ),
         (3, ParamShape::Drifted) => (
-            Distribution::cat_labels(["adam", "sgd", "rmsprop", "lion"]).unwrap(),
+            Distribution::try_new_with_categorical_labels(["adam", "sgd", "rmsprop", "lion"])
+                .unwrap(),
             ParamValue::Cat(u32::from(raw % 4)),
         ),
         _ => unreachable!("PARAMS has four entries and ParamShape three variants"),
@@ -338,16 +339,16 @@ fn outcome<T>(result: Result<T, Error>, ok: impl FnOnce(T) -> Outcome) -> Outcom
 }
 
 /// The bookkeeping a sequence needs to turn generated indices into real ids.
-struct Harness<'a> {
-    storage: &'a dyn Storage,
+struct Harness<'storage> {
+    storage: &'storage dyn Storage,
     /// `(id, direction count)` — the arity `set_values` is checked against.
     studies: Vec<(StudyId, usize)>,
     trials: Vec<TrialId>,
     next_study: usize,
 }
 
-impl<'a> Harness<'a> {
-    fn new(storage: &'a dyn Storage) -> Self {
+impl<'storage> Harness<'storage> {
+    fn new(storage: &'storage dyn Storage) -> Self {
         Self {
             storage,
             studies: Vec::new(),

@@ -49,7 +49,8 @@
 //!   even from a server whose `with_max_page_session_bytes` was raised above
 //!   it: the client cannot learn the server's setting.
 //! - **Frame cap, both directions.** Every frame *read* is capped at 64 MiB so a
-//!   peer cannot size an allocation, and every frame *write* is capped too: an
+//!   peer cannot size an allocation (the server reads a client's handshake
+//!  frame under a 4 KiB cap), and every frame *write* is capped too: an
 //!   over-cap frame is never transmitted, because the peer's reader rejects it at
 //!   the cap *without draining to the newline*, which would offset the byte
 //!   stream by a whole frame and turn a later read into silent wrong data. With
@@ -111,9 +112,12 @@
 //! [`DEFAULT_BIND`] (loopback) unless told otherwise; a non-loopback bind is an
 //! explicit opt-in and must be protected by a private VPN plus firewall,
 //! cloud/network ACL, or an mTLS proxy. Network reachability is not an
-//! identity check. Every frame read is capped (64 MiB) so a peer cannot size an
+//! identity check. Every frame read is capped (64 MiB; 4 KiB for the
+//! handshake frame the server reads first) so a peer cannot size an
 //! unbounded framing allocation (the bounded-allocation rule, applied to the
-//! network).
+//! network). Without authentication a peer that completes the handshake can
+//! still send full-size frames; the caps bound memory per connection, not
+//! who may connect.
 
 mod client;
 mod server;

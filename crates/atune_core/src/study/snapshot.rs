@@ -1,24 +1,21 @@
 //! Canonical, hydrated study observations.
 
 use super::estimate::{ESTIMATE_BLOB_KIND, ESTIMATE_STATE, TrialEstimates};
-use super::ledger::{ResourceLedger, build_ledger};
-use super::lineage::{
-    ForkOrigin, LINEAGE_BLOB_KIND, LINEAGE_STATE, LineageEntry, Recipe, build_recipe,
-    fork_lineage_with,
-};
+use super::ledger::ResourceLedger;
+use super::lineage::{ForkOrigin, LINEAGE_BLOB_KIND, LineageEntry, Recipe};
 use super::space_policy::{self, SPACE_POLICY_SCOPE_PREFIX};
 use super::{ResourceUnit, StudyConfig, StudyView};
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, TrialNumber};
+use crate::pareto::Point;
 use crate::pareto::constraint::{CONSTRAINT_BLOB_KIND, CONSTRAINT_STATE, TrialConstraints};
-use crate::pareto::{Point, quality_cmp};
 use crate::seed_protocol::{FAN_BLOB_KIND, FAN_STATE, ReplicateFan};
 use crate::space::{Open, SpacePolicy};
 use crate::storage::trial_state::TrialStateSpec;
 use crate::storage::{
     OutboxRecord, Scope, SnapshotConsistency, SnapshotRequest, Storage, StorageSnapshot,
 };
-use crate::telemetry::{Metric, OperationId, Outcome, record};
+use crate::telemetry::{Metric, OperationId, Outcome};
 use crate::trial::FrozenTrial;
 use core::cmp::Ordering;
 use serde::de::DeserializeOwned;
@@ -89,10 +86,10 @@ impl StudySnapshot {
                 snapshot = storage.read_snapshot(&snapshot_request(study, &policy_names))?;
             }
         }
-        Self::from_storage(study, config, snapshot)
+        Self::try_new_with_storage(study, config, snapshot)
     }
 
-    fn from_storage(
+    fn try_new_with_storage(
         study: StudyId,
         config: &StudyConfig,
         snapshot: StorageSnapshot,
@@ -128,7 +125,8 @@ impl StudySnapshot {
             constraint_values.insert(trial.id, values);
         }
 
-        let origins = decode_per_trial::<ForkOrigin>(&states, LINEAGE_STATE, study, &trials)?;
+        let origins =
+            decode_per_trial::<ForkOrigin>(&states, super::lineage::LINEAGE_STATE, study, &trials)?;
         let estimates =
             decode_per_trial::<TrialEstimates>(&states, ESTIMATE_STATE, study, &trials)?;
 
@@ -173,19 +171,19 @@ impl StudySnapshot {
         pending_finalizations.sort_by_key(|record| record.key);
 
         let as_metric_value = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
-        record(
+        crate::telemetry::record(
             Metric::SnapshotTrials,
             Outcome::Ok,
             as_metric_value(view.len()),
             OperationId::NONE,
         );
-        record(
+        crate::telemetry::record(
             Metric::SnapshotStateEntries,
             Outcome::Ok,
             as_metric_value(state_entry_count),
             OperationId::NONE,
         );
-        record(
+        crate::telemetry::record(
             Metric::SnapshotPendingOutbox,
             Outcome::Ok,
             as_metric_value(pending_finalizations.len()),
@@ -233,7 +231,7 @@ impl StudySnapshot {
             // Use equal tie-break inputs: the front is a set of all trials
             // tied under the canonical relation, not the total trial-number
             // order used when selecting one best trial.
-            quality_cmp(candidate, 0, incumbent, 0, directions)
+            crate::pareto::quality_cmp(candidate, 0, incumbent, 0, directions)
         })
     }
 
@@ -276,7 +274,7 @@ impl StudySnapshot {
     /// [`Study::lineage`](crate::study::Study::lineage) returns.
     #[must_use]
     pub fn lineage(&self) -> Vec<LineageEntry> {
-        fork_lineage_with(&self.view, &self.origins)
+        super::lineage::fork_lineage_with(&self.view, &self.origins)
     }
 
     /// The [`Recipe`] that produced `leaf`.
@@ -285,7 +283,7 @@ impl StudySnapshot {
     ///
     /// As [`Study::recipe`](crate::study::Study::recipe).
     pub fn recipe(&self, leaf: TrialId) -> Result<Recipe> {
-        build_recipe(&self.view, &self.origins, leaf)
+        super::lineage::build_recipe(&self.view, &self.origins, leaf)
     }
 
     /// One trial's `atune.estimate` record: the final-stage estimates
@@ -302,7 +300,7 @@ impl StudySnapshot {
     /// returns.
     #[must_use]
     pub fn resource_ledger(&self) -> ResourceLedger {
-        build_ledger(
+        super::ledger::build_ledger(
             &self.view,
             &self.unit,
             &self.origins,
@@ -472,7 +470,6 @@ fn decode_fan(
 mod tests {
     use super::{CONSTRAINT_BLOB_KIND, CONSTRAINT_STATE, StudySnapshot, scalar_pareto_front};
     use crate::id::{StudyId, TrialId, TrialNumber};
-    use crate::pareto::quality_cmp;
     use crate::storage::{Cursor, Scope, SnapshotConsistency, StateBlob, StorageSnapshot};
     use crate::study::{Direction, StudyConfig, StudyView};
     use crate::trial::{FrozenTrial, TrialDelta, TrialState};
@@ -497,8 +494,9 @@ mod tests {
             SnapshotConsistency::BestEffort,
         );
 
-        let hydrated = StudySnapshot::from_storage(study, &StudyConfig::new("target"), snapshot)
-            .expect("foreign state must not be decoded");
+        let hydrated =
+            StudySnapshot::try_new_with_storage(study, &StudyConfig::new("target"), snapshot)
+                .expect("foreign state must not be decoded");
         assert!(hydrated.view().is_empty());
         assert!(hydrated.policies().is_empty());
     }
@@ -517,8 +515,9 @@ mod tests {
             SnapshotConsistency::BestEffort,
         );
 
-        let hydrated = StudySnapshot::from_storage(study, &StudyConfig::new("malformed"), snapshot)
-            .expect("malformed objective width is a stored observation");
+        let hydrated =
+            StudySnapshot::try_new_with_storage(study, &StudyConfig::new("malformed"), snapshot)
+                .expect("malformed objective width is a stored observation");
         assert_eq!(hydrated.view().all().next(), Some(&trial));
         assert!(hydrated.best_trial().is_none());
         assert_eq!(hydrated.pareto_front(), [] as [&FrozenTrial; 0]);
@@ -550,7 +549,7 @@ mod tests {
                 TrialDelta::new(u64::try_from(index).expect("fixture index") + 1, trial)
             })
             .collect();
-        StudySnapshot::from_storage(
+        StudySnapshot::try_new_with_storage(
             StudyId::new(1),
             config,
             StorageSnapshot::new(
@@ -698,7 +697,7 @@ mod tests {
                 TrialDelta::new(u64::try_from(index).expect("fixture index") + 1, trial)
             })
             .collect();
-        let error = StudySnapshot::from_storage(
+        let error = StudySnapshot::try_new_with_storage(
             StudyId::new(1),
             &config,
             StorageSnapshot::new(
@@ -731,7 +730,7 @@ mod tests {
             )
             .expect("encode canonical override"),
         )]);
-        let hydrated = StudySnapshot::from_storage(
+        let hydrated = StudySnapshot::try_new_with_storage(
             StudyId::new(1),
             &config,
             StorageSnapshot::new(
@@ -870,7 +869,7 @@ mod tests {
         let mut comparisons = 0;
         let front = scalar_pareto_front(&view, |candidate, incumbent| {
             comparisons += 1;
-            quality_cmp(candidate, 0, incumbent, 0, &directions)
+            crate::pareto::quality_cmp(candidate, 0, incumbent, 0, &directions)
         });
         assert_eq!(comparisons, 63, "one canonical comparison per later trial");
         assert_eq!(numbers(front), [63]);
@@ -903,7 +902,7 @@ mod tests {
                 .expect("encode second constraints"),
             ),
         ]);
-        let error = StudySnapshot::from_storage(
+        let error = StudySnapshot::try_new_with_storage(
             StudyId::new(1),
             &config,
             StorageSnapshot::new(

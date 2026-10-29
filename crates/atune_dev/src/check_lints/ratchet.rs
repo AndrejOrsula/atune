@@ -9,9 +9,9 @@ use syn::visit::{self, Visit};
 use syn::{Attribute, Item, Meta, Token};
 
 /// Maximum number of `#[expect(...)]` attributes.
-const EXPECT_CEILING: usize = 433;
+const EXPECT_CEILING: usize = 432;
 /// Maximum number of `too_many_lines` expectations.
-const TOO_MANY_LINES_CEILING: usize = 63;
+const TOO_MANY_LINES_CEILING: usize = 62;
 /// Maximum production `too_many_lines` expectations.
 const PRODUCTION_TOO_MANY_LINES_CEILING: usize = 33;
 
@@ -450,8 +450,8 @@ mod tests {
     #[test]
     fn baseline_at_ceiling_passes() {
         let production = "#[expect(clippy::too_many_lines)] fn a() {}\n".repeat(33);
-        let tests = "#[expect(clippy::too_many_lines)] fn a() {}\n".repeat(30)
-            + &"#[expect(unused)] fn b() {}\n".repeat(EXPECT_CEILING - 63);
+        let tests = "#[expect(clippy::too_many_lines)] fn a() {}\n".repeat(29)
+            + &"#[expect(unused)] fn b() {}\n".repeat(EXPECT_CEILING - 62);
         assert!(
             check_sources(vec![
                 pair("src/lib.rs", &production),

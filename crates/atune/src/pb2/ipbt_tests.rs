@@ -1,12 +1,21 @@
 //! Protocol, schedule, and independently calculated numerical regressions.
 #![expect(clippy::float_cmp, reason = "tests compare exact deterministic state")]
 
-use super::*;
+use super::{
+    Action, Assignment, Best, Direction, Distribution, Error, Ipbt, ProposalModel, Round, Snapshot,
+    SpaceSchema, StateBlob, Stream, TrainingRow, improvement_means, rounded_count,
+    sample_standardize,
+};
 use atune_core::space::{ParamSpec, ParamValue};
+use rand::RngExt;
 
 fn space() -> SpaceSchema {
-    SpaceSchema::new([ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap()])
-        .unwrap()
+    SpaceSchema::try_new([ParamSpec::try_new(
+        "x",
+        Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+    )
+    .unwrap()])
+    .unwrap()
 }
 
 fn population() -> Ipbt {
@@ -55,11 +64,11 @@ fn builder_validation() {
         Ipbt::builder(space(), 8, 10.0, 1.0).step_multiplier(0.0),
         Ipbt::builder(space(), 8, 10.0, 1.0).history(0),
         Ipbt::builder(space(), 8, 10.0, 1.0).candidates(0),
-        Ipbt::builder(SpaceSchema::new([]).unwrap(), 8, 10.0, 1.0),
+        Ipbt::builder(SpaceSchema::try_new([]).unwrap(), 8, 10.0, 1.0),
         Ipbt::builder(
-            SpaceSchema::new([ParamSpec::new(
+            SpaceSchema::try_new([ParamSpec::try_new(
                 "cat",
-                Distribution::cat_labels(["a", "b"]).unwrap(),
+                Distribution::try_new_with_categorical_labels(["a", "b"]).unwrap(),
             )
             .unwrap()])
             .unwrap(),
@@ -93,7 +102,8 @@ fn initial_survivors_and_exploit_are_exact() {
     let params: Vec<Assignment> = (0..16).map(|i| p.params(i).unwrap().clone()).collect();
     for slot in 0..16 {
         p.report_start(slot, -1.0).unwrap();
-        p.report(slot, count_as_f64(slot), true).unwrap();
+        p.report(slot, crate::gp::linalg::count_as_f64(slot), true)
+            .unwrap();
     }
     let actions = p.decide().unwrap();
     let retired: Vec<usize> = actions
@@ -130,22 +140,23 @@ fn initial_survivors_and_exploit_are_exact() {
 fn report_protocol_and_inactive_slots() {
     let mut p = population();
     let pristine = p.snapshot().unwrap();
-    p.decide().unwrap_err();
+    let _ = p.decide().unwrap_err();
     assert_eq!(p.snapshot().unwrap(), pristine);
-    p.report(0, 1.0, true).unwrap_err();
-    p.report_start(16, 0.0).unwrap_err();
+    let _ = p.report(0, 1.0, true).unwrap_err();
+    let _ = p.report_start(16, 0.0).unwrap_err();
     p.report_start(0, 0.0).unwrap();
-    p.report_start(0, 0.0).unwrap_err();
+    let _ = p.report_start(0, 0.0).unwrap_err();
     p.report(0, -1.0, true).unwrap();
-    p.report(0, 0.0, true).unwrap_err();
+    let _ = p.report(0, 0.0, true).unwrap_err();
     for slot in 1..16 {
         p.report_start(slot, 0.0).unwrap();
-        p.report(slot, count_as_f64(slot), true).unwrap();
+        p.report(slot, crate::gp::linalg::count_as_f64(slot), true)
+            .unwrap();
     }
     p.decide().unwrap();
-    p.report(0, 0.0, true).unwrap_err();
-    p.report_start(15, 0.0).unwrap_err();
-    p.decide().unwrap_err();
+    let _ = p.report(0, 0.0, true).unwrap_err();
+    let _ = p.report_start(15, 0.0).unwrap_err();
+    let _ = p.decide().unwrap_err();
 }
 
 #[test]
@@ -159,12 +170,12 @@ fn last_two_steps_and_once_only_floor_split() {
     let mut steps = Vec::new();
     while let Some(round) = p.round() {
         steps.push(round.step);
-        drive(&mut p, count_as_f64(steps.len()));
+        drive(&mut p, crate::gp::linalg::count_as_f64(steps.len()));
     }
     assert_eq!(steps, [5.0, 5.0, 5.0, 4.0, 5.0]);
     assert_eq!(p.clock(), 24.0);
-    p.decide().unwrap_err();
-    p.report(0, 1.0, true).unwrap_err();
+    let _ = p.decide().unwrap_err();
+    let _ = p.report(0, 1.0, true).unwrap_err();
     let mut p = Ipbt::builder(space(), 2, 23.0, 5.0)
         .oversample(1)
         .build()
@@ -172,7 +183,7 @@ fn last_two_steps_and_once_only_floor_split() {
     let mut steps = Vec::new();
     while let Some(round) = p.round() {
         steps.push(round.step);
-        drive(&mut p, count_as_f64(steps.len()));
+        drive(&mut p, crate::gp::linalg::count_as_f64(steps.len()));
     }
     assert_eq!(steps, [5.0, 5.0, 5.0, 4.0, 4.0]);
 }
@@ -305,7 +316,8 @@ fn restart_random_parameter_prefix_and_weight_counts_follow_configuration() {
         .build()
         .unwrap();
     drive(&mut p, 1.0);
-    let mut rng = rng_from_seed(seed_for(19, 2, Stream::Scheduler));
+    let mut rng =
+        atune_core::seed::rng_from_seed(atune_core::seed::seed_for(19, 2, Stream::Scheduler));
     let rank = p.rank();
     let donors = p.donors(&rank);
     for i in 0..p.slots() {
@@ -390,7 +402,7 @@ fn end_guard_disables_restarts_for_rest_of_campaign() {
 #[test]
 fn copula_and_sample_standardization_hand_checked() {
     // Upper ranks, including tied 1s: ranks [4,2,2,3]/5.
-    let transformed = copula_standardize(&[3.0, 1.0, 1.0, 2.0]);
+    let transformed = super::super::proposal::copula_standardize(&[3.0, 1.0, 1.0, 2.0]);
     for (got, want) in transformed.iter().zip([
         0.841_621_233_572_914_3,
         -0.253_347_103_135_799_7,
@@ -447,7 +459,8 @@ fn training_rows_use_campaign_time_previous_reward_and_trial_groups() {
     let mut p = population();
     for i in 0..16 {
         p.report_start(i, 1.0).unwrap();
-        p.report(i, count_as_f64(i) + 2.0, true).unwrap();
+        p.report(i, crate::gp::linalg::count_as_f64(i) + 2.0, true)
+            .unwrap();
     }
     p.decide().unwrap();
     let data = p.training_rows();
@@ -455,7 +468,7 @@ fn training_rows_use_campaign_time_previous_reward_and_trial_groups() {
     for (row, slot) in data.iter().zip(8..16) {
         assert_eq!(row.time, 2.0);
         assert_eq!(row.context, -1.0);
-        assert_eq!(row.y, -(count_as_f64(slot) + 1.0) / 2.0);
+        assert_eq!(row.y, -(crate::gp::linalg::count_as_f64(slot) + 1.0) / 2.0);
     }
     let anchor = p.state.members[8].fitness.unwrap();
     for i in p.active() {
@@ -514,8 +527,8 @@ fn pending_fantasies_keep_mean_and_reduce_latent_variance() {
             y: -0.5,
         },
     ];
-    let base = ProposalModel::fit(&rows, -2.0, 2.0, &[]).unwrap();
-    let fantasy = ProposalModel::fit(&rows, -2.0, 2.0, &[vec![0.4]]).unwrap();
+    let base = ProposalModel::new(&rows, -2.0, 2.0, &[]).unwrap();
+    let fantasy = ProposalModel::new(&rows, -2.0, 2.0, &[vec![0.4]]).unwrap();
     let (mean, variance) = base
         .gp
         .posterior_standardized(base.time, &[0.4, base.context]);
@@ -531,25 +544,28 @@ fn pending_fantasies_keep_mean_and_reduce_latent_variance() {
 
 #[test]
 fn integer_half_cell_log_and_stepped_decode_stay_in_space() {
-    let axes = vec![("i".into(), Distribution::int(1, 4).unwrap())];
+    let axes = vec![("i".into(), Distribution::try_new_with_int(1, 4).unwrap())];
     for (value, unit) in [(1, 0.125), (2, 0.375), (3, 0.625), (4, 0.875)] {
         let mut params = Assignment::new();
         params.insert("i", ParamValue::I64(value));
-        assert_eq!(encode(&axes, &params).unwrap(), [unit]);
-        assert_eq!(decode(&axes, &[unit], true).unwrap(), params);
+        assert_eq!(super::encode(&axes, &params).unwrap(), [unit]);
+        assert_eq!(super::decode(&axes, &[unit], true).unwrap(), params);
     }
     let axes = vec![
-        ("lr".into(), Distribution::float_log(1e-5, 1e-1).unwrap()),
-        ("i".into(), Distribution::int(1, 4).unwrap()),
+        (
+            "lr".into(),
+            Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
+        ),
+        ("i".into(), Distribution::try_new_with_int(1, 4).unwrap()),
     ];
     for u in [0.0, 0.1, 0.5, 1.0] {
-        let params = decode(&axes, &[u, u], true).unwrap();
+        let params = super::decode(&axes, &[u, u], true).unwrap();
         for (name, dist) in &axes {
             assert!(dist.contains(params.get(name).unwrap()));
         }
     }
     assert!(
-        (decode(&axes, &[0.5, 0.5], true)
+        (super::decode(&axes, &[0.5, 0.5], true)
             .unwrap()
             .get("lr")
             .unwrap()
@@ -577,15 +593,19 @@ fn determinism_report_order_and_direction_sign_invariance() {
             if a.state.evaluate_start {
                 a.report_start(slot, -1.0).unwrap();
             }
-            a.report(slot, f64::from(round) + count_as_f64(slot), true)
-                .unwrap();
+            a.report(
+                slot,
+                f64::from(round) + crate::gp::linalg::count_as_f64(slot),
+                true,
+            )
+            .unwrap();
         }
         for &slot in slots.iter().rev() {
             if b.state.evaluate_start {
                 b.report_start(slot, -1.0).unwrap();
                 minimize.report_start(slot, 1.0).unwrap();
             }
-            let fitness = f64::from(round) + count_as_f64(slot);
+            let fitness = f64::from(round) + crate::gp::linalg::count_as_f64(slot);
             b.report(slot, fitness, true).unwrap();
             minimize.report(slot, -fitness, true).unwrap();
         }
@@ -641,38 +661,41 @@ fn snapshot_rejects_wrong_kind_version_configuration_and_corruption_atomically()
     let original = p.state.clone();
     let mut wrong = blob.clone();
     wrong.kind = "elsewhere".into();
-    p.restore(&wrong).unwrap_err();
+    let _ = p.restore(&wrong).unwrap_err();
     let mut wrong = blob.clone();
     wrong.version = 2;
-    p.restore(&wrong).unwrap_err();
+    let _ = p.restore(&wrong).unwrap_err();
     let mut other = Ipbt::builder(space(), 8, 1000.0, 1.0)
         .seed(8)
         .history(8)
         .build()
         .unwrap();
-    other.restore(&blob).unwrap_err();
+    let _ = other.restore(&blob).unwrap_err();
     let mut other = Ipbt::builder(space(), 8, 1000.0, 1.0)
         .seed(7)
         .history(9)
         .build()
         .unwrap();
-    other.restore(&blob).unwrap_err();
+    let _ = other.restore(&blob).unwrap_err();
     let mut decoded: Snapshot = blob.decode().unwrap();
     decoded.state.members[15].source = Some(usize::MAX);
 
-    p.restore(&StateBlob::encode("atune.ipbt", 1, &decoded).unwrap())
+    let _ = p
+        .restore(&StateBlob::encode("atune.ipbt", 1, &decoded).unwrap())
         .unwrap_err();
     assert_eq!(p.state, original);
     let mut decoded: Snapshot = blob.decode().unwrap();
     decoded.state.rows[0].source = usize::MAX;
 
-    p.restore(&StateBlob::encode("atune.ipbt", 1, &decoded).unwrap())
+    let _ = p
+        .restore(&StateBlob::encode("atune.ipbt", 1, &decoded).unwrap())
         .unwrap_err();
     assert_eq!(p.state, original);
     let mut decoded: Snapshot = blob.decode().unwrap();
     decoded.state.members[15].theta[0] = -1.0;
 
-    p.restore(&StateBlob::encode("atune.ipbt", 1, &decoded).unwrap())
+    let _ = p
+        .restore(&StateBlob::encode("atune.ipbt", 1, &decoded).unwrap())
         .unwrap_err();
 }
 
@@ -684,7 +707,7 @@ fn invalid_fitness_never_donates_archives_or_adds_rows() {
         let (fitness, feasible) = match slot {
             15 => (f64::NAN, true),
             14 => (1e6, false),
-            _ => (count_as_f64(slot), true),
+            _ => (crate::gp::linalg::count_as_f64(slot), true),
         };
         p.report(slot, fitness, feasible).unwrap();
     }
@@ -734,7 +757,8 @@ fn end_to_end_synthetic_learners_spend_budget_and_keep_best_checkpoint() {
     let mut archived = Vec::new();
     let mut charged = 0.0;
     while let Some(round) = p.round() {
-        charged += round.step * count_as_f64(round.slots.len()) / count_as_f64(p.members());
+        charged += round.step * crate::gp::linalg::count_as_f64(round.slots.len())
+            / crate::gp::linalg::count_as_f64(p.members());
         for &slot in &round.slots {
             if round.evaluate_start {
                 p.report_start(slot, weights[slot]).unwrap();
@@ -776,7 +800,8 @@ fn default_restart_has_exact_uniform_prefix_and_bo_box() {
     let (data, centre, context) = p.restart_data();
     assert_eq!(context, 0.0);
     assert_eq!(data.len(), 8);
-    let mut rng = rng_from_seed(seed_for(7, 4, Stream::Scheduler));
+    let mut rng =
+        atune_core::seed::rng_from_seed(atune_core::seed::seed_for(7, 4, Stream::Scheduler));
     let donors = p.donors(&p.rank());
     for i in 0..p.slots() {
         if !donors.contains(&i) {
@@ -798,7 +823,8 @@ fn no_improvement_rows_use_uniform_fallback_and_random_labels() {
     let mut p = population();
     for i in 0..16 {
         p.report_start(i, f64::NAN).unwrap();
-        p.report(i, count_as_f64(i), true).unwrap();
+        p.report(i, crate::gp::linalg::count_as_f64(i), true)
+            .unwrap();
     }
     let actions = p.decide().unwrap();
     assert_eq!(
@@ -847,7 +873,8 @@ fn odd_population_half_quantile_keeps_overlapping_top_and_bottom() {
         .unwrap();
     for slot in 0..3 {
         p.report_start(slot, 0.0).unwrap();
-        p.report(slot, count_as_f64(slot), true).unwrap();
+        p.report(slot, crate::gp::linalg::count_as_f64(slot), true)
+            .unwrap();
     }
     let actions = p.decide().unwrap();
     let copies: Vec<(usize, usize)> = actions

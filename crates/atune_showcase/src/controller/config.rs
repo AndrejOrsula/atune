@@ -2,12 +2,15 @@
 
 use std::sync::Arc;
 
-use atune::prelude::{Budget, Direction, Study, StudyConfig};
 use atune::sampler::{Cmaes, Dehb};
 use atune::space::{Distribution, ParamSpec, SpaceSchema};
+use atune::{Budget, Direction, Study, StudyConfig};
 use atune_core::space::MAX_GRID_POINTS;
 
-use crate::{cartpole, landscape, problem::Problem, training::STEPS};
+use crate::cartpole;
+use crate::landscape;
+use crate::problem::Problem;
+use crate::training::STEPS;
 
 use super::sampler::BuiltSampler;
 use super::{SamplerChoice, SchedulerChoice};
@@ -48,7 +51,7 @@ pub struct RunConfig {
 impl RunConfig {
     /// A browser demo run with the defaults: seed 42, 100 trials.
     #[must_use]
-    pub const fn demo(
+    pub const fn new_with_demo(
         problem: Problem,
         sampler: SamplerChoice,
         scheduler: SchedulerChoice,
@@ -223,14 +226,14 @@ fn space(config: &RunConfig) -> atune::Result<SpaceSchema> {
         .map(|bound| {
             let distribution = if config.sampler == SamplerChoice::Grid {
                 let step = (bound.high - bound.low) / grid_intervals(config);
-                Distribution::float_step(bound.low, bound.high, step)?
+                Distribution::try_new_with_stepped_float(bound.low, bound.high, step)?
             } else {
-                Distribution::float(bound.low, bound.high)?
+                Distribution::try_new_with_float(bound.low, bound.high)?
             };
-            ParamSpec::new(bound.name, distribution)
+            ParamSpec::try_new(bound.name, distribution)
         })
         .collect::<atune::Result<Vec<_>>>()?;
-    SpaceSchema::new(specs)
+    SpaceSchema::try_new(specs)
 }
 
 /// The intervals per axis of Grid's lattice: one fewer than its points.
@@ -261,7 +264,7 @@ pub(super) struct NewStudy {
     pub(super) cmaes: Option<Arc<Cmaes>>,
 }
 
-pub(super) fn new_study(config: &RunConfig) -> atune::Result<NewStudy> {
+pub(super) fn try_new_study(config: &RunConfig) -> atune::Result<NewStudy> {
     let space = space(config)?;
     let BuiltSampler {
         sampler,
@@ -276,7 +279,7 @@ pub(super) fn new_study(config: &RunConfig) -> atune::Result<NewStudy> {
     }
     let mut builder = Study::builder()
         .sampler(sampler)
-        .budget(Budget::trials(config.budget));
+        .budget(Budget::new_with_trials(config.budget));
     if let Some(scheduler) = config.scheduler.build()? {
         builder = builder.scheduler(scheduler);
     }

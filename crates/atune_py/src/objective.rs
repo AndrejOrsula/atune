@@ -1,7 +1,7 @@
 //! Python callback bridging for core objective and scheduler seams.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, OnceLock};
 
 use atune_facade::clock::{Clock, SystemClock};
 use atune_facade::objective::{Objective, Outcome, TrialCtx};
@@ -137,22 +137,16 @@ pub(crate) fn validated_callbacks(
 /// One shared first-exception slot for objective and callback failures.
 #[derive(Debug, Default)]
 pub(crate) struct ErrSlot {
-    err: Mutex<Option<PyErr>>,
+    err: OnceLock<PyErr>,
 }
 
 impl ErrSlot {
     pub(crate) fn record(&self, error: PyErr) {
-        let mut guard = self.err.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.is_none() {
-            *guard = Some(error);
-        }
+        let _ = self.err.set(error);
     }
 
-    pub(crate) fn take(&self) -> Option<PyErr> {
-        self.err
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+    pub(crate) fn read(&self, py: Python<'_>) -> Option<PyErr> {
+        self.err.get().map(|error| error.clone_ref(py))
     }
 }
 
@@ -250,32 +244,46 @@ pub(crate) struct PyObjective {
     errors: Arc<ErrSlot>,
     catch: Option<Py<PyTuple>>,
     study: Arc<atune_facade::Study>,
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl PyObjective {
     pub(crate) fn new(obj: Py<PyAny>, study: Arc<atune_facade::Study>) -> Self {
-        Self::with(obj, Arc::new(ErrSlot::default()), None, study)
+        Self::new_with_callbacks(obj, Arc::new(ErrSlot::default()), None, study, None)
     }
 
-    pub(crate) fn with(
+    pub(crate) fn new_with_callbacks(
         obj: Py<PyAny>,
         errors: Arc<ErrSlot>,
         catch: Option<Py<PyTuple>>,
         study: Arc<atune_facade::Study>,
+        stop: Option<Arc<AtomicBool>>,
     ) -> Self {
         Self {
             obj,
             errors,
             catch,
             study,
+            stop,
         }
     }
 
-    pub(crate) fn take_err(&self) -> Option<PyErr> {
-        self.errors.take()
+    pub(crate) fn read_err(&self, py: Python<'_>) -> Option<PyErr> {
+        self.errors.read(py)
     }
 
     fn record_err(&self, py: Python<'_>, error: PyErr) {
+        // Process-control exceptions always escape `optimize`, even when the
+        // caller catches BaseException. Core still finalizes this trial first.
+        if error.is_instance_of::<pyo3::exceptions::PyKeyboardInterrupt>(py)
+            || error.is_instance_of::<pyo3::exceptions::PySystemExit>(py)
+        {
+            if let Some(stop) = &self.stop {
+                stop.store(true, Ordering::SeqCst);
+            }
+            self.errors.record(error);
+            return;
+        }
         if self
             .catch
             .as_ref()

@@ -141,16 +141,16 @@ impl ser::Error for Stop {
     }
 }
 
-impl<'a> Serializer for &'a mut Probe {
+impl<'probe> Serializer for &'probe mut Probe {
     type Ok = ();
     type Error = Stop;
-    type SerializeSeq = Elements<'a>;
-    type SerializeTuple = Elements<'a>;
-    type SerializeTupleStruct = Elements<'a>;
-    type SerializeTupleVariant = Elements<'a>;
-    type SerializeMap = Entries<'a>;
-    type SerializeStruct = Fields<'a>;
-    type SerializeStructVariant = Fields<'a>;
+    type SerializeSeq = Elements<'probe>;
+    type SerializeTuple = Elements<'probe>;
+    type SerializeTupleStruct = Elements<'probe>;
+    type SerializeTupleVariant = Elements<'probe>;
+    type SerializeMap = Entries<'probe>;
+    type SerializeStruct = Fields<'probe>;
+    type SerializeStructVariant = Fields<'probe>;
 
     fn serialize_bool(self, _v: bool) -> Result<(), Stop> {
         Ok(())
@@ -259,11 +259,11 @@ impl<'a> Serializer for &'a mut Probe {
         self.enter(Segment::Name(variant), value)
     }
 
-    fn serialize_seq(self, _len: Option<usize>) -> Result<Elements<'a>, Stop> {
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Elements<'probe>, Stop> {
         Ok(Elements::new(self, false))
     }
 
-    fn serialize_tuple(self, _len: usize) -> Result<Elements<'a>, Stop> {
+    fn serialize_tuple(self, _len: usize) -> Result<Elements<'probe>, Stop> {
         Ok(Elements::new(self, false))
     }
 
@@ -271,7 +271,7 @@ impl<'a> Serializer for &'a mut Probe {
         self,
         _name: &'static str,
         _len: usize,
-    ) -> Result<Elements<'a>, Stop> {
+    ) -> Result<Elements<'probe>, Stop> {
         Ok(Elements::new(self, false))
     }
 
@@ -281,16 +281,16 @@ impl<'a> Serializer for &'a mut Probe {
         _variant_index: u32,
         variant: &'static str,
         _len: usize,
-    ) -> Result<Elements<'a>, Stop> {
+    ) -> Result<Elements<'probe>, Stop> {
         self.path.push(Segment::Name(variant));
         Ok(Elements::new(self, true))
     }
 
-    fn serialize_map(self, _len: Option<usize>) -> Result<Entries<'a>, Stop> {
+    fn serialize_map(self, _len: Option<usize>) -> Result<Entries<'probe>, Stop> {
         Ok(Entries { probe: self })
     }
 
-    fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Fields<'a>, Stop> {
+    fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Fields<'probe>, Stop> {
         Ok(Fields {
             probe: self,
             variant: false,
@@ -303,7 +303,7 @@ impl<'a> Serializer for &'a mut Probe {
         _variant_index: u32,
         variant: &'static str,
         _len: usize,
-    ) -> Result<Fields<'a>, Stop> {
+    ) -> Result<Fields<'probe>, Stop> {
         self.path.push(Segment::Name(variant));
         Ok(Fields {
             probe: self,
@@ -320,8 +320,8 @@ impl<'a> Serializer for &'a mut Probe {
 /// The elements of a sequence, tuple, tuple struct or tuple variant, walked
 /// by index.
 #[derive(Debug)]
-struct Elements<'a> {
-    probe: &'a mut Probe,
+struct Elements<'probe> {
+    probe: &'probe mut Probe,
     /// The next element's index.
     next: usize,
     /// Whether a tuple variant's name segment is on the path, to leave at
@@ -329,8 +329,8 @@ struct Elements<'a> {
     variant: bool,
 }
 
-impl<'a> Elements<'a> {
-    const fn new(probe: &'a mut Probe, variant: bool) -> Self {
+impl<'probe> Elements<'probe> {
+    const fn new(probe: &'probe mut Probe, variant: bool) -> Self {
         Self {
             probe,
             next: 0,
@@ -409,8 +409,8 @@ impl SerializeTupleVariant for Elements<'_> {
 
 /// The fields of a struct or struct variant, walked by name.
 #[derive(Debug)]
-struct Fields<'a> {
-    probe: &'a mut Probe,
+struct Fields<'probe> {
+    probe: &'probe mut Probe,
     /// Whether a struct variant's name segment is on the path, to leave at
     /// [`end`](Fields::end).
     variant: bool,
@@ -469,8 +469,8 @@ impl SerializeStructVariant for Fields<'_> {
 /// [`serialize_value`](SerializeMap::serialize_value) walks the value and
 /// leaves it.
 #[derive(Debug)]
-struct Entries<'a> {
-    probe: &'a mut Probe,
+struct Entries<'probe> {
+    probe: &'probe mut Probe,
 }
 
 impl SerializeMap for Entries<'_> {
@@ -506,8 +506,8 @@ impl SerializeMap for Entries<'_> {
 /// unit, bytes) stop the walk without a hit, so the real serializer reports its
 /// own error.
 #[derive(Debug)]
-struct KeyWriter<'a> {
-    out: &'a mut String,
+struct KeyWriter<'output> {
+    out: &'output mut String,
 }
 
 impl KeyWriter<'_> {

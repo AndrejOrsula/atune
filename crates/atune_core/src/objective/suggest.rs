@@ -4,8 +4,7 @@
 use super::TrialCtx;
 use crate::error::{Error, Result};
 use crate::space::{Distribution, Open, ParamValue, Scale};
-use crate::storage::FencedMutation;
-use crate::study::runtime::sole_value;
+use crate::storage::{FencedMutation, ParamWrite};
 use crate::study::space_policy;
 use core::ops::RangeInclusive;
 
@@ -31,7 +30,7 @@ impl TrialCtx<'_> {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`] if the range is malformed (see
-    /// [`Distribution::new_float`]); [`Error::Incompatible`] if the name was
+    /// [`Distribution::try_new_with_float_options`]); [`Error::Incompatible`] if the name was
     /// already used with an incompatible distribution;
     /// [`Error::TrialPruned`] if the trial was pruned meanwhile.
     pub fn suggest_f64(
@@ -40,7 +39,8 @@ impl TrialCtx<'_> {
         range: RangeInclusive<f64>,
         scale: Scale,
     ) -> Result<f64> {
-        let dist = Distribution::new_float(*range.start(), *range.end(), scale.is_log(), None)?;
+        let dist =
+            Distribution::try_new_with_float_options(*range.start(), *range.end(), scale, None)?;
         let value = self.suggest(name, &dist)?;
         value
             .as_f64()
@@ -58,7 +58,7 @@ impl TrialCtx<'_> {
         range: RangeInclusive<i64>,
         scale: Scale,
     ) -> Result<i64> {
-        let dist = Distribution::new_int(*range.start(), *range.end(), scale.is_log(), 1)?;
+        let dist = Distribution::try_new_with_int_options(*range.start(), *range.end(), scale, 1)?;
         let value = self.suggest(name, &dist)?;
         value
             .as_i64()
@@ -75,8 +75,14 @@ impl TrialCtx<'_> {
     ///
     /// As [`suggest_f64`](TrialCtx::suggest_f64), plus
     /// [`Error::InvalidSpace`] if `choices` is empty or contains duplicates.
-    pub fn suggest_cat(&mut self, name: &str, choices: &[&str]) -> Result<usize> {
-        let dist = Distribution::cat_labels(choices.iter().copied())?;
+    pub fn suggest_cat<I>(&mut self, name: &str, choices: I) -> Result<usize>
+    where
+        I: IntoIterator,
+        I::Item: AsRef<str>,
+    {
+        let dist = Distribution::try_new_with_categorical_labels(
+            choices.into_iter().map(|choice| choice.as_ref().to_owned()),
+        )?;
         let value = self.suggest(name, &dist)?;
         let index = value
             .as_cat()
@@ -96,7 +102,7 @@ impl TrialCtx<'_> {
     ///
     /// As [`suggest_f64`](TrialCtx::suggest_f64).
     pub fn suggest_bool(&mut self, name: &str) -> Result<bool> {
-        let value = self.suggest(name, &Distribution::boolean())?;
+        let value = self.suggest(name, &Distribution::new_with_boolean())?;
         value
             .as_bool()
             .ok_or_else(|| wrong_kind(name, "boolean", value))
@@ -435,11 +441,12 @@ impl TrialCtx<'_> {
         // and must not write to that immutable record, so a read-only context
         // resolves the value without persisting it.
         if !already_persisted && !self.run.params_are_settled() {
-            self.run.fenced_mutate(FencedMutation::WriteParams(vec![(
-                name.to_owned(),
-                dist.clone(),
-                value,
-            )]))?;
+            self.run
+                .fenced_mutate(FencedMutation::WriteParams(vec![ParamWrite {
+                    name: name.to_owned(),
+                    distribution: dist.clone(),
+                    value,
+                }]))?;
         }
         self.run.resolved.insert(name, value);
         self.run.recorded.insert(name.to_owned(), dist.clone());
@@ -463,7 +470,7 @@ impl TrialCtx<'_> {
 
         // 3. A single-valued support is assigned, never sampled.
         if dist.is_single_valued() {
-            let value = sole_value(dist)?;
+            let value = crate::study::runtime::sole_value(dist)?;
             let persisted = self.run.space.distribution(name) == Some(dist)
                 && self.run.relative.get(name) == Some(&value);
             return Ok((value, persisted));
@@ -507,9 +514,15 @@ impl TrialCtx<'_> {
 
         // 5. Anything the relative space did not cover.
         let sampler = self.run.sampler;
-        let value = self
-            .run
-            .seam_call(|| sampler.sample_independent(&self.run.view, &self.meta, name, dist))?;
+        let value = self.run.seam_call(|| {
+            crate::sampler::Sampler::sample_independent(
+                sampler,
+                &self.run.view,
+                &self.meta,
+                name,
+                dist,
+            )
+        })?;
         if !dist.contains(&value) {
             return Err(Error::Sampler(format!(
                 "sampled {value:?} for `{name}`, which is outside {dist:?}"
@@ -529,5 +542,75 @@ fn wrong_kind(name: &str, expected: &str, value: ParamValue) -> Error {
     Error::OutOfRange {
         param: name.to_owned(),
         detail: format!("expected a {expected} value, got {value:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::clock::ManualClock;
+    use crate::error::Error;
+    use crate::sampler::Random;
+    use crate::space::Distribution;
+    use crate::study::{Budget, Study, StudyConfig};
+    use std::sync::Arc;
+
+    fn study() -> Study {
+        Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::new())
+            .create(StudyConfig::new("suggest-cat-iterator").with_seed(42))
+            .unwrap()
+    }
+
+    #[test]
+    fn suggest_cat_accepts_lazy_and_owned_label_iterators() {
+        let study = study();
+        let labels = [
+            String::from("adam"),
+            String::from("ignored"),
+            String::from("rmsprop"),
+        ];
+        let mut ctx = study.ask().unwrap().unwrap();
+        let seed = ctx.meta().sampler_seed;
+        let got = ctx
+            .suggest_cat("optimizer", labels.iter().step_by(2).map(String::as_str))
+            .unwrap();
+        let expected_dist =
+            Distribution::try_new_with_categorical_labels(["adam", "rmsprop"]).unwrap();
+        assert_eq!(ctx.distribution("optimizer"), Some(&expected_dist));
+        assert_eq!(
+            got,
+            usize::try_from(
+                Random::new()
+                    .draw(seed, "optimizer", &expected_dist)
+                    .unwrap()
+                    .as_cat()
+                    .unwrap(),
+            )
+            .unwrap()
+        );
+
+        let mut ctx = study.ask().unwrap().unwrap();
+        let owned: [String; 2] = [String::from("sgd"), String::from("adam")];
+        let got = ctx.suggest_cat("optimizer_owned", owned).unwrap();
+        assert_eq!(
+            ctx.distribution("optimizer_owned"),
+            Some(&Distribution::try_new_with_categorical_labels(["sgd", "adam"]).unwrap())
+        );
+        assert!(got < 2);
+    }
+
+    #[test]
+    fn suggest_cat_keeps_invalid_choice_errors_typed() {
+        let study = study();
+        let mut ctx = study.ask().unwrap().unwrap();
+        assert!(matches!(
+            ctx.suggest_cat("empty", std::iter::empty::<&str>()),
+            Err(Error::InvalidSpace(_))
+        ));
+        assert!(matches!(
+            ctx.suggest_cat("duplicate", ["adam", "adam"]),
+            Err(Error::InvalidSpace(_))
+        ));
     }
 }

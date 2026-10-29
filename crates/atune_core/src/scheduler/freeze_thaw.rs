@@ -94,539 +94,26 @@
 //! reads depends on completion order, so — like every history-dependent scheduler
 //! — a freeze-thaw study is **replayable, not
 //! pre-determined**.
-use super::rung::{is_promotable, occupies_population};
-use super::{Command, Decision, Scheduler, SchedulerState};
-use crate::error::Result;
-use crate::id::TrialId;
-use crate::storage::StateBlob;
-use crate::study::{Direction, StudyView};
-use crate::trial::{FrozenTrial, TrialMeta, TrialState};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::sync::{Mutex, PoisonError};
-
+mod policy;
 mod pow3;
 
+#[cfg(doc)]
+use super::{Command, Decision, Scheduler};
+
+pub use policy::{
+    DEFAULT_FREEZE_FACTOR, DEFAULT_KAPPA, DEFAULT_MIN_POINTS, FREEZE_THAW_BLOB_KIND,
+    FREEZE_THAW_BLOB_VERSION, FreezeThaw,
+};
 pub use pow3::{MIN_ALPHA, Pow3Fit, REMAINING_FACTOR, fit_pow3};
-
-/// The default minimum number of curve points before a trial can be modelled.
-///
-/// The pow-3 fit has three free parameters, so four points is the smallest curve
-/// that over-determines it; below this a trial always [continues](Decision::Continue).
-pub const DEFAULT_MIN_POINTS: usize = 4;
-
-/// The default reduction factor `η` for the extrapolated-asymptote promotion
-/// rule: keep the top half of the field by predicted asymptote, freeze the rest.
-///
-/// Named distinctly from [`AshaPruner`](super::AshaPruner)'s
-/// [`DEFAULT_REDUCTION_FACTOR`](super::DEFAULT_REDUCTION_FACTOR) because freeze-thaw
-/// surveys aggressively (a factor of two decides with a single competitor), where
-/// ASHA's default keeps the top third.
-pub const DEFAULT_FREEZE_FACTOR: u32 = 2;
-
-/// The default acquisition exploration coefficient `κ` in `ĉ + κ·σ̂`.
-///
-/// One residual standard deviation of optimism — the UCB member of the
-/// MFPI/UCB family the resume rule is drawn from. Larger `κ` thaws more
-/// uncertain trials; `0` thaws purely by predicted
-/// asymptote.
-pub const DEFAULT_KAPPA: f64 = 1.0;
-
-/// The `kind` tag of the persisted curve-store [`StateBlob`].
-pub const FREEZE_THAW_BLOB_KIND: &str = "atune.freeze_thaw";
-
-/// The schema version of the [`FREEZE_THAW_BLOB_KIND`] payload.
-pub const FREEZE_THAW_BLOB_VERSION: u32 = 1;
-
-/// The accumulated partial curves `FreezeThaw` persists — the reason it is a
-/// stateful scheduler.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-struct CurveStore {
-    /// `trial id → [(step, value)]`, one entry per trial that has reported.
-    ///
-    /// Keyed by the raw trial id so it round-trips through JSON unchanged; kept
-    /// sorted and de-duplicated by step.
-    curves: BTreeMap<u64, Vec<(u64, f64)>>,
-}
-
-/// The freeze-thaw scheduler: pause many, extrapolate, resume the promising few.
-///
-/// See the module documentation for the model, the pause and resume rules, the
-/// state contract and the determinism statement.
-///
-/// ```
-/// use atune_core::scheduler::FreezeThaw;
-///
-/// // Decide every 1 resource unit, model from 4 points, keep the top half by
-/// // extrapolated asymptote, thaw with one σ of optimism.
-/// let ft = FreezeThaw::new(1)?;
-/// assert_eq!(ft.interval(), 1);
-/// # Ok::<(), atune_core::Error>(())
-/// ```
-#[derive(Debug)]
-pub struct FreezeThaw {
-    /// The cadence, in the study's [`ResourceUnit`](crate::study::ResourceUnit),
-    /// at which a pause may be decided.
-    interval: u64,
-    /// The minimum number of curve points before a trial is modelled.
-    min_points: usize,
-    /// The reduction factor `η` of the extrapolated-asymptote promotion rule.
-    reduction_factor: u32,
-    /// The acquisition exploration coefficient `κ`.
-    kappa: f64,
-    /// Which objective dimension to model (single-objective only).
-    obj: usize,
-    /// The accumulated partial curves, behind interior mutability so `&self`
-    /// suffices (the study holds `Arc<dyn Scheduler>`).
-    store: Mutex<CurveStore>,
-}
-
-impl FreezeThaw {
-    /// Builds a freeze-thaw scheduler that decides every `interval` resource
-    /// units, with [`DEFAULT_MIN_POINTS`], [`DEFAULT_FREEZE_FACTOR`] and
-    /// [`DEFAULT_KAPPA`].
-    ///
-    /// # Errors
-    ///
-    /// [`Error::InvalidSpace`](crate::error::Error::InvalidSpace) if `interval`
-    /// is `0` — an interval of zero would try to decide before a trial has run,
-    /// exactly as a [`Pbt`](super::Pbt) interval of zero does.
-    pub fn new(interval: u64) -> Result<Self> {
-        if interval == 0 {
-            return Err(crate::error::Error::InvalidSpace(
-                "a FreezeThaw interval must be >= 1: an interval of 0 would decide before a trial \
-                 has trained"
-                    .into(),
-            ));
-        }
-        Ok(Self {
-            interval,
-            min_points: DEFAULT_MIN_POINTS,
-            reduction_factor: DEFAULT_FREEZE_FACTOR,
-            kappa: DEFAULT_KAPPA,
-            obj: 0,
-            store: Mutex::new(CurveStore::default()),
-        })
-    }
-
-    /// Sets the minimum number of curve points before a trial is modelled
-    /// (clamped to at least three — the pow-3 fit needs three parameters).
-    #[must_use]
-    pub fn with_min_points(mut self, min_points: usize) -> Self {
-        self.min_points = min_points.max(3);
-        self
-    }
-
-    /// Sets the reduction factor `η` of the extrapolated-asymptote promotion rule
-    /// (clamped to at least [`MIN_REDUCTION_FACTOR`](super::MIN_REDUCTION_FACTOR)).
-    #[must_use]
-    pub fn with_reduction_factor(mut self, reduction_factor: u32) -> Self {
-        self.reduction_factor = reduction_factor.max(super::MIN_REDUCTION_FACTOR);
-        self
-    }
-
-    /// Sets the acquisition exploration coefficient `κ` (clamped to be
-    /// non-negative).
-    #[must_use]
-    pub fn with_kappa(mut self, kappa: f64) -> Self {
-        self.kappa = if kappa.is_finite() {
-            kappa.max(0.0)
-        } else {
-            0.0
-        };
-        self
-    }
-
-    /// Selects which objective dimension `FreezeThaw` models (default `0`).
-    #[must_use]
-    pub const fn with_objective(mut self, obj: usize) -> Self {
-        self.obj = obj;
-        self
-    }
-
-    /// The cadence at which a pause may be decided.
-    #[must_use]
-    pub const fn interval(&self) -> u64 {
-        self.interval
-    }
-
-    /// The minimum number of curve points before a trial is modelled.
-    #[must_use]
-    pub const fn min_points(&self) -> usize {
-        self.min_points
-    }
-
-    /// The reduction factor `η` of the extrapolated-asymptote promotion rule.
-    #[must_use]
-    pub const fn reduction_factor(&self) -> u32 {
-        self.reduction_factor
-    }
-
-    /// The acquisition exploration coefficient `κ`.
-    #[must_use]
-    pub const fn kappa(&self) -> f64 {
-        self.kappa
-    }
-
-    /// Locks the curve store, recovering from a poisoned mutex rather than
-    /// panicking (a poisoned lock only means some thread panicked while holding
-    /// it; the curves are still valid data).
-    fn lock(&self) -> std::sync::MutexGuard<'_, CurveStore> {
-        self.store.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Records `(step, value)` on `trial`'s accumulated curve, replacing any
-    /// point already at that step and keeping the curve sorted by step.
-    fn record_point(&self, trial: TrialId, step: u64, value: f64) {
-        let mut store = self.lock();
-        let curve = store.curves.entry(trial.get()).or_default();
-        match curve.binary_search_by_key(&step, |&(s, _)| s) {
-            Ok(index) => curve[index].1 = value,
-            Err(index) => curve.insert(index, (step, value)),
-        }
-    }
-
-    /// A copy of `trial`'s accumulated curve, or empty if it has reported none.
-    fn curve_of(&self, trial: TrialId) -> Vec<(u64, f64)> {
-        self.lock()
-            .curves
-            .get(&trial.get())
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    /// The full `(step, value)` curve to model the **reporting** trial from,
-    /// merging what the store still holds with what the ask-time view already
-    /// carries for it.
-    ///
-    /// The store is the source of truth for a *fresh* reporter (it is absent from
-    /// the ask-time [`StudyView`], created after that sync — the module doc's
-    /// stateful-scheduler premise), so for one the merge is exactly the store
-    /// curve. A *resumed* reporter, by contrast, **is** in the view — as the
-    /// paused trial it was — with its pre-pause points persisted there; the store
-    /// carries only the tail reported since the resume. Merging the two (the store
-    /// wins any shared step) reconstructs the whole curve either way, which is what
-    /// lets [`prune_settled`](Self::prune_settled) evict a paused trial's now
-    /// redundant store copy without starving its decision after a thaw. Byte
-    /// identical to reading the store alone whenever the store still holds every
-    /// point, which is the only case the pre-eviction code could produce.
-    fn reporter_curve(&self, view: &StudyView, reporter: TrialId) -> Vec<(u64, f64)> {
-        let mut merged: BTreeMap<u64, f64> = BTreeMap::new();
-        if let Some(trial) = view.all().find(|trial| trial.id == reporter) {
-            for (step, value) in curve_from_intermediates(trial, self.obj) {
-                merged.insert(step, value);
-            }
-        }
-        for (step, value) in self.curve_of(reporter) {
-            merged.insert(step, value);
-        }
-        merged.into_iter().collect()
-    }
-
-    /// Evicts from the store every curve the ask-time view now carries itself —
-    /// the bound that keeps a paused-but-never-thawed trial from leaking its
-    /// points for the life of the study (FIX C).
-    ///
-    /// A trial that has left the running/waiting set — paused, completed, pruned
-    /// or failed — appears in the view with its curve (`occupies_population` /
-    /// [`curve_from_intermediates`]), so the store copy is dead weight: the resume
-    /// acquisition reads paused trials straight from the view, and a resumed trial
-    /// rebuilds its curve through [`reporter_curve`](Self::reporter_curve). Only
-    /// actively-running trials, whose freshly reported points are not yet in any
-    /// view, must stay. Called on every report and every trial end, so the store
-    /// never holds more than roughly the concurrently-running trials plus the
-    /// `keep` reporter — bounded by parallelism, not by the study's length.
-    fn prune_settled(&self, view: &StudyView, keep: TrialId) {
-        let mut store = self.lock();
-        if store.curves.is_empty() {
-            return;
-        }
-        for trial in view.all() {
-            if trial.id != keep && !matches!(trial.state, TrialState::Running | TrialState::Waiting)
-            {
-                store.curves.remove(&trial.id.get());
-            }
-        }
-    }
-
-    /// The rising-frame extrapolated asymptote `ĉ` and its uncertainty `σ̂` for a
-    /// curve, or `None` when it has too few points or cannot be fitted.
-    ///
-    /// The values are transformed into the rising frame (negated for a
-    /// [`Minimize`](Direction::Minimize) study), so a larger `ĉ` is always more
-    /// promising — see the [`FreezeThaw`] module documentation.
-    #[must_use]
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "resource steps are small integers, far inside f64's exact-integer range"
-    )]
-    fn rising_asymptote(&self, curve: &[(u64, f64)], direction: Direction) -> Option<(f64, f64)> {
-        let sign = rising_sign(direction);
-        let points: Vec<(f64, f64)> = curve
-            .iter()
-            .filter(|&&(step, value)| step >= 1 && value.is_finite())
-            .map(|&(step, value)| (step as f64, sign * value))
-            .collect();
-        if points.len() < self.min_points {
-            return None;
-        }
-        fit_pow3(&points).map(|fit| (fit.c, fit.sigma))
-    }
-
-    /// The pause decision for the trial `reporter` at `step`, computed from the
-    /// accumulated curves and the ask-time view. Split out of
-    /// [`on_report`](Scheduler::on_report) so it is testable without the loop.
-    fn decide_pause(&self, view: &StudyView, reporter: TrialId, step: u64) -> Decision {
-        let [direction] = view.directions() else {
-            // Single objective only: a multi-objective study is never paused
-            // rather than gate on one dimension (ASHA's rule).
-            return Decision::Continue;
-        };
-        let direction = *direction;
-
-        // Only an exact interval boundary is a decision point (step 0 is the
-        // start line, never a boundary), so the modelled curve is the value *at*
-        // that resource — the same discipline ASHA and PBT follow.
-        if step == 0 || !step.is_multiple_of(self.interval) {
-            return Decision::Continue;
-        }
-
-        let curve = self.reporter_curve(view, reporter);
-        let Some((reporter_asymptote, _)) = self.rising_asymptote(&curve, direction) else {
-            // Too few points or an unfittable curve: never freeze on no model.
-            return Decision::Continue;
-        };
-
-        // The competitors' extrapolated asymptotes, read from the view (the
-        // reporter is not in it). The reporter is added in explicitly, exactly as
-        // ASHA adds its own value to the rung's occupants.
-        let mut asymptotes: Vec<f64> = view
-            .all()
-            .filter(|trial| trial.id != reporter && occupies_population(trial.state))
-            .filter_map(|trial| {
-                self.rising_asymptote(&curve_from_intermediates(trial, self.obj), direction)
-                    .map(|(asymptote, _)| asymptote)
-            })
-            .collect();
-        asymptotes.push(reporter_asymptote);
-
-        // Rising-frame asymptotes are always "larger is better", so the promotion
-        // rule is evaluated as a maximization whatever the study's direction.
-        if is_promotable(
-            &asymptotes,
-            reporter_asymptote,
-            Direction::Maximize,
-            self.reduction_factor,
-        ) {
-            Decision::Continue
-        } else {
-            Decision::Pause
-        }
-    }
-
-    /// The resume decision at a trial's end: the best paused trial to thaw, if any
-    /// is worth a work slot. Split out of
-    /// [`on_trial_end`](Scheduler::on_trial_end) so it is testable without the loop.
-    fn decide_resume(&self, view: &StudyView) -> Vec<Command> {
-        let [direction] = view.directions() else {
-            return Vec::new();
-        };
-        let direction = *direction;
-
-        // Rank the paused trials by the MFPI/UCB acquisition ĉ + κ·σ̂, breaking
-        // ties by the lower trial id so the choice never depends on iteration
-        // quirks.
-        let mut best: Option<(f64, TrialId)> = None;
-        for trial in view.all().filter(|trial| trial.state == TrialState::Paused) {
-            let curve = curve_from_intermediates(trial, self.obj);
-            if let Some((asymptote, sigma)) = self.rising_asymptote(&curve, direction) {
-                let score = asymptote + self.kappa * sigma;
-                // Strictly higher acquisition wins; an exact tie (identical
-                // inputs give identical fits) breaks to the lower trial id, so
-                // the choice never depends on iteration order. `<`/`>` avoid
-                // the float-equality lint the tie would otherwise trip.
-                let take = best.is_none_or(|(best_score, best_id)| {
-                    if score > best_score {
-                        true
-                    } else if score < best_score {
-                        false
-                    } else {
-                        trial.id < best_id
-                    }
-                });
-                if take {
-                    best = Some((score, trial.id));
-                }
-            }
-        }
-        let Some((score, target)) = best else {
-            return Vec::new();
-        };
-
-        // Only thaw if the paused trial's most optimistic asymptote could still
-        // beat the incumbent completed trial: freeze-thaw does not spend a slot on
-        // a trial already behind on its best case. With no incumbent yet, thaw the
-        // best candidate to start building a field.
-        match incumbent_rising_value(view, direction) {
-            Some(bar) if score <= bar => Vec::new(),
-            _ => vec![Command::ResumeTrial(target)],
-        }
-    }
-}
-
-/// The best *completed* trial's value in the rising frame — the bar the resume
-/// acquisition must clear to be worth a slot.
-fn incumbent_rising_value(view: &StudyView, direction: Direction) -> Option<f64> {
-    let sign = rising_sign(direction);
-    view.completed()
-        .filter_map(FrozenTrial::single_objective_value)
-        .filter(|value| value.is_finite())
-        .map(|value| sign * value)
-        .reduce(f64::max)
-}
-
-/// Maps an objective into the frame where larger values are always better.
-const fn rising_sign(direction: Direction) -> f64 {
-    match direction {
-        Direction::Maximize => 1.0,
-        Direction::Minimize => -1.0,
-    }
-}
-
-impl Scheduler for FreezeThaw {
-    fn fan_report_mode(&self) -> super::FanReportMode {
-        super::FanReportMode::AlignedAggregate
-    }
-
-    /// Accumulates the reported point and pauses a trial whose extrapolated
-    /// asymptote is not in the promotable set; see the [type docs](FreezeThaw).
-    ///
-    /// # Errors
-    ///
-    /// [`Error::InvalidSpace`](crate::error::Error::InvalidSpace) if the selected
-    /// objective is not present in the study.
-    fn on_report(
-        &self,
-        study: &StudyView,
-        trial: &TrialMeta,
-        step: u64,
-        values: &[f64],
-    ) -> Result<Decision> {
-        if self.obj >= study.directions().len() {
-            return Err(crate::error::Error::InvalidSpace(format!(
-                "FreezeThaw objective index {} is outside the study's {} objective(s)",
-                self.obj,
-                study.directions().len()
-            )));
-        }
-        let Some(&value) = values.get(self.obj) else {
-            return Ok(Decision::Continue);
-        };
-        // A non-finite report is not a curve point (it cannot survive the JSON
-        // state blob and cannot be fitted), so it is not accumulated; the trial's
-        // existing curve still decides.
-        if value.is_finite() {
-            self.record_point(trial.id, step, value);
-        }
-        let decision = self.decide_pause(study, trial.id, step);
-        // Bound the store: any trial the view now carries itself is redundant here
-        // (FIX C). The reporter is exempt — its just-recorded point is not yet in
-        // any view.
-        self.prune_settled(study, trial.id);
-        Ok(decision)
-    }
-
-    /// Evicts the finished trial's accumulated curve and thaws the best paused
-    /// trial, if one is worth a freed slot; see the [type docs](FreezeThaw).
-    ///
-    /// # Errors
-    ///
-    /// Never — the decision is total.
-    fn on_trial_end(&self, study: &StudyView, trial: &FrozenTrial) -> Result<Vec<Command>> {
-        // A finished trial's curve is available from the view now, so the store
-        // no longer needs it — evict to bound growth. Sweep every other settled
-        // trial too (FIX C), so a paused-but-never-thawed trial cannot accumulate
-        // its curve for the life of the study.
-        self.lock().curves.remove(&trial.id.get());
-        self.prune_settled(study, trial.id);
-        Ok(self.decide_resume(study))
-    }
-
-    /// The best paused trial to thaw on a **freed work slot** — the slot-driven
-    /// resume the study loop consults in [`ask`](crate::study::Study::ask) before
-    /// starting fresh work.
-    ///
-    /// Freeze-thaw pauses trials whose thaw no *terminal completion* may ever
-    /// trigger ([`on_trial_end`](Scheduler::on_trial_end) fires only on a finish,
-    /// and a slot here was freed by a **pause**), so without this a genuinely
-    /// promising frozen trial is stranded and the budget is burned on fresh trials
-    /// that also freeze (FIX B). The decision is the identical `decide_resume` the
-    /// terminal [`on_trial_end`](Scheduler::on_trial_end) path uses — the best
-    /// acquisition `ĉ + κ·σ̂` among the paused trials, resumed only if it can still
-    /// beat the incumbent — so the two paths never disagree.
-    ///
-    /// # Errors
-    ///
-    /// Never — the decision is total.
-    fn resume_candidates(&self, study: &StudyView) -> Result<Vec<Command>> {
-        Ok(self.decide_resume(study))
-    }
-
-    /// The accumulated curve store, serialized. `FreezeThaw` is stateful (the
-    /// reporting trial's own curve is not in the [`StudyView`]
-    /// [`on_report`](Scheduler::on_report) is handed), so this is `Some` whenever
-    /// any trial has reported.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Storage`](crate::error::Error::Storage) if the store cannot be
-    /// serialized.
-    fn state(&self) -> Result<Option<SchedulerState>> {
-        let store = self.lock();
-        if store.curves.is_empty() {
-            return Ok(None);
-        }
-        let blob = StateBlob::encode(FREEZE_THAW_BLOB_KIND, FREEZE_THAW_BLOB_VERSION, &*store)?;
-        Ok(Some(blob))
-    }
-
-    /// Restores the accumulated curve store from a persisted blob, so a resumed
-    /// study continues with the exact partial curves the previous handle had.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Storage`](crate::error::Error::Storage) if the blob cannot be
-    /// decoded. [`Error::Incompatible`](crate::error::Error::Incompatible) if
-    /// the blob has another kind or schema version.
-    fn restore_state(&self, blob: &SchedulerState) -> Result<()> {
-        blob.ensure_schema(
-            FREEZE_THAW_BLOB_KIND,
-            FREEZE_THAW_BLOB_VERSION,
-            "scheduler state",
-        )?;
-        *self.lock() = blob.decode()?;
-        Ok(())
-    }
-}
-
-/// A trial's single-objective intermediate curve as `(step, value)` points.
-fn curve_from_intermediates(trial: &FrozenTrial, obj: usize) -> Vec<(u64, f64)> {
-    trial
-        .intermediates
-        .iter()
-        .filter_map(|(step, values)| values.get(obj).map(|&value| (*step, value)))
-        .collect()
-}
 
 #[cfg(test)]
 #[expect(clippy::cast_precision_loss, reason = "tests cast small counts")]
 #[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
-    use super::{
-        Command, Decision, FREEZE_THAW_BLOB_KIND, FREEZE_THAW_BLOB_VERSION, FreezeThaw, Pow3Fit,
-        Scheduler, fit_pow3,
-    };
+    use super::pow3;
+    use super::{FREEZE_THAW_BLOB_KIND, FREEZE_THAW_BLOB_VERSION};
     use crate::id::{StudyId, TrialId, TrialNumber};
+    use crate::scheduler::{Command, Decision, FreezeThaw, Pow3Fit, Scheduler};
     use crate::storage::StateBlob;
     use crate::study::{Direction, StudyView};
     use crate::trial::{FrozenTrial, TrialMeta, TrialState};
@@ -664,14 +151,14 @@ mod tests {
     }
 
     fn meta(id: u64, number: u64) -> TrialMeta {
-        TrialMeta::derive(TrialId::new(id), TrialNumber::new(number), 0)
+        TrialMeta::new_with_study_seed(TrialId::new(id), TrialNumber::new(number), 0)
     }
 
     /// An out-of-range objective selector is rejected at the report boundary,
     /// before the report can be accumulated in the scheduler's curve store.
     #[test]
     fn invalid_objective_selector_is_rejected_before_recording() {
-        let ft = FreezeThaw::new(1).unwrap().with_objective(1);
+        let ft = FreezeThaw::try_new(1).unwrap().with_objective(1);
         let v = view(Direction::Maximize);
         let reporter = meta(9, 9);
 
@@ -685,7 +172,7 @@ mod tests {
     /// A short report for a valid selector retains the existing continue behavior.
     #[test]
     fn valid_objective_selector_continues_on_a_short_report() {
-        let ft = FreezeThaw::new(1).unwrap().with_objective(0);
+        let ft = FreezeThaw::try_new(1).unwrap().with_objective(0);
         let v = view(Direction::Maximize);
         let reporter = meta(9, 9);
 
@@ -709,7 +196,7 @@ mod tests {
         // Ten exact points; the fit must invert them back to the generators.
         let curve = pow3_curve(a, alpha, c, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         let points: Vec<(f64, f64)> = curve.iter().map(|&(s, v)| (s as f64, v)).collect();
-        let fit = fit_pow3(&points).expect("a clean pow-3 curve fits");
+        let fit = pow3::fit_pow3(&points).expect("a clean pow-3 curve fits");
 
         assert!((fit.a - a).abs() < 1e-3, "recovered a = {}", fit.a);
         assert!(
@@ -732,7 +219,7 @@ mod tests {
         let (a, alpha, c) = (0.9, 1.0, 0.95); // y(t) = 0.95 − 0.9/t
         let curve = pow3_curve(a, alpha, c, &[1, 2, 3, 4, 5, 6]);
         let points: Vec<(f64, f64)> = curve.iter().map(|&(s, v)| (s as f64, v)).collect();
-        let fit = fit_pow3(&points).expect("fits");
+        let fit = pow3::fit_pow3(&points).expect("fits");
 
         let last_value = points.last().unwrap().1; // y(6) = 0.8
         assert!((fit.c - c).abs() < 1e-3, "asymptote recovered: {}", fit.c);
@@ -751,7 +238,7 @@ mod tests {
     fn taking_the_last_point_as_the_asymptote_is_wrong() {
         let curve = pow3_curve(0.9, 1.0, 0.95, &[1, 2, 3, 4]);
         let points: Vec<(f64, f64)> = curve.iter().map(|&(s, v)| (s as f64, v)).collect();
-        let fit = fit_pow3(&points).unwrap();
+        let fit = pow3::fit_pow3(&points).unwrap();
         let last_value = points.last().unwrap().1; // y(4) = 0.725
         assert_ne!(
             fit.c, last_value,
@@ -771,9 +258,9 @@ mod tests {
         // Correct (rising) frame recovers c; the wrongly-negated frame cannot.
         let rising: Vec<(f64, f64)> = curve.iter().map(|&(s, v)| (s as f64, v)).collect();
         let negated: Vec<(f64, f64)> = curve.iter().map(|&(s, v)| (s as f64, -v)).collect();
-        let rising_fit = fit_pow3(&rising).unwrap();
+        let rising_fit = pow3::fit_pow3(&rising).unwrap();
         assert!((rising_fit.c - c).abs() < 1e-3);
-        if let Some(negated_fit) = fit_pow3(&negated) {
+        if let Some(negated_fit) = pow3::fit_pow3(&negated) {
             assert!(
                 (negated_fit.c - c).abs() > 0.1,
                 "a sign error cannot recover the true asymptote, got {}",
@@ -786,13 +273,16 @@ mod tests {
     /// fit rather than inventing an asymptote.
     #[test]
     fn a_degenerate_curve_declines_to_fit() {
-        assert!(fit_pow3(&[(1.0, 0.5), (2.0, 0.6)]).is_none(), "two points");
         assert!(
-            fit_pow3(&[(1.0, f64::NAN), (2.0, 0.6), (3.0, 0.7), (4.0, 0.8)]).is_none(),
+            pow3::fit_pow3(&[(1.0, 0.5), (2.0, 0.6)]).is_none(),
+            "two points"
+        );
+        assert!(
+            pow3::fit_pow3(&[(1.0, f64::NAN), (2.0, 0.6), (3.0, 0.7), (4.0, 0.8)]).is_none(),
             "a non-finite point"
         );
         assert!(
-            fit_pow3(&[(0.0, 0.5), (1.0, 0.6), (2.0, 0.7), (3.0, 0.8)]).is_none(),
+            pow3::fit_pow3(&[(0.0, 0.5), (1.0, 0.6), (2.0, 0.7), (3.0, 0.8)]).is_none(),
             "a t = 0 point (t^(−α) is undefined)"
         );
     }
@@ -808,7 +298,7 @@ mod tests {
             .map(|t| (f64::from(t), 0.5 * f64::from(t)))
             .collect();
         assert!(
-            fit_pow3(&linear).is_none(),
+            pow3::fit_pow3(&linear).is_none(),
             "a linear curve is still rising, not decelerating toward a limit"
         );
 
@@ -828,11 +318,11 @@ mod tests {
                 .collect()
         };
         assert!(
-            fit_pow3(&saturating(1.0, 0.35)).is_none(),
+            pow3::fit_pow3(&saturating(1.0, 0.35)).is_none(),
             "a slow-starter early window mirages a high asymptote"
         );
         assert!(
-            fit_pow3(&saturating(0.9, 0.5)).is_none(),
+            pow3::fit_pow3(&saturating(0.9, 0.5)).is_none(),
             "a slow saturating early window mirages a high asymptote"
         );
 
@@ -842,7 +332,7 @@ mod tests {
             .iter()
             .map(|&(s, v)| (s as f64, v))
             .collect();
-        let gf = fit_pow3(&golden).expect("the exact golden pow-3 still fits");
+        let gf = pow3::fit_pow3(&golden).expect("the exact golden pow-3 still fits");
         assert!(
             (gf.c - 1.0).abs() < 1e-3,
             "golden asymptote recovered: {}",
@@ -855,7 +345,7 @@ mod tests {
             .iter()
             .map(|&(s, v)| (s as f64, v))
             .collect();
-        let pf = fit_pow3(&plateau).expect("a genuine plateau still fits");
+        let pf = pow3::fit_pow3(&plateau).expect("a genuine plateau still fits");
         assert!(
             (pf.c - 0.95).abs() < 1e-3,
             "plateau asymptote recovered: {}",
@@ -865,7 +355,7 @@ mod tests {
         // (5) A perfectly flat curve (a ≈ 0, c ≈ level) is a plateau, not a mirage:
         // the magnitude guard's `max` keeps its zero observed range from tripping.
         let flat: Vec<(f64, f64)> = (1..=6).map(|t| (f64::from(t), 0.5)).collect();
-        let ff = fit_pow3(&flat).expect("a flat plateau fits");
+        let ff = pow3::fit_pow3(&flat).expect("a flat plateau fits");
         assert!(
             (ff.c - 0.5).abs() < 1e-6,
             "the flat asymptote is the level: {}",
@@ -892,7 +382,7 @@ mod tests {
     /// paused at the interval; one above continues. Direction: maximize.
     #[test]
     fn a_non_competitive_extrapolation_is_paused() {
-        let ft = FreezeThaw::new(1).unwrap();
+        let ft = FreezeThaw::try_new(1).unwrap();
         let mut v = view(Direction::Maximize);
         // A completed winner with a high extrapolated asymptote (≈0.95).
         v.upsert(completed(
@@ -923,7 +413,7 @@ mod tests {
     /// its *current* value is the lowest — the freeze-thaw difference from ASHA.
     #[test]
     fn a_slow_starter_with_the_top_asymptote_continues() {
-        let ft = FreezeThaw::new(1).unwrap();
+        let ft = FreezeThaw::try_new(1).unwrap();
         let mut v = view(Direction::Maximize);
         // A completed trial that plateaus low (asymptote ≈0.70), yet is ahead
         // early.
@@ -949,7 +439,7 @@ mod tests {
     /// baseline can form — the reduction rule's `promoted == 0` branch.
     #[test]
     fn the_first_trials_are_never_paused() {
-        let ft = FreezeThaw::new(1).unwrap();
+        let ft = FreezeThaw::try_new(1).unwrap();
         let v = view(Direction::Maximize);
         let deceptive = pow3_curve(0.30, 1.0, 0.70, &[1, 2, 3, 4]);
         let reporter = meta(9, 9);
@@ -963,7 +453,7 @@ mod tests {
     /// Between intervals nothing is ever a decision point.
     #[test]
     fn between_intervals_never_pauses() {
-        let ft = FreezeThaw::new(4).unwrap(); // decide only at multiples of 4
+        let ft = FreezeThaw::try_new(4).unwrap(); // decide only at multiples of 4
         let mut v = view(Direction::Maximize);
         v.upsert(completed(
             0,
@@ -989,7 +479,7 @@ mod tests {
     /// A multi-objective study is never paused (no single dimension to rank by).
     #[test]
     fn multi_objective_is_never_paused() {
-        let ft = FreezeThaw::new(1).unwrap();
+        let ft = FreezeThaw::try_new(1).unwrap();
         let mut v = StudyView::new(STUDY, vec![Direction::Maximize, Direction::Minimize], None);
         let mut occ = occupant(0, TrialState::Complete, &[]);
         occ.intermediates = (1..=8).map(|s| (s, vec![0.9, 0.1])).collect();
@@ -1007,7 +497,7 @@ mod tests {
     /// is frozen against one that plateaus low.
     #[test]
     fn minimize_freezes_the_high_plateau() {
-        let ft = FreezeThaw::new(1).unwrap();
+        let ft = FreezeThaw::try_new(1).unwrap();
         let mut v = view(Direction::Minimize);
         // A completed trial whose loss falls to ≈0.05 (good, low): y = 0.05 + 0.9/t.
         let good: Vec<(u64, f64)> = [1, 2, 3, 4, 5, 6, 7, 8]
@@ -1035,7 +525,7 @@ mod tests {
     /// it can still beat the incumbent.
     #[test]
     fn resume_thaws_the_best_paused_trial() {
-        let ft = FreezeThaw::new(1).unwrap().with_kappa(0.0);
+        let ft = FreezeThaw::try_new(1).unwrap().with_kappa(0.0);
         let mut v = view(Direction::Maximize);
         // Incumbent completed trial at 0.80.
         v.upsert(completed(
@@ -1067,7 +557,7 @@ mod tests {
     /// is thawed (freeze-thaw keeps a hopeless trial frozen).
     #[test]
     fn resume_keeps_a_hopeless_trial_frozen() {
-        let ft = FreezeThaw::new(1).unwrap().with_kappa(0.0);
+        let ft = FreezeThaw::try_new(1).unwrap().with_kappa(0.0);
         let mut v = view(Direction::Maximize);
         // A strong incumbent at 0.95.
         v.upsert(completed(
@@ -1092,7 +582,7 @@ mod tests {
     /// With no paused trial there is nothing to resume.
     #[test]
     fn resume_is_empty_without_a_paused_trial() {
-        let ft = FreezeThaw::new(1).unwrap();
+        let ft = FreezeThaw::try_new(1).unwrap();
         let mut v = view(Direction::Maximize);
         v.upsert(completed(
             0,
@@ -1109,7 +599,7 @@ mod tests {
     /// continues with the exact partial curves the previous handle had.
     #[test]
     fn the_curve_store_round_trips_through_a_state_blob() {
-        let ft = FreezeThaw::new(1).unwrap();
+        let ft = FreezeThaw::try_new(1).unwrap();
         let v = view(Direction::Maximize);
         let reporter = meta(9, 9);
         for &(step, value) in &pow3_curve(0.9, 1.0, 0.95, &[1, 2, 3]) {
@@ -1119,16 +609,16 @@ mod tests {
         assert!(blob.is(FREEZE_THAW_BLOB_KIND, FREEZE_THAW_BLOB_VERSION));
 
         // Restore into a fresh scheduler; the curve store must match exactly.
-        let restored = FreezeThaw::new(1).unwrap();
+        let restored = FreezeThaw::try_new(1).unwrap();
         restored.restore_state(&blob).unwrap();
         assert_eq!(
-            restored.curve_of(TrialId::new(9)),
-            ft.curve_of(TrialId::new(9)),
+            restored.curve_of(TrialId::new(9)).unwrap(),
+            ft.curve_of(TrialId::new(9)).unwrap(),
             "the restored store carries the same points"
         );
 
         // A never-reported scheduler persists nothing.
-        assert!(FreezeThaw::new(1).unwrap().state().unwrap().is_none());
+        assert!(FreezeThaw::try_new(1).unwrap().state().unwrap().is_none());
     }
 
     /// Finite curves encode byte-identically to plain `serde_json` (the
@@ -1136,14 +626,17 @@ mod tests {
     /// encoder as it was before that refusal existed.
     #[test]
     fn the_curve_store_encodes_byte_identically() {
-        let ft = FreezeThaw::new(1).unwrap();
+        let ft = FreezeThaw::try_new(1).unwrap();
         let v = view(Direction::Maximize);
         let reporter = meta(9, 9);
         for (step, value) in [(1, 0.5), (2, 0.1 + 0.2), (4, -1e-300)] {
             ft.on_report(&v, &reporter, step, &[value]).unwrap();
         }
         let blob = ft.state().unwrap().expect("a reported study has state");
-        assert_eq!(blob.data, serde_json::to_value(&*ft.lock()).unwrap());
+        assert_eq!(
+            blob.data,
+            serde_json::to_value(&*ft.lock().unwrap()).unwrap()
+        );
         assert_eq!(
             serde_json::to_string(&blob.data).unwrap(),
             r#"{"curves":{"9":[[1,0.5],[2,0.30000000000000004],[4,-1e-300]]}}"#
@@ -1152,7 +645,7 @@ mod tests {
 
     #[test]
     fn restore_rejects_wrong_kind_and_version_without_losing_state() {
-        let ft = FreezeThaw::new(1).unwrap();
+        let ft = FreezeThaw::try_new(1).unwrap();
         let v = view(Direction::Maximize);
         let reporter = meta(9, 9);
         for &(step, value) in &pow3_curve(0.9, 1.0, 0.95, &[1, 2, 3]) {
@@ -1183,12 +676,46 @@ mod tests {
         assert_eq!(ft.state().unwrap(), Some(before));
     }
 
+    #[test]
+    fn restore_rejects_unsorted_curve_without_losing_state() {
+        let ft = FreezeThaw::try_new(1).unwrap();
+        let v = view(Direction::Maximize);
+        let reporter = meta(9, 9);
+        ft.on_report(&v, &reporter, 1, &[0.5]).unwrap();
+        let before = ft.state().unwrap().unwrap();
+        let mut malformed = before.clone();
+        malformed.data["curves"]["9"] = serde_json::json!([[5, 0.5], [2, 0.2]]);
+
+        assert!(matches!(
+            ft.restore_state(&malformed),
+            Err(crate::error::Error::Storage(_))
+        ));
+        assert_eq!(ft.state().unwrap(), Some(before));
+    }
+
+    #[test]
+    fn restore_rejects_duplicate_curve_steps_without_losing_state() {
+        let ft = FreezeThaw::try_new(1).unwrap();
+        let v = view(Direction::Maximize);
+        let reporter = meta(9, 9);
+        ft.on_report(&v, &reporter, 1, &[0.5]).unwrap();
+        let before = ft.state().unwrap().unwrap();
+        let mut malformed = before.clone();
+        malformed.data["curves"]["9"] = serde_json::json!([[2, 0.2], [2, 0.3]]);
+
+        assert!(matches!(
+            ft.restore_state(&malformed),
+            Err(crate::error::Error::Storage(_))
+        ));
+        assert_eq!(ft.state().unwrap(), Some(before));
+    }
+
     /// FIX C — the curve store is bounded: a trial's curve is evicted from the
     /// store once the view carries it (paused or finished), so a paused-but-never
     /// -thawed trial cannot accumulate its points for the life of the study.
     #[test]
     fn the_store_evicts_a_settled_trials_curve() {
-        let ft = FreezeThaw::new(1).unwrap();
+        let ft = FreezeThaw::try_new(1).unwrap();
         let mut v = view(Direction::Maximize);
         // Trial id 9 streams four points into the store (it is absent from the
         // ask-time view, the stateful-scheduler premise).
@@ -1197,7 +724,7 @@ mod tests {
             ft.on_report(&v, &reporter, step, &[value]).unwrap();
         }
         assert!(
-            !ft.curve_of(TrialId::new(9)).is_empty(),
+            !ft.curve_of(TrialId::new(9)).unwrap().is_empty(),
             "the actively-reporting trial's curve is held in the store"
         );
 
@@ -1214,13 +741,70 @@ mod tests {
         let other = meta(10, 10);
         ft.on_report(&v, &other, 1, &[0.4]).unwrap();
         assert!(
-            ft.curve_of(TrialId::new(9)).is_empty(),
+            ft.curve_of(TrialId::new(9)).unwrap().is_empty(),
             "the paused trial's curve is evicted once the view carries it"
         );
         assert!(
-            !ft.curve_of(TrialId::new(10)).is_empty(),
+            !ft.curve_of(TrialId::new(10)).unwrap().is_empty(),
             "the still-active reporter's own curve is kept"
         );
+    }
+
+    /// a stale paused view cannot evict a resumed reporter's uncommitted
+    /// tail from the scheduler's curve store.
+    #[test]
+    fn stale_paused_view_keeps_a_resumed_trials_new_curve_points() {
+        let ft = FreezeThaw::try_new(1).unwrap();
+        let mut stale = view(Direction::Maximize);
+        let mut paused = FrozenTrial::new(TrialId::new(9), TrialNumber::new(9), STUDY, 0);
+        paused.state = TrialState::Paused;
+        paused.intermediates = vec![(1, vec![0.3]), (2, vec![0.45]), (3, vec![0.52])];
+        stale.upsert(paused);
+        ft.record_point(TrialId::new(9), 4, 0.56).unwrap();
+
+        ft.prune_settled(&stale, TrialId::new(10)).unwrap();
+
+        assert_eq!(ft.curve_of(TrialId::new(9)).unwrap(), [(4, 0.56)]);
+    }
+
+    /// repeated decisions with an unchanged competitor curve reuse its
+    /// fit, keyed by that exact curve; a changed curve replaces the entry.
+    /// The reuse is counted, because a refit stores the same entry.
+    #[test]
+    fn unchanged_competitor_fit_is_cached_across_reports() {
+        let ft = FreezeThaw::try_new(1).unwrap();
+        let competitor = pow3_curve(0.9, 1.0, 0.95, &[1, 2, 3, 4]);
+        let mut v = view(Direction::Maximize);
+        v.upsert(occupant(1, TrialState::Paused, &competitor));
+        let reporter = meta(9, 9);
+        // The reporter needs a modelled curve before competitors are fitted.
+        for (step, value) in pow3_curve(0.8, 1.0, 0.9, &[1, 2, 3, 4]) {
+            ft.on_report(&v, &reporter, step, &[value]).unwrap();
+        }
+        let cached = ft
+            .cached_fit(TrialId::new(101))
+            .expect("competitor fit cached on the first modelled report");
+        assert_eq!(cached.0, competitor, "the entry is keyed by the view curve");
+        assert!(cached.1.is_some(), "a clean pow-3 curve fits");
+        super::policy::take_competitor_fits();
+
+        ft.on_report(&v, &reporter, 5, &[0.8]).unwrap();
+        assert_eq!(ft.cached_fit(TrialId::new(101)), Some(cached));
+        assert_eq!(
+            super::policy::take_competitor_fits(),
+            (1, 0),
+            "the unchanged competitor curve reuses its fit"
+        );
+
+        let grown = pow3_curve(0.9, 1.0, 0.95, &[1, 2, 3, 4, 5]);
+        v.upsert(occupant(1, TrialState::Paused, &grown));
+        ft.on_report(&v, &reporter, 6, &[0.81]).unwrap();
+        assert_eq!(
+            ft.cached_fit(TrialId::new(101)).map(|(curve, _)| curve),
+            Some(grown),
+            "a changed competitor curve is refitted"
+        );
+        assert_eq!(super::policy::take_competitor_fits(), (0, 1));
     }
 
     /// FIX C — after eviction, a **resumed** reporter's curve is still complete:
@@ -1228,7 +812,7 @@ mod tests {
     /// (which the view carries) to its post-resume points (in the store).
     #[test]
     fn a_resumed_reporters_curve_merges_view_and_store() {
-        let ft = FreezeThaw::new(1).unwrap();
+        let ft = FreezeThaw::try_new(1).unwrap();
         let mut v = view(Direction::Maximize);
         // The reporter's pre-pause points live in the view (as the paused trial).
         let mut paused = FrozenTrial::new(TrialId::new(9), TrialNumber::new(9), STUDY, 0);
@@ -1246,7 +830,7 @@ mod tests {
         ft.on_report(&v, &reporter, 5, &[0.70]).unwrap();
 
         assert_eq!(
-            ft.reporter_curve(&v, TrialId::new(9)),
+            ft.reporter_curve(&v, TrialId::new(9)).unwrap(),
             vec![(1, 0.30), (2, 0.45), (3, 0.52), (4, 0.56), (5, 0.70)],
             "the resumed reporter's full curve = view (pre-pause) + store (post-resume)"
         );
@@ -1257,7 +841,7 @@ mod tests {
     /// disagree.
     #[test]
     fn resume_candidates_offers_the_best_paused_trial() {
-        let ft = FreezeThaw::new(1).unwrap().with_kappa(0.0);
+        let ft = FreezeThaw::try_new(1).unwrap().with_kappa(0.0);
         let mut v = view(Direction::Maximize);
         v.upsert(completed(
             0,
@@ -1295,7 +879,7 @@ mod tests {
     #[test]
     fn the_decision_is_deterministic() {
         let build = || {
-            let ft = FreezeThaw::new(1).unwrap();
+            let ft = FreezeThaw::try_new(1).unwrap();
             let mut v = view(Direction::Maximize);
             v.upsert(completed(
                 0,
@@ -1319,8 +903,38 @@ mod tests {
 
     #[test]
     fn a_zero_interval_is_rejected() {
-        FreezeThaw::new(0).expect_err("zero interval must be rejected");
-        FreezeThaw::new(1).expect("one-step interval must be accepted");
+        let _ = FreezeThaw::try_new(0).expect_err("zero interval must be rejected");
+        FreezeThaw::try_new(1).expect("one-step interval must be accepted");
+    }
+
+    #[test]
+    fn poisoned_curve_store_is_reported_by_every_stateful_path() {
+        let ft = FreezeThaw::try_new(1).unwrap();
+        ft.poison_store_for_test();
+
+        let view = view(Direction::Maximize);
+        let reporter = meta(9, 9);
+        let poisoned = |result: crate::error::Result<()>| {
+            assert!(matches!(
+                result,
+                Err(crate::error::Error::Scheduler(message))
+                    if message == "FreezeThaw curve store mutex is poisoned"
+            ));
+        };
+
+        assert!(matches!(
+            ft.curve_of(TrialId::new(9)),
+            Err(crate::error::Error::Scheduler(_))
+        ));
+        poisoned(ft.on_report(&view, &reporter, 1, &[0.5]).map(|_| ()));
+        poisoned(ft.state().map(|_| ()));
+        poisoned(ft.on_trial_end(&view, &completed(9, 0.5, &[])).map(|_| ()));
+        let blob = StateBlob::new(
+            FREEZE_THAW_BLOB_KIND,
+            FREEZE_THAW_BLOB_VERSION,
+            serde_json::json!({"curves": {}}),
+        );
+        poisoned(ft.restore_state(&blob));
     }
 
     // ---- end to end through the real study loop -----------------------------
@@ -1339,8 +953,8 @@ mod tests {
     fn a_trial_ends_paused_through_the_real_loop() {
         let study = Study::builder()
             .clock(Arc::new(ManualClock::new(0)))
-            .scheduler(Arc::new(FreezeThaw::new(1).unwrap()))
-            .budget(Budget::trials(4))
+            .scheduler(Arc::new(FreezeThaw::try_new(1).unwrap()))
+            .budget(Budget::new_with_trials(4))
             .create(
                 StudyConfig::new("ft-pause")
                     .with_seed(1)

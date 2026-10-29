@@ -1,7 +1,7 @@
 //! The state-compatibility matrix: state-bearing lifecycle writes reject
 //! incompatible or malformed seam-state headers without partial effects.
 
-use super::{claim, lifecycle, make_reservation, make_study};
+use super::support;
 use crate::error::Error;
 use crate::id::{StudyId, TrialId, WorkerId};
 use crate::storage::lifecycle::{
@@ -52,12 +52,12 @@ fn pause_with_hostile_state(
     mismatch: StateMismatch,
 ) {
     let storage = new_storage();
-    let study = make_study(
+    let study = support::make_study(
         &*storage,
         "lifecycle-pause-compatibility",
         &[Direction::Minimize],
     );
-    let reservation = make_reservation(&*storage, study, Some(1));
+    let reservation = support::make_reservation(&*storage, study, Some(1));
     let trial = reservation.trial_id();
     let sampler = StateBlob::new("sampler", 1, serde_json::json!({"generation": 1}));
     let scheduler = StateBlob::new("scheduler", 1, serde_json::json!({"rung": 1}));
@@ -67,7 +67,7 @@ fn pause_with_hostile_state(
     storage
         .put_state(Scope::Scheduler(study), scheduler.clone())
         .expect("pause scheduler baseline");
-    let token = claim(&*storage, reservation, 1, 1);
+    let token = support::claim(&*storage, reservation, 1, 1);
     let before_trial = storage.get_trial(trial).expect("pause baseline trial");
     let before_cursor = storage
         .sync(study, Cursor::BEGIN)
@@ -91,7 +91,7 @@ fn pause_with_hostile_state(
         ),
     };
     assert!(matches!(
-        lifecycle(&*storage).fenced_mutate(request),
+        support::lifecycle(&*storage).fenced_mutate(request),
         Err(Error::Incompatible { .. })
     ));
     assert_eq!(
@@ -161,12 +161,12 @@ fn assert_concrete_restore_rejects(slot: StateSlot, malformed: &StateBlob) {
 
     match slot {
         StateSlot::Sampler => {
-            Nsga2::new()
+            let _ = Nsga2::new()
                 .restore_state(malformed)
                 .expect_err("concrete sampler restore must reject malformed same-header data");
         }
         StateSlot::Scheduler => {
-            FreezeThaw::new(1)
+            let _ = FreezeThaw::try_new(1)
                 .expect("concrete scheduler")
                 .restore_state(malformed)
                 .expect_err("concrete scheduler restore must reject malformed same-header data");
@@ -176,13 +176,13 @@ fn assert_concrete_restore_rejects(slot: StateSlot, malformed: &StateBlob) {
 
 fn pause_with_malformed_state(new_storage: &dyn Fn() -> Box<dyn Storage>, slot: StateSlot) {
     let storage = new_storage();
-    let study = make_study(
+    let study = support::make_study(
         &*storage,
         "lifecycle-pause-malformed",
         &[Direction::Minimize],
     );
     let (sampler, scheduler, malformed) = malformed_pause_baseline(slot);
-    let reservation = make_reservation(&*storage, study, Some(1));
+    let reservation = support::make_reservation(&*storage, study, Some(1));
     let trial = reservation.trial_id();
     storage
         .put_state(Scope::Sampler(study), sampler.clone())
@@ -190,7 +190,7 @@ fn pause_with_malformed_state(new_storage: &dyn Fn() -> Box<dyn Storage>, slot: 
     storage
         .put_state(Scope::Scheduler(study), scheduler.clone())
         .expect("malformed pause scheduler baseline");
-    let token = claim(&*storage, reservation, 1, 1);
+    let token = support::claim(&*storage, reservation, 1, 1);
     let request = match slot {
         StateSlot::Sampler => FencedMutationRequest::new(
             token,
@@ -207,7 +207,7 @@ fn pause_with_malformed_state(new_storage: &dyn Fn() -> Box<dyn Storage>, slot: 
             },
         ),
     };
-    lifecycle(&*storage)
+    support::lifecycle(&*storage)
         .fenced_mutate(request)
         .expect("same-header malformed pause state is opaque");
     assert_eq!(
@@ -259,7 +259,7 @@ fn advance_outbox_to_hostile_phase(
 ) {
     if phase >= OutboxPhase::Sampler {
         assert_eq!(
-            lifecycle(storage)
+            support::lifecycle(storage)
                 .advance_outbox(
                     OutboxAdvanceRequest::new(key, OutboxPhase::Initial)
                         .with_sampler_state(sampler.clone())
@@ -271,7 +271,7 @@ fn advance_outbox_to_hostile_phase(
     }
     if phase >= OutboxPhase::Scheduler {
         assert_eq!(
-            lifecycle(storage)
+            support::lifecycle(storage)
                 .advance_outbox(
                     OutboxAdvanceRequest::new(key, OutboxPhase::Sampler)
                         .with_sampler_state(sampler.clone()),
@@ -306,7 +306,7 @@ fn assert_hostile_outbox_preserved(
         scheduler,
     } = baseline;
     let before_trial = storage.get_trial(trial).expect("outbox baseline trial");
-    let before_outbox = lifecycle(storage)
+    let before_outbox = support::lifecycle(storage)
         .get_outbox(key)
         .expect("outbox baseline read")
         .expect("outbox baseline");
@@ -319,7 +319,7 @@ fn assert_hostile_outbox_preserved(
         StateSlot::Scheduler => OutboxAdvanceRequest::new(key, phase).with_scheduler_state(hostile),
     };
     assert!(matches!(
-        lifecycle(storage).advance_outbox(request),
+        support::lifecycle(storage).advance_outbox(request),
         Err(Error::Incompatible { .. })
     ));
     assert_eq!(
@@ -327,7 +327,7 @@ fn assert_hostile_outbox_preserved(
         before_trial
     );
     assert_eq!(
-        lifecycle(storage)
+        support::lifecycle(storage)
             .get_outbox(key)
             .expect("outbox rejected read")
             .expect("outbox rejected record"),
@@ -361,12 +361,12 @@ fn outbox_with_hostile_state(
     mismatch: StateMismatch,
 ) {
     let storage = new_storage();
-    let study = make_study(
+    let study = support::make_study(
         &*storage,
         "lifecycle-outbox-compatibility",
         &[Direction::Minimize],
     );
-    let reservation = make_reservation(&*storage, study, Some(2));
+    let reservation = support::make_reservation(&*storage, study, Some(2));
     let trial = reservation.trial_id();
     let sampler = StateBlob::new("sampler", 1, serde_json::json!({"generation": 1}));
     let scheduler = StateBlob::new("scheduler", 1, serde_json::json!({"rung": 1}));
@@ -376,12 +376,12 @@ fn outbox_with_hostile_state(
     storage
         .put_state(Scope::Scheduler(study), scheduler.clone())
         .expect("outbox scheduler baseline");
-    let token = claim(&*storage, reservation, 1, 1);
-    let effect = OutboxEffectIntent::replacement(
+    let token = support::claim(&*storage, reservation, 1, 1);
+    let effect = OutboxEffectIntent::new_with_replacement(
         7,
         ReplacementSpec::new(crate::trial::TrialTemplate::default(), 1, Some(trial)),
     );
-    let key = lifecycle(&*storage)
+    let key = support::lifecycle(&*storage)
         .terminal_with_intent(
             TerminalRequest::new(token, TerminalOutcome::Complete(vec![0.5])),
             FinalizationIntent::new()
@@ -412,13 +412,13 @@ fn outbox_with_malformed_state(
     slot: StateSlot,
 ) {
     let storage = new_storage();
-    let study = make_study(
+    let study = support::make_study(
         &*storage,
         "lifecycle-outbox-malformed",
         &[Direction::Minimize],
     );
     let (sampler, scheduler, malformed) = malformed_pause_baseline(slot);
-    let reservation = make_reservation(&*storage, study, Some(2));
+    let reservation = support::make_reservation(&*storage, study, Some(2));
     let trial = reservation.trial_id();
     storage
         .put_state(Scope::Sampler(study), sampler.clone())
@@ -426,8 +426,8 @@ fn outbox_with_malformed_state(
     storage
         .put_state(Scope::Scheduler(study), scheduler.clone())
         .expect("malformed outbox scheduler baseline");
-    let token = claim(&*storage, reservation, 1, 1);
-    let key = lifecycle(&*storage)
+    let token = support::claim(&*storage, reservation, 1, 1);
+    let key = support::lifecycle(&*storage)
         .terminal_with_intent(
             TerminalRequest::new(token, TerminalOutcome::Complete(vec![0.5])),
             FinalizationIntent::new()
@@ -451,11 +451,11 @@ fn outbox_with_malformed_state(
         }
         _ => panic!("invalid malformed outbox matrix case"),
     };
-    let next = lifecycle(&*storage)
+    let next = support::lifecycle(&*storage)
         .advance_outbox(request)
         .expect("same-header malformed outbox state is opaque");
     assert_eq!(next, phase.next().expect("malformed outbox next phase"));
-    let record = lifecycle(&*storage)
+    let record = support::lifecycle(&*storage)
         .get_outbox(key)
         .expect("malformed outbox read")
         .expect("malformed outbox record");
@@ -507,7 +507,7 @@ fn outbox_with_malformed_state(
 
 fn check_claim_state_contract(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     let storage = new_storage();
-    let study = make_study(
+    let study = support::make_study(
         &*storage,
         "claim-state-compatibility",
         &[Direction::Minimize],
@@ -528,7 +528,7 @@ fn check_claim_state_contract(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     storage
         .put_state(scope.clone(), baseline.clone())
         .expect("pre-reservation checkpoint state");
-    let reservation = make_reservation(&*storage, study, Some(2));
+    let reservation = support::make_reservation(&*storage, study, Some(2));
     assert_eq!(reservation.trial_id(), predicted);
     let before_trial = storage
         .get_trial(reservation.trial_id())
@@ -537,7 +537,7 @@ fn check_claim_state_contract(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         .sync(study, Cursor::BEGIN)
         .expect("claim baseline cursor")
         .1;
-    let incompatible_claim = lifecycle(&*storage).claim(
+    let incompatible_claim = support::lifecycle(&*storage).claim(
         ClaimRequest::new(ClaimTarget::Reservation(reservation), WorkerId::new(1), 1).with_state(
             scope.clone(),
             StateBlob::new("different-checkpoint", 1, serde_json::json!({"refs": {}})),
@@ -569,7 +569,7 @@ fn check_claim_state_contract(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         crate::checkpoint::CHECKPOINT_BLOB_VERSION,
         serde_json::json!("not-a-checkpoint-map"),
     );
-    let token = lifecycle(&*storage)
+    let token = support::lifecycle(&*storage)
         .claim(
             ClaimRequest::new(ClaimTarget::Reservation(reservation), WorkerId::new(1), 1)
                 .with_state(scope.clone(), malformed.clone()),
@@ -580,14 +580,14 @@ fn check_claim_state_contract(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         storage.get_state(scope).expect("malformed claim state"),
         Some(malformed)
     );
-    crate::checkpoint::CHECKPOINT_STATE
+    let _ = crate::checkpoint::CHECKPOINT_STATE
         .read::<crate::checkpoint::TrialCheckpoints>(&*storage, study, reservation.trial_id())
         .expect_err("concrete checkpoint restore must reject malformed same-header data");
 }
 
 fn intent_with_hostile_state(new_storage: &dyn Fn() -> Box<dyn Storage>, stale: bool) {
     let storage = new_storage();
-    let study = make_study(
+    let study = support::make_study(
         &*storage,
         if stale {
             "stale-intent-compatibility"
@@ -596,7 +596,7 @@ fn intent_with_hostile_state(new_storage: &dyn Fn() -> Box<dyn Storage>, stale: 
         },
         &[Direction::Minimize],
     );
-    let reservation = make_reservation(&*storage, study, Some(1));
+    let reservation = support::make_reservation(&*storage, study, Some(1));
     let trial = reservation.trial_id();
     let sampler = StateBlob::new("sampler", 1, serde_json::json!({"generation": 1}));
     let scheduler = StateBlob::new("scheduler", 1, serde_json::json!({"rung": 1}));
@@ -606,7 +606,7 @@ fn intent_with_hostile_state(new_storage: &dyn Fn() -> Box<dyn Storage>, stale: 
     storage
         .put_state(Scope::Scheduler(study), scheduler.clone())
         .expect("intent scheduler baseline");
-    let token = claim(&*storage, reservation, 1, 1);
+    let token = support::claim(&*storage, reservation, 1, 1);
     let intent = FinalizationIntent::new()
         .with_sampler_state(hostile_state(StateSlot::Sampler, StateMismatch::WrongKind))
         .with_scheduler_state(hostile_state(StateSlot::Scheduler, StateMismatch::Newer));
@@ -616,14 +616,14 @@ fn intent_with_hostile_state(new_storage: &dyn Fn() -> Box<dyn Storage>, stale: 
         .expect("intent baseline cursor")
         .1;
     let result = if stale {
-        let observation = lifecycle(&*storage)
+        let observation = support::lifecycle(&*storage)
             .observe(trial)
             .expect("intent observation");
-        lifecycle(&*storage)
+        support::lifecycle(&*storage)
             .fail_stale(FailStaleRequest::new(observation, 100, 1, "stale").with_intent(intent))
             .map(|_| ())
     } else {
-        lifecycle(&*storage)
+        support::lifecycle(&*storage)
             .terminal_with_intent(
                 TerminalRequest::new(token, TerminalOutcome::Complete(vec![0.5])),
                 intent,
@@ -655,22 +655,24 @@ fn intent_with_hostile_state(new_storage: &dyn Fn() -> Box<dyn Storage>, stale: 
         cursor
     );
     assert_eq!(
-        lifecycle(&*storage).list_outbox().expect("intent outboxes"),
+        support::lifecycle(&*storage)
+            .list_outbox()
+            .expect("intent outboxes"),
         [] as [crate::storage::outbox::OutboxRecord; 0]
     );
 }
 
 fn check_finalized_state_compatibility(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     let storage = new_storage();
-    let study = make_study(
+    let study = support::make_study(
         &*storage,
         "finalized-state-compatibility",
         &[Direction::Minimize],
     );
-    let reservation = make_reservation(&*storage, study, Some(1));
+    let reservation = support::make_reservation(&*storage, study, Some(1));
     let trial = reservation.trial_id();
-    let token = claim(&*storage, reservation, 1, 1);
-    lifecycle(&*storage)
+    let token = support::claim(&*storage, reservation, 1, 1);
+    support::lifecycle(&*storage)
         .terminal(TerminalRequest::new(
             token,
             TerminalOutcome::Complete(vec![0.5]),
@@ -682,7 +684,7 @@ fn check_finalized_state_compatibility(new_storage: &dyn Fn() -> Box<dyn Storage
         1,
         serde_json::json!({"tune": [], "test": []}),
     );
-    lifecycle(&*storage)
+    support::lifecycle(&*storage)
         .put_finalized_state(FinalizedStateRequest::new(
             trial,
             scope.clone(),
@@ -690,7 +692,7 @@ fn check_finalized_state_compatibility(new_storage: &dyn Fn() -> Box<dyn Storage
         ))
         .expect("finalized baseline");
     assert!(matches!(
-        lifecycle(&*storage).put_finalized_state(FinalizedStateRequest::new(
+        support::lifecycle(&*storage).put_finalized_state(FinalizedStateRequest::new(
             trial,
             scope.clone(),
             StateBlob::new("different-fan", 1, serde_json::json!({})),
@@ -705,19 +707,19 @@ fn check_finalized_state_compatibility(new_storage: &dyn Fn() -> Box<dyn Storage
 
 fn check_replacement_compatibility(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     let storage = new_storage();
-    let study = make_study(
+    let study = support::make_study(
         &*storage,
         "replacement-state-compatibility",
         &[Direction::Minimize],
     );
-    let reservation = make_reservation(&*storage, study, Some(2));
+    let reservation = support::make_reservation(&*storage, study, Some(2));
     let trial = reservation.trial_id();
-    let token = claim(&*storage, reservation, 1, 1);
-    let effect = OutboxEffectIntent::replacement(
+    let token = support::claim(&*storage, reservation, 1, 1);
+    let effect = OutboxEffectIntent::new_with_replacement(
         1,
         ReplacementSpec::new(crate::trial::TrialTemplate::default(), 1, Some(trial)),
     );
-    let key = lifecycle(&*storage)
+    let key = support::lifecycle(&*storage)
         .terminal_with_intent(
             TerminalRequest::new(token, TerminalOutcome::Failed("retry".into())),
             FinalizationIntent::new().with_effect(effect.clone()),
@@ -733,7 +735,7 @@ fn check_replacement_compatibility(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         .expect("replacement cursor")
         .1;
     assert!(matches!(
-        lifecycle(&*storage).create_replacement(effect.key(key)),
+        support::lifecycle(&*storage).create_replacement(effect.key(key)),
         Err(Error::Incompatible { .. })
     ));
     assert_eq!(
@@ -750,7 +752,7 @@ fn check_replacement_compatibility(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         before_cursor
     );
     assert_eq!(
-        lifecycle(&*storage)
+        support::lifecycle(&*storage)
             .get_outbox(key)
             .expect("replacement outbox")
             .unwrap()

@@ -28,6 +28,17 @@ the atomic `TrialLifecycleStorage` capability returned by
 from separate CRUD calls. A third-party backend intended for optimization must
 implement that capability as well as the base trait.
 
+If essential backend state is protected by a mutex and that mutex is poisoned,
+return a typed error. Do not inspect or repair the protected state, or substitute
+an empty or default value.
+
+Lifecycle writes and staged imports use `ParamWrite` with named `name`,
+`distribution`, and `value` fields. This changes Rust construction from a tuple
+to a struct literal, but its serialized form remains the historical three-item
+tuple. The base `Storage::write_params` method remains tuple-based. Match
+`FencedMutation` with a wildcard arm: if an adapter cannot represent a future
+operation, return `Error::Unsupported` before changing state.
+
 [Storage](../concepts/storage.md) explains all of that from the user's side, and
 it is worth reading first — this page assumes it. One property is worth repeating
 here because it is a requirement on *your code* rather than a feature of the

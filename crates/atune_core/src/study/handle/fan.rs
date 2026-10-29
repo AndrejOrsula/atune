@@ -1,7 +1,7 @@
 use super::{
     BTreeMap, CONSTRAINT_STATE, Error, FAN_STATE, FencedMutation, FinalizedStateRequest,
     FrozenTrial, Objective, ReplicateFan, ReplicateResult, Result, Study, TrialConstraints,
-    TrialCtx, TrialId, aggregate_columns, evaluate, worst_constraints,
+    TrialCtx, TrialId,
 };
 use crate::telemetry::OperationId;
 
@@ -112,7 +112,7 @@ impl Study {
             let seed = self.protocol.tune_seed(self.config.seed(), number, index);
             ctx.begin_replicate(index, seed, None, None);
             let start = ctx.parent_step().unwrap_or(0);
-            let result = evaluate(objective, &mut ctx);
+            let result = super::optimize::evaluate(objective, &mut ctx);
             let captured = ctx.take_replicate_capture();
             let recorded = ctx.take_replicate_constraints();
             let highest = captured.iter().map(|(step, _)| *step).max().unwrap_or(0);
@@ -308,14 +308,15 @@ impl Study {
         let expected = self.config.directions().len();
         // Aggregate per objective dimension, then persist the fan and tell.
         let rows: Vec<Vec<f64>> = replicates.iter().map(|r| r.values.clone()).collect();
-        let aggregate = match aggregate_columns(&rows, self.protocol.aggregate()) {
-            Ok(values) => values,
-            Err(err) => {
-                let message = err.to_string();
-                Self::charge_fan_fidelity(&ctx, consumed, expected);
-                return self.fail(ctx, &message, trial, attempt);
-            }
-        };
+        let aggregate =
+            match crate::seed_protocol::aggregate_columns(&rows, self.protocol.aggregate()) {
+                Ok(values) => values,
+                Err(err) => {
+                    let message = err.to_string();
+                    Self::charge_fan_fidelity(&ctx, consumed, expected);
+                    return self.fail(ctx, &message, trial, attempt);
+                }
+            };
         // A synced fan the scheduler stopped at its last sync step has no
         // further aggregate to hand it.
         let reported = if ctx.is_pruned() || ctx.is_paused() {
@@ -363,7 +364,8 @@ impl Study {
             let message = err.to_string();
             return self.fail(ctx, &message, trial, attempt);
         }
-        if let Err(err) = Self::store_live_fan(&ctx, &ReplicateFan::from_tune(replicates.to_vec()))
+        if let Err(err) =
+            Self::store_live_fan(&ctx, &ReplicateFan::new_with_tune(replicates.to_vec()))
         {
             let message = err.to_string();
             return self.fail(ctx, &message, trial, attempt);
@@ -433,7 +435,8 @@ impl Study {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let aggregate = aggregate_columns(&values, self.protocol.aggregate())?;
+            let aggregate =
+                crate::seed_protocol::aggregate_columns(&values, self.protocol.aggregate())?;
             last_aggregate = Some(aggregate.clone());
             match ctx.report_fan_aggregate(step, &aggregate) {
                 Ok(()) => {}
@@ -455,7 +458,7 @@ impl Study {
             .iter()
             .map(|replicate| replicate.constraints.as_slice())
             .collect();
-        let worst = worst_constraints(&per_replicate);
+        let worst = crate::pareto::constraint::worst_constraints(&per_replicate);
         if worst.is_empty() {
             return Ok(());
         }
@@ -621,7 +624,7 @@ impl SyncLane {
         if self.start.is_none() {
             self.start = Some(ctx.parent_step().unwrap_or(0));
         }
-        let result = evaluate(objective, ctx);
+        let result = super::optimize::evaluate(objective, ctx);
         let captured = ctx.take_replicate_capture();
         let recorded = ctx.take_replicate_constraints();
         let (yielded, checkpoint) = ctx.take_replicate_progress();

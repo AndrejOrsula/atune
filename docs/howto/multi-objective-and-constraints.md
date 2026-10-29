@@ -18,7 +18,7 @@ maximise one and minimise the other. `Nsga2` does the ranking — non-dominated
 sorting for who survives, crowding distance for keeping the front spread out
 rather than clustered.
 
-Set the population size deliberately. `Nsga2::with_population_size(16)` against a
+Set the population size deliberately. `Nsga2::try_new_with_population_size(16)` against a
 48-trial budget gives three generations; the default of 50 would mean the
 population never fills, so nothing is ever bred and the study degenerates into
 random search wearing a genetic algorithm's name.

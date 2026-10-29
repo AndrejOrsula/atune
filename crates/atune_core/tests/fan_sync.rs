@@ -97,7 +97,7 @@ fn resumable_until(trace: &Trace, ctx: &mut TrialCtx<'_>, last: u64) -> Result<O
 fn builder(scheduler: Arc<PruneTrialOne>) -> StudyBuilder {
     Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(3))
+        .budget(Budget::new_with_trials(3))
         .scheduler(scheduler)
         .seed_protocol(SeedProtocol::new().with_tune_seeds(3))
 }
@@ -253,7 +253,7 @@ fn a_paused_synced_fan_resumes_each_replicate_from_its_own_checkpoint() {
         run(builder(Arc::new(PruneTrialOne::default())).fan_sync_steps([10, 20]));
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .scheduler(Arc::new(PauseTrialZero::default()))
         .seed_protocol(SeedProtocol::new().with_tune_seeds(3))
         .fan_sync_steps([10, 20])
@@ -327,7 +327,7 @@ impl Scheduler for ForkAtSync {
 fn a_fork_at_a_sync_step_resumes_each_child_replicate_from_its_parent_replicate() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(3))
+        .budget(Budget::new_with_trials(3))
         .scheduler(Arc::new(ForkAtSync::default()))
         .seed_protocol(SeedProtocol::new().with_tune_seeds(3))
         .fan_sync_steps([10, 20])
@@ -383,7 +383,7 @@ fn trained(study: &Study, trial: TrialId) -> u64 {
 fn a_resumed_sequential_fan_is_charged_for_both_runs() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .scheduler(Arc::new(PauseTrialZero::default()))
         .seed_protocol(SeedProtocol::new().with_tune_seeds(3))
         .create(StudyConfig::new("fan-sync").with_seed(7))
@@ -441,7 +441,7 @@ impl Scheduler for ForkSelfAtSync {
 fn a_synced_fork_is_charged_only_past_the_fork_step() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .scheduler(Arc::new(ForkSelfAtSync::default()))
         .seed_protocol(SeedProtocol::new().with_tune_seeds(3))
         .fan_sync_steps([10, 20])

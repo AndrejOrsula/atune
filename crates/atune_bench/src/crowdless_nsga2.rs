@@ -23,9 +23,9 @@
 //! | Piece | Here | [`Nsga2`] |
 //! |---|---|---|
 //! | initial population | `random_unit_vector`, one uniform draw per gene | same function |
-//! | parent selection | [`binary_tournament`] on `(rank, **0**)` | `binary_tournament` on `(rank, crowding)` |
-//! | crossover / mutation | [`crossover`] / [`mutate`], `η_c = η_m = 20`, rate `1/d` | same functions, same constants |
-//! | survival | pool parents + children, [`fast_non_dominated_sort`], fill front by front | same |
+//! | parent selection | [`variation::binary_tournament`] on `(rank, **0**)` | `binary_tournament` on `(rank, crowding)` |
+//! | crossover / mutation | [`variation::crossover`] / [`variation::mutate`], `η_c = η_m = 20`, rate `1/d` | same functions, same constants |
+//! | survival | pool parents + children, [`pareto::fast_non_dominated_sort`], fill front by front | same |
 //! | splitting-front truncation | **by pool order** | by decreasing crowding distance |
 //! | admission guard | evaluated-is-the-bred-config, finite objectives | same |
 //! | RNG | `ChaCha8Rng` seeded `seed_for_name(sampler_seed, "nsga2")` | same |
@@ -50,7 +50,7 @@
 //! an invitation to use it. `atune_bench` is `publish = false`, which is exactly
 //! where an ablation belongs — the same reasoning that put
 //! [`IsotropicEs`](crate::isotropic_es::IsotropicEs) and
-//! [`DeKnobs::degenerate`](crate::dehb_bench::DeKnobs::degenerate) here.
+//! [`DeKnobs::new_with_degenerate`](crate::dehb_bench::DeKnobs::new_with_degenerate) here.
 //!
 //! # Determinism
 //!
@@ -66,15 +66,15 @@
 //! [`fast_non_dominated_sort`]: atune_core::pareto::fast_non_dominated_sort
 
 use atune_core::error::{Error, Result};
-use atune_core::pareto::{Point, fast_non_dominated_sort};
-use atune_core::sampler::nsga2::variation::{
-    GeneKind, binary_tournament, crossover, mutate, random_unit_vector,
-};
+use atune_core::pareto;
+use atune_core::pareto::Point;
+use atune_core::sampler::nsga2::variation;
+use atune_core::sampler::nsga2::variation::GeneKind;
 use atune_core::sampler::{
     DEFAULT_CROSSOVER_ETA, DEFAULT_MUTATION_ETA, DEFAULT_SWAPPING_PROB, MAX_POPULATION_SIZE,
     MIN_POPULATION_SIZE, Random, Sampler,
 };
-use atune_core::seed::{rng_from_seed, seed_for_name};
+use atune_core::seed;
 use atune_core::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta};
@@ -105,7 +105,7 @@ impl CrowdlessNsga2 {
     ///
     /// [`Error::InvalidSpace`] outside
     /// [`MIN_POPULATION_SIZE`] ..= [`MAX_POPULATION_SIZE`].
-    pub fn with_population_size(population_size: usize) -> Result<Self> {
+    pub fn try_new_with_population_size(population_size: usize) -> Result<Self> {
         if !(MIN_POPULATION_SIZE..=MAX_POPULATION_SIZE).contains(&population_size) {
             return Err(Error::InvalidSpace(format!(
                 "crowdless nsga2 population size must be in [{MIN_POPULATION_SIZE}, \
@@ -149,7 +149,7 @@ impl Sampler for CrowdlessNsga2 {
     ///
     /// Never.
     fn infer_relative_space(&self, study: &StudyView) -> Result<SpaceSchema> {
-        Ok(study.space().cloned().unwrap_or_else(SpaceSchema::empty))
+        Ok(study.space().cloned().unwrap_or_else(SpaceSchema::new))
     }
 
     /// Breeds one child, exactly as the real sampler does but with a crowding
@@ -185,7 +185,7 @@ impl Sampler for CrowdlessNsga2 {
                 }
                 return Ok(assignment);
             }
-            let mut rng = rng_from_seed(seed_for_name(trial.sampler_seed, RNG_TAG));
+            let mut rng = seed::rng_from_seed(seed::seed_for_name(trial.sampler_seed, RNG_TAG));
             let genes = state.breed(space, study.directions(), &mut rng);
             state.pending.insert(trial.number.get(), genes.clone());
             genes
@@ -309,7 +309,7 @@ impl Population {
     ) -> Vec<f64> {
         let dim = space.len();
         if self.elite.is_empty() {
-            return random_unit_vector(rng, dim);
+            return variation::random_unit_vector(rng, dim);
         }
         let points: Vec<Point<'_>> = self
             .elite
@@ -317,7 +317,7 @@ impl Population {
             .map(|member| Point::new(&member.values, &member.constraints))
             .collect();
         let mut ranks = vec![usize::MAX; points.len()];
-        for (rank, front) in fast_non_dominated_sort(&points, directions)
+        for (rank, front) in pareto::fast_non_dominated_sort(&points, directions)
             .into_iter()
             .enumerate()
         {
@@ -330,8 +330,8 @@ impl Population {
         // The ablation, in one line.
         let crowding = vec![0.0_f64; points.len()];
 
-        let first = binary_tournament(&ranks, &crowding, rng);
-        let second = binary_tournament(&ranks, &crowding, rng);
+        let first = variation::binary_tournament(&ranks, &crowding, rng);
+        let second = variation::binary_tournament(&ranks, &crowding, rng);
         let kinds = gene_kinds(space);
         let rate = default_rate(dim);
         let parent_a = first
@@ -341,7 +341,7 @@ impl Population {
             .and_then(|index| self.elite.get(index))
             .map_or_else(|| parent_a.clone(), |member| member.genes.clone());
 
-        let mut child = crossover(
+        let mut child = variation::crossover(
             &parent_a,
             &parent_b,
             &kinds,
@@ -349,7 +349,7 @@ impl Population {
             DEFAULT_SWAPPING_PROB,
             rng,
         );
-        mutate(&mut child, &kinds, DEFAULT_MUTATION_ETA, rate, rng);
+        variation::mutate(&mut child, &kinds, DEFAULT_MUTATION_ETA, rate, rng);
         child
     }
 
@@ -377,7 +377,7 @@ impl Population {
             .iter()
             .map(|member| Point::new(&member.values, &member.constraints))
             .collect();
-        let fronts = fast_non_dominated_sort(&points, directions);
+        let fronts = pareto::fast_non_dominated_sort(&points, directions);
 
         let mut chosen: Vec<usize> = Vec::with_capacity(population_size);
         for front in &fronts {
@@ -448,16 +448,17 @@ mod tests {
 
     #[test]
     fn the_ablation_shares_the_real_samplers_population_bounds() {
-        CrowdlessNsga2::with_population_size(1).expect_err("population size is too small");
-        CrowdlessNsga2::with_population_size(MAX_POPULATION_SIZE + 1)
+        let _ = CrowdlessNsga2::try_new_with_population_size(1)
+            .expect_err("population size is too small");
+        let _ = CrowdlessNsga2::try_new_with_population_size(MAX_POPULATION_SIZE + 1)
             .expect_err("population size exceeds the maximum");
-        let ablation = CrowdlessNsga2::with_population_size(24).unwrap();
+        let ablation = CrowdlessNsga2::try_new_with_population_size(24).unwrap();
         assert_eq!(ablation.population_size(), 24);
         assert_eq!(ablation.generation(), 0);
         // The real sampler agrees on both bounds, which is what makes a paired
         // comparison configurable at every size.
-        Nsga2::with_population_size(1).expect_err("population size is too small");
-        Nsga2::with_population_size(MAX_POPULATION_SIZE + 1)
+        let _ = Nsga2::try_new_with_population_size(1).expect_err("population size is too small");
+        let _ = Nsga2::try_new_with_population_size(MAX_POPULATION_SIZE + 1)
             .expect_err("population size exceeds the maximum");
     }
 }

@@ -37,12 +37,12 @@
 //! tolerance, not as exact goldens — the same stance
 //! [`pbt_bench`](crate::pbt_bench) takes.
 
-use crate::pbt_bench::{LR, PbtReport, ScheduleProblem, report_from_study};
+use crate::pbt_bench::{LR, PbtReport, ScheduleProblem};
 use atune::scheduler::Pb2;
-use atune_core::Result;
 use atune_core::clock::ManualClock;
 use atune_core::objective::{Outcome, TrialCtx};
 use atune_core::study::{Budget, Direction, Study, StudyConfig};
+use atune_core::{Error, Result};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -81,7 +81,7 @@ pub fn run_pb2(problem: &ScheduleProblem, pb2: &Pb2, budget: u64, seed: u64) -> 
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .scheduler(Arc::new(pb2.clone()))
-        .budget(Budget::trials(budget))
+        .budget(Budget::new_with_trials(budget))
         .create(config)?;
 
     let objective_store = Arc::clone(&store);
@@ -93,7 +93,7 @@ pub fn run_pb2(problem: &ScheduleProblem, pb2: &Pb2, budget: u64, seed: u64) -> 
         )?;
 
         let carried = match ctx.parent_checkpoint() {
-            Some(reference) => resolve(&objective_store, reference),
+            Some(reference) => resolve(&objective_store, reference)?,
             None => Carried {
                 segment: 0,
                 progress: 0.0,
@@ -116,32 +116,33 @@ pub fn run_pb2(problem: &ScheduleProblem, pb2: &Pb2, budget: u64, seed: u64) -> 
                 segment: advanced,
                 progress,
             },
-        );
+        )?;
         ctx.record_checkpoint(u64::from(advanced), reference)?;
         ctx.report(u64::from(advanced), &[progress])?;
         Ok(progress.into())
     })?;
 
-    report_from_study(problem, &study)
+    crate::pbt_bench::report_from_study(problem, &study)
 }
 
 /// Reads the carried state a checkpoint reference points at.
-fn resolve(store: &CheckpointStore, reference: &str) -> Carried {
-    store
+fn resolve(store: &CheckpointStore, reference: &str) -> Result<Carried> {
+    let map = store
         .lock()
-        .ok()
-        .and_then(|map| map.get(reference).copied())
-        .unwrap_or(Carried {
-            segment: 0,
-            progress: 0.0,
-        })
+        .map_err(|_| Error::Storage("PB2 checkpoint store lock poisoned".into()))?;
+    Ok(map.get(reference).copied().unwrap_or(Carried {
+        segment: 0,
+        progress: 0.0,
+    }))
 }
 
 /// Writes the carried state a checkpoint reference points at.
-fn store_checkpoint(store: &CheckpointStore, reference: &str, carried: Carried) {
-    if let Ok(mut map) = store.lock() {
-        map.insert(reference.to_owned(), carried);
-    }
+fn store_checkpoint(store: &CheckpointStore, reference: &str, carried: Carried) -> Result<()> {
+    let mut map = store
+        .lock()
+        .map_err(|_| Error::Storage("PB2 checkpoint store lock poisoned".into()))?;
+    map.insert(reference.to_owned(), carried);
+    Ok(())
 }
 
 /// The **fast-drift** non-stationary problem the ablation runs on — the regime
@@ -180,7 +181,7 @@ pub fn drift_problem() -> ScheduleProblem {
 ///
 /// [`atune_core::Error::InvalidSpace`] never (the interval is non-zero).
 pub fn tuned_pb2() -> Result<Pb2> {
-    Ok(Pb2::new(1)?
+    Ok(Pb2::try_new(1)?
         .with_bottom_fraction(0.75)
         .with_top_fraction(0.5)
         .with_beta(2.0))
@@ -200,20 +201,67 @@ pub fn control_pb2() -> Result<Pb2> {
 
 #[cfg(test)]
 mod tests {
-    use super::{control_pb2, run_pb2, tuned_pb2};
+
     use crate::pbt_bench::ScheduleProblem;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn checkpoint_helpers_reject_poisoned_store() {
+        let store = Arc::new(Mutex::new(HashMap::new()));
+        let poisoner = Arc::clone(&store);
+        let result = std::thread::spawn(move || {
+            let _guard = poisoner.lock().unwrap();
+            panic!("poison checkpoint store");
+        })
+        .join();
+        assert!(result.is_err());
+        assert!(store.is_poisoned());
+
+        let state = super::Carried {
+            segment: 7,
+            progress: 3.5,
+        };
+        assert!(matches!(
+            super::resolve(&store, "known"),
+            Err(atune_core::Error::Storage(message))
+                if message == "PB2 checkpoint store lock poisoned"
+        ));
+        assert!(matches!(
+            super::store_checkpoint(&store, "new", state),
+            Err(atune_core::Error::Storage(message))
+                if message == "PB2 checkpoint store lock poisoned"
+        ));
+    }
+
+    #[test]
+    fn checkpoint_helpers_keep_healthy_store_behavior() {
+        let store = Arc::new(Mutex::new(HashMap::new()));
+        let initial = super::Carried {
+            segment: 0,
+            progress: 0.0,
+        };
+        assert_eq!(super::resolve(&store, "missing").unwrap(), initial);
+
+        let carried = super::Carried {
+            segment: 4,
+            progress: 2.25,
+        };
+        super::store_checkpoint(&store, "known", carried).unwrap();
+        assert_eq!(super::resolve(&store, "known").unwrap(), carried);
+    }
 
     /// A smoke run so the driver is exercised in the unit suite; the sharp margins
     /// live in `tests/pb2_oracle.rs`.
     #[test]
     fn a_pb2_run_produces_a_report() {
         let problem = ScheduleProblem::default();
-        let report = run_pb2(&problem, &tuned_pb2().unwrap(), 90, 7).unwrap();
+        let report = super::run_pb2(&problem, &super::tuned_pb2().unwrap(), 90, 7).unwrap();
         assert_eq!(report.members.len(), 90);
         assert!(report.forks > 0, "PB2 must fork");
         assert!(report.best_progress.is_finite());
         // The control arm runs too.
-        let control = run_pb2(&problem, &control_pb2().unwrap(), 90, 7).unwrap();
+        let control = super::run_pb2(&problem, &super::control_pb2().unwrap(), 90, 7).unwrap();
         assert!(control.best_progress.is_finite());
     }
 }

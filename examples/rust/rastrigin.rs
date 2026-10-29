@@ -44,7 +44,7 @@
 //! rounded, so the two arms are compared **on one machine**, and the committed
 //! Rust golden names the platform it was blessed on.
 
-use atune::prelude::*;
+use atune::{Budget, Error, FrozenTrial, ParamValue, Result, Scale, Study, StudyConfig};
 
 /// The study's name, which is also the parity block's `study` field.
 const STUDY: &str = "rastrigin";
@@ -128,7 +128,7 @@ fn main() -> Result<()> {
     // --8<-- [start:study]
     let study = Study::builder()
         .parallelism(THREADS)
-        .budget(Budget::trials(TRIALS))
+        .budget(Budget::new_with_trials(TRIALS))
         .create(StudyConfig::new(STUDY).with_seed(SEED))?;
 
     study.optimize(|ctx| {

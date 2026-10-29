@@ -80,13 +80,14 @@ fn signal_every_thread(stop: &AtomicBool, sent: &AtomicUsize) {
 /// `waitid` between naps. Both wait while the readers sit in `poll`.
 fn run_trial(name: &str, timeout: Option<Duration>) -> FrozenTrial {
     let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).expect("a valid space");
-    let template = CommandTemplate::new("/bin/sh", ["-c", CHILD_SCRIPT]).expect("a valid template");
-    let mut executor = Subprocess::new(schema.clone(), template).expect("a valid executor");
+    let template =
+        CommandTemplate::try_new("/bin/sh", ["-c", CHILD_SCRIPT]).expect("a valid template");
+    let mut executor = Subprocess::try_new(schema.clone(), template).expect("a valid executor");
     if let Some(timeout) = timeout {
         executor = executor.timeout(timeout);
     }
     let study = Study::builder()
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(
             StudyConfig::new(format!("exec-signals-{name}"))
                 .with_seed(5)

@@ -189,7 +189,7 @@ pub(in crate::study) fn build_ledger(
 
 #[cfg(test)]
 mod tests {
-    use super::{EvaluationStage, LedgerEvaluation, build_ledger};
+    use super::{EvaluationStage, LedgerEvaluation};
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::scheduler::RestartMode;
     use crate::seed_protocol::{ReplicateFan, ReplicateResult};
@@ -223,7 +223,7 @@ mod tests {
         add(4, TrialState::Complete, &[20]);
         add(5, TrialState::Complete, &[6]);
         add(6, TrialState::Running, &[]);
-        let shrink = RestartMode::shrink_perturb(0.5, 0.1).unwrap();
+        let shrink = RestartMode::try_new_with_shrink_perturb(0.5, 0.1).unwrap();
         let origins = BTreeMap::from([
             (id(1), ForkOrigin::new(id(0), Some(8), None)),
             (id(2), ForkOrigin::new(id(0), Some(8), None)),
@@ -246,7 +246,7 @@ mod tests {
     #[test]
     fn the_ledger_charges_inherits_and_ages_each_trial() {
         let (view, origins) = population();
-        let ledger = build_ledger(
+        let ledger = super::build_ledger(
             &view,
             &ResourceUnit::Episodes,
             &origins,
@@ -285,12 +285,12 @@ mod tests {
     #[test]
     fn the_ledger_counts_each_stored_evaluation_stage() {
         let (view, origins) = population();
-        let mut fan = ReplicateFan::from_tune(vec![ReplicateResult::new(0, 1, vec![1.0])]);
+        let mut fan = ReplicateFan::new_with_tune(vec![ReplicateResult::new(0, 1, vec![1.0])]);
         fan.test = vec![
             ReplicateResult::new(0, 2, vec![1.0]),
             ReplicateResult::new(1, 3, vec![1.0]),
         ];
-        let tune_only = ReplicateFan::from_tune(vec![ReplicateResult::new(0, 1, vec![1.0])]);
+        let tune_only = ReplicateFan::new_with_tune(vec![ReplicateResult::new(0, 1, vec![1.0])]);
         let fans = BTreeMap::from([(id(0), fan), (id(1), tune_only)]);
         let mut estimates = TrialEstimates::default();
         estimates.set(
@@ -301,7 +301,7 @@ mod tests {
             ),
         );
         let estimates = BTreeMap::from([(id(0), estimates)]);
-        let ledger = build_ledger(&view, &ResourceUnit::Steps, &origins, &fans, &estimates);
+        let ledger = super::build_ledger(&view, &ResourceUnit::Steps, &origins, &fans, &estimates);
         assert_eq!(
             ledger.trials[0].evaluations,
             [

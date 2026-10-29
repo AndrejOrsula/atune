@@ -1,6 +1,7 @@
+use super::types::ReplacementRecord;
 use super::{
-    PendingReplacement, Queued, REPLACEMENT_STATE, RETRY_STATE, ReplacementRecord, ReplacementSpec,
-    Result, RetryRecord, StartTrial, Study, TerminalOutcome, TrialCtx, TrialId, TrialReservation,
+    PendingReplacement, Queued, REPLACEMENT_STATE, RETRY_STATE, ReplacementSpec, Result,
+    RetryRecord, StartTrial, Study, TerminalOutcome, TrialCtx, TrialId, TrialReservation,
     TrialState, TrialTemplate,
 };
 
@@ -52,7 +53,11 @@ impl Study {
     /// [`Error::Storage`](crate::error::Error::Storage) if the internal queue
     /// lock is poisoned.
     pub fn enqueue(&self, template: TrialTemplate) -> Result<()> {
-        self.lock_queue()?.push_back((template, 0, None));
+        self.lock_queue()?.push_back(Queued {
+            template,
+            attempt: 0,
+            retry_of: None,
+        });
         Ok(())
     }
 

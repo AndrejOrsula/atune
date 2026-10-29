@@ -1,6 +1,34 @@
 //! Worker cancellation and finalization ownership under failure.
 
-use super::*;
+#[cfg(feature = "system")]
+use super::support::FaultOnce;
+#[cfg(feature = "system")]
+use super::support::{HookedStorage, LeaseHooks};
+#[cfg(feature = "system")]
+use crate::clock::ManualClock;
+use crate::error::Error;
+#[cfg(feature = "system")]
+use crate::error::Result;
+use crate::id::WorkerId;
+#[cfg(feature = "system")]
+use crate::objective::{Outcome, TrialCtx};
+#[cfg(feature = "system")]
+use crate::space::Scale;
+use crate::storage::{
+    ClaimRequest, ClaimTarget, FinalizationIntent, OutboxEffectIntent, OutboxPhase,
+    ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest, TerminalOutcome, TerminalRequest,
+    TrialOwnerToken,
+};
+use crate::storage::{MemStorage, Storage};
+#[cfg(feature = "system")]
+use crate::study::Budget;
+use crate::study::{Study, StudyConfig};
+use crate::trial::TrialState;
+use crate::trial::TrialTemplate;
+use std::sync::Arc;
+#[cfg(feature = "system")]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 #[cfg(feature = "system")]
 use crate::storage::{FailoverPolicy, fail_over_stale};
 
@@ -28,7 +56,7 @@ fn a_hard_error_stops_the_surviving_workers() {
     let study = Study::builder()
         .storage(storage)
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(BUDGET))
+        .budget(Budget::new_with_trials(BUDGET))
         .parallelism(WORKERS)
         .create(StudyConfig::new("cancelled").with_seed(101))
         .unwrap();
@@ -51,6 +79,46 @@ fn a_hard_error_stops_the_surviving_workers() {
     assert!(
         study.trial_count().unwrap() < usize::try_from(BUDGET).unwrap(),
         "the budget must not have been run out"
+    );
+}
+
+/// Losing one trial's lease does not cancel the other optimize workers.
+#[cfg(feature = "system")]
+#[test]
+fn one_workers_lost_lease_does_not_stop_parallel_optimize() {
+    let hooks = Arc::new(LeaseHooks::default());
+    let storage = Arc::new(HookedStorage::new(&hooks));
+    let evaluated = AtomicUsize::new(0);
+    let study = Study::builder()
+        .storage(Arc::<HookedStorage>::clone(&storage))
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::new_with_trials(6))
+        .parallelism(2)
+        .create(StudyConfig::new("worker-local-lease-loss"))
+        .unwrap();
+
+    study
+        .optimize(|_ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            if evaluated.fetch_add(1, Ordering::SeqCst) == 0 {
+                hooks.renew_fenced.store(1, Ordering::SeqCst);
+                hooks.wait_until("the injected lease loss", |progress| {
+                    progress.renewer_exited
+                });
+            }
+            Ok(1.0.into())
+        })
+        .unwrap();
+
+    assert_eq!(evaluated.load(Ordering::SeqCst), 6);
+    assert_eq!(
+        study
+            .view()
+            .unwrap()
+            .all()
+            .filter(|trial| trial.state == TrialState::Complete)
+            .count(),
+        5,
+        "only the worker whose lease was lost misses its terminal commit"
     );
 }
 
@@ -79,7 +147,7 @@ fn wrong_worker_cannot_replay_same_epoch_finalization() {
             10,
         ))
         .unwrap();
-    let intent = FinalizationIntent::new().with_effect(OutboxEffectIntent::replacement(
+    let intent = FinalizationIntent::new().with_effect(OutboxEffectIntent::new_with_replacement(
         0,
         ReplacementSpec::new(TrialTemplate::default(), 1, Some(reservation.trial_id()))
             .with_max_trials(Some(2)),
@@ -90,7 +158,7 @@ fn wrong_worker_cannot_replay_same_epoch_finalization() {
             intent,
         )
         .unwrap();
-    let forged = TrialOwnerToken::from_parts(token.trial_id(), WorkerId::new(8), token.epoch());
+    let forged = TrialOwnerToken::new(token.trial_id(), WorkerId::new(8), token.epoch());
 
     assert!(matches!(
         study.finalize_owned(forged, TerminalOutcome::Failed("durable failure".into()),),
@@ -114,7 +182,7 @@ fn hooked_study(storage: &Arc<HookedStorage>, name: &str) -> Study {
     Study::builder()
         .storage(Arc::<HookedStorage>::clone(storage))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new(name))
         .unwrap()
 }
@@ -146,6 +214,48 @@ fn a_transient_renewal_error_mid_objective_keeps_the_lease() {
         .expect("a transient renewal error must not discard a finished objective");
     let trial = study.view().unwrap().all().next().unwrap().clone();
     assert_eq!(trial.state, TrialState::Complete);
+}
+
+/// A lease the local guard marked lost without the backend proving another
+/// owner (here a renewer panic; in production an expired grace window) still
+/// attempts its fenced terminal commit, which the unchanged token passes, so
+/// the finished objective is kept.
+#[cfg(feature = "system")]
+#[test]
+fn an_unproven_lease_loss_still_commits_the_finished_trial() {
+    let hooks = Arc::new(LeaseHooks::default());
+    hooks.renew_panics.store(1, Ordering::SeqCst);
+    let storage = Arc::new(HookedStorage::new(&hooks));
+    let study = hooked_study(&storage, "unproven-loss");
+
+    let mut ctx = study.ask().unwrap().unwrap();
+    hooks.wait_until("the renewer to exit", |progress| progress.renewer_exited);
+    assert!(
+        matches!(ctx.report(1, &[0.5]), Err(Error::LeaseLost)),
+        "an intermediate write still fails promptly once the lease is lost"
+    );
+    study
+        .tell(ctx, 1.0.into())
+        .expect("the fenced commit, not the local guard, decides an unproven loss");
+    let trial = study.view().unwrap().all().next().unwrap().clone();
+    assert_eq!(trial.state, TrialState::Complete);
+}
+
+/// A loss the backend proved (`LeaseLost` from renewal) is final locally: the
+/// terminal call fails with `LeaseLost` and commits nothing.
+#[cfg(feature = "system")]
+#[test]
+fn a_proven_lease_loss_refuses_the_terminal_commit() {
+    let hooks = Arc::new(LeaseHooks::default());
+    hooks.renew_fenced.store(1, Ordering::SeqCst);
+    let storage = Arc::new(HookedStorage::new(&hooks));
+    let study = hooked_study(&storage, "proven-loss");
+
+    let ctx = study.ask().unwrap().unwrap();
+    hooks.wait_until("the renewer to exit", |progress| progress.renewer_exited);
+    assert!(matches!(study.tell(ctx, 1.0.into()), Err(Error::LeaseLost)));
+    let trial = study.view().unwrap().all().next().unwrap().clone();
+    assert_eq!(trial.state, TrialState::Running, "nothing was committed");
 }
 
 /// The lease renewer is stopped and joined before the fenced terminal commit,
@@ -207,7 +317,7 @@ impl TerminalFault {
                 hooks
                     .acquire_script
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .expect("finalization script mutex poisoned")
                     .push_back(Error::Backpressure(
                         "injected: finalization held elsewhere".into(),
                     ));
@@ -440,65 +550,76 @@ fn a_landed_terminal_commit_keeps_its_renewer_stopped_for_the_retry() {
     );
 }
 
-// ------------------------------------------------------------ worker panics
+// ------------------------------------------------------------ objective panics
 
-/// A sampler that panics on every ask: a library fault outside the objective.
-#[cfg(feature = "system")]
-#[derive(Debug)]
-struct PanickingSampler;
-
-#[cfg(feature = "system")]
-impl Sampler for PanickingSampler {
-    fn infer_relative_space(&self, _study: &StudyView) -> Result<SpaceSchema> {
-        panic!("injected sampler panic outside the objective")
-    }
-
-    fn sample_relative(
-        &self,
-        _study: &StudyView,
-        _trial: &TrialMeta,
-        _space: &SpaceSchema,
-    ) -> Result<Assignment> {
-        Ok(Assignment::new())
-    }
-
-    fn sample_independent(
-        &self,
-        _study: &StudyView,
-        trial: &TrialMeta,
-        name: &str,
-        dist: &Distribution,
-    ) -> Result<ParamValue> {
-        Random::new().draw(trial.sampler_seed, name, dist)
-    }
-
-    fn reseed(&self, _seed: u64) {}
-}
-
-/// A panic escaping a parallel worker outside the objective sets the shared
-/// stop flag at that worker's own boundary, so its siblings stop after their
-/// current trial instead of when the in-order joins reach it.
+/// A sequential objective panic propagates through optimize and leaves its
+/// claimed trial `Running` for durable stale-lease fail-over.
 #[cfg(feature = "system")]
 #[test]
-fn a_worker_panic_outside_the_objective_sets_the_stop_flag() {
+fn a_sequential_objective_panic_unwinds_and_leaves_the_trial_running() {
+    let storage = Arc::new(MemStorage::new());
     let study = Study::builder()
+        .storage(Arc::<MemStorage>::clone(&storage))
         .clock(Arc::new(ManualClock::new(0)))
-        .sampler(Arc::new(PanickingSampler))
+        .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new("worker-panic"))
         .unwrap();
-    let objective = |_ctx: &mut TrialCtx<'_>| -> Result<Outcome> { Ok(1.0.into()) };
-    let stop = AtomicBool::new(false);
+    let joined = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                study.optimize(|_ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+                    panic!("injected sequential objective panic")
+                })
+            })
+            .join()
+    });
+    assert!(joined.is_err(), "sequential optimize must unwind");
+    let trial = study.view().unwrap().all().next().unwrap().clone();
+    assert_eq!(trial.state, TrialState::Running);
+    assert_eq!(
+        storage.get_trial(trial.id).unwrap().state,
+        TrialState::Running
+    );
+}
 
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        study.run_guarded_worker(&objective, &stop)
-    }));
+/// Parallel objective panics unwind worker threads, set shared stop during
+/// unwinding, and become a join error after every worker has joined.
+#[cfg(feature = "system")]
+#[test]
+fn a_parallel_objective_panic_joins_with_error_and_leaves_trials_running() {
+    const WORKERS: usize = 2;
+    let storage = Arc::new(MemStorage::new());
+    let study = Study::builder()
+        .storage(Arc::<MemStorage>::clone(&storage))
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::new_with_trials(100))
+        .parallelism(WORKERS)
+        .create(StudyConfig::new("parallel-objective-panic"))
+        .unwrap();
+
+    let result = study.optimize(|_ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+        panic!("injected parallel objective panic")
+    });
 
     assert!(
-        matches!(&outcome, Ok(Err(Error::Storage(message))) if message.contains("panicked")),
-        "the worker boundary turns the panic into a typed error: {outcome:?}"
+        matches!(&result, Err(Error::Storage(message)) if message.contains("worker panicked")),
+        "a worker join panic must reach optimize as an error: {result:?}"
+    );
+    let trials: Vec<_> = study.view().unwrap().all().cloned().collect();
+    assert!(
+        !trials.is_empty(),
+        "a worker claimed a trial before panicking"
     );
     assert!(
-        stop.load(Ordering::SeqCst),
-        "the panicking worker raised the stop flag itself"
+        trials.len() <= WORKERS,
+        "unwinding workers kept claiming trials: {}",
+        trials.len()
     );
+    for trial in trials {
+        assert_eq!(trial.state, TrialState::Running);
+        assert_eq!(
+            storage.get_trial(trial.id).unwrap().state,
+            TrialState::Running
+        );
+    }
 }

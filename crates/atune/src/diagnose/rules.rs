@@ -7,19 +7,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use atune_core::space::{
-    Distribution, GrowthReplay, ParamSpec, ParamValue, Side, SpacePolicy, SpaceSchema, pressure,
-    top_set,
+    Distribution, GrowthReplay, ParamSpec, ParamValue, Scale, Side, SpacePolicy, SpaceSchema,
 };
 use atune_core::study::{Budget, StudyView};
 use atune_core::trial::FrozenTrial;
 
-use crate::auto_sampler::{MIN_MODEL_TRIALS, SamplerChoice, auto_sampler_choice};
-use crate::importance::param_importances;
+use crate::auto_sampler::{MIN_MODEL_TRIALS, SamplerChoice};
 
-use super::{
-    Finding, Fix, INERT_THRESHOLD, MIN_TRIALS_FOR_INERT, Rule, Unchecked, in_band, realised_space,
-    trial_count,
-};
+use super::{Finding, Fix, INERT_THRESHOLD, MIN_TRIALS_FOR_INERT, Rule, Unchecked};
 
 /// Runs the diagnosis rules and returns every applicable finding, in a fixed
 /// (rule group, then parameter name) order, plus the rules that could not be
@@ -38,8 +33,8 @@ pub(super) fn run(
     sampler: Option<SamplerChoice>,
     policy: &SpacePolicy,
 ) -> (Vec<Finding>, Vec<Unchecked>) {
-    let space = realised_space(view);
-    let top = top_set(view);
+    let space = super::diagnosis::realised_space(view);
+    let top = atune_core::space::top_set(view);
     // The growth rule replayed over this study: which sides moved,
     // which braked — `GrowthStopped`'s only source, and what stands
     // `BoundaryPressure` down on a braked side. Empty-policy studies build
@@ -49,10 +44,10 @@ pub(super) fn run(
 
     let boundary = boundary_pressure(view, &space, &top, &replay);
     let scale = scale_mismatch(&space, &top);
-    let flagged: BTreeSet<String> = boundary
+    let flagged: BTreeSet<&str> = boundary
         .iter()
         .chain(scale.iter())
-        .filter_map(|finding| finding.parameter.clone())
+        .filter_map(|finding| finding.parameter.as_deref())
         .collect();
     let narrowing = interior(&space, &top, &flagged);
 
@@ -170,7 +165,7 @@ fn enough_evidence(values_len: usize, top_len: usize) -> bool {
 }
 
 /// `true` if `dist` has no range at all (`low == high`) — a numeric
-/// parameter pinned to one value, whether by `Distribution::float(x, x)`
+/// parameter pinned to one value, whether by `Distribution::try_new_with_float(x, x)`
 /// (continuous, the DSL's bare-literal "fixed value" form) or a stepped/int
 /// distribution with a single grid point.
 ///
@@ -291,7 +286,7 @@ fn boundary_pressure(
             if replay.braked(name, side).is_some() {
                 continue;
             }
-            let Ok(crowding) = pressure(dist, side, &values, top.len()) else {
+            let Ok(crowding) = atune_core::space::pressure(dist, side, &values, top.len()) else {
                 continue;
             };
             if crowding < 0.5 {
@@ -308,7 +303,7 @@ fn boundary_pressure(
                 else {
                     continue;
                 };
-                if !in_band(dist, side, value) {
+                if !super::diagnosis::in_band(dist, side, value) {
                     continue;
                 }
             }
@@ -407,7 +402,7 @@ pub(super) fn widened(dist: &Distribution, side: Side) -> Option<Distribution> {
                 Side::Low => (low - delta, high),
                 Side::High => (low, high + delta),
             };
-            Distribution::new_float(new_low, new_high, false, step).ok()
+            Distribution::try_new_with_float_options(new_low, new_high, Scale::Linear, step).ok()
         }
         Distribution::Float {
             low,
@@ -423,7 +418,7 @@ pub(super) fn widened(dist: &Distribution, side: Side) -> Option<Distribution> {
                 Side::Low => (low / ratio, high),
                 Side::High => (low, high * ratio),
             };
-            Distribution::new_float(new_low, new_high, true, None).ok()
+            Distribution::try_new_with_float_options(new_low, new_high, Scale::Log, None).ok()
         }
         Distribution::Int {
             low,
@@ -441,10 +436,10 @@ pub(super) fn widened(dist: &Distribution, side: Side) -> Option<Distribution> {
                 Side::Low => (i128::from(low).checked_sub(delta)?, i128::from(high)),
                 Side::High => (i128::from(low), i128::from(high).checked_add(delta)?),
             };
-            Distribution::new_int(
+            Distribution::try_new_with_int_options(
                 i64::try_from(new_low).ok()?,
                 i64::try_from(new_high).ok()?,
-                false,
+                Scale::Linear,
                 step,
             )
             .ok()
@@ -467,7 +462,7 @@ pub(super) fn widened(dist: &Distribution, side: Side) -> Option<Distribution> {
             match side {
                 Side::High => {
                     let new_high = exact_i64((high_f * ratio).ceil())?.max(high.checked_add(1)?);
-                    Distribution::new_int(low, new_high, true, 1).ok()
+                    Distribution::try_new_with_int_options(low, new_high, Scale::Log, 1).ok()
                 }
                 Side::Low => {
                     let target = (low_f / ratio).floor();
@@ -475,7 +470,7 @@ pub(super) fn widened(dist: &Distribution, side: Side) -> Option<Distribution> {
                         return None;
                     }
                     let new_low = exact_i64(target)?.min(low.checked_sub(1)?);
-                    Distribution::new_int(new_low, high, true, 1).ok()
+                    Distribution::try_new_with_int_options(new_low, high, Scale::Log, 1).ok()
                 }
             }
         }
@@ -578,7 +573,7 @@ const fn side_word(side: Side) -> &'static str {
 /// factor-of-2 window), so `Interior` would report "the top trials all land
 /// within a factor of 2 of each other" for a range that is a single point,
 /// with a fix advising narrowing the range to the value it already is.
-fn interior(space: &SpaceSchema, top: &[&FrozenTrial], flagged: &BTreeSet<String>) -> Vec<Finding> {
+fn interior(space: &SpaceSchema, top: &[&FrozenTrial], flagged: &BTreeSet<&str>) -> Vec<Finding> {
     let mut findings = Vec::new();
     for spec in variable_params(space) {
         let name = spec.name();
@@ -635,10 +630,10 @@ fn interior_finding(
 fn narrow_to(dist: &Distribution, low: ParamValue, high: ParamValue) -> Option<Distribution> {
     match (dist, low, high) {
         (Distribution::Float { log, step, .. }, ParamValue::F64(low), ParamValue::F64(high)) => {
-            Distribution::new_float(low, high, *log, *step).ok()
+            Distribution::try_new_with_float_options(low, high, Scale::from_log(*log), *step).ok()
         }
         (Distribution::Int { log, step, .. }, ParamValue::I64(low), ParamValue::I64(high)) => {
-            Distribution::new_int(low, high, *log, *step).ok()
+            Distribution::try_new_with_int_options(low, high, Scale::from_log(*log), *step).ok()
         }
         _ => None,
     }
@@ -792,11 +787,14 @@ fn scale_mismatch_finding(
 fn flip_scale(dist: &Distribution, to_log: bool) -> Option<Distribution> {
     match dist {
         Distribution::Float { low, high, .. } => {
-            Distribution::new_float(*low, *high, to_log, None).ok()
+            Distribution::try_new_with_float_options(*low, *high, Scale::from_log(to_log), None)
+                .ok()
         }
         Distribution::Int {
             low, high, step, ..
-        } => Distribution::new_int(*low, *high, to_log, *step).ok(),
+        } => {
+            Distribution::try_new_with_int_options(*low, *high, Scale::from_log(to_log), *step).ok()
+        }
         _ => None,
     }
 }
@@ -829,7 +827,7 @@ fn inert(
     space: &SpaceSchema,
     top: &[&FrozenTrial],
 ) -> (Vec<Finding>, Option<Unchecked>) {
-    let completed = trial_count(view.completed().count());
+    let completed = super::diagnosis::trial_count(view.completed().count());
     if completed < MIN_TRIALS_FOR_INERT {
         let reason =
             format!("needs at least {MIN_TRIALS_FOR_INERT} completed trials ({completed} so far)");
@@ -843,16 +841,15 @@ fn inert(
     }
     let directions = view.directions();
     let mut failed = Vec::new();
-    let per_objective: Vec<BTreeMap<String, f64>> = (0..directions.len())
-        .map(|objective| {
-            if let Ok(importances) = param_importances(view, objective) {
-                importances.into_iter().collect()
-            } else {
-                failed.push(objective.to_string());
-                BTreeMap::new()
-            }
-        })
-        .collect();
+    let mut per_objective: Vec<BTreeMap<String, f64>> = Vec::with_capacity(directions.len());
+    for objective in 0..directions.len() {
+        if let Ok(importances) = crate::importance::param_importances(view, objective) {
+            per_objective.push(importances.into_iter().collect());
+        } else {
+            failed.push(objective.to_string());
+            per_objective.push(BTreeMap::new());
+        }
+    }
     let unchecked = (!failed.is_empty()).then(|| Unchecked {
         kind: "Inert",
         reason: format!(
@@ -915,19 +912,19 @@ fn inert_finding(
 /// categorical or boolean, which have no such bare-literal form.
 fn render_fixed(dist: &Distribution, value: ParamValue) -> Option<String> {
     match (dist, value) {
-        (Distribution::Float { .. }, ParamValue::F64(v)) => {
-            Distribution::float(v, v).ok().map(|d| d.to_string())
-        }
-        (Distribution::Int { .. }, ParamValue::I64(v)) => {
-            Distribution::int(v, v).ok().map(|d| d.to_string())
-        }
+        (Distribution::Float { .. }, ParamValue::F64(v)) => Distribution::try_new_with_float(v, v)
+            .ok()
+            .map(|d| d.to_string()),
+        (Distribution::Int { .. }, ParamValue::I64(v)) => Distribution::try_new_with_int(v, v)
+            .ok()
+            .map(|d| d.to_string()),
         _ => None,
     }
 }
 
 // ------------------------------------------------------------ SamplerMismatch
 
-/// `auto_sampler_choice` on the realised shape and budget,
+/// `auto_sampler_choice` on the realised shape with an unbounded budget,
 /// compared against the study's configured sampler. `None` when the caller
 /// does not know the configured sampler (see [`super::Diagnosis::compute`]).
 fn sampler_mismatch(
@@ -937,12 +934,17 @@ fn sampler_mismatch(
     policy: &SpacePolicy,
 ) -> Option<Finding> {
     let configured = configured?;
-    let budget = realised_budget(view);
+    // A `StudyView` carries no configured `Budget` (it is runtime state, not
+    // study-recorded data), so an unbounded budget keeps this shape-based
+    // advice stable as trials complete. `BudgetStarved` separately
+    // reports the observations the configured sampler still needs.
+    let budget = Budget::new();
     // The policy rides along, so this finding can never
     // advise a sampler `create` would refuse. The one fallible arm —
     // multi-objective under a policy — cannot arise on a study that exists
     // (create refuses it), so an error here reads as "no suggestion".
-    let suggested = auto_sampler_choice(space, &budget, view.directions(), policy).ok()?;
+    let suggested =
+        crate::auto_sampler::auto_sampler_choice(space, &budget, view.directions(), policy).ok()?;
     if configured == suggested {
         return None;
     }
@@ -950,7 +952,7 @@ fn sampler_mismatch(
         parameter: None,
         message: format!(
             "this study is configured with {configured:?}, but {suggested:?} matches its \
-             realised shape and budget better"
+             realised shape better"
         ),
         fix: Fix {
             description: format!("switch to the {suggested:?} sampler for the next run"),
@@ -963,15 +965,6 @@ fn sampler_mismatch(
     })
 }
 
-/// The budget `auto_sampler_choice` sees for a read-only diagnosis: a
-/// `StudyView` carries no configured `Budget` (it is a runtime setting, not
-/// study-recorded data), so the realised budget — trials actually spent — is
-/// the honest stand-in, matching the "realised shape, budget and
-/// directions" framing for every input this rule can actually observe.
-fn realised_budget(view: &StudyView) -> Budget {
-    Budget::trials(trial_count(view.completed().count()))
-}
-
 // -------------------------------------------------------------- BudgetStarved
 
 /// Completed trials below what the configured sampler wants, reusing
@@ -982,7 +975,7 @@ fn budget_starved(
     space: &SpaceSchema,
     configured: Option<SamplerChoice>,
 ) -> Option<Finding> {
-    let completed = trial_count(view.completed().count());
+    let completed = super::diagnosis::trial_count(view.completed().count());
     let needed = needed_trials(configured, space.len())?;
     if completed >= needed {
         return None;
@@ -1015,8 +1008,10 @@ fn needed_trials(configured: Option<SamplerChoice>, dim: usize) -> Option<u64> {
         Some(SamplerChoice::Random | SamplerChoice::Grid | SamplerChoice::Qmc) => None,
         Some(SamplerChoice::Tpe | SamplerChoice::Nsga2) => Some(MIN_MODEL_TRIALS),
         #[cfg(feature = "gp")]
-        Some(SamplerChoice::GpEi) => Some(trial_count(dim).saturating_mul(4)),
+        Some(SamplerChoice::GpEi) => Some(super::diagnosis::trial_count(dim).saturating_mul(4)),
         #[cfg(feature = "cmaes")]
-        Some(SamplerChoice::Cmaes) => Some(trial_count(crate::auto_sampler::cmaes_min_budget(dim))),
+        Some(SamplerChoice::Cmaes) => Some(super::diagnosis::trial_count(
+            crate::auto_sampler::cmaes_min_budget(dim),
+        )),
     }
 }

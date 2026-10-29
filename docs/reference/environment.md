@@ -30,25 +30,25 @@ hand-written and is never touched.
 
 <!-- Begin auto-generated environment -->
 
-atune publishes **17** environment variables. The other 64 the code touches are test-harness switches — golden-blessing flags and multi-process test fixtures — and are deliberately absent: `crates/atune_dev/env_public.toml` classifies every one of them, and a variable in neither list fails the build rather than guessing.
+atune publishes **17** environment variables. The other 67 the code touches are test-harness switches — golden-blessing flags and multi-process test fixtures — and are deliberately absent: `crates/atune_dev/env_public.toml` classifies every one of them, and a variable in neither list fails the build rather than guessing.
 
 Most of these are the **handshake**: the values atune sets on a trial's child process, for the program being tuned to read. A script that reads them needs no atune library at all.
 
 ### `ATUNE_STUDY`
 
-Declared as `ENV_STUDY` in `crates/atune_core/src/exec/mod.rs`; set by atune on a trial's child process.
+Declared as `ENV_STUDY` in `crates/atune_core/src/exec/environment.rs`; set by atune on a trial's child process.
 
 The environment variable naming the child's study.
 
 ### `ATUNE_TRIAL`
 
-Declared as `ENV_TRIAL` in `crates/atune_core/src/exec/mod.rs`; set by atune on a trial's child process.
+Declared as `ENV_TRIAL` in `crates/atune_core/src/exec/environment.rs`; set by atune on a trial's child process.
 
 The environment variable naming the child's trial (its storage-global id).
 
 ### `ATUNE_TRIAL_WORKER`
 
-Declared as `ENV_TRIAL_WORKER` in `crates/atune_core/src/exec/mod.rs`; set by atune on a trial's child process.
+Declared as `ENV_TRIAL_WORKER` in `crates/atune_core/src/exec/environment.rs`; set by atune on a trial's child process.
 
 The environment variable carrying the child's lifecycle owner id.
 
@@ -56,7 +56,7 @@ Together with `ENV_TRIAL_EPOCH`, this lets a child continue only the exact opera
 
 ### `ATUNE_TRIAL_EPOCH`
 
-Declared as `ENV_TRIAL_EPOCH` in `crates/atune_core/src/exec/mod.rs`; set by atune on a trial's child process.
+Declared as `ENV_TRIAL_EPOCH` in `crates/atune_core/src/exec/environment.rs`; set by atune on a trial's child process.
 
 The environment variable carrying the child's lifecycle ownership epoch.
 
@@ -64,19 +64,19 @@ A reclaim advances this value, so a delayed child cannot report or finish work a
 
 ### `ATUNE_TRIAL_NUMBER`
 
-Declared as `ENV_TRIAL_NUMBER` in `crates/atune_core/src/exec/mod.rs`; set by atune on a trial's child process.
+Declared as `ENV_TRIAL_NUMBER` in `crates/atune_core/src/exec/environment.rs`; set by atune on a trial's child process.
 
 The environment variable naming the child's per-study trial number.
 
 ### `ATUNE_SEED`
 
-Declared as `ENV_SEED` in `crates/atune_core/src/exec/mod.rs`; set by atune on a trial's child process.
+Declared as `ENV_SEED` in `crates/atune_core/src/exec/environment.rs`; set by atune on a trial's child process.
 
 The environment variable carrying the child's per-trial objective seed.
 
 ### `ATUNE_CHECKPOINT`
 
-Declared as `ENV_CHECKPOINT` in `crates/atune_core/src/exec/mod.rs`; set by atune on a trial's child process.
+Declared as `ENV_CHECKPOINT` in `crates/atune_core/src/exec/environment.rs`; set by atune on a trial's child process.
 
 The environment variable carrying a **checkpoint reference** for the child to resume from.
 
@@ -84,7 +84,7 @@ Set only for a forked or resumed trial ([population-based training](../howto/pop
 
 ### `ATUNE_RESTART_MODE`
 
-Declared as `ENV_RESTART_MODE` in `crates/atune_core/src/exec/mod.rs`.
+Declared as `ENV_RESTART_MODE` in `crates/atune_core/src/exec/environment.rs`.
 
 The environment variable naming a restart child's restart mode: `fresh` or `shrink_perturb`.
 
@@ -92,7 +92,7 @@ Set only for the first run of a [restart](../howto/population-based-training.md)
 
 ### `ATUNE_RESTART_SEED`
 
-Declared as `ENV_RESTART_SEED` in `crates/atune_core/src/exec/mod.rs`.
+Declared as `ENV_RESTART_SEED` in `crates/atune_core/src/exec/environment.rs`.
 
 The environment variable carrying a restart child's restart seed, for its re-initialization or perturbation noise.
 
@@ -100,7 +100,7 @@ Set with `ENV_RESTART_MODE`; derived from the study seed and the child's trial n
 
 ### `ATUNE_RESTART_SHRINK`
 
-Declared as `ENV_RESTART_SHRINK` in `crates/atune_core/src/exec/mod.rs`.
+Declared as `ENV_RESTART_SHRINK` in `crates/atune_core/src/exec/environment.rs`.
 
 The environment variable carrying a shrink-and-perturb child's shrink factor, in `(0, 1]`.
 
@@ -108,7 +108,7 @@ Set only when `ENV_RESTART_MODE` is `shrink_perturb`.
 
 ### `ATUNE_RESTART_NOISE`
 
-Declared as `ENV_RESTART_NOISE` in `crates/atune_core/src/exec/mod.rs`.
+Declared as `ENV_RESTART_NOISE` in `crates/atune_core/src/exec/environment.rs`.
 
 The environment variable carrying a shrink-and-perturb child's noise scale, finite and non-negative.
 
@@ -116,7 +116,7 @@ Set only when `ENV_RESTART_MODE` is `shrink_perturb`.
 
 ### `ATUNE_EVALUATE`
 
-Declared as `ENV_EVALUATE` in `crates/atune_core/src/exec/mod.rs`.
+Declared as `ENV_EVALUATE` in `crates/atune_core/src/exec/environment.rs`.
 
 The environment variable naming the final-stage estimand a held-out evaluation computes: `checkpoint` or `recipe`.
 
@@ -124,7 +124,7 @@ Set only during `Study::evaluate_checkpoints`, where the child loads `ENV_CHECKP
 
 ### `ATUNE_RECIPE`
 
-Declared as `ENV_RECIPE` in `crates/atune_core/src/exec/mod.rs`.
+Declared as `ENV_RECIPE` in `crates/atune_core/src/exec/environment.rs`.
 
 The environment variable carrying the recipe a recipe-replay evaluation follows, as single-line `atune.recipe` version-1 JSON.
 
@@ -132,17 +132,17 @@ Set only when `ENV_EVALUATE` is `recipe`; the bytes are those the estimate recor
 
 ### `ATUNE_PARAM_` (a prefix)
 
-Declared as `DEFAULT_PARAM_PREFIX` in `crates/atune_core/src/exec/mod.rs`.
+Declared as `DEFAULT_PARAM_PREFIX` in `crates/atune_core/src/exec/environment.rs`.
 
 The default prefix for exported parameter environment variables.
 
-With `Subprocess::export_params` a parameter `lr` is set as `ATUNE_PARAM_lr`. The prefix is non-empty by default so a parameter cannot silently clobber an inherited variable such as `PATH`.
+With `crate::exec::Subprocess::export_params` a parameter `lr` is set as `ATUNE_PARAM_lr`. The prefix is non-empty by default so a parameter cannot silently clobber an inherited variable such as `PATH`.
 
 ### `SPACEDECK_CLI`
 
-Declared as `ENV_SPACEDECK_CLI` in `crates/atune_core/src/exec/mod.rs`; read by atune in `crates/atune_core/src/exec/spacedeck.rs`.
+Declared as `ENV_SPACEDECK_CLI` in `crates/atune_core/src/exec/environment.rs`; read by atune in `crates/atune_core/src/exec/spacedeck.rs`.
 
-Names the `spacedeck` executable `SpacedeckExecutor` invokes, when the default — `spacedeck` on `PATH` — is not the one to use. Read once, when the executor is built; `SpacedeckExecutor::cli_path` overrides it.
+Names the `spacedeck` executable `crate::exec::SpacedeckExecutor` invokes, when the default — `spacedeck` on `PATH` — is not the one to use. Read once, when the executor is built; `crate::exec::SpacedeckExecutor::cli_path` overrides it.
 
 ### `ATUNE_JOURNAL`
 

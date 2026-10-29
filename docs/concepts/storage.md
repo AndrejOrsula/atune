@@ -88,9 +88,13 @@ structural costs, not throughput guarantees:
 | SQLite | Many workers on **one host** | Indexed targeted queries and real SQL for tooling | Broad summaries still materialize required history; it does not work over NFS, and the bundled engine costs a C compile |
 | Remote | Many machines, no shared filesystem | Wraps *any* other backend and serves it over TCP | A round trip per operation, and **no authentication and no encryption** — it binds to localhost unless you say otherwise |
 
-Journal v6 writes one immutable extent plus a bounded head per append,
-independent of history length. Unpublished tails never replay. Writable v1–v5 journals migrate once;
-stop all older handles before upgrading. Keep the `<journal>.d/` data directory
+The journal writes one immutable extent plus a bounded head per append,
+independent of history length. Unpublished tails never replay. When the next
+record would pass the record or byte cap, a writer compacts the journal online
+into one `base` record and deletes the superseded data files, so long trials
+keep renewing their leases (format v7). Writable v1–v5 journals migrate once,
+and a v6 journal becomes v7 at its first compaction; stop all older handles
+before upgrading. Keep the `<journal>.d/` data directory
 with the canonical head when copying or deleting a study.
 Observers (`StudyReader::refresh`, `atune top`) rehydrate the full snapshot on
 every refresh. The `atune_core::storage::journal` module documentation owns the
@@ -183,8 +187,11 @@ exclusive lock every worker of the study also takes may declare it
 (`FailoverPolicy::with_exclusive_owner`): no other live owner can exist, so one
 observation suffices and the grace period is skipped. A worker treats its own
 lease as lost only when renewal reports `LeaseLost` or keeps failing for 30 s
-after the last success; a transient renewal error is retried, and the fenced
-terminal write decides who owns the trial.
+after the last success; a transient renewal error is retried. A lease lost
+the second way fails the trial's intermediate writes promptly, but its pause
+or terminal commit is still attempted: the fenced terminal write decides who
+owns the trial, so finished work survives a storage outage that no other
+worker exploited.
 
 Built-in backends read a `StudySnapshot` from one backend read epoch; remote
 storage may page that immutable result. A custom backend using the default

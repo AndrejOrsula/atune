@@ -68,8 +68,8 @@ use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::space::{Distribution, ParamValue};
 use atune_core::storage::lifecycle::{
     AbandonRequest, ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutation,
-    FencedMutationRequest, FinalizedStateRequest, RenewRequest, ReserveAndCreateRequest,
-    TerminalOutcome, TerminalRequest, TrialOwnerToken, TrialReservation,
+    FencedMutationRequest, FinalizedStateRequest, ParamWrite, RenewRequest,
+    ReserveAndCreateRequest, TerminalOutcome, TerminalRequest, TrialOwnerToken, TrialReservation,
 };
 use atune_core::storage::{
     Cursor, Durability, FinalizationIntent, JournalOptions, JournalStorage, MemStorage,
@@ -224,19 +224,19 @@ fn param_entry(param: u8, raw: u8) -> (String, Distribution, ParamValue) {
     let unit = f64::from(raw) / 255.0;
     let (dist, value) = match index {
         0 => (
-            Distribution::float(0.0, 1.0).unwrap(),
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
             ParamValue::F64(unit),
         ),
         1 => (
-            Distribution::float_log(1e-6, 1e-1).unwrap(),
+            Distribution::try_new_with_log_float(1e-6, 1e-1).unwrap(),
             ParamValue::F64(1e-6 * 10f64.powi(i32::from(raw % 6))),
         ),
         2 => (
-            Distribution::int(1, 128).unwrap(),
+            Distribution::try_new_with_int(1, 128).unwrap(),
             ParamValue::I64(i64::from(1 + raw % 128)),
         ),
         _ => (
-            Distribution::cat_labels(["adam", "sgd", "rmsprop"]).unwrap(),
+            Distribution::try_new_with_categorical_labels(["adam", "sgd", "rmsprop"]).unwrap(),
             ParamValue::Cat(u32::from(raw % 3)),
         ),
     };
@@ -752,7 +752,7 @@ fn self_consistent(storage: &dyn Storage) -> Result<(), String> {
 
 /// Opens a journal read-write, then drops it — the reopen path a reader takes.
 fn reopen(path: &Path, clock: &Arc<ManualClock>) -> Result<JournalStorage, Error> {
-    JournalStorage::with_options(path, options(clock))
+    JournalStorage::try_new_with_options(path, options(clock))
 }
 
 #[test]
@@ -764,7 +764,7 @@ fn a_snapshot_cannot_drop_a_leased_trials_worker_by_renaming_its_json_key() -> R
     let path = dir.join("study.jsonl");
     let clock = Arc::new(ManualClock::new(1_000));
 
-    let journal = JournalStorage::with_options(&path, options(&clock))?;
+    let journal = JournalStorage::try_new_with_options(&path, options(&clock))?;
     let study = journal.create_study(StudyConfig::new("snapshot-worker-key"))?;
     let lifecycle = journal
         .trial_lifecycle()
@@ -841,7 +841,7 @@ fn a_snapshot_preserves_worker_provenance_without_a_lease_owner() -> Result<(), 
     let dir = TempDir::new("snapshot-owner-none");
     let path = dir.join("study.jsonl");
     let clock = Arc::new(ManualClock::new(1_000));
-    let journal = JournalStorage::with_options(&path, options(&clock))?;
+    let journal = JournalStorage::try_new_with_options(&path, options(&clock))?;
     let study = journal.create_study(StudyConfig::new("snapshot-owner-none"))?;
 
     // Raw CRUD may mark a trial Running and record its worker without creating
@@ -917,8 +917,8 @@ proptest! {
         let path = dir.join("study.jsonl");
         let clock = Arc::new(ManualClock::new(1_000));
 
-        let model = MemStorage::with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
-        let journal = JournalStorage::with_options(&path, options(&clock))?;
+        let model = MemStorage::new_with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+        let journal = JournalStorage::try_new_with_options(&path, options(&clock))?;
 
         let mut model_ctx = Ctx::default();
         let mut journal_ctx = Ctx::default();
@@ -1023,7 +1023,7 @@ proptest! {
         let ops: Vec<Op> = ops.into_iter().filter(|op| !matches!(op, Op::Snapshot)).collect();
         let ops = interleave(ops, life_ops);
 
-        let journal = JournalStorage::with_options(&path, options(&clock))?;
+        let journal = JournalStorage::try_new_with_options(&path, options(&clock))?;
         let mut ctx = Ctx::default();
         let mut life_ctx = LifeCtx::default();
         // Every state the writer passed through, starting from the empty one a
@@ -1132,7 +1132,7 @@ proptest! {
         // byte can make two read paths disagree.
         let ops = interleave(ops, life_ops);
 
-        let journal = JournalStorage::with_options(&path, options(&clock))?;
+        let journal = JournalStorage::try_new_with_options(&path, options(&clock))?;
         let mut ctx = Ctx::default();
         let mut life_ctx = LifeCtx::default();
         seed(&journal, &mut ctx);
@@ -1470,12 +1470,8 @@ impl LifeCtx {
         let live = self.tokens[recent(self.tokens.len(), raw)];
         Some(match skew % 4 {
             0 | 1 => live,
-            2 => TrialOwnerToken::from_parts(
-                live.trial_id(),
-                live.worker(),
-                live.epoch().wrapping_add(1),
-            ),
-            _ => TrialOwnerToken::from_parts(
+            2 => TrialOwnerToken::new(live.trial_id(), live.worker(), live.epoch().wrapping_add(1)),
+            _ => TrialOwnerToken::new(
                 live.trial_id(),
                 WorkerId::new(u64::from(skew) + 900),
                 live.epoch(),
@@ -1489,8 +1485,13 @@ impl LifeCtx {
 }
 
 /// A lifecycle parameter write, always inside its own distribution.
-fn life_param(param: u8, raw: u8) -> (String, Distribution, ParamValue) {
-    param_entry(param, raw)
+fn life_param(param: u8, raw: u8) -> ParamWrite {
+    let (name, distribution, value) = param_entry(param, raw);
+    ParamWrite {
+        name,
+        distribution,
+        value,
+    }
 }
 
 fn life_blob(tag: &str, version: u8) -> StateBlob {
@@ -1533,7 +1534,7 @@ fn apply_life(storage: &dyn Storage, ctx: &mut LifeCtx, op: &LifeOp) -> Outcome 
                 return Outcome::Skipped;
             };
             rendered(life.abandon(AbandonRequest::new(
-                TrialReservation::from_parts(trial),
+                TrialReservation::new(trial),
                 "generated abandon",
             )))
         }
@@ -1550,7 +1551,7 @@ fn apply_life(storage: &dyn Storage, ctx: &mut LifeCtx, op: &LifeOp) -> Outcome 
             let target = if paused {
                 ClaimTarget::Paused(id)
             } else {
-                ClaimTarget::Reservation(TrialReservation::from_parts(id))
+                ClaimTarget::Reservation(TrialReservation::new(id))
             };
             let mut request =
                 ClaimRequest::new(target, WorkerId::new(u64::from(worker) % 4), 1_000);
@@ -1627,8 +1628,8 @@ fn apply_life(storage: &dyn Storage, ctx: &mut LifeCtx, op: &LifeOp) -> Outcome 
             // executed through `create_replacement`.
             let finalization = FinalizationIntent::new()
                 .with_sampler_state(life_blob("prop-sampler", outcome % 3))
-                .with_effect(OutboxEffectIntent::resume(0, token.trial_id()))
-                .with_effect(OutboxEffectIntent::replacement(
+                .with_effect(OutboxEffectIntent::new_with_resume(0, token.trial_id()))
+                .with_effect(OutboxEffectIntent::new_with_replacement(
                     1,
                     ReplacementSpec::new(
                         TrialTemplate::default(),
@@ -1653,7 +1654,7 @@ fn apply_life(storage: &dyn Storage, ctx: &mut LifeCtx, op: &LifeOp) -> Outcome 
             // A forged observation is a lost race, which must commit nothing —
             // the other half of the conditional's contract.
             let observation = if forge {
-                atune_core::storage::lifecycle::LeaseObservation::from_parts(
+                atune_core::storage::lifecycle::LeaseObservation::new(
                     observation.trial_id(),
                     observation.state(),
                     observation.owner(),
@@ -1690,7 +1691,7 @@ fn apply_life(storage: &dyn Storage, ctx: &mut LifeCtx, op: &LifeOp) -> Outcome 
                 // the two would make this op's outcome depend on which fired.
                 request
                     .effects
-                    .push(OutboxEffectIntent::resume(7, key.trial_id()));
+                    .push(OutboxEffectIntent::new_with_resume(7, key.trial_id()));
             }
             rendered(life.advance_outbox(request))
         }
@@ -1910,8 +1911,8 @@ proptest! {
         let path = dir.join("study.jsonl");
         let clock = Arc::new(ManualClock::new(1_000));
 
-        let model = MemStorage::with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
-        let mut journal = JournalStorage::with_options(&path, options(&clock))?;
+        let model = MemStorage::new_with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+        let mut journal = JournalStorage::try_new_with_options(&path, options(&clock))?;
 
         let mut model_ctx = Ctx::default();
         let mut journal_ctx = Ctx::default();

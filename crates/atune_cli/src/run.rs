@@ -19,10 +19,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cli::{AggregateKind, PairingKind, RunArgs};
-use crate::common::{
-    CliError, CliResult, ENV_SAMPLER, build_sampler, direction, escape_plain_text, locate_study,
-    open_journal, parse_params, study_name,
-};
+use crate::common;
+use crate::common::{CliError, CliResult, ENV_SAMPLER};
 use crate::report;
 
 /// Runs `atune run`.
@@ -50,14 +48,15 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
     // duplicate parse on resume, this keeps an invalid invocation from leaving
     // behind an empty-but-real storage file that read commands could mistake
     // for an initialized study.
-    let supplied = if args.param.is_empty() {
-        None
+    let (supplied_schema, supplied_policy) = if args.param.is_empty() {
+        (None, None)
     } else {
-        Some(parse_params(&args.param)?)
+        let parsed = common::parse_params(&args.param)?;
+        (Some(parsed.schema), Some(parsed.policy))
     };
 
-    let storage = open_journal(&args.study)?;
-    let existing_id = locate_study(storage.as_ref())?;
+    let storage = common::open_journal(&args.study)?;
+    let existing_id = common::locate_study(storage.as_ref())?;
     let resuming = existing_id.is_some();
 
     // Resolve, together: the config to create (fresh study) or the space to
@@ -76,8 +75,8 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
                 "the stored study has no declared search space; it cannot be resumed with `atune run`",
             )
         })?;
-        if let Some((declared, _)) = &supplied
-            && *declared != space
+        if let Some(declared) = &supplied_schema
+            && declared != &space
         {
             return Err(CliError::usage(format!(
                 "the supplied --param declarations conflict with the study's stored search space. \
@@ -86,20 +85,20 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
         }
         (None, space, stored)
     } else {
-        let (parsed, _) = supplied.clone().ok_or_else(|| {
+        let schema = supplied_schema.ok_or_else(|| {
             CliError::usage("no parameters to tune: pass at least one --param name=spec")
         })?;
         let protocol = build_protocol(args)?;
-        let cfg = StudyConfig::new(study_name(&args.study, args.name.as_deref()))
+        let cfg = StudyConfig::new(common::study_name(&args.study, args.name.as_deref()))
             .with_seed(args.seed)
-            .with_directions([direction(args.maximize)])?
-            .with_space(parsed.clone())
+            .with_directions([common::direction(args.maximize)])?
+            .with_space(schema.clone())
             .with_seed_protocol(protocol)
             .with_scheduler_capability(ScriptedSchedulerCapability::Nop);
-        (Some(cfg), parsed, protocol)
+        (Some(cfg), schema, protocol)
     };
 
-    let sampler = build_sampler(args.sampler, Some(&exec_schema))?;
+    let sampler = common::build_sampler(args.sampler, Some(&exec_schema))?;
     // A person watching this terminal must see a range move (and,
     // more importantly, hear a brake — a brake moves no bound and is silent
     // by construction). The event deliberately carries no bounds,
@@ -109,14 +108,11 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
     // config on `create`, and on `load` comes from the stored config.
     let mut builder = Study::builder()
         .storage(Arc::<JournalStorage>::clone(&storage))
-        .observer(growth_printer(
-            &exec_schema,
-            supplied.as_ref().map(|(_, policy)| policy),
-        ))
+        .observer(growth_printer(&exec_schema, supplied_policy.as_ref()))
         .sampler(sampler)
         .parallelism(args.parallel)
-        .budget(Budget::trials(args.trials))
-        .retry_policy(RetryPolicy::times(args.retry));
+        .budget(Budget::new_with_trials(args.trials))
+        .retry_policy(RetryPolicy::new_with_max_retries(args.retry));
     if let Some(target) = args.target_value {
         builder = builder.target_value(target);
     }
@@ -124,8 +120,8 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
         Some(cfg) => match StudyLocator::new(&*storage).create_if_empty(cfg)? {
             StudyCreateOutcome::Created(id) => builder.load(id)?,
             StudyCreateOutcome::Occupied => {
-                return Err(CliError::usage(
-                    "another process created the study while this run was starting; rerun to resume its persisted configuration",
+                return Err(CliError::Runtime(
+                    "another process created the study while this run was starting; rerun to resume its persisted configuration".to_owned(),
                 ));
             }
         },
@@ -134,16 +130,11 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
         })?)?,
     };
 
-    reconcile_policy(
-        &study,
-        resuming,
-        supplied.map(|(_, policy)| policy),
-        &exec_schema,
-    )?;
+    reconcile_policy(&study, resuming, supplied_policy, &exec_schema)?;
 
     let executor = build_executor(exec_schema, template, timeout, prune_code, args)?;
 
-    print_run_banner(args, &study, resuming, protocol);
+    print_run_banner(args, &study, resuming, protocol)?;
 
     executor.run(&study)?;
     report::print_run_summary(&study)?;
@@ -158,10 +149,15 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
 }
 
 /// The one-line study banner `atune run` opens with.
-fn print_run_banner(args: &RunArgs, study: &Study, resuming: bool, protocol: SeedProtocol) {
-    println!(
-        "atune run: study `{}` ({}), {} trials on {} worker(s), sampler {}{}{}",
-        escape_plain_text(study.config().name()),
+fn print_run_banner(
+    args: &RunArgs,
+    study: &Study,
+    resuming: bool,
+    protocol: SeedProtocol,
+) -> CliResult<()> {
+    common::write_stdout(&format!(
+        "atune run: study `{}` ({}), {} trials on {} worker(s), sampler {}{}{}\n",
+        common::escape_plain_text(study.config().name()),
         if resuming { "resumed" } else { "new" },
         args.trials,
         args.parallel,
@@ -181,7 +177,7 @@ fn print_run_banner(args: &RunArgs, study: &Study, resuming: bool, protocol: See
         } else {
             String::new()
         },
-    );
+    ))
 }
 
 /// The fan width when `--seeds` is absent (single-seed, no fan).
@@ -344,18 +340,18 @@ fn aggregate_label(aggregate: Aggregate) -> String {
 ///
 /// [`CliError::Atune`] on a sync fault while resolving the test-ranked best.
 fn print_test_report(study: &Study, report: &FinalReport) -> CliResult<()> {
-    println!(
-        "atune run: test-seed re-evaluation of {} config(s):",
+    common::write_stdout(&format!(
+        "atune run: test-seed re-evaluation of {} config(s):\n",
         report.entries.len()
-    );
+    ))?;
     for entry in &report.entries {
-        println!(
-            "  #{:<4} tune {:>12.6}  test {:>12.6}  overfit gap {:>+12.6}",
+        common::write_stdout(&format!(
+            "  #{:<4} tune {:>12.6}  test {:>12.6}  overfit gap {:>+12.6}\n",
             entry.number.get(),
             entry.tune_value,
             entry.test_value,
             entry.overfit_gap,
-        );
+        ))?;
     }
     match report.best {
         Some(number) => {
@@ -364,21 +360,17 @@ fn print_test_report(study: &Study, report: &FinalReport) -> CliResult<()> {
             } else {
                 ""
             };
-            println!(
-                "atune run: test-seed best is trial #{}{changed}",
+            common::write_stdout(&format!(
+                "atune run: test-seed best is trial #{}{changed}\n",
                 number.get()
-            );
+            ))?;
             // Show the winner's configuration, read straight from the study.
-            if let Some(trial) = study
-                .view()?
-                .all()
-                .find(|trial| trial.number == number)
-                .cloned()
-            {
-                print!("{}", report::config_block(&trial));
+            let view = study.view()?;
+            if let Some(trial) = view.all().find(|trial| trial.number == number) {
+                common::write_stdout(&report::config_block(trial))?;
             }
         }
-        None => println!("atune run: no configuration survived its test seeds"),
+        None => common::write_stdout("atune run: no configuration survived its test seeds\n")?,
     }
     Ok(())
 }
@@ -391,7 +383,7 @@ fn build_executor(
     prune_code: Option<i32>,
     args: &RunArgs,
 ) -> CliResult<Subprocess> {
-    let mut executor = Subprocess::new(schema, template)?;
+    let mut executor = Subprocess::try_new(schema, template)?;
     if let Some(timeout) = timeout {
         executor = executor.timeout(timeout);
     }
@@ -422,7 +414,7 @@ fn build_template(command: &[String]) -> CliResult<CommandTemplate> {
     let (program, args) = command
         .split_first()
         .ok_or_else(|| CliError::usage("no program to run after `--`"))?;
-    Ok(CommandTemplate::new(program, args)?)
+    Ok(CommandTemplate::try_new(program, args)?)
 }
 
 /// Validates a `--timeout` in seconds into a [`Duration`].
@@ -462,10 +454,6 @@ fn validate_prune_code(code: Option<i32>) -> CliResult<Option<i32>> {
     }
 }
 
-/// The open-search-space policy half of `run`. On create the
-/// parsed policy is registered into its per-parameter slots; on a resume that
-/// passed `--param`, the parsed policy must equal the stored slots exactly —
-/// the schema comparison in `run` is structurally blind to it, because
 /// The run-line printer as a study observer: a person watching this
 /// terminal must see a range move (and, more importantly, hear a brake — a
 /// brake moves no bound and is silent by construction). The event
@@ -517,16 +505,21 @@ fn growth_printer(
                 atune::space::GrowthReason::NotRepresentable => {
                     "growth stopped (the next range would not be representable)"
                 }
+                _ => "growth decision (unknown reason)",
             };
-            println!(
-                "atune run: `{}` {side} bound — {verdict}",
-                escape_plain_text(name)
-            );
+            let _ = common::write_stdout(&format!(
+                "atune run: `{}` {side} bound — {verdict}\n",
+                common::escape_plain_text(name)
+            ));
         }
     })
 }
 
 /// `open=up` and `open=down` lower to the same `Distribution`.
+///
+/// On create the parsed policy is registered into its per-parameter slots; on
+/// a resume that passed `--param`, the parsed policy must equal the stored
+/// slots exactly — the schema comparison in `run` is structurally blind to it.
 fn reconcile_policy(
     study: &Study,
     resuming: bool,
@@ -539,10 +532,10 @@ fn reconcile_policy(
             study.register_policy(&policy)?;
             let open_count = policy.len();
             if open_count > 0 {
-                println!(
+                let _ = common::write_stdout(&format!(
                     "atune run: {open_count} open parameter(s) recorded — bounds may grow \
-                     while the study runs; every decision is printed here and journaled"
-                );
+                     while the study runs; every decision is printed here and journaled\n"
+                ));
             }
         }
         (true, Some(policy)) => {

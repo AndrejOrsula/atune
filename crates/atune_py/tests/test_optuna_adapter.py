@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import copy
 import importlib.metadata
 import json
 import math
 import shutil
 import subprocess
 import sys
+import time
 import venv
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +26,55 @@ def pinned_wheel() -> None:
     assert optuna.__version__ == "5.0.0", "the adapter gate requires Optuna 5.0.0"
     assert "site-packages" in str(Path(atune.__file__).resolve())
     assert importlib.metadata.version("atune") == atune.__version__
+
+
+_STABLE_TRIAL_FIELDS = (
+    "number",
+    "state",
+    "value",
+    "values",
+    "constraints",
+    "error",
+    "user_attrs",
+    "categorical_labels",
+    "params",
+    "intermediates",
+    "intermediate_values",
+    "last_step",
+    "datetime_start",
+    "datetime_complete",
+    "duration",
+    "distributions",
+)
+
+
+def _stable_trial_snapshot(trial: atune.FrozenTrial) -> dict[str, object]:
+    """Copy every exposed trial field whose value can be read independently."""
+    return {name: copy.deepcopy(getattr(trial, name)) for name in _STABLE_TRIAL_FIELDS}
+
+
+def test_live_trial_record_equality_observes_lease_heartbeat() -> None:
+    study = atune.create_study(seed=7)
+    live = study.ask()
+    live.suggest_float("x", 0.0, 1.0)
+    before = study.trials[0]
+    stable_before = _stable_trial_snapshot(before)
+
+    deadline = time.monotonic() + 10.0
+    after = before
+    while time.monotonic() < deadline:
+        after = study.trials[0]
+        if after != before:
+            break
+        time.sleep(0.01)
+
+    assert after != before, "the live lease must renew during the bounded wait"
+    assert _stable_trial_snapshot(after) == stable_before
+    assert after.state == "running"
+    live.report(0.5, 1)
+    mutated = study.trials[0]
+    assert _stable_trial_snapshot(mutated) != stable_before
+    study.tell(live, 0.5)
 
 
 def test_distribution_states_attributes_and_isolation() -> None:
@@ -56,6 +107,8 @@ def test_distribution_states_attributes_and_isolation() -> None:
     suggestions(running)
     running.report(0.25, 1)
     before = study.trials
+    terminal_before = before[:3]
+    running_before = _stable_trial_snapshot(before[3])
     copied = to_optuna_study(study)
     assert isinstance(copied._storage, optuna.storages.InMemoryStorage)
     assert copied.study_name == "adapter"
@@ -96,7 +149,9 @@ def test_distribution_states_attributes_and_isolation() -> None:
     copied.get_trials(deepcopy=False)[0].user_attrs["payload"].append("local")
     assert copied.trials[0].user_attrs["payload"][-1] == "local"
     copied.add_trial(optuna.trial.create_trial(value=0.0))
-    assert study.trials == before
+    source_after = study.trials
+    assert source_after[:3] == terminal_before
+    assert _stable_trial_snapshot(source_after[3]) == running_before
     assert study.user_attrs["nested"] == {"items": [1, True, None]}
     study.tell(running, 2.0)
     assert copied.trials[3].state == optuna.trial.TrialState.RUNNING

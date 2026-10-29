@@ -17,7 +17,7 @@
 //! description.
 
 use crate::error::{Error, Result};
-use crate::generated_doc::{GeneratedDoc, repo_root};
+use crate::generated_doc::GeneratedDoc;
 use crate::markdown;
 use std::fmt::Write as _;
 use toml_edit::{DocumentMut, Item, Table};
@@ -54,7 +54,7 @@ impl GeneratedDoc for FeatureMatrix {
 
 /// Writes one crate's section.
 fn render_manifest(out: &mut String, manifest: &str) -> Result<()> {
-    let source = std::fs::read_to_string(repo_root().join(manifest))
+    let source = std::fs::read_to_string(crate::generated_doc::repo_root().join(manifest))
         .map_err(|source| Error::io(manifest, source))?;
     let document: DocumentMut = source.parse().map_err(|error| {
         Error::unclassifiable(GENERATOR, format!("{manifest} is not valid TOML: {error}"))

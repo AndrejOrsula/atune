@@ -11,39 +11,36 @@
     reason = "tests reject impossible variants with `unreachable!`, and some cover many columns"
 )]
 
-use super::encode::{
-    TAG_NAN, TAG_NEG_ZERO, join_f64, param_columns, param_from_columns, scope_key, seq_bound,
-    split_f64, state_from_text, to_i64, to_u64,
-};
+use super::encode;
+use super::encode::{TAG_NAN, TAG_NEG_ZERO};
 use super::schema::SCHEMA_VERSION;
 use super::{MAX_BUSY_TIMEOUT_MILLIS, SqliteOptions, SqliteStorage};
 use crate::test_support::TempDir;
 use atune_core::OperationId;
 use atune_core::error::Error;
 use atune_core::id::{StudyId, TrialId, WorkerId};
-use atune_core::pareto::{
-    CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, TrialConstraints, constraint_scope,
-};
+use atune_core::pareto::{CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, TrialConstraints};
 use atune_core::seed_protocol::{
     Aggregate, FAN_BLOB_KIND, FAN_BLOB_VERSION, ReplicateFan, ReplicateResult, SeedProtocol,
-    fan_scope,
 };
 use atune_core::space::{Open, ParamSpec, ParamValue, SpacePolicy, SpaceSchema};
 use atune_core::storage::finalization::{
-    FinalizationAcquireRequest, FinalizationObservation, FinalizationToken, finalization_scope,
+    FinalizationAcquireRequest, FinalizationObservation, FinalizationToken,
 };
 use atune_core::storage::{
     AtomicImportStorage, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FencedMutation,
     FencedMutationRequest, FinalizationIntent, FinalizedStateRequest, ImportBatch, ImportOutcome,
     ImportStudy, ImportTrial, OutboxAdvanceRequest, OutboxEffectIntent, OutboxEffectKey, OutboxKey,
-    OutboxPhase, RenewRequest, ReplacementOutcome, ReplacementSpec, ReservationOutcome,
+    OutboxPhase, ParamWrite, RenewRequest, ReplacementOutcome, ReplacementSpec, ReservationOutcome,
     ReserveAndCreateRequest, Scope, SnapshotConsistency, SnapshotRequest, StateBlob, Storage,
     StudyCreateOutcome, StudyLoadOutcome, StudySummary, TerminalOutcome, TerminalRequest,
-    TrialReservation, replacement_scope,
+    TrialReservation,
 };
 use atune_core::study::{StudyBuilder, StudyConfig, StudyReader};
 use atune_core::trial::{TrialState, TrialTemplate};
-use rusqlite::{Connection, OptionalExtension, types::Value};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier, Mutex};
 
@@ -174,7 +171,7 @@ fn every_float_round_trips_through_the_encoding() {
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
         let value = f64::from_bits(state);
-        let (real, tag) = split_f64(value);
+        let (real, tag) = encode::split_f64(value);
         conn.execute(
             "INSERT INTO t VALUES (?1, ?2, ?3)",
             rusqlite::params![i, real, tag],
@@ -185,7 +182,7 @@ fn every_float_round_trips_through_the_encoding() {
                 Ok((row.get(0)?, row.get(1)?))
             })
             .unwrap();
-        let back = join_f64("a swept value", real, tag.as_deref()).unwrap();
+        let back = encode::join_f64("a swept value", real, tag.as_deref()).unwrap();
         if value.is_nan() {
             assert!(back.is_nan(), "a NaN must come back as a NaN");
             nans += 1;
@@ -215,8 +212,8 @@ fn every_float_round_trips_through_the_encoding() {
 fn nan_payloads_are_not_preserved() {
     let signalling = f64::from_bits(0xFFF0_84CD_1120_CE01);
     assert!(signalling.is_nan() && signalling.is_sign_negative());
-    let (real, tag) = split_f64(signalling);
-    let back = join_f64("a NaN", real, tag).unwrap();
+    let (real, tag) = encode::split_f64(signalling);
+    let back = encode::join_f64("a NaN", real, tag).unwrap();
     assert!(back.is_nan());
     assert_ne!(back.to_bits(), signalling.to_bits());
     assert_eq!(back.to_bits(), f64::NAN.to_bits());
@@ -224,20 +221,23 @@ fn nan_payloads_are_not_preserved() {
 
 #[test]
 fn the_two_untellable_floats_travel_as_tags() {
-    assert_eq!(split_f64(f64::NAN), (None, Some(TAG_NAN)));
-    assert_eq!(split_f64(-0.0), (None, Some(TAG_NEG_ZERO)));
-    assert_eq!(split_f64(0.0), (Some(0.0), None));
-    assert_eq!(split_f64(f64::INFINITY), (Some(f64::INFINITY), None));
+    assert_eq!(encode::split_f64(f64::NAN), (None, Some(TAG_NAN)));
+    assert_eq!(encode::split_f64(-0.0), (None, Some(TAG_NEG_ZERO)));
+    assert_eq!(encode::split_f64(0.0), (Some(0.0), None));
+    assert_eq!(
+        encode::split_f64(f64::INFINITY),
+        (Some(f64::INFINITY), None)
+    );
 
-    assert!(join_f64("x", None, Some(TAG_NAN)).unwrap().is_nan());
+    assert!(encode::join_f64("x", None, Some(TAG_NAN)).unwrap().is_nan());
     assert!(
-        join_f64("x", None, Some(TAG_NEG_ZERO))
+        encode::join_f64("x", None, Some(TAG_NEG_ZERO))
             .unwrap()
             .is_sign_negative()
     );
     // Neither column set, or both, is corruption — reported, never guessed at.
-    join_f64("x", None, None).unwrap_err();
-    join_f64("x", Some(1.0), Some("nonsense")).unwrap_err();
+    let _ = encode::join_f64("x", None, None).unwrap_err();
+    let _ = encode::join_f64("x", Some(1.0), Some("nonsense")).unwrap_err();
 }
 
 // =========================================================================
@@ -254,7 +254,11 @@ fn u64_survives_the_signed_column() {
         i64::MAX as u64,
         u64::MAX,
     ] {
-        assert_eq!(to_u64(to_i64(value)), value, "{value} did not round-trip");
+        assert_eq!(
+            encode::to_u64(encode::to_i64(value)),
+            value,
+            "{value} did not round-trip"
+        );
     }
 }
 
@@ -262,10 +266,10 @@ fn u64_survives_the_signed_column() {
 /// negative bound and return the whole study.
 #[test]
 fn a_cursor_from_the_future_saturates_instead_of_wrapping() {
-    assert_eq!(seq_bound(0), 0);
-    assert_eq!(seq_bound(7), 7);
-    assert_eq!(seq_bound(u64::MAX), i64::MAX);
-    assert_eq!(seq_bound(u64::MAX / 2), i64::MAX);
+    assert_eq!(encode::seq_bound(0), 0);
+    assert_eq!(encode::seq_bound(7), 7);
+    assert_eq!(encode::seq_bound(u64::MAX), i64::MAX);
+    assert_eq!(encode::seq_bound(u64::MAX / 2), i64::MAX);
 }
 
 // =========================================================================
@@ -282,9 +286,9 @@ fn every_trial_state_round_trips_through_its_text() {
         TrialState::Pruned,
         TrialState::Failed,
     ] {
-        assert_eq!(state_from_text(state.as_str()).unwrap(), state);
+        assert_eq!(encode::state_from_text(state.as_str()).unwrap(), state);
     }
-    state_from_text("zombie").unwrap_err();
+    let _ = encode::state_from_text("zombie").unwrap_err();
 }
 
 /// The text columns hold the exact spellings people query by, so a change to
@@ -293,7 +297,7 @@ fn every_trial_state_round_trips_through_its_text() {
 fn directions_and_states_are_stored_as_their_stable_text() {
     use atune_core::study::Direction;
 
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let config = StudyConfig::new("spelling")
         .with_directions([Direction::Minimize, Direction::Maximize])
         .unwrap();
@@ -302,7 +306,7 @@ fn directions_and_states_are_stored_as_their_stable_text() {
     let state = |conn: &Connection| -> String {
         conn.query_row(
             "SELECT state FROM trial WHERE id = ?1",
-            [to_i64(trial.get())],
+            [encode::to_i64(trial.get())],
             |row| row.get(0),
         )
         .unwrap()
@@ -312,7 +316,7 @@ fn directions_and_states_are_stored_as_their_stable_text() {
         let directions: String = conn
             .query_row(
                 "SELECT directions FROM study WHERE id = ?1",
-                [to_i64(study.get())],
+                [encode::to_i64(study.get())],
                 |row| row.get(0),
             )
             .unwrap();
@@ -331,7 +335,7 @@ fn directions_and_states_are_stored_as_their_stable_text() {
         (TrialState::Pruned, "pruned"),
         (TrialState::Failed, "failed"),
     ] {
-        assert_eq!(state_from_text(text).unwrap(), state);
+        assert_eq!(encode::state_from_text(text).unwrap(), state);
     }
 }
 
@@ -346,15 +350,15 @@ fn every_param_value_round_trips_through_its_columns() {
         ParamValue::Bool(true),
         ParamValue::Bool(false),
     ] {
-        let (kind, num, tag, int_value) = param_columns(&value);
-        let back = param_from_columns("p", kind, num, tag, int_value).unwrap();
+        let (kind, num, tag, int_value) = encode::param_columns(&value);
+        let back = encode::param_from_columns("p", kind, num, tag, int_value).unwrap();
         match (value, back) {
             (ParamValue::F64(a), ParamValue::F64(b)) => assert_eq!(a.to_bits(), b.to_bits()),
             (a, b) => assert_eq!(a, b),
         }
     }
-    param_from_columns("p", "quaternion", None, None, None).unwrap_err();
-    param_from_columns("p", "i64", None, None, None).unwrap_err();
+    let _ = encode::param_from_columns("p", "quaternion", None, None, None).unwrap_err();
+    let _ = encode::param_from_columns("p", "i64", None, None, None).unwrap_err();
 }
 
 /// Scope keys must be distinct for every scope the model has — including the
@@ -372,16 +376,16 @@ fn scopes_are_distinct_primary_keys() {
     ]
     .iter()
     .map(|scope| {
-        let (kind, owner, name) = scope_key(scope);
+        let (kind, owner, name) = encode::scope_key(scope);
         (kind, owner, name.to_owned())
     })
-    .collect::<std::collections::BTreeSet<_>>();
+    .collect::<BTreeSet<_>>();
     assert_eq!(keys.len(), 6, "two scopes collided on one primary key");
 }
 
 #[test]
 fn study_catalog_validates_candidates_and_resolves_exact_names() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let catalog = storage
         .study_catalog()
         .expect("SQLite exposes StudyCatalog");
@@ -443,7 +447,7 @@ fn study_catalog_validates_candidates_and_resolves_exact_names() {
 
 #[test]
 fn a_fresh_database_is_stamped_with_the_current_version() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let conn = storage.lock().unwrap();
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -488,7 +492,7 @@ fn migrating_an_up_to_date_database_changes_nothing() {
 
 #[test]
 fn v6_migration_adds_empty_user_attrs_without_losing_existing_rows() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage.create_study(StudyConfig::new("legacy-v6")).unwrap();
     let trial = storage.create_trial(study, None).unwrap();
 
@@ -511,7 +515,7 @@ fn v6_migration_adds_empty_user_attrs_without_losing_existing_rows() {
 
 #[test]
 fn a_legacy_stamp_with_existing_user_attrs_does_not_add_columns_twice() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage
         .create_study(StudyConfig::new("legacy-stamped-v6"))
         .unwrap();
@@ -533,7 +537,7 @@ fn a_legacy_stamp_with_existing_user_attrs_does_not_add_columns_twice() {
 
 #[test]
 fn a_partial_v7_upgrade_adds_only_the_missing_user_attrs_column() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage
         .create_study(StudyConfig::new("partial-v7"))
         .unwrap();
@@ -586,7 +590,7 @@ fn a_read_only_handle_refuses_a_database_that_needs_migrating() {
         panic!("expected Error::Storage, got {err:?}");
     };
     assert!(
-        message.contains("must be migrated") && message.contains("SqliteStorage::open"),
+        message.contains("must be migrated") && message.contains("SqliteStorage::try_new"),
         "{message}"
     );
 
@@ -608,9 +612,10 @@ fn an_absurd_busy_timeout_is_clamped_rather_than_a_panic() {
         u64::MAX,
         u64::from(u32::MAX),
     ] {
-        let storage =
-            SqliteStorage::in_memory_with(SqliteOptions::new().busy_timeout_millis(millis))
-                .unwrap_or_else(|err| panic!("busy_timeout_millis({millis}) failed: {err}"));
+        let storage = SqliteStorage::try_new_in_memory_with_options(
+            SqliteOptions::new().busy_timeout_millis(millis),
+        )
+        .unwrap_or_else(|err| panic!("busy_timeout_millis({millis}) failed: {err}"));
         // The handle is usable, which is the point: no panic, no error, just a
         // timeout nobody will ever reach.
         storage.create_study(StudyConfig::new("patient")).unwrap();
@@ -657,7 +662,7 @@ fn a_newer_schema_version_is_refused_not_guessed_at() {
 /// this test.
 #[test]
 fn writing_a_learning_curve_is_not_quadratic() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let conn = storage.lock().unwrap();
     let plan = |query: &str| -> String {
         conn.prepare(&format!("EXPLAIN QUERY PLAN {query}"))
@@ -696,7 +701,7 @@ fn writing_a_learning_curve_is_not_quadratic() {
 #[test]
 fn a_long_curve_keeps_dense_ordinals_and_overwrites_repeats() {
     const POINTS: u16 = 400;
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage.create_study(StudyConfig::new("curve")).unwrap();
     let trial = storage.create_trial(study, None).unwrap().id;
     storage
@@ -727,7 +732,7 @@ fn a_long_curve_keeps_dense_ordinals_and_overwrites_repeats() {
     let (rows, max_ord): (i64, i64) = conn
         .query_row(
             "SELECT count(*), max(ord) FROM trial_report WHERE trial = ?1",
-            [to_i64(trial.get())],
+            [encode::to_i64(trial.get())],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
@@ -741,7 +746,7 @@ fn a_long_curve_keeps_dense_ordinals_and_overwrites_repeats() {
 
 #[test]
 fn an_in_memory_database_reports_its_journal_mode_honestly() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     assert_eq!(storage.journal_mode().unwrap(), "memory");
     assert_eq!(storage.path(), None);
 }
@@ -749,7 +754,7 @@ fn an_in_memory_database_reports_its_journal_mode_honestly() {
 #[test]
 fn options_are_honoured() {
     let clock = Arc::new(atune_core::clock::ManualClock::new(1_234));
-    let storage = SqliteStorage::in_memory_with(
+    let storage = SqliteStorage::try_new_in_memory_with_options(
         SqliteOptions::new()
             .worker(WorkerId::new(9))
             .clock(Arc::<atune_core::clock::ManualClock>::clone(&clock))
@@ -845,7 +850,7 @@ fn sqlite_reservation(
 
 #[test]
 fn trial_counter_matches_cardinality_for_mixed_creation_and_terminal_states() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage
         .create_study(StudyConfig::new("cardinality"))
         .unwrap();
@@ -881,12 +886,12 @@ fn trial_counter_matches_cardinality_for_mixed_creation_and_terminal_states() {
                 let count: i64 = tx
                     .query_row(
                         "SELECT count(*) FROM trial WHERE study = ?1",
-                        [to_i64(study.get())],
+                        [encode::to_i64(study.get())],
                         |row| row.get(0),
                     )
                     .unwrap();
                 assert_eq!(row.next_number, index + 1);
-                assert_eq!(row.next_number, to_u64(count));
+                assert_eq!(row.next_number, encode::to_u64(count));
                 Ok(())
             })
             .unwrap();
@@ -960,7 +965,7 @@ fn preserve_sqlite_on_incompatible<T>(
 )]
 fn incompatible_lifecycle_requests_preserve_sqlite_rows_and_blobs() {
     {
-        let storage = SqliteStorage::in_memory().unwrap();
+        let storage = SqliteStorage::try_new_in_memory().unwrap();
         let study = storage
             .create_study(StudyConfig::new("sqlite-claim-durable"))
             .unwrap();
@@ -987,7 +992,7 @@ fn incompatible_lifecycle_requests_preserve_sqlite_rows_and_blobs() {
     }
 
     {
-        let storage = SqliteStorage::in_memory().unwrap();
+        let storage = SqliteStorage::try_new_in_memory().unwrap();
         let study = storage
             .create_study(StudyConfig::new("sqlite-fenced-durable"))
             .unwrap();
@@ -1016,7 +1021,7 @@ fn incompatible_lifecycle_requests_preserve_sqlite_rows_and_blobs() {
     }
 
     {
-        let storage = SqliteStorage::in_memory().unwrap();
+        let storage = SqliteStorage::try_new_in_memory().unwrap();
         let study = storage
             .create_study(StudyConfig::new("sqlite-terminal-durable"))
             .unwrap();
@@ -1035,7 +1040,7 @@ fn incompatible_lifecycle_requests_preserve_sqlite_rows_and_blobs() {
     }
 
     {
-        let storage = SqliteStorage::in_memory().unwrap();
+        let storage = SqliteStorage::try_new_in_memory().unwrap();
         let study = storage
             .create_study(StudyConfig::new("sqlite-stale-durable"))
             .unwrap();
@@ -1061,7 +1066,7 @@ fn incompatible_lifecycle_requests_preserve_sqlite_rows_and_blobs() {
     }
 
     {
-        let storage = SqliteStorage::in_memory().unwrap();
+        let storage = SqliteStorage::try_new_in_memory().unwrap();
         let study = storage
             .create_study(StudyConfig::new("sqlite-advance-durable"))
             .unwrap();
@@ -1094,14 +1099,14 @@ fn incompatible_lifecycle_requests_preserve_sqlite_rows_and_blobs() {
     }
 
     {
-        let storage = SqliteStorage::in_memory().unwrap();
+        let storage = SqliteStorage::try_new_in_memory().unwrap();
         let study = storage
             .create_study(StudyConfig::new("sqlite-replacement-durable"))
             .unwrap();
         let reservation = sqlite_reservation(&storage, study, 2);
         let trial = reservation.trial_id();
         let token = sqlite_claim(&storage, reservation);
-        let effect = OutboxEffectIntent::replacement(
+        let effect = OutboxEffectIntent::new_with_replacement(
             1,
             ReplacementSpec::new(TrialTemplate::default(), 1, Some(trial)),
         );
@@ -1113,7 +1118,7 @@ fn incompatible_lifecycle_requests_preserve_sqlite_rows_and_blobs() {
                 FinalizationIntent::new().with_effect(effect.clone()),
             )
             .unwrap();
-        let scope = replacement_scope(study, TrialId::new(trial.get() + 1));
+        let scope = atune_core::storage::replacement_scope(study, TrialId::new(trial.get() + 1));
         storage
             .put_state(
                 scope,
@@ -1129,7 +1134,7 @@ fn incompatible_lifecycle_requests_preserve_sqlite_rows_and_blobs() {
     }
 
     {
-        let storage = SqliteStorage::in_memory().unwrap();
+        let storage = SqliteStorage::try_new_in_memory().unwrap();
         let study = storage
             .create_study(StudyConfig::new("sqlite-finalized-durable"))
             .unwrap();
@@ -1235,7 +1240,7 @@ fn sqlite_advance_to_hostile_phase(
 }
 
 fn sqlite_hostile_pause_case(slot: HostileStateSlot, mismatch: HostileStateMismatch) {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage
         .create_study(StudyConfig::new("sqlite-matrix-pause"))
         .unwrap();
@@ -1268,7 +1273,7 @@ fn sqlite_hostile_outbox_case(
     slot: HostileStateSlot,
     mismatch: HostileStateMismatch,
 ) {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage
         .create_study(StudyConfig::new("sqlite-matrix-outbox"))
         .unwrap();
@@ -1278,7 +1283,7 @@ fn sqlite_hostile_outbox_case(
     let token = sqlite_claim(&storage, reservation);
     let sampler = StateBlob::new("sampler", 1, serde_json::json!({"generation": 1}));
     let scheduler = StateBlob::new("scheduler", 1, serde_json::json!({"rung": 1}));
-    let effect = OutboxEffectIntent::replacement(
+    let effect = OutboxEffectIntent::new_with_replacement(
         7,
         ReplacementSpec::new(TrialTemplate::default(), 1, Some(trial)),
     );
@@ -1338,7 +1343,7 @@ fn hostile_pause_and_outbox_matrix_preserves_sqlite_rows() {
 
 #[test]
 fn malformed_complete_outbox_payload_does_not_mutate_sqlite_rows() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage
         .create_study(StudyConfig::new("sqlite-malformed-outbox"))
         .unwrap();
@@ -1370,7 +1375,7 @@ fn malformed_complete_outbox_payload_does_not_mutate_sqlite_rows() {
 
 #[test]
 fn newly_discovered_effect_keeps_sqlite_outbox_pending() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage
         .create_study(StudyConfig::new("sqlite-new-effect"))
         .unwrap();
@@ -1400,7 +1405,7 @@ fn newly_discovered_effect_keeps_sqlite_outbox_pending() {
             phase.next().unwrap()
         );
     }
-    let effect = OutboxEffectIntent::replacement(
+    let effect = OutboxEffectIntent::new_with_replacement(
         1,
         ReplacementSpec::new(TrialTemplate::default(), 1, Some(trial)),
     );
@@ -1428,7 +1433,8 @@ fn newly_discovered_effect_keeps_sqlite_outbox_pending() {
 #[test]
 fn fail_stale_trusts_caller_timing_proof_and_uses_sqlite_finish_time() {
     let clock = Arc::new(atune_core::clock::ManualClock::new(777));
-    let storage = SqliteStorage::in_memory_with(SqliteOptions::new().clock(clock)).unwrap();
+    let storage =
+        SqliteStorage::try_new_in_memory_with_options(SqliteOptions::new().clock(clock)).unwrap();
     let study = storage
         .create_study(StudyConfig::new("caller-proof"))
         .unwrap();
@@ -1477,7 +1483,7 @@ fn fail_stale_trusts_caller_timing_proof_and_uses_sqlite_finish_time() {
 
 #[test]
 fn outbox_and_replacement_identity_include_worker() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage
         .create_study(StudyConfig::new("triple-outbox-key"))
         .unwrap();
@@ -1514,9 +1520,9 @@ fn outbox_and_replacement_identity_include_worker() {
             "SELECT terminal, intent, completed_effects
              FROM outbox WHERE trial = ?1 AND worker = ?2 AND epoch = ?3",
             rusqlite::params![
-                to_i64(first_key.trial_id().get()),
-                to_i64(first_key.worker().get()),
-                to_i64(first_key.epoch()),
+                encode::to_i64(first_key.trial_id().get()),
+                encode::to_i64(first_key.worker().get()),
+                encode::to_i64(first_key.epoch()),
             ],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -1529,9 +1535,9 @@ fn outbox_and_replacement_identity_include_worker() {
                 (trial, worker, epoch, phase, terminal, intent, completed_effects)
              VALUES (?1, ?2, ?3, 'initial', ?4, ?5, ?6)",
             rusqlite::params![
-                to_i64(second_key.trial_id().get()),
-                to_i64(second_key.worker().get()),
-                to_i64(second_key.epoch()),
+                encode::to_i64(second_key.trial_id().get()),
+                encode::to_i64(second_key.worker().get()),
+                encode::to_i64(second_key.epoch()),
                 payload.0,
                 payload.1,
                 payload.2,
@@ -1544,11 +1550,11 @@ fn outbox_and_replacement_identity_include_worker() {
                     (trial, worker, epoch, effect, replacement_trial)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 rusqlite::params![
-                    to_i64(key.trial_id().get()),
-                    to_i64(key.worker().get()),
-                    to_i64(key.epoch()),
+                    encode::to_i64(key.trial_id().get()),
+                    encode::to_i64(key.worker().get()),
+                    encode::to_i64(key.epoch()),
                     7_i64,
-                    to_i64(replacement.get()),
+                    encode::to_i64(replacement.get()),
                 ],
             )
             .unwrap();
@@ -1634,9 +1640,9 @@ fn insert_legacy_outbox(
                  '{\"sampler_state\":null,\"scheduler_state\":null,\"effects\":[]}',
                  '[]', ?3)",
         rusqlite::params![
-            to_i64(trial.get()),
-            to_i64(epoch),
-            worker.map(|worker| to_i64(worker.get())),
+            encode::to_i64(trial.get()),
+            encode::to_i64(epoch),
+            worker.map(|worker| encode::to_i64(worker.get())),
         ],
     )
     .unwrap();
@@ -1665,12 +1671,12 @@ fn insert_v5_completed_outbox(
                 (trial, epoch, phase, terminal, intent, completed_effects, worker)
              VALUES (?1, ?2, 'effects', ?3, ?4, ?5, ?6)",
             rusqlite::params![
-                to_i64(trial.get()),
-                to_i64(epoch),
+                encode::to_i64(trial.get()),
+                encode::to_i64(epoch),
                 serde_json::to_string(&TerminalOutcome::Pruned).unwrap(),
                 serde_json::to_string(intent).unwrap(),
                 serde_json::to_string(&completed).unwrap(),
-                to_i64(worker.get()),
+                encode::to_i64(worker.get()),
             ],
         )
         .unwrap();
@@ -1678,7 +1684,7 @@ fn insert_v5_completed_outbox(
 
 #[test]
 fn v5_migration_preserves_explicit_owner_and_resolves_replacement_once() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage
         .create_study(StudyConfig::new("explicit-legacy-owner"))
         .unwrap();
@@ -1691,7 +1697,7 @@ fn v5_migration_preserves_explicit_owner_and_resolves_replacement_once() {
         // explicit legacy outbox owner. Migration must preserve the latter.
         conn.execute(
             "UPDATE trial SET worker = ?1 WHERE id = ?2",
-            rusqlite::params![99_i64, to_i64(trial.get())],
+            rusqlite::params![99_i64, encode::to_i64(trial.get())],
         )
         .unwrap();
     }
@@ -1702,7 +1708,12 @@ fn v5_migration_preserves_explicit_owner_and_resolves_replacement_once() {
             "INSERT INTO outbox_replacement
                 (trial, epoch, effect, replacement_trial)
              VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![to_i64(trial.get()), 4_i64, 3_i64, to_i64(replacement.get()),],
+            rusqlite::params![
+                encode::to_i64(trial.get()),
+                4_i64,
+                3_i64,
+                encode::to_i64(replacement.get()),
+            ],
         )
         .unwrap();
     }
@@ -1716,14 +1727,14 @@ fn v5_migration_preserves_explicit_owner_and_resolves_replacement_once() {
         (
             conn.query_row(
                 "SELECT worker FROM outbox WHERE trial = ?1 AND epoch = ?2",
-                rusqlite::params![to_i64(trial.get()), 4_i64],
+                rusqlite::params![encode::to_i64(trial.get()), 4_i64],
                 |row| row.get(0),
             )
             .unwrap(),
             conn.query_row(
                 "SELECT worker FROM outbox_replacement
                  WHERE trial = ?1 AND epoch = ?2 AND effect = ?3",
-                rusqlite::params![to_i64(trial.get()), 4_i64, 3_i64],
+                rusqlite::params![encode::to_i64(trial.get()), 4_i64, 3_i64],
                 |row| row.get(0),
             )
             .unwrap(),
@@ -1735,7 +1746,7 @@ fn v5_migration_preserves_explicit_owner_and_resolves_replacement_once() {
 
 #[test]
 fn v5_migration_normalizes_completed_replacement_owner_and_recovery_finishes() {
-    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let storage = Arc::new(SqliteStorage::try_new_in_memory().unwrap());
     let study = storage
         .create_study(StudyConfig::new("completed-legacy-effect"))
         .unwrap();
@@ -1746,7 +1757,7 @@ fn v5_migration_normalizes_completed_replacement_owner_and_recovery_finishes() {
     let worker = WorkerId::new(7);
     let epoch = 4;
     let effect_id = 3;
-    let intent = FinalizationIntent::new().with_effect(OutboxEffectIntent::replacement(
+    let intent = FinalizationIntent::new().with_effect(OutboxEffectIntent::new_with_replacement(
         effect_id,
         ReplacementSpec::new(TrialTemplate::default(), 1, Some(trial)),
     ));
@@ -1761,7 +1772,7 @@ fn v5_migration_normalizes_completed_replacement_owner_and_recovery_finishes() {
         let conn = storage.lock().unwrap();
         conn.execute(
             "UPDATE trial SET state = 'pruned', finished_at_millis = 1 WHERE id = ?1",
-            [to_i64(trial.get())],
+            [encode::to_i64(trial.get())],
         )
         .unwrap();
         conn.execute(
@@ -1769,13 +1780,13 @@ fn v5_migration_normalizes_completed_replacement_owner_and_recovery_finishes() {
                 (trial, epoch, phase, terminal, intent, completed_effects, worker)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             rusqlite::params![
-                to_i64(trial.get()),
-                to_i64(epoch),
+                encode::to_i64(trial.get()),
+                encode::to_i64(epoch),
                 "effects",
                 serde_json::to_string(&TerminalOutcome::Pruned).unwrap(),
                 serde_json::to_string(&intent).unwrap(),
                 serde_json::to_string(&legacy_completed).unwrap(),
-                to_i64(worker.get()),
+                encode::to_i64(worker.get()),
             ],
         )
         .unwrap();
@@ -1784,10 +1795,10 @@ fn v5_migration_normalizes_completed_replacement_owner_and_recovery_finishes() {
                 (trial, epoch, effect, replacement_trial)
              VALUES (?1, ?2, ?3, ?4)",
             rusqlite::params![
-                to_i64(trial.get()),
-                to_i64(epoch),
+                encode::to_i64(trial.get()),
+                encode::to_i64(epoch),
                 i64::from(effect_id),
-                to_i64(replacement.get()),
+                encode::to_i64(replacement.get()),
             ],
         )
         .unwrap();
@@ -1810,7 +1821,11 @@ fn v5_migration_normalizes_completed_replacement_owner_and_recovery_finishes() {
         .query_row(
             "SELECT completed_effects FROM outbox
              WHERE trial = ?1 AND worker = ?2 AND epoch = ?3",
-            rusqlite::params![to_i64(trial.get()), to_i64(worker.get()), to_i64(epoch)],
+            rusqlite::params![
+                encode::to_i64(trial.get()),
+                encode::to_i64(worker.get()),
+                encode::to_i64(epoch)
+            ],
             |row| row.get(0),
         )
         .unwrap();
@@ -1820,7 +1835,7 @@ fn v5_migration_normalizes_completed_replacement_owner_and_recovery_finishes() {
     );
     assert_eq!(
         lifecycle.create_replacement(effect_key).unwrap(),
-        ReplacementOutcome::AlreadyCreated(TrialReservation::from_parts(replacement,))
+        ReplacementOutcome::AlreadyCreated(TrialReservation::new(replacement,))
     );
 
     let trials_before_recovery: i64 = storage
@@ -1828,7 +1843,7 @@ fn v5_migration_normalizes_completed_replacement_owner_and_recovery_finishes() {
         .unwrap()
         .query_row(
             "SELECT count(*) FROM trial WHERE study = ?1",
-            [to_i64(study.get())],
+            [encode::to_i64(study.get())],
             |row| row.get(0),
         )
         .unwrap();
@@ -1842,7 +1857,7 @@ fn v5_migration_normalizes_completed_replacement_owner_and_recovery_finishes() {
     );
     assert_eq!(
         lifecycle.create_replacement(effect_key).unwrap(),
-        ReplacementOutcome::AlreadyCreated(TrialReservation::from_parts(replacement,))
+        ReplacementOutcome::AlreadyCreated(TrialReservation::new(replacement,))
     );
     assert_eq!(
         loaded.trial_count().unwrap(),
@@ -1852,14 +1867,14 @@ fn v5_migration_normalizes_completed_replacement_owner_and_recovery_finishes() {
 
 #[test]
 fn v5_migration_rejects_completed_replacement_without_legacy_ledger_row() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage
         .create_study(StudyConfig::new("missing-completed-replacement-ledger"))
         .unwrap();
     let trial = storage.create_trial(study, None).unwrap().id;
     install_v5_outbox_tables(&storage);
 
-    let intent = FinalizationIntent::new().with_effect(OutboxEffectIntent::replacement(
+    let intent = FinalizationIntent::new().with_effect(OutboxEffectIntent::new_with_replacement(
         3,
         ReplacementSpec::new(TrialTemplate::default(), 1, Some(trial)),
     ));
@@ -1889,7 +1904,7 @@ fn v5_migration_rejects_completed_replacement_without_legacy_ledger_row() {
 
 #[test]
 fn v5_migration_allows_completed_resume_without_replacement_ledger_row() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage
         .create_study(StudyConfig::new("completed-resume-without-ledger"))
         .unwrap();
@@ -1898,7 +1913,8 @@ fn v5_migration_allows_completed_resume_without_replacement_ledger_row() {
     install_v5_outbox_tables(&storage);
 
     let worker = WorkerId::new(7);
-    let intent = FinalizationIntent::new().with_effect(OutboxEffectIntent::resume(3, target));
+    let intent =
+        FinalizationIntent::new().with_effect(OutboxEffectIntent::new_with_resume(3, target));
     insert_v5_completed_outbox(&storage, trial, worker, 4, &intent, 3);
 
     {
@@ -1931,16 +1947,17 @@ fn v5_migration_allows_completed_resume_without_replacement_ledger_row() {
 #[test]
 fn v5_migration_rejects_malformed_or_mismatched_completed_effect_keys() {
     for case in ["malformed", "worker", "trial", "epoch", "effect"] {
-        let storage = SqliteStorage::in_memory().unwrap();
+        let storage = SqliteStorage::try_new_in_memory().unwrap();
         let study = storage
             .create_study(StudyConfig::new(format!("invalid-completed-{case}")))
             .unwrap();
         let trial = storage.create_trial(study, None).unwrap().id;
         install_v5_outbox_tables(&storage);
-        let intent = FinalizationIntent::new().with_effect(OutboxEffectIntent::replacement(
-            3,
-            ReplacementSpec::new(TrialTemplate::default(), 1, Some(trial)),
-        ));
+        let intent =
+            FinalizationIntent::new().with_effect(OutboxEffectIntent::new_with_replacement(
+                3,
+                ReplacementSpec::new(TrialTemplate::default(), 1, Some(trial)),
+            ));
         let completed = match case {
             "malformed" => "{not-json".to_owned(),
             "worker" => serde_json::json!([{
@@ -1972,7 +1989,7 @@ fn v5_migration_rejects_malformed_or_mismatched_completed_effect_keys() {
                     (trial, epoch, phase, terminal, intent, completed_effects, worker)
                  VALUES (?1, 4, 'effects', ?2, ?3, ?4, 7)",
                 rusqlite::params![
-                    to_i64(trial.get()),
+                    encode::to_i64(trial.get()),
                     serde_json::to_string(&TerminalOutcome::Pruned).unwrap(),
                     serde_json::to_string(&intent).unwrap(),
                     completed,
@@ -1998,7 +2015,7 @@ fn v5_migration_rejects_malformed_or_mismatched_completed_effect_keys() {
 
 #[test]
 fn v5_migration_rejects_missing_legacy_owner_even_with_current_trial_owner() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage
         .create_study(StudyConfig::new("missing-legacy-owner"))
         .unwrap();
@@ -2008,7 +2025,7 @@ fn v5_migration_rejects_missing_legacy_owner_even_with_current_trial_owner() {
         let conn = storage.lock().unwrap();
         conn.execute(
             "UPDATE trial SET worker = ?1 WHERE id = ?2",
-            rusqlite::params![41_i64, to_i64(trial.get())],
+            rusqlite::params![41_i64, encode::to_i64(trial.get())],
         )
         .unwrap();
     }
@@ -2029,7 +2046,7 @@ fn v5_migration_rejects_missing_legacy_owner_even_with_current_trial_owner() {
 
 #[test]
 fn v5_migration_rejects_ambiguous_workerless_replacement_parent() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage
         .create_study(StudyConfig::new("ambiguous-legacy-owner"))
         .unwrap();
@@ -2072,7 +2089,7 @@ fn v5_migration_rejects_ambiguous_workerless_replacement_parent() {
                  VALUES (?1, ?2, ?3, 'initial', 'pruned',
                          '{\"sampler_state\":null,\"scheduler_state\":null,\"effects\":[]}',
                          '[]')",
-                rusqlite::params![to_i64(trial.get()), worker, 4_i64],
+                rusqlite::params![encode::to_i64(trial.get()), worker, 4_i64],
             )
             .unwrap();
         }
@@ -2080,7 +2097,12 @@ fn v5_migration_rejects_ambiguous_workerless_replacement_parent() {
             "INSERT INTO outbox_replacement
                 (trial, epoch, effect, replacement_trial)
              VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![to_i64(trial.get()), 4_i64, 3_i64, to_i64(replacement.get()),],
+            rusqlite::params![
+                encode::to_i64(trial.get()),
+                4_i64,
+                3_i64,
+                encode::to_i64(replacement.get()),
+            ],
         )
         .unwrap();
     }
@@ -2102,7 +2124,7 @@ fn v5_migration_rejects_ambiguous_workerless_replacement_parent() {
 fn lifecycle_metadata_and_ownership_survive_reopen() {
     let (_dir, path) = lifecycle_temp_path("reopen");
     let (study, trial, token) = {
-        let storage = SqliteStorage::open(&path).unwrap();
+        let storage = SqliteStorage::try_new(&path).unwrap();
         let study = storage
             .create_study(StudyConfig::new("lifecycle-reopen"))
             .unwrap();
@@ -2137,7 +2159,7 @@ fn lifecycle_metadata_and_ownership_survive_reopen() {
         (study, reservation.trial_id(), token)
     };
 
-    let reopened = SqliteStorage::open(&path).unwrap();
+    let reopened = SqliteStorage::try_new(&path).unwrap();
     let observation = reopened.trial_lifecycle().unwrap().observe(trial).unwrap();
     assert_eq!(observation.owner(), Some(WorkerId::new(17)));
     assert_eq!(observation.epoch(), token.epoch());
@@ -2169,7 +2191,7 @@ fn lifecycle_metadata_and_ownership_survive_reopen() {
         let conn = reopened.lock().unwrap();
         conn.query_row(
             "SELECT owner, epoch, heartbeat_seq FROM trial_lifecycle WHERE trial = ?1",
-            [to_i64(trial.get())],
+            [encode::to_i64(trial.get())],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap()
@@ -2184,14 +2206,20 @@ fn lifecycle_metadata_and_ownership_survive_reopen() {
 #[test]
 fn lifecycle_steps_read_only_the_distributions_they_write() {
     use atune_core::space::Distribution;
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage
         .create_study(StudyConfig::new("lifecycle-seen"))
         .unwrap();
-    let unit = Distribution::new_float(0.0, 1.0, false, None).unwrap();
+    let unit =
+        Distribution::try_new_with_float_options(0.0, 1.0, atune_core::space::Scale::Linear, None)
+            .unwrap();
     let lifecycle = storage.trial_lifecycle().unwrap();
     let write = |name: &str, dist: &Distribution, value: ParamValue| {
-        vec![(name.to_owned(), dist.clone(), value)]
+        vec![ParamWrite {
+            name: name.to_owned(),
+            distribution: dist.clone(),
+            value,
+        }]
     };
     let first = lifecycle
         .claim(
@@ -2208,7 +2236,7 @@ fn lifecycle_steps_read_only_the_distributions_they_write() {
         .unwrap()
         .execute(
             "INSERT INTO study_param(study, name, dist) VALUES (?1, 'unrelated', 'not json')",
-            [to_i64(study.get())],
+            [encode::to_i64(study.get())],
         )
         .unwrap();
 
@@ -2276,7 +2304,7 @@ fn lifecycle_steps_read_only_the_distributions_they_write() {
 fn lifecycle_constraints_persist_arity_and_blob_across_reopen() {
     let (_dir, path) = lifecycle_temp_path("constraints");
     let (study, trial, scope, blob) = {
-        let storage = SqliteStorage::open(&path).unwrap();
+        let storage = SqliteStorage::try_new(&path).unwrap();
         let study = storage
             .create_study(StudyConfig::new("lifecycle-constraints-reopen"))
             .unwrap();
@@ -2299,7 +2327,7 @@ fn lifecycle_constraints_persist_arity_and_blob_across_reopen() {
                 100,
             ))
             .unwrap();
-        let scope = constraint_scope(study, trial);
+        let scope = atune_core::pareto::constraint_scope(study, trial);
         let blob = StateBlob::encode(
             CONSTRAINT_BLOB_KIND,
             CONSTRAINT_BLOB_VERSION,
@@ -2339,7 +2367,7 @@ fn lifecycle_constraints_persist_arity_and_blob_across_reopen() {
             .unwrap()
             .query_row(
                 "SELECT constraint_arity FROM study_lifecycle WHERE study = ?1",
-                [to_i64(study.get())],
+                [encode::to_i64(study.get())],
                 |row| row.get(0),
             )
             .optional()
@@ -2367,7 +2395,7 @@ fn lifecycle_constraints_persist_arity_and_blob_across_reopen() {
             .unwrap()
             .query_row(
                 "SELECT constraint_arity FROM study_lifecycle WHERE study = ?1",
-                [to_i64(study.get())],
+                [encode::to_i64(study.get())],
                 |row| row.get(0),
             )
             .unwrap();
@@ -2400,7 +2428,7 @@ fn lifecycle_constraints_persist_arity_and_blob_across_reopen() {
         (study, trial, scope, blob)
     };
 
-    let reopened = SqliteStorage::open(&path).unwrap();
+    let reopened = SqliteStorage::try_new(&path).unwrap();
     let stored = reopened.get_state(scope).unwrap().unwrap();
     assert_eq!(stored, blob);
     assert_eq!(
@@ -2412,7 +2440,7 @@ fn lifecycle_constraints_persist_arity_and_blob_across_reopen() {
         .unwrap()
         .query_row(
             "SELECT constraint_arity FROM study_lifecycle WHERE study = ?1",
-            [to_i64(study.get())],
+            [encode::to_i64(study.get())],
             |row| row.get(0),
         )
         .unwrap();
@@ -2435,7 +2463,7 @@ fn lifecycle_budget_and_claim_races_use_separate_handles() {
     const LIMIT: u64 = 5;
 
     let (_dir, path) = lifecycle_temp_path("race");
-    let creator = SqliteStorage::open(&path).unwrap();
+    let creator = SqliteStorage::try_new(&path).unwrap();
     let study = creator
         .create_study(StudyConfig::new("lifecycle-race"))
         .unwrap();
@@ -2447,7 +2475,7 @@ fn lifecycle_budget_and_claim_races_use_separate_handles() {
         let path = path.clone();
         let barrier = Arc::clone(&barrier);
         handles.push(std::thread::spawn(move || {
-            let storage = SqliteStorage::with_options(
+            let storage = SqliteStorage::try_new_with_options(
                 &path,
                 SqliteOptions::new()
                     .worker(WorkerId::new(worker))
@@ -2483,7 +2511,7 @@ fn lifecycle_budget_and_claim_races_use_separate_handles() {
         .filter_map(|handle| handle.join().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(claimed.len(), usize::try_from(LIMIT).unwrap());
-    let storage = SqliteStorage::open(&path).unwrap();
+    let storage = SqliteStorage::try_new(&path).unwrap();
     let mut numbers = claimed
         .iter()
         .map(|(trial, _)| storage.get_trial(*trial).unwrap().number.get())
@@ -2514,7 +2542,7 @@ fn lifecycle_budget_and_claim_races_use_separate_handles() {
         let path = path.clone();
         let barrier = Arc::clone(&barrier);
         claimers.push(std::thread::spawn(move || {
-            let storage = SqliteStorage::with_options(
+            let storage = SqliteStorage::try_new_with_options(
                 &path,
                 SqliteOptions::new()
                     .worker(WorkerId::new(worker))
@@ -2571,14 +2599,14 @@ fn pending_outbox(storage: &SqliteStorage, study: StudyId, worker: WorkerId) -> 
 
 #[test]
 fn read_snapshot_is_atomic_hydrated_and_study_scoped() {
-    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
-    let schema = SpaceSchema::new([ParamSpec::new(
+    let storage = Arc::new(SqliteStorage::try_new_in_memory().unwrap());
+    let schema = SpaceSchema::try_new([ParamSpec::try_new(
         "lr",
-        atune_core::space::Distribution::float_log(1e-5, 1e-2).unwrap(),
+        atune_core::space::Distribution::try_new_with_log_float(1e-5, 1e-2).unwrap(),
     )
     .unwrap()])
     .unwrap();
-    let policy_open = Open::log(1e-5..=1e-2).up();
+    let policy_open = Open::new_with_log(1e-5..=1e-2).up();
     let policy = SpacePolicy::new()
         .insert("lr", policy_open.clone())
         .unwrap();
@@ -2609,15 +2637,21 @@ fn read_snapshot_is_atomic_hydrated_and_study_scoped() {
     )
     .unwrap();
     storage
-        .put_state(constraint_scope(study_id, trial.id), constraints.clone())
+        .put_state(
+            atune_core::pareto::constraint_scope(study_id, trial.id),
+            constraints.clone(),
+        )
         .unwrap();
-    let fan = ReplicateFan {
-        tune: vec![ReplicateResult::new(0, 17, vec![0.75])],
-        test: vec![ReplicateResult::new(0, 19, vec![0.5])],
-    };
+    let fan = ReplicateFan::new(
+        vec![ReplicateResult::new(0, 17, vec![0.75])],
+        vec![ReplicateResult::new(0, 19, vec![0.5])],
+    );
     let fan_blob = StateBlob::encode(FAN_BLOB_KIND, FAN_BLOB_VERSION, &fan).unwrap();
     storage
-        .put_state(fan_scope(study_id, trial.id), fan_blob.clone())
+        .put_state(
+            atune_core::seed_protocol::fan_scope(study_id, trial.id),
+            fan_blob.clone(),
+        )
         .unwrap();
 
     let primary_outbox = pending_outbox(&storage, study_id, WorkerId::new(11));
@@ -2650,11 +2684,11 @@ fn read_snapshot_is_atomic_hydrated_and_study_scoped() {
     assert_eq!(raw_trial.trial.constraints, [] as [f64; 0]);
     assert_eq!(raw_trial.trial.replicates, [] as [ReplicateResult; 0]);
     assert_eq!(
-        snapshot.state(&constraint_scope(study_id, trial.id)),
+        snapshot.state(&atune_core::pareto::constraint_scope(study_id, trial.id)),
         Some(&constraints)
     );
     assert_eq!(
-        snapshot.state(&fan_scope(study_id, trial.id)),
+        snapshot.state(&atune_core::seed_protocol::fan_scope(study_id, trial.id)),
         Some(&fan_blob)
     );
     let policy_scope = Scope::Named(study_id, "atune.space_policy.lr".to_owned());
@@ -2669,7 +2703,7 @@ fn read_snapshot_is_atomic_hydrated_and_study_scoped() {
     );
     assert_ne!(primary_outbox, other_outbox);
 
-    let reader = StudyReader::new(Arc::clone(&storage) as Arc<dyn Storage>, study_id).unwrap();
+    let reader = StudyReader::try_new(Arc::clone(&storage) as Arc<dyn Storage>, study_id).unwrap();
     assert_eq!(reader.consistency(), SnapshotConsistency::Atomic);
     let hydrated = reader
         .view()
@@ -2690,7 +2724,7 @@ fn read_snapshot_is_atomic_hydrated_and_study_scoped() {
 
 #[test]
 fn sqlite_snapshot_batches_state_and_outbox_reads() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage
         .create_study(StudyConfig::new("snapshot-batching"))
         .unwrap();
@@ -2729,7 +2763,7 @@ fn sqlite_snapshot_batches_state_and_outbox_reads() {
 
 #[test]
 fn sqlite_snapshot_chunks_large_state_requests() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage
         .create_study(StudyConfig::new("snapshot-state-chunks"))
         .unwrap();
@@ -2775,7 +2809,7 @@ fn sqlite_snapshot_emits_structural_counts_once_per_read() {
     });
     events.lock().expect("metric capture lock").clear();
 
-    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let storage = Arc::new(SqliteStorage::try_new_in_memory().unwrap());
     let study = storage
         .create_study(StudyConfig::new("sqlite-snapshot-metrics"))
         .unwrap();
@@ -2803,17 +2837,17 @@ fn sqlite_snapshot_emits_structural_counts_once_per_read() {
             .try_transition(second.id, TrialState::Running, TrialState::Complete)
             .unwrap()
     );
-    let fan = ReplicateFan::from_tune(vec![ReplicateResult::new(0, 31, vec![0.5])]);
+    let fan = ReplicateFan::new_with_tune(vec![ReplicateResult::new(0, 31, vec![0.5])]);
     storage
         .put_state(
-            fan_scope(study, first.id),
+            atune_core::seed_protocol::fan_scope(study, first.id),
             StateBlob::encode(FAN_BLOB_KIND, FAN_BLOB_VERSION, &fan).unwrap(),
         )
         .unwrap();
     pending_outbox(&storage, study, WorkerId::new(7));
 
     tracing::subscriber::with_default(capture, || {
-        StudyReader::new(Arc::clone(&storage) as Arc<dyn Storage>, study).unwrap();
+        StudyReader::try_new(Arc::clone(&storage) as Arc<dyn Storage>, study).unwrap();
     });
 
     let events = events.lock().expect("metric capture lock").clone();
@@ -2844,7 +2878,7 @@ fn sqlite_snapshot_emits_structural_counts_once_per_read() {
 
 #[test]
 fn sqlite_raw_snapshot_explicit_foreign_scopes_remain_verbatim() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage
         .create_study(StudyConfig::new("raw-target"))
         .unwrap();
@@ -2874,7 +2908,7 @@ fn sqlite_raw_snapshot_explicit_foreign_scopes_remain_verbatim() {
 
 #[test]
 fn reader_refresh_observes_state_only_writes_without_advancing_cursor() {
-    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let storage = Arc::new(SqliteStorage::try_new_in_memory().unwrap());
     let study = StudyBuilder::new()
         .storage(Arc::clone(&storage) as Arc<dyn Storage>)
         .create(StudyConfig::new("snapshot-refresh"))
@@ -2893,7 +2927,8 @@ fn reader_refresh_observes_state_only_writes_without_advancing_cursor() {
             .unwrap()
     );
 
-    let mut reader = StudyReader::new(Arc::clone(&storage) as Arc<dyn Storage>, study_id).unwrap();
+    let mut reader =
+        StudyReader::try_new(Arc::clone(&storage) as Arc<dyn Storage>, study_id).unwrap();
     let cursor = reader.view().cursor();
     assert!(reader.policy_for("late").unwrap().is_none());
 
@@ -2904,16 +2939,19 @@ fn reader_refresh_observes_state_only_writes_without_advancing_cursor() {
     )
     .unwrap();
     storage
-        .put_state(constraint_scope(study_id, trial.id), constraints)
+        .put_state(
+            atune_core::pareto::constraint_scope(study_id, trial.id),
+            constraints,
+        )
         .unwrap();
-    let fan = ReplicateFan::from_tune(vec![ReplicateResult::new(0, 23, vec![0.5])]);
+    let fan = ReplicateFan::new_with_tune(vec![ReplicateResult::new(0, 23, vec![0.5])]);
     storage
         .put_state(
-            fan_scope(study_id, trial.id),
+            atune_core::seed_protocol::fan_scope(study_id, trial.id),
             StateBlob::encode(FAN_BLOB_KIND, FAN_BLOB_VERSION, &fan).unwrap(),
         )
         .unwrap();
-    let late_policy = Open::linear(10.0..=20.0);
+    let late_policy = Open::new_with_linear(10.0..=20.0);
     study
         .register_policy(
             &SpacePolicy::new()
@@ -2948,7 +2986,7 @@ fn reader_refresh_observes_state_only_writes_without_advancing_cursor() {
 #[test]
 fn read_only_reader_does_not_mutate_and_coexists_with_live_writer() {
     let (_dir, path) = lifecycle_temp_path("reader");
-    let writer = SqliteStorage::open(&path).unwrap();
+    let writer = SqliteStorage::try_new(&path).unwrap();
     let study = writer
         .create_study(StudyConfig::new("read-only-reader"))
         .unwrap();
@@ -2966,16 +3004,16 @@ fn read_only_reader_does_not_mutate_and_coexists_with_live_writer() {
     );
 
     let before = writer.sync(study, Cursor::BEGIN).unwrap().1;
-    let read_only = Arc::new(SqliteStorage::open_read_only(&path).unwrap());
+    let read_only = Arc::new(SqliteStorage::try_new_read_only(&path).unwrap());
     let read_only_storage: Arc<dyn Storage> = Arc::<SqliteStorage>::clone(&read_only);
-    let mut reader = StudyReader::new(read_only_storage, study).unwrap();
+    let mut reader = StudyReader::try_new(read_only_storage, study).unwrap();
     assert_eq!(reader.consistency(), SnapshotConsistency::Atomic);
     assert_eq!(reader.view().len(), 1);
     assert_eq!(writer.sync(study, Cursor::BEGIN).unwrap().1, before);
 
-    read_only.create_trial(study, None).unwrap_err();
+    let _ = read_only.create_trial(study, None).unwrap_err();
 
-    read_only
+    let _ = read_only
         .put_state(
             Scope::Study(study),
             StateBlob::new("observer-test", 1, serde_json::json!({"write": true})),
@@ -3006,7 +3044,7 @@ fn read_only_reader_does_not_mutate_and_coexists_with_live_writer() {
 #[test]
 fn sqlite_read_only_observer_preserves_live_wal_database_and_sidecars() {
     let (_dir, path) = lifecycle_temp_path("reader-wal-sidecars");
-    let writer = SqliteStorage::open(&path).unwrap();
+    let writer = SqliteStorage::try_new(&path).unwrap();
     assert_eq!(writer.journal_mode().unwrap(), "wal");
     let study = writer
         .create_study(StudyConfig::new("read-only-wal"))
@@ -3036,9 +3074,9 @@ fn sqlite_read_only_observer_preserves_live_wal_database_and_sidecars() {
     let before_main = std::fs::read(&path).unwrap();
     let before_entries = sqlite_directory_entries(path.parent().unwrap());
 
-    let read_only = Arc::new(SqliteStorage::open_read_only(&path).unwrap());
+    let read_only = Arc::new(SqliteStorage::try_new_read_only(&path).unwrap());
     let read_only_storage: Arc<dyn Storage> = Arc::<SqliteStorage>::clone(&read_only);
-    let mut reader = StudyReader::new(read_only_storage, study).unwrap();
+    let mut reader = StudyReader::try_new(read_only_storage, study).unwrap();
     assert_eq!(reader.view().len(), 1);
     reader.refresh().unwrap();
     assert_eq!(reader.view().len(), 1);
@@ -3062,15 +3100,15 @@ fn sqlite_read_only_observer_preserves_live_wal_database_and_sidecars() {
 #[test]
 fn sqlite_reader_refreshes_pending_outbox_without_mutating_database() {
     let (_dir, path) = lifecycle_temp_path("reader-pending-refresh");
-    let writer = SqliteStorage::open(&path).unwrap();
+    let writer = SqliteStorage::try_new(&path).unwrap();
     let study = writer
         .create_study(StudyConfig::new("pending-reader"))
         .unwrap();
     let key = pending_outbox(&writer, study, WorkerId::new(11));
     let before = sqlite_table_dump(&writer);
 
-    let read_only = Arc::new(SqliteStorage::open_read_only(&path).unwrap());
-    let mut reader = StudyReader::new(read_only, study).unwrap();
+    let read_only = Arc::new(SqliteStorage::try_new_read_only(&path).unwrap());
+    let mut reader = StudyReader::try_new(read_only, study).unwrap();
     assert_eq!(reader.pending_finalizations().len(), 1);
     assert_eq!(reader.pending_finalizations()[0].key, key);
     assert_eq!(
@@ -3113,13 +3151,13 @@ fn sqlite_reader_reports_corrupt_outbox_without_rewriting_database() {
         ),
     ] {
         let (_dir, path) = lifecycle_temp_path(&format!("reader-corrupt-{tag}"));
-        let writer = SqliteStorage::open(&path).unwrap();
+        let writer = SqliteStorage::try_new(&path).unwrap();
         let study = writer
             .create_study(StudyConfig::new("corrupt-reader"))
             .unwrap();
         let key = pending_outbox(&writer, study, WorkerId::new(12));
-        let read_only = Arc::new(SqliteStorage::open_read_only(&path).unwrap());
-        let mut reader = StudyReader::new(read_only, study).unwrap();
+        let read_only = Arc::new(SqliteStorage::try_new_read_only(&path).unwrap());
+        let mut reader = StudyReader::try_new(read_only, study).unwrap();
         let before_snapshot = reader.snapshot().clone();
 
         {
@@ -3132,9 +3170,9 @@ fn sqlite_reader_reports_corrupt_outbox_without_rewriting_database() {
                 &query,
                 rusqlite::params![
                     replacement,
-                    to_i64(key.trial_id().get()),
-                    to_i64(key.worker().get()),
-                    to_i64(key.epoch()),
+                    encode::to_i64(key.trial_id().get()),
+                    encode::to_i64(key.worker().get()),
+                    encode::to_i64(key.epoch()),
                 ],
             )
             .unwrap();
@@ -3162,7 +3200,7 @@ thread_local! {
 }
 
 /// a panic inside an atomic import rolls its outer transaction back.
-/// The panicked handle then fails closed (its operation gate is poisoned),
+/// The panicked handle then fails closed (its connection and operation gate are poisoned),
 /// but it must not keep holding the database's write lock: another handle on
 /// the same file can still write, and the import left nothing behind.
 #[test]
@@ -3170,7 +3208,7 @@ fn sqlite_atomic_import_rolls_back_when_it_panics() {
     let dir = TempDir::new("sqlite-import-panic");
     let path = dir.join("study.db");
     let options = || SqliteOptions::new().busy_timeout_millis(250);
-    let panicked = SqliteStorage::with_options(&path, options()).unwrap();
+    let panicked = SqliteStorage::try_new_with_options(&path, options()).unwrap();
     let batch = ImportBatch {
         studies: vec![ImportStudy {
             config: StudyConfig::new("panicking-import"),
@@ -3178,14 +3216,17 @@ fn sqlite_atomic_import_rolls_back_when_it_panics() {
         }],
         trials: Vec::new(),
     };
-    PANIC_INSIDE_IMPORT.with(|armed| armed.set(true));
-    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = panicked.import_batch(&batch);
-    }));
+    let unwound = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                PANIC_INSIDE_IMPORT.with(|armed| armed.set(true));
+                panicked.import_batch(&batch)
+            })
+            .join()
+    });
     assert!(unwound.is_err(), "the injected panic must fire");
-    assert!(!PANIC_INSIDE_IMPORT.with(std::cell::Cell::get));
 
-    let other = SqliteStorage::with_options(&path, options()).unwrap();
+    let other = SqliteStorage::try_new_with_options(&path, options()).unwrap();
     let after = other
         .create_study(StudyConfig::new("after-panic"))
         .expect("the panicked import must not keep the database write lock");
@@ -3194,6 +3235,10 @@ fn sqlite_atomic_import_rolls_back_when_it_panics() {
         StudyId::new(1),
         "the panicked import must leave no study"
     );
+    assert!(matches!(
+        panicked.create_study(StudyConfig::new("must-fail-closed")),
+        Err(Error::Storage(_))
+    ));
     drop(panicked);
 }
 
@@ -3209,7 +3254,7 @@ fn sqlite_atomic_import_rolls_back_when_it_panics() {
 /// still cannot know.
 #[test]
 fn sqlite_atomic_import_commit_failure_is_outcome_uncertain() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     storage
         .lock()
         .unwrap()
@@ -3255,9 +3300,59 @@ fn sqlite_atomic_import_commit_failure_is_outcome_uncertain() {
     );
 }
 
+/// An error from an ordinary write's `COMMIT` has the same uncertain outcome
+/// as an atomic import's commit error. The mutation may have become
+/// durable before `SQLite` reported the error, so callers must not blindly
+/// retry it as a fresh operation.
+///
+/// A deferred foreign key makes the commit fail deterministically after the
+/// study insert, exercising the real transaction commit path.
+#[test]
+fn sqlite_write_commit_failure_is_outcome_uncertain() {
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
+    storage
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TABLE commit_parent(id INTEGER PRIMARY KEY);
+             CREATE TEMP TABLE commit_child(
+                 parent INTEGER REFERENCES commit_parent(id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TEMP TRIGGER fail_write_commit AFTER INSERT ON main.study
+             BEGIN INSERT INTO commit_child(parent) VALUES (1); END;",
+        )
+        .unwrap();
+
+    let error = storage
+        .create_study(StudyConfig::new("uncertain-write"))
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Error::OutcomeUncertain(message) if message.starts_with("sqlite: write commit")
+        ),
+        "{error:?}"
+    );
+    assert!(!error.is_retryable());
+
+    // The failed commit was rolled back by transaction drop and did not leave
+    // the connection in a transaction that would block the next write.
+    storage
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER temp.fail_write_commit;")
+        .unwrap();
+    assert_eq!(
+        storage
+            .create_study(StudyConfig::new("after-uncertain-write"))
+            .unwrap(),
+        StudyId::new(1)
+    );
+}
+
 #[test]
 fn sqlite_atomic_import_rolls_back_a_late_failure() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let existing = storage.create_study(StudyConfig::new("retained")).unwrap();
     storage
         .set_study_user_attr(existing, "retained", serde_json::json!(true))
@@ -3267,7 +3362,7 @@ fn sqlite_atomic_import_rolls_back_a_late_failure() {
         .set_trial_user_attr(retained_trial.id, "retained-trial", serde_json::json!(true))
         .unwrap();
 
-    let distribution = atune_core::space::Distribution::float(0.0, 1.0).unwrap();
+    let distribution = atune_core::space::Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let batch = ImportBatch {
         studies: vec![ImportStudy {
             config: StudyConfig::new("atomic-import"),
@@ -3279,11 +3374,11 @@ fn sqlite_atomic_import_rolls_back_a_late_failure() {
         trials: vec![
             ImportTrial {
                 study: 0,
-                params: vec![(
-                    String::from("x"),
-                    distribution.clone(),
-                    ParamValue::F64(0.25),
-                )],
+                params: vec![ParamWrite {
+                    name: String::from("x"),
+                    distribution: distribution.clone(),
+                    value: ParamValue::F64(0.25),
+                }],
                 intermediates: vec![(1, vec![0.5])],
                 user_attrs: atune_core::attrs::UserAttrs::new(),
                 constraints: Some(vec![-1.0]),
@@ -3309,7 +3404,7 @@ fn sqlite_atomic_import_rolls_back_a_late_failure() {
         storage.study_user_attrs(existing).unwrap()["retained"],
         serde_json::json!(true)
     );
-    storage.study_config(StudyId::new(2)).unwrap_err();
+    let _ = storage.study_config(StudyId::new(2)).unwrap_err();
     assert_eq!(
         storage.get_trial(retained_trial.id).unwrap().user_attrs["retained-trial"],
         serde_json::json!(true)
@@ -3322,7 +3417,11 @@ fn sqlite_atomic_import_rolls_back_a_late_failure() {
         }],
         trials: vec![ImportTrial {
             study: 0,
-            params: vec![(String::from("x"), distribution, ParamValue::F64(0.5))],
+            params: vec![ParamWrite {
+                name: String::from("x"),
+                distribution,
+                value: ParamValue::F64(0.5),
+            }],
             intermediates: vec![(2, vec![0.75])],
             user_attrs: atune_core::attrs::UserAttrs::from([(
                 String::from("note"),
@@ -3344,7 +3443,7 @@ fn sqlite_atomic_import_rolls_back_a_late_failure() {
 
 #[test]
 fn sqlite_finalization_claim_fences_legacy_and_stale_writes() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage
         .create_study(StudyConfig::new("sqlite-finalization"))
         .unwrap();
@@ -3356,7 +3455,7 @@ fn sqlite_finalization_claim_fences_legacy_and_stale_writes() {
     );
     assert!(
         storage
-            .get_state(finalization_scope(study))
+            .get_state(atune_core::storage::finalization::finalization_scope(study))
             .unwrap()
             .is_none()
     );
@@ -3377,7 +3476,7 @@ fn sqlite_finalization_claim_fences_legacy_and_stale_writes() {
     ));
     assert!(matches!(
         storage.put_state(
-            finalization_scope(study),
+            atune_core::storage::finalization::finalization_scope(study),
             StateBlob::new("forged", 1, serde_json::json!({}))
         ),
         Err(Error::Unsupported(_))
@@ -3485,7 +3584,7 @@ fn sqlite_finalization_claim_fences_legacy_and_stale_writes() {
 
 #[test]
 fn sqlite_finalization_noop_replays_survive_activation() {
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
     let study = storage
         .create_study(StudyConfig::new("sqlite-finalization-noop"))
         .unwrap();
@@ -3545,7 +3644,7 @@ fn sqlite_finalization_noop_replays_survive_activation() {
 fn sqlite_finalization_claim_survives_reopen_and_takeover() {
     let (_dir, path) = lifecycle_temp_path("finalization-reopen");
     let (study, first, observed) = {
-        let storage = SqliteStorage::open(&path).unwrap();
+        let storage = SqliteStorage::try_new(&path).unwrap();
         let study = storage
             .create_study(StudyConfig::new("sqlite-finalization-reopen"))
             .unwrap();
@@ -3557,7 +3656,7 @@ fn sqlite_finalization_claim_survives_reopen_and_takeover() {
         (study, first, observed)
     };
 
-    let reopened = SqliteStorage::open(&path).unwrap();
+    let reopened = SqliteStorage::try_new(&path).unwrap();
     let lifecycle = reopened.trial_lifecycle().unwrap();
     assert_eq!(lifecycle.observe_finalization(study).unwrap(), observed);
     assert!(matches!(
@@ -3596,9 +3695,10 @@ fn sqlite_finalization_claim_survives_reopen_and_takeover() {
 #[cfg(feature = "importance")]
 #[test]
 fn sqlite_study_reader_excludes_malformed_objectives_from_importance() {
-    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
-    let distribution = atune_core::space::Distribution::float(0.0, 10.0).unwrap();
-    let space = SpaceSchema::new([ParamSpec::new("x", distribution.clone()).unwrap()]).unwrap();
+    let storage = Arc::new(SqliteStorage::try_new_in_memory().unwrap());
+    let distribution = atune_core::space::Distribution::try_new_with_float(0.0, 10.0).unwrap();
+    let space =
+        SpaceSchema::try_new([ParamSpec::try_new("x", distribution.clone()).unwrap()]).unwrap();
     let study = storage
         .create_study(StudyConfig::new("malformed-importance").with_space(space))
         .unwrap();
@@ -3630,7 +3730,7 @@ fn sqlite_study_reader_excludes_malformed_objectives_from_importance() {
         .map(|x| add_complete(x, x))
         .collect::<Vec<_>>();
     let reader_storage: Arc<dyn Storage> = Arc::<SqliteStorage>::clone(&storage);
-    let mut reader = StudyReader::new(reader_storage, study).unwrap();
+    let mut reader = StudyReader::try_new(reader_storage, study).unwrap();
     let before = crate::importance::param_importances_snapshot(reader.snapshot(), 0).unwrap();
     assert_eq!(before.len(), 1);
     assert_eq!(before[0].0, "x");

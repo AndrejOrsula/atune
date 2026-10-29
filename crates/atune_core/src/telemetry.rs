@@ -29,8 +29,6 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
 #[cfg(feature = "system")]
 use std::time::Duration;
 
@@ -52,7 +50,6 @@ static NEXT_OPERATION: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug)]
 pub(crate) struct ActiveTrialLeaseGauge {
     count: AtomicU64,
-    transition: Mutex<()>,
 }
 
 impl ActiveTrialLeaseGauge {
@@ -61,70 +58,46 @@ impl ActiveTrialLeaseGauge {
     pub(crate) const fn new() -> Self {
         Self {
             count: AtomicU64::new(0),
-            transition: Mutex::new(()),
         }
     }
 
-    /// Registers one lease owner and emits its new gauge value as one
-    /// serialized transition.
+    /// Registers one lease owner, then emits its new gauge value.
+    ///
+    /// The owner is marked before invoking the subscriber, so unwinding from
+    /// application-controlled tracing can release the registration through
+    /// the owner's destructor.
     #[must_use]
     pub(crate) fn register(&self, registered: &AtomicBool) -> u64 {
-        let (active, panic) = {
-            let _transition = self
-                .transition
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let previous =
-                update_count(&self.count, |count| count.checked_add(1)).unwrap_or(u64::MAX);
-            let active = previous.saturating_add(1);
-            let panic = catch_unwind(AssertUnwindSafe(|| {
-                record(
-                    Metric::ActiveTrialLeases,
-                    Outcome::Ok,
-                    active,
-                    OperationId::NONE,
-                );
-            }))
-            .err();
-            // The owner already exists while this method runs. Marking it
-            // registered before releasing the transition lock lets its Drop
-            // undo the count even when the subscriber panics.
-            registered.store(true, Ordering::SeqCst);
-            (active, panic)
-        };
-        if let Some(panic) = panic {
-            std::panic::resume_unwind(panic);
+        if registered.swap(true, Ordering::SeqCst) {
+            return self.count.load(Ordering::SeqCst);
         }
+        let Some(previous) = update_count(&self.count, |count| count.checked_add(1)) else {
+            registered.store(false, Ordering::SeqCst);
+            return self.count.load(Ordering::SeqCst);
+        };
+        let active = previous + 1;
+        record(
+            Metric::ActiveTrialLeases,
+            Outcome::Ok,
+            active,
+            OperationId::NONE,
+        );
         active
     }
 
-    /// Releases one lease owner and emits its new gauge value as one
-    /// serialized transition. A subscriber panic is swallowed because this is
-    /// normally called from a destructor or panic cleanup.
+    /// Releases one lease owner using internal accounting only.
+    ///
+    /// A destructor may call this during unwinding, so it must never invoke a
+    /// subscriber. Consequently, no terminal gauge event is emitted here.
     #[must_use]
     pub(crate) fn finish(&self, registered: &AtomicBool) -> u64 {
-        let _transition = self
-            .transition
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !registered.swap(false, Ordering::SeqCst) {
             return self.count.load(Ordering::SeqCst);
         }
-        let previous =
-            update_count(&self.count, |count| Some(count.saturating_sub(1))).unwrap_or(u64::MAX);
-        let active = previous.saturating_sub(1);
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            record(
-                Metric::ActiveTrialLeases,
-                Outcome::Ok,
-                active,
-                OperationId::NONE,
-            );
-        }));
-        active
+        self.count.fetch_sub(1, Ordering::SeqCst) - 1
     }
 
-    /// Returns the number of currently registered lease owners.
+    /// Returns the number of currently registered lease owners in tests.
     #[cfg(all(test, feature = "system"))]
     #[must_use]
     pub(crate) fn current(&self) -> u64 {
@@ -452,11 +425,9 @@ mod tests {
     //! what an exporter binds to, so they are pinned here and a change to one
     //! is a visible, deliberate edit rather than a silent break.
 
-    #[cfg(feature = "system")]
-    use super::duration_micros;
-    use super::{METRICS_TARGET, Metric, OperationId, Outcome, record};
+    use super::{METRICS_TARGET, Metric, OperationId, Outcome};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Barrier, Mutex};
+    use std::sync::{Arc, Mutex};
 
     /// Collects the field names of every event on [`METRICS_TARGET`].
     #[derive(Debug, Default)]
@@ -504,10 +475,7 @@ mod tests {
         fn event(&self, event: &tracing::Event<'_>) {
             let mut captured = CapturedEvent::default();
             event.record(&mut captured);
-            self.events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(captured);
+            self.events.lock().unwrap().push(captured);
         }
 
         fn enter(&self, _span: &tracing::span::Id) {}
@@ -515,17 +483,15 @@ mod tests {
         fn exit(&self, _span: &tracing::span::Id) {}
     }
 
-    /// Captures gauge values and proves the transition mutex is held while
-    /// the event is emitted. A successful `try_lock` would mean an observer
-    /// could see a transition without the ownership update that produced it.
+    /// Subscriber that reenters gauge accounting once during event delivery.
     #[derive(Debug)]
-    struct GaugeCapture {
+    struct ReentrantGaugeSubscriber {
         gauge: &'static super::ActiveTrialLeaseGauge,
-        values: Arc<Mutex<Vec<u64>>>,
-        unlocked_during_event: Arc<AtomicBool>,
+        reentered: Arc<AtomicBool>,
+        nested_registered: Arc<AtomicBool>,
     }
 
-    impl tracing::Subscriber for GaugeCapture {
+    impl tracing::Subscriber for ReentrantGaugeSubscriber {
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
             metadata.target() == METRICS_TARGET
         }
@@ -538,39 +504,16 @@ mod tests {
 
         fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
 
-        fn event(&self, event: &tracing::Event<'_>) {
-            if self.gauge.transition.try_lock().is_ok() {
-                self.unlocked_during_event.store(true, Ordering::SeqCst);
-            }
-            let mut value = None;
-            event.record(&mut GaugeValue { value: &mut value });
-            if let Some(value) = value {
-                self.values
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(value);
+        fn event(&self, _event: &tracing::Event<'_>) {
+            if !self.reentered.swap(true, Ordering::SeqCst) {
+                assert_eq!(self.gauge.register(&self.nested_registered), 2);
+                assert_eq!(self.gauge.finish(&self.nested_registered), 1);
             }
         }
 
         fn enter(&self, _span: &tracing::span::Id) {}
 
         fn exit(&self, _span: &tracing::span::Id) {}
-    }
-
-    struct GaugeValue<'a> {
-        value: &'a mut Option<u64>,
-    }
-
-    impl tracing::field::Visit for GaugeValue<'_> {
-        fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn core::fmt::Debug) {}
-
-        fn record_str(&mut self, _field: &tracing::field::Field, _value: &str) {}
-
-        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-            if field.name() == "value" {
-                *self.value = Some(value);
-            }
-        }
     }
 
     #[test]
@@ -580,7 +523,7 @@ mod tests {
             events: Arc::clone(&events),
         };
         tracing::subscriber::with_default(subscriber, || {
-            record(
+            super::record(
                 Metric::ClaimLatency,
                 Outcome::Contended,
                 17,
@@ -652,8 +595,8 @@ mod tests {
     fn recording_a_metric_without_a_subscriber_does_nothing_observable() {
         // The library installs no subscriber, so this is the shape every
         // embedding sees until it opts in: a callsite check and a return.
-        record(Metric::OutboxLag, Outcome::Ok, 0, OperationId::NONE);
-        record(
+        super::record(Metric::OutboxLag, Outcome::Ok, 0, OperationId::NONE);
+        super::record(
             Metric::LeaseRenewal,
             Outcome::Failed,
             u64::MAX,
@@ -694,54 +637,92 @@ mod tests {
     #[test]
     fn monotonic_duration_conversion_saturates_to_metric_width() {
         assert_eq!(
-            duration_micros(std::time::Duration::from_secs(u64::MAX)),
+            super::duration_micros(std::time::Duration::from_secs(u64::MAX)),
             u64::MAX
         );
     }
 
     #[test]
-    fn active_gauge_concurrent_transitions_emit_in_serialized_order() {
+    fn active_gauge_reentrant_subscriber_does_not_deadlock_or_corrupt_count() {
         let gauge: &'static super::ActiveTrialLeaseGauge =
             Box::leak(Box::new(super::ActiveTrialLeaseGauge::new()));
-        let values = Arc::new(Mutex::new(Vec::new()));
-        let unlocked_during_event = Arc::new(AtomicBool::new(false));
-        let barrier = Arc::new(Barrier::new(2));
+        let reentered = Arc::new(AtomicBool::new(false));
+        let outer_registered = AtomicBool::new(false);
+        let nested_registered = Arc::new(AtomicBool::new(false));
 
-        std::thread::scope(|scope| {
-            for _ in 0..2 {
-                let barrier = Arc::clone(&barrier);
-                let values = Arc::clone(&values);
-                let unlocked_during_event = Arc::clone(&unlocked_during_event);
-                scope.spawn(move || {
-                    let registered = AtomicBool::new(false);
-                    tracing::subscriber::with_default(
-                        GaugeCapture {
-                            gauge,
-                            values,
-                            unlocked_during_event,
-                        },
-                        || {
-                            let _ = gauge.register(&registered);
-                            barrier.wait();
-                            let _ = gauge.finish(&registered);
-                        },
-                    );
-                });
-            }
-        });
+        tracing::subscriber::with_default(
+            ReentrantGaugeSubscriber {
+                gauge,
+                reentered: Arc::clone(&reentered),
+                nested_registered: Arc::clone(&nested_registered),
+            },
+            || gauge.register(&outer_registered),
+        );
 
+        assert!(reentered.load(Ordering::SeqCst));
         assert_eq!(
-            values
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_slice(),
-            [1, 2, 1, 0],
-            "both registrations precede both releases and each event sees the serialized count"
+            gauge.count.load(Ordering::SeqCst),
+            1,
+            "nested release preserves outer owner"
         );
-        assert!(
-            !unlocked_during_event.load(Ordering::SeqCst),
-            "every gauge event runs under the ownership transition lock"
-        );
+        assert_eq!(gauge.finish(&outer_registered), 0);
         assert_eq!(gauge.count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn startup_subscriber_panic_is_released_during_scoped_thread_unwind() {
+        #[derive(Debug)]
+        struct Owner {
+            gauge: &'static super::ActiveTrialLeaseGauge,
+            registered: AtomicBool,
+        }
+
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                let _ = self.gauge.finish(&self.registered);
+            }
+        }
+
+        #[derive(Debug)]
+        struct PanickingSubscriber;
+
+        impl tracing::Subscriber for PanickingSubscriber {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.target() == METRICS_TARGET
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, _: &tracing::Event<'_>) {
+                panic!("injected subscriber panic");
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let gauge: &'static super::ActiveTrialLeaseGauge =
+            Box::leak(Box::new(super::ActiveTrialLeaseGauge::new()));
+        let panicked = std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    tracing::subscriber::with_default(PanickingSubscriber, || {
+                        let owner = Owner {
+                            gauge,
+                            registered: AtomicBool::new(false),
+                        };
+                        let _ = gauge.register(&owner.registered);
+                    });
+                })
+                .join()
+                .is_err()
+        });
+        assert!(panicked, "subscriber panic reaches thread boundary");
+        assert_eq!(
+            gauge.count.load(Ordering::SeqCst),
+            0,
+            "owner cleanup releases registration"
+        );
     }
 }

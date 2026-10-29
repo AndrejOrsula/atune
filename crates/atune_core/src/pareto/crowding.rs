@@ -53,9 +53,9 @@ use crate::pareto::Point;
 /// let b = [1.0];
 /// let c = [4.0];
 /// let points = [
-///     Point::unconstrained(&a),
-///     Point::unconstrained(&b),
-///     Point::unconstrained(&c),
+///     Point::new_with_unconstrained(&a),
+///     Point::new_with_unconstrained(&b),
+///     Point::new_with_unconstrained(&c),
 /// ];
 /// let d = crowding_distance(&points, &[0, 1, 2], 1);
 /// assert_eq!(d[0], f64::INFINITY);

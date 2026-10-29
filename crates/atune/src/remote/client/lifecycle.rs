@@ -2,7 +2,7 @@
 //! one reconnect replay, and the `TrialLifecycleStorage` forwarding with its
 //! outbox list walks.
 
-use super::{RemoteStorage, micros, unexpected};
+use super::RemoteStorage;
 use crate::remote::wire::{
     LifecycleAttempt, LifecycleOperationId, LifecycleOutboxPageRequestRepr,
     LifecycleRequestEnvelope, LifecycleResponseEnvelope, LifecycleV1Request,
@@ -18,8 +18,7 @@ use atune_core::storage::{
     RenewRequest, ReplacementOutcome, ReservationOutcome, ReserveAndCreateRequest, StudyCatalog,
     TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
 };
-use atune_core::telemetry::{Metric, OperationId, Outcome, record};
-use std::sync::PoisonError;
+use atune_core::telemetry::{Metric, OperationId, Outcome};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -58,6 +57,17 @@ fn mark_lifecycle_replay(request: &Request) -> Result<Request> {
     Ok(replay)
 }
 
+/// Converts a lost-response recovery failure into the public uncertainty type
+/// only for mutations. Reads keep the recovery error that explains the failure.
+fn lifecycle_lost_response_error(request: &Request, error: Error) -> Error {
+    if !request.is_mutation() || matches!(&error, Error::OutcomeUncertain(_)) {
+        return error;
+    }
+    Error::OutcomeUncertain(format!(
+        "remote: lifecycle response was lost and the mutation may have committed: {error}"
+    ))
+}
+
 impl RemoteStorage {
     /// Calls one lifecycle request while retaining the same operation id over
     /// a reconnect. The first call can commit on the server and then lose its
@@ -67,8 +77,8 @@ impl RemoteStorage {
     /// A reconnect that reaches a restarted server (a new incarnation) has no
     /// ledger to replay against, so nothing is resent: a mutation fails with
     /// [`Error::OutcomeUncertain`], because it may have committed before the
-    /// restart, and a read with [`Error::Unsupported`]. A reconnect that fails
-    /// outright is a transport [`Error::Storage`].
+    /// restart, and a read with [`Error::Unsupported`]. If reconnect or replay
+    /// cannot establish the result, a mutation returns [`Error::OutcomeUncertain`].
     #[expect(
         clippy::too_many_lines,
         reason = "the control path keeps dial, incarnation, replay, and telemetry handling together"
@@ -76,54 +86,85 @@ impl RemoteStorage {
     fn lifecycle_payload(&self, request: &Request) -> Result<Payload> {
         let queued = Instant::now();
         let operation = lifecycle_metric_operation(request);
-        let mut control = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        let Ok(mut control) = self.control.lock() else {
+            atune_core::telemetry::record(
+                Metric::RemoteQueueTime,
+                Outcome::Failed,
+                super::micros(queued.elapsed()),
+                operation,
+            );
+            atune_core::telemetry::record(
+                Metric::RemoteRequestLatency,
+                Outcome::Failed,
+                0,
+                operation,
+            );
+            return Err(super::poisoned_lock("lifecycle control"));
+        };
         if control.is_none() {
             match Self::dial_socket(self.addr, self.role) {
                 Ok(connection) => *control = Some(connection),
                 Err(error) => {
-                    record(
+                    atune_core::telemetry::record(
                         Metric::RemoteQueueTime,
                         Outcome::Failed,
-                        micros(queued.elapsed()),
+                        super::micros(queued.elapsed()),
                         operation,
                     );
-                    record(Metric::RemoteRequestLatency, Outcome::Failed, 0, operation);
+                    atune_core::telemetry::record(
+                        Metric::RemoteRequestLatency,
+                        Outcome::Failed,
+                        0,
+                        operation,
+                    );
                     return Err(error);
                 }
             }
         }
         let Some(conn) = control.as_mut() else {
-            record(
+            atune_core::telemetry::record(
                 Metric::RemoteQueueTime,
                 Outcome::Failed,
-                micros(queued.elapsed()),
+                super::micros(queued.elapsed()),
                 operation,
             );
-            record(Metric::RemoteRequestLatency, Outcome::Failed, 0, operation);
+            atune_core::telemetry::record(
+                Metric::RemoteRequestLatency,
+                Outcome::Failed,
+                0,
+                operation,
+            );
             return Err(Error::Storage(
                 "remote: lifecycle control connection was not installed".to_owned(),
             ));
         };
-        record(
+        atune_core::telemetry::record(
             Metric::RemoteQueueTime,
             Outcome::Ok,
-            micros(queued.elapsed()),
+            super::micros(queued.elapsed()),
             operation,
         );
         let started = Instant::now();
-        let first = conn.call(request);
-        if first.is_ok() || !conn.poisoned {
-            record(
-                Metric::RemoteRequestLatency,
-                if first.is_ok() {
-                    Outcome::Ok
-                } else {
-                    Outcome::Failed
-                },
-                micros(started.elapsed()),
-                operation,
-            );
-            return first;
+        match conn.call_tracked(request) {
+            Ok(payload) => {
+                atune_core::telemetry::record(
+                    Metric::RemoteRequestLatency,
+                    Outcome::Ok,
+                    super::micros(started.elapsed()),
+                    operation,
+                );
+                return Ok(payload);
+            }
+            Err(failure) if !failure.outcome_uncertain => {
+                atune_core::telemetry::record(
+                    Metric::RemoteRequestLatency,
+                    Outcome::Failed,
+                    super::micros(started.elapsed()),
+                    operation,
+                );
+                return Err(failure.error);
+            }
+            Err(_) => {}
         }
 
         let address = conn.addr;
@@ -131,28 +172,30 @@ impl RemoteStorage {
         let mut replacement = match Self::dial_socket(address, self.role) {
             Ok(connection) => connection,
             Err(error) => {
-                record(
+                atune_core::telemetry::record(
                     Metric::RemoteRequestLatency,
                     Outcome::Failed,
-                    micros(started.elapsed()),
+                    super::micros(started.elapsed()),
                     operation,
                 );
-                return Err(Error::Storage(format!(
-                    "remote: lifecycle response lost and reconnect failed: {error}"
-                )));
+                return Err(lifecycle_lost_response_error(
+                    request,
+                    Error::Storage(format!(
+                        "remote: lifecycle response lost and reconnect failed: {error}"
+                    )),
+                ));
             }
         };
         if replacement.server_incarnation != incarnation {
             *control = Some(replacement);
-            record(
+            atune_core::telemetry::record(
                 Metric::RemoteRequestLatency,
                 Outcome::Failed,
-                micros(started.elapsed()),
+                super::micros(started.elapsed()),
                 operation,
             );
             // The server restarted, and its replay ledger with it. A mutation
-            // may have committed before the restart, so it is uncertain, not
-            // unsupported; a read has no commit outcome.
+            // may have committed before the restart, so nothing is resent.
             if request.is_mutation() {
                 return Err(Error::OutcomeUncertain(
                     "remote: lifecycle response lost and the server restarted before it could be \
@@ -166,30 +209,68 @@ impl RemoteStorage {
         }
         if !replacement.lifecycle_v1 {
             *conn = replacement;
-            record(
+            atune_core::telemetry::record(
                 Metric::RemoteRequestLatency,
-                Outcome::Unsupported,
-                micros(started.elapsed()),
+                Outcome::Failed,
+                super::micros(started.elapsed()),
                 operation,
             );
-            return Err(Error::Unsupported(
-                "remote trial lifecycle capability was not negotiated after reconnect".to_owned(),
+            return Err(lifecycle_lost_response_error(
+                request,
+                Error::Unsupported(
+                    "remote trial lifecycle capability was not negotiated after reconnect"
+                        .to_owned(),
+                ),
             ));
         }
-        let replay_request = mark_lifecycle_replay(request)?;
-        let replay = replacement.call(&replay_request);
+        let replay_request = match mark_lifecycle_replay(request) {
+            Ok(request) => request,
+            Err(error) => {
+                *conn = replacement;
+                atune_core::telemetry::record(
+                    Metric::RemoteRequestLatency,
+                    Outcome::Failed,
+                    super::micros(started.elapsed()),
+                    operation,
+                );
+                return Err(lifecycle_lost_response_error(request, error));
+            }
+        };
+        let replay = if request.is_mutation() {
+            replacement
+                .call_tracked(&replay_request)
+                .map_err(|failure| {
+                    (
+                        failure.error,
+                        failure.outcome_uncertain,
+                        failure.replay_unavailable,
+                    )
+                })
+        } else {
+            replacement
+                .call(&replay_request)
+                .map_err(|error| (error, false, false))
+        };
         *conn = replacement;
-        record(
+        let (result, outcome) = match replay {
+            Ok(payload) => (Ok(payload), Outcome::Ok),
+            Err((error, outcome_uncertain, replay_unavailable)) => {
+                let uncertain = outcome_uncertain || replay_unavailable;
+                let error = if request.is_mutation() && uncertain {
+                    lifecycle_lost_response_error(request, error)
+                } else {
+                    error
+                };
+                (Err(error), Outcome::Failed)
+            }
+        };
+        atune_core::telemetry::record(
             Metric::RemoteRequestLatency,
-            if replay.is_ok() {
-                Outcome::Ok
-            } else {
-                Outcome::Failed
-            },
-            micros(started.elapsed()),
+            outcome,
+            super::micros(started.elapsed()),
             operation,
         );
-        replay
+        result
     }
 
     /// Sends one version-one lifecycle operation only after its capability was
@@ -245,7 +326,7 @@ impl RemoteStorage {
         }
         let request = Request::Lifecycle {
             envelope: LifecycleRequestEnvelope::LifecycleV1(LifecycleV1RequestEnvelope {
-                operation_id: LifecycleOperationId::v1(self.client_namespace, sequence),
+                operation_id: LifecycleOperationId::new(self.client_namespace, sequence),
                 attempt: LifecycleAttempt::Initial,
                 correlation,
                 request,
@@ -253,7 +334,7 @@ impl RemoteStorage {
         };
         match self.lifecycle_payload(&request)? {
             Payload::Lifecycle(LifecycleResponseEnvelope::LifecycleV1(response)) => Ok(response),
-            _ => Err(unexpected(method)),
+            _ => Err(super::unexpected(method)),
         }
     }
 }
@@ -264,7 +345,7 @@ impl RemoteStorage {
             LifecycleV1Response::Outboxes(records) => {
                 records.into_iter().map(TryInto::try_into).collect()
             }
-            _ => Err(unexpected("lifecycle.list_outbox")),
+            _ => Err(super::unexpected("lifecycle.list_outbox")),
         }
     }
 
@@ -273,7 +354,7 @@ impl RemoteStorage {
         let mut after = None;
         let mut horizon = None;
         loop {
-            let request = OutboxPageRequest::defaults(study);
+            let request = OutboxPageRequest::new_with_defaults(study);
             let request = match after {
                 Some(cursor) => request.with_after(cursor),
                 None => request,
@@ -344,7 +425,7 @@ impl TrialLifecycleStorage for RemoteStorage {
         let correlation = request.operation;
         match self.lifecycle_call_for(request.into(), correlation)? {
             LifecycleV1Response::Reservation(outcome) => Ok(outcome.into()),
-            _ => Err(unexpected("lifecycle.reserve_and_create")),
+            _ => Err(super::unexpected("lifecycle.reserve_and_create")),
         }
     }
 
@@ -352,21 +433,21 @@ impl TrialLifecycleStorage for RemoteStorage {
         let correlation = request.operation;
         match self.lifecycle_call_for(request.into(), correlation)? {
             LifecycleV1Response::Bool(value) => Ok(value),
-            _ => Err(unexpected("lifecycle.abandon")),
+            _ => Err(super::unexpected("lifecycle.abandon")),
         }
     }
 
     fn observe(&self, trial: TrialId) -> Result<LeaseObservation> {
         match self.lifecycle_call(LifecycleV1Request::Observe { trial: trial.get() })? {
             LifecycleV1Response::Observation(observation) => Ok(observation.into()),
-            _ => Err(unexpected("lifecycle.observe")),
+            _ => Err(super::unexpected("lifecycle.observe")),
         }
     }
 
     fn observe_finalization(&self, study: StudyId) -> Result<FinalizationObservation> {
         match self.lifecycle_call(LifecycleV1Request::ObserveFinalization { study: study.get() })? {
             LifecycleV1Response::FinalizationObservation(observation) => Ok(observation.into()),
-            _ => Err(unexpected("lifecycle.observe_finalization")),
+            _ => Err(super::unexpected("lifecycle.observe_finalization")),
         }
     }
 
@@ -378,7 +459,7 @@ impl TrialLifecycleStorage for RemoteStorage {
             request: request.into(),
         })? {
             LifecycleV1Response::FinalizationToken(token) => Ok(token.into()),
-            _ => Err(unexpected("lifecycle.acquire_finalization")),
+            _ => Err(super::unexpected("lifecycle.acquire_finalization")),
         }
     }
 
@@ -387,7 +468,7 @@ impl TrialLifecycleStorage for RemoteStorage {
             token: token.into(),
         })? {
             LifecycleV1Response::FinalizationObservation(observation) => Ok(observation.into()),
-            _ => Err(unexpected("lifecycle.renew_finalization")),
+            _ => Err(super::unexpected("lifecycle.renew_finalization")),
         }
     }
 
@@ -396,7 +477,7 @@ impl TrialLifecycleStorage for RemoteStorage {
             token: token.into(),
         })? {
             LifecycleV1Response::Unit => Ok(()),
-            _ => Err(unexpected("lifecycle.release_finalization")),
+            _ => Err(super::unexpected("lifecycle.release_finalization")),
         }
     }
 
@@ -404,7 +485,7 @@ impl TrialLifecycleStorage for RemoteStorage {
         let correlation = request.operation;
         match self.lifecycle_call_for(request.into(), correlation)? {
             LifecycleV1Response::OwnerToken(token) => Ok(token.into()),
-            _ => Err(unexpected("lifecycle.claim")),
+            _ => Err(super::unexpected("lifecycle.claim")),
         }
     }
 
@@ -412,7 +493,7 @@ impl TrialLifecycleStorage for RemoteStorage {
         let correlation = request.operation;
         match self.lifecycle_call_for(request.into(), correlation)? {
             LifecycleV1Response::Observation(observation) => Ok(observation.into()),
-            _ => Err(unexpected("lifecycle.renew")),
+            _ => Err(super::unexpected("lifecycle.renew")),
         }
     }
 
@@ -420,15 +501,15 @@ impl TrialLifecycleStorage for RemoteStorage {
         let correlation = request.operation;
         match self.lifecycle_call_for(request.into(), correlation)? {
             LifecycleV1Response::Bool(value) => Ok(value),
-            _ => Err(unexpected("lifecycle.fail_stale")),
+            _ => Err(super::unexpected("lifecycle.fail_stale")),
         }
     }
 
     fn fenced_mutate(&self, request: FencedMutationRequest) -> Result<()> {
         let correlation = request.operation;
-        match self.lifecycle_call_for(request.into(), correlation)? {
+        match self.lifecycle_call_for(request.try_into()?, correlation)? {
             LifecycleV1Response::Unit => Ok(()),
-            _ => Err(unexpected("lifecycle.fenced_mutate")),
+            _ => Err(super::unexpected("lifecycle.fenced_mutate")),
         }
     }
 
@@ -436,7 +517,7 @@ impl TrialLifecycleStorage for RemoteStorage {
         let correlation = request.operation;
         match self.lifecycle_call_for(request.into(), correlation)? {
             LifecycleV1Response::Unit => Ok(()),
-            _ => Err(unexpected("lifecycle.terminal")),
+            _ => Err(super::unexpected("lifecycle.terminal")),
         }
     }
 
@@ -448,7 +529,7 @@ impl TrialLifecycleStorage for RemoteStorage {
         let correlation = request.operation;
         match self.lifecycle_call_for((request, intent).into(), correlation)? {
             LifecycleV1Response::OutboxKey(key) => Ok(key.into()),
-            _ => Err(unexpected("lifecycle.terminal_with_intent")),
+            _ => Err(super::unexpected("lifecycle.terminal_with_intent")),
         }
     }
 
@@ -469,7 +550,7 @@ impl TrialLifecycleStorage for RemoteStorage {
             correlation,
         )? {
             LifecycleV1Response::OutboxKey(key) => Ok(key.into()),
-            _ => Err(unexpected("lifecycle.terminal_with_intent_owned")),
+            _ => Err(super::unexpected("lifecycle.terminal_with_intent_owned")),
         }
     }
 
@@ -479,12 +560,12 @@ impl TrialLifecycleStorage for RemoteStorage {
             LifecycleV1Request::MutateOwned {
                 owner: owner.into(),
                 token: request.token.into(),
-                mutation: request.mutation.into(),
+                mutation: request.mutation.try_into()?,
             },
             correlation,
         )? {
             LifecycleV1Response::Unit => Ok(()),
-            _ => Err(unexpected("lifecycle.mutate_owned")),
+            _ => Err(super::unexpected("lifecycle.mutate_owned")),
         }
     }
 
@@ -502,7 +583,7 @@ impl TrialLifecycleStorage for RemoteStorage {
             operation,
         )? {
             LifecycleV1Response::OutboxPhase(phase) => Ok(phase.into()),
-            _ => Err(unexpected("lifecycle.advance_outbox_owned")),
+            _ => Err(super::unexpected("lifecycle.advance_outbox_owned")),
         }
     }
 
@@ -517,14 +598,14 @@ impl TrialLifecycleStorage for RemoteStorage {
     ) -> Result<OutboxPhase> {
         match self.lifecycle_call_for(request.into(), operation)? {
             LifecycleV1Response::OutboxPhase(phase) => Ok(phase.into()),
-            _ => Err(unexpected("lifecycle.advance_outbox")),
+            _ => Err(super::unexpected("lifecycle.advance_outbox")),
         }
     }
 
     fn get_outbox(&self, key: OutboxKey) -> Result<Option<OutboxRecord>> {
         match self.lifecycle_call(key.into())? {
             LifecycleV1Response::Outbox(record) => record.map(TryInto::try_into).transpose(),
-            _ => Err(unexpected("lifecycle.get_outbox")),
+            _ => Err(super::unexpected("lifecycle.get_outbox")),
         }
     }
 
@@ -534,7 +615,7 @@ impl TrialLifecycleStorage for RemoteStorage {
             request: wire_request,
         })? {
             LifecycleV1Response::OutboxPage(page) => page.try_into(),
-            _ => Err(unexpected("lifecycle.list_outbox_page")),
+            _ => Err(super::unexpected("lifecycle.list_outbox_page")),
         }
     }
 
@@ -586,7 +667,7 @@ impl TrialLifecycleStorage for RemoteStorage {
     ) -> Result<()> {
         match self.lifecycle_call_for(request.into(), operation)? {
             LifecycleV1Response::Unit => Ok(()),
-            _ => Err(unexpected("lifecycle.complete_outbox_effect")),
+            _ => Err(super::unexpected("lifecycle.complete_outbox_effect")),
         }
     }
 
@@ -601,7 +682,7 @@ impl TrialLifecycleStorage for RemoteStorage {
     ) -> Result<ReplacementOutcome> {
         match self.lifecycle_call_for(effect.into(), operation)? {
             LifecycleV1Response::Replacement(outcome) => Ok(outcome.into()),
-            _ => Err(unexpected("lifecycle.create_replacement")),
+            _ => Err(super::unexpected("lifecycle.create_replacement")),
         }
     }
 
@@ -616,7 +697,7 @@ impl TrialLifecycleStorage for RemoteStorage {
     ) -> Result<()> {
         match self.lifecycle_call_for(request.into(), operation)? {
             LifecycleV1Response::Unit => Ok(()),
-            _ => Err(unexpected("lifecycle.put_finalized_state")),
+            _ => Err(super::unexpected("lifecycle.put_finalized_state")),
         }
     }
 }

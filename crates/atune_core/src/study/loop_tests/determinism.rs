@@ -1,6 +1,17 @@
 //! Determinism: the trial-number-to-assignment map and resumed sampler state replay exactly.
 
-use super::*;
+use super::support;
+use crate::clock::ManualClock;
+use crate::error::Result;
+use crate::objective::{Outcome, TrialCtx};
+use crate::sampler::Sampler;
+#[cfg(feature = "system")]
+use crate::space::Scale;
+use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
+use crate::storage::{MemStorage, StateBlob, Storage};
+use crate::study::{Budget, Study, StudyConfig, StudyView};
+use crate::trial::{FrozenTrial, TrialMeta};
+use std::sync::{Arc, Mutex};
 
 // ------------------------------------------------------- the headline promise
 
@@ -14,16 +25,16 @@ fn parallel_and_sequential_studies_agree_on_every_assignment() {
     let run = |threads: usize| {
         let study = Study::builder()
             .clock(Arc::new(ManualClock::new(0)))
-            .budget(Budget::trials(32))
+            .budget(Budget::new_with_trials(32))
             .parallelism(threads)
             .create(
                 StudyConfig::new("rastrigin")
                     .with_seed(20_260_720)
-                    .with_space(rastrigin_space()),
+                    .with_space(support::rastrigin_space()),
             )
             .unwrap();
-        study.optimize(rastrigin).unwrap();
-        assignments(&study)
+        study.optimize(support::rastrigin).unwrap();
+        support::assignments(&study)
     };
 
     let sequential = run(1);
@@ -48,15 +59,15 @@ fn the_same_seed_replays_the_same_assignments() {
     let run = || {
         let study = Study::builder()
             .clock(Arc::new(ManualClock::new(0)))
-            .budget(Budget::trials(8))
+            .budget(Budget::new_with_trials(8))
             .create(
                 StudyConfig::new("rastrigin")
                     .with_seed(20_260_720)
-                    .with_space(rastrigin_space()),
+                    .with_space(support::rastrigin_space()),
             )
             .unwrap();
-        study.optimize(rastrigin).unwrap();
-        assignments(&study)
+        study.optimize(support::rastrigin).unwrap();
+        support::assignments(&study)
     };
     let first = run();
     assert_eq!(first.len(), 8);
@@ -88,7 +99,7 @@ fn a_define_by_run_space_that_widens_is_still_number_deterministic() {
 
         let study = Study::builder()
             .clock(Arc::new(ManualClock::new(0)))
-            .budget(Budget::trials(16))
+            .budget(Budget::new_with_trials(16))
             .parallelism(threads)
             // No `with_space`: the relative space is inferred from history.
             .create(StudyConfig::new("widening").with_seed(20_260_720))
@@ -110,7 +121,7 @@ fn a_define_by_run_space_that_widens_is_still_number_deterministic() {
                 Ok(x.into())
             })
             .unwrap();
-        assignments(&study)
+        support::assignments(&study)
     };
 
     let sequential = run(1);
@@ -166,14 +177,14 @@ impl CounterSampler {
                 counter: 0.0,
                 running_sum: 0.0,
             }),
-            dist: dist_x(),
+            dist: support::dist_x(),
         }
     }
 }
 
 impl Sampler for CounterSampler {
     fn infer_relative_space(&self, _study: &StudyView) -> Result<SpaceSchema> {
-        Ok(counter_space())
+        Ok(support::counter_space())
     }
 
     fn sample_relative(
@@ -230,7 +241,7 @@ impl Sampler for CounterSampler {
 /// The objective under test: suggest `x` under the exact declared distribution
 /// and return it, so the running sum accumulates the drawn values.
 fn counter_objective(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
-    let value = ctx.suggest("x", &dist_x())?.as_f64().unwrap();
+    let value = ctx.suggest("x", &support::dist_x())?.as_f64().unwrap();
     Ok(value.into())
 }
 
@@ -250,11 +261,11 @@ fn counter_reference(trials: usize) -> Vec<f64> {
         .storage(Arc::new(MemStorage::new()))
         .sampler(Arc::new(CounterSampler::new()))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(u64::try_from(trials).unwrap()))
+        .budget(Budget::new_with_trials(u64::try_from(trials).unwrap()))
         .create(
             StudyConfig::new("counter")
                 .with_seed(7)
-                .with_space(counter_space()),
+                .with_space(support::counter_space()),
         )
         .unwrap();
     study.optimize(counter_objective).unwrap();
@@ -273,11 +284,11 @@ fn a_stateful_sampler_resumes_with_identical_state_over_memstorage() {
             .storage(Arc::clone(&storage))
             .sampler(Arc::new(CounterSampler::new()))
             .clock(Arc::new(ManualClock::new(0)))
-            .budget(Budget::trials(u64::try_from(COUNTER_N).unwrap()))
+            .budget(Budget::new_with_trials(u64::try_from(COUNTER_N).unwrap()))
             .create(
                 StudyConfig::new("counter")
                     .with_seed(7)
-                    .with_space(counter_space()),
+                    .with_space(support::counter_space()),
             )
             .unwrap();
         study.optimize(counter_objective).unwrap();
@@ -287,7 +298,9 @@ fn a_stateful_sampler_resumes_with_identical_state_over_memstorage() {
         .storage(Arc::clone(&storage))
         .sampler(Arc::new(CounterSampler::new()))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(u64::try_from(2 * COUNTER_N).unwrap()))
+        .budget(Budget::new_with_trials(
+            u64::try_from(2 * COUNTER_N).unwrap(),
+        ))
         .load(id)
         .unwrap();
     study.optimize(counter_objective).unwrap();
@@ -320,16 +333,16 @@ fn a_stateful_sampler_resumes_over_a_journal_with_float_exact_state() {
     // First handle: create + run half, persisting sampler state to the journal,
     // then drop everything so the reopen must read state back from disk.
     let id = {
-        let storage: Arc<dyn Storage> = Arc::new(JournalStorage::open(&path).unwrap());
+        let storage: Arc<dyn Storage> = Arc::new(JournalStorage::try_new(&path).unwrap());
         let study = Study::builder()
             .storage(storage)
             .sampler(Arc::new(CounterSampler::new()))
             .clock(Arc::new(ManualClock::new(0)))
-            .budget(Budget::trials(u64::try_from(COUNTER_N).unwrap()))
+            .budget(Budget::new_with_trials(u64::try_from(COUNTER_N).unwrap()))
             .create(
                 StudyConfig::new("counter")
                     .with_seed(7)
-                    .with_space(counter_space()),
+                    .with_space(support::counter_space()),
             )
             .unwrap();
         study.optimize(counter_objective).unwrap();
@@ -338,12 +351,14 @@ fn a_stateful_sampler_resumes_over_a_journal_with_float_exact_state() {
 
     // Reopen from disk (replay): the persisted state — including its float
     // running-sum — must round-trip exactly for the resumed draws to match.
-    let storage: Arc<dyn Storage> = Arc::new(JournalStorage::open(&path).unwrap());
+    let storage: Arc<dyn Storage> = Arc::new(JournalStorage::try_new(&path).unwrap());
     let study = Study::builder()
         .storage(storage)
         .sampler(Arc::new(CounterSampler::new()))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(u64::try_from(2 * COUNTER_N).unwrap()))
+        .budget(Budget::new_with_trials(
+            u64::try_from(2 * COUNTER_N).unwrap(),
+        ))
         .load(id)
         .unwrap();
     study.optimize(counter_objective).unwrap();

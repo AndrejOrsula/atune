@@ -2,7 +2,7 @@
 //! read-only fault classification, the WAL conversion, and the backing paths
 //! a handle protects.
 
-use super::encode::sql;
+use super::encode;
 use atune_core::error::{Error, Result};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
@@ -86,7 +86,7 @@ fn probe_mode(read: rusqlite::Result<String>) -> Result<ModeProbe> {
         Ok(mode) if mode_is_settled(&mode) => Ok(ModeProbe::Settled),
         Ok(_) => Ok(ModeProbe::Pending),
         Err(err) if is_busy(&err) => Ok(ModeProbe::Busy(err)),
-        Err(err) => Err(sql("reading the journal mode", &err)),
+        Err(err) => Err(encode::sql("reading the journal mode", &err)),
     }
 }
 
@@ -120,7 +120,7 @@ pub(super) fn select_wal(
     let negotiated = negotiate_wal(conn, path, budget);
     let restored = conn
         .busy_timeout(budget)
-        .map_err(|err| sql("restoring the busy timeout", &err));
+        .map_err(|err| encode::sql("restoring the busy timeout", &err));
     negotiated.and(restored)
 }
 
@@ -131,7 +131,7 @@ fn wait_at_most(
     start: std::time::Instant,
 ) -> Result<()> {
     conn.busy_timeout(budget.saturating_sub(start.elapsed()))
-        .map_err(|err| sql("setting the busy timeout", &err))
+        .map_err(|err| encode::sql("setting the busy timeout", &err))
 }
 
 /// The retry loop of [`select_wal`], run under budget-capped busy waits.
@@ -171,11 +171,11 @@ fn negotiate_wal(
                 return Err(Error::Storage(format!(
                     "sqlite: {} is not in WAL mode and this process cannot write it to convert \
                      it, so it cannot be opened for writing; use \
-                     `SqliteStorage::open_read_only` to read it: {err}",
+                     `SqliteStorage::try_new_read_only` to read it: {err}",
                     path.unwrap_or_else(|| Path::new(":memory:")).display()
                 )));
             }
-            Err(err) => return Err(sql("selecting the journal mode", &err)),
+            Err(err) => return Err(encode::sql("selecting the journal mode", &err)),
         }
         if start.elapsed() >= budget {
             break;

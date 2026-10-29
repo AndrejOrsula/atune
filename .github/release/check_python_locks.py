@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -69,6 +70,10 @@ LOCK_SPECS = (
         Path(".github/release/sbom-validator-requirements.in"),
         Path(".github/release/sbom-validator-requirements.txt"),
     ),
+    (
+        Path(".github/release/pip-audit-requirements.in"),
+        Path(".github/release/pip-audit-requirements.txt"),
+    ),
 )
 
 # Inputs whose packages need a newer Python than the interpreter uv finds
@@ -77,6 +82,9 @@ LOCK_SPECS = (
 PYTHON_FLOORS = {
     # rustuna 0.1.1 requires Python 3.11 or newer.
     Path(".github/release/python-overhead-requirements.in"): "3.11",
+    # filelock 4.2.1 requires Python 3.11 or newer; `rust.yml` runs the scan on
+    # CPython 3.12.
+    Path(".github/release/pip-audit-requirements.in"): "3.11",
 }
 
 # CPU torch has platform-specific wheels, so this lock describes the actual
@@ -94,6 +102,11 @@ CALLBACK_ARGS = [
 ]
 
 COMPAT_BUILD_CONSTRAINTS = Path(".github/release/python-build-constraints-compat.txt")
+
+# The UTC instant every lock resolves at (`--exclude-newer`), shared with the
+# documentation lock check and moved forward only on purpose.
+EXCLUDE_NEWER = Path(".github/release/python-lock-exclude-newer")
+TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 
 DIRECT_LINE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)==([^\s#]+)$")
 LOCK_LINE = re.compile(
@@ -158,6 +171,20 @@ def parse_lock(path: Path) -> dict[str, set[str]]:
     return result
 
 
+def exclude_newer(path: Path | None = None) -> str:
+    path = ROOT / EXCLUDE_NEWER if path is None else path
+    values = [
+        line.strip()
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if len(values) != 1 or TIMESTAMP.fullmatch(values[0]) is None:
+        raise ValueError(f"{path}: expected one UTC timestamp, found {values!r}")
+    # Reject a well-shaped but impossible instant such as month 13.
+    datetime.strptime(values[0], "%Y-%m-%dT%H:%M:%SZ")
+    return values[0]
+
+
 def check_shape(input_path: Path, lock_path: Path) -> list[str]:
     failures: list[str] = []
     if not input_path.is_file():
@@ -202,6 +229,10 @@ def check_compatibility_constraints() -> list[str]:
 def check_freshness(input_path: Path, lock_path: Path) -> list[str]:
     relative_input = input_path.as_posix()
     relative_lock = lock_path.as_posix()
+    try:
+        cutoff = exclude_newer()
+    except (OSError, ValueError) as error:
+        return [f"no lock resolution instant: {error}"]
     floor = PYTHON_FLOORS.get(input_path)
     floor_args = ["--python-version", floor] if floor else []
     resolution_args = (
@@ -209,10 +240,11 @@ def check_freshness(input_path: Path, lock_path: Path) -> list[str]:
     )
     compile_command = " ".join(
         [
+            f"uv pip compile --upgrade --exclude-newer {cutoff}",
             (
-                "uv pip compile --upgrade --generate-hashes --only-binary=:all:"
+                "--generate-hashes --only-binary=:all:"
                 if input_path == CALLBACK_INPUT
-                else "uv pip compile --upgrade --universal --generate-hashes --only-binary=:all:"
+                else "--universal --generate-hashes --only-binary=:all:"
             ),
             *(CALLBACK_ARGS if input_path == CALLBACK_INPUT else floor_args),
             f"{relative_input} --output-file {relative_lock}",
@@ -225,6 +257,8 @@ def check_freshness(input_path: Path, lock_path: Path) -> list[str]:
             "pip",
             "compile",
             "--upgrade",
+            "--exclude-newer",
+            cutoff,
             "--generate-hashes",
             "--only-binary=:all:",
             *resolution_args,

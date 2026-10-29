@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 ///
 /// let study = Study::builder()
 ///     .clock(Arc::new(ManualClock::new(0)))
-///     .budget(Budget::trials(100))
+///     .budget(Budget::new_with_trials(100))
 ///     .create(StudyConfig::new("stop-early"))?;
 /// let stop = study.stop_handle();
 /// study.optimize(move |ctx| {

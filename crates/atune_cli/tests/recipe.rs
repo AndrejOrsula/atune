@@ -54,10 +54,10 @@ impl Scheduler for ForkOnce {
 /// A root that trains to step 8 and its fork, which continues to step 16.
 fn write_forked_study(path: &Path) {
     let study = Study::builder()
-        .storage(Arc::new(JournalStorage::open(path).unwrap()) as Arc<dyn Storage>)
+        .storage(Arc::new(JournalStorage::try_new(path).unwrap()) as Arc<dyn Storage>)
         .clock(Arc::new(ManualClock::new(0)))
         .scheduler(Arc::new(ForkOnce::default()))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .create(StudyConfig::new("pbt").with_seed(3))
         .unwrap();
     study

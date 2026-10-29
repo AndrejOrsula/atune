@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-#![cfg_attr(docsrs, feature(doc_cfg))]
 //! `atune` — the command-line interface to the atune tuner.
 //!
 //! `hone`'s interaction model, modernized: no daemon and no RPC stack, because
@@ -76,7 +75,10 @@ pub fn run() {
     init_tracing();
     let cli = Cli::parse();
     if let Err(err) = dispatch(&cli) {
-        eprintln!("atune: {}", common::escape_plain_text(&err.to_string()));
+        common::write_stderr_line(&format!(
+            "atune: {}",
+            common::escape_plain_text(&err.to_string())
+        ));
         std::process::exit(err.exit_code());
     }
 }

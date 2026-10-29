@@ -37,6 +37,7 @@
 //! `the_hot_path_reallocates_nothing` test pins this: every buffer keeps its
 //! exact address and capacity across 10 000 rounds (a counting global allocator
 //! is impossible under the crate's `#![forbid(unsafe_code)]`).
+use crate::error::{Error, Result};
 use crate::study::Direction;
 use serde::{Deserialize, Serialize};
 
@@ -230,6 +231,79 @@ impl MabcEngine {
                         .zip(&b.values)
                         .all(|(x, y)| x.to_bits() == y.to_bits())
             })
+    }
+
+    /// Refuses decoded snapshot state that cannot be represented by this
+    /// engine's fixed-capacity sliding windows.
+    pub(crate) fn validate_restored_state(&self) -> Result<()> {
+        let window = self.window as usize;
+        for (cluster_index, cluster) in self.clusters.iter().enumerate() {
+            if cluster.values.is_empty() || cluster.arms.len() != cluster.values.len() {
+                return Err(Error::Storage(format!(
+                    "online snapshot: Mabc cluster {cluster_index} has inconsistent values and arms"
+                )));
+            }
+            if cluster.ring.len() != window {
+                return Err(Error::Storage(format!(
+                    "online snapshot: Mabc cluster {cluster_index} ring capacity does not match its window"
+                )));
+            }
+            if cluster.ring_head >= window {
+                return Err(Error::Storage(format!(
+                    "online snapshot: Mabc cluster {cluster_index} ring head is outside its window"
+                )));
+            }
+            if cluster.ring_len > self.window
+                || (cluster.ring_len < self.window
+                    && cluster.ring_head != cluster.ring_len as usize)
+            {
+                return Err(Error::Storage(format!(
+                    "online snapshot: Mabc cluster {cluster_index} has inconsistent ring occupancy"
+                )));
+            }
+            if cluster.active >= cluster.arms.len() {
+                return Err(Error::Storage(format!(
+                    "online snapshot: Mabc cluster {cluster_index} active arm is out of range"
+                )));
+            }
+
+            let mut counts = vec![0_u32; cluster.arms.len()];
+            for &(arm_index, reward) in &cluster.ring {
+                if arm_index >= cluster.arms.len() {
+                    return Err(Error::Storage(format!(
+                        "online snapshot: Mabc cluster {cluster_index} ring arm is out of range"
+                    )));
+                }
+                if !reward.is_finite() {
+                    return Err(Error::Storage(format!(
+                        "online snapshot: Mabc cluster {cluster_index} ring has a non-finite reward"
+                    )));
+                }
+            }
+
+            let start = if cluster.ring_len == self.window {
+                cluster.ring_head
+            } else {
+                0
+            };
+            for offset in 0..cluster.ring_len as usize {
+                let ring_index = (start + offset) % window;
+                if let Some(&(arm_index, _)) = cluster.ring.get(ring_index)
+                    && let Some(count) = counts.get_mut(arm_index)
+                {
+                    *count += 1;
+                }
+            }
+            let arm_counts = cluster.arms.iter().zip(&counts).enumerate();
+            for (arm_index, (arm, &ring_count)) in arm_counts {
+                if arm.win_count != ring_count || !arm.win_sum.is_finite() {
+                    return Err(Error::Storage(format!(
+                        "online snapshot: Mabc cluster {cluster_index} arm {arm_index} disagrees with its ring"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 }
 

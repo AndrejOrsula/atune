@@ -152,6 +152,9 @@ jobs:
           else
             echo "installed=false" >> "$GITHUB_OUTPUT"
             echo "::warning::kurobako failed to install; skipping the live benchmark. The in-repo regression job is the authoritative gate."
+            # The summary, not only an annotation, so a run of skips shows on
+            # every run page rather than passing as green.
+            echo "**Live benchmark skipped:** kurobako 0.2.10 failed to install on this runner." >> "${GITHUB_STEP_SUMMARY:?}"
           fi
 
       - name: verify kurobako installation

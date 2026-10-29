@@ -9,9 +9,10 @@
 //!
 //! The file also pins the Oniro facade contract, the subset Oniro builds on: the
 //! `oniro_facade` module names every pinned item once, the compiler resolves each one,
-//! and the rendered list must equal `tests/fixtures/oniro-facade-v1.txt` byte
-//! for byte. Regenerate the fixture after a deliberate, additive change with
-//! `ATUNE_BLESS_FACADE_CONTRACT=1 cargo test -p atune --test facade_contract`.
+//! and the rendered list must equal `tests/fixtures/oniro-facade-v2.txt` byte
+//! for byte. Version 2 records the breaking constructor migration while
+//! `oniro-facade-v1.txt` remains historical. Regenerate v2 from these
+//! declarations with `ATUNE_BLESS_FACADE_CONTRACT=1 cargo test -p atune --test facade_contract`.
 
 #![expect(clippy::unwrap_used, reason = "contract test helpers may unwrap")]
 #![cfg_attr(
@@ -31,11 +32,12 @@ use atune::objective::{Outcome, TrialCtx};
 use atune::sampler::{Dehb, Tpe};
 use atune::scheduler::{AshaPruner, Pbt};
 use atune::seed_protocol::{Aggregate, Pairing, SeedProtocol};
-use atune::space::{Distribution, SpaceSchema, dsl};
-use atune::storage::{MemStorage, Storage};
+use atune::space::{Distribution, Scale, SpaceSchema, dsl};
+use atune::storage::{MemStorage, ParamWrite, Storage};
 use atune::study::{Budget, Direction, Study, StudyConfig};
 use atune::trial::TrialState;
 use atune::{Random, Sampler, Scheduler};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -75,6 +77,44 @@ fn lr_dist(spec: &str) -> Distribution {
     dsl::parse(spec).unwrap()
 }
 
+/// Public lifecycle entries use named Rust fields while retaining their
+/// historical three-element tuple representation in serialized payloads.
+#[test]
+fn param_write_has_named_fields_and_keeps_its_tuple_serde_shape() {
+    let write = ParamWrite {
+        name: "lr".to_owned(),
+        distribution: Distribution::try_new_with_float_options(0.0, 1.0, Scale::Linear, None)
+            .unwrap(),
+        value: atune::space::ParamValue::F64(0.25),
+    };
+
+    let encoded = serde_json::to_value(&write).unwrap();
+    assert_eq!(
+        encoded,
+        serde_json::json!([
+            "lr",
+            { "Float": { "low": 0.0, "high": 1.0, "log": false, "step": null } },
+            { "F64": 0.25 }
+        ])
+    );
+    assert_eq!(
+        serde_json::from_value::<ParamWrite>(encoded).unwrap(),
+        write
+    );
+
+    let log = Distribution::try_new_with_float_options(0.1, 1.0, Scale::Log, None).unwrap();
+    let stepped = Distribution::try_new_with_int_options(1, 9, Scale::Linear, 2).unwrap();
+    assert!(matches!(log, Distribution::Float { log: true, .. }));
+    assert!(matches!(
+        stepped,
+        Distribution::Int {
+            log: false,
+            step: 2,
+            ..
+        }
+    ));
+}
+
 /// Every trial of a finished study, in trial-number order.
 fn trials_of(study: &Study) -> Vec<atune::trial::FrozenTrial> {
     let mut trials: Vec<_> = study.view().unwrap().all().cloned().collect();
@@ -102,11 +142,11 @@ fn the_in_process_asha_loop_reports_a_curve_records_checkpoints_and_prunes() {
 
     let storage: Arc<dyn Storage> = atune::open_storage(":memory:").unwrap();
     let sampler: Arc<dyn Sampler> = Arc::new(Tpe::new());
-    let scheduler: Arc<dyn Scheduler> = Arc::new(AshaPruner::new(4, 8, 2).unwrap());
+    let scheduler: Arc<dyn Scheduler> = Arc::new(AshaPruner::try_new(4, 8, 2).unwrap());
 
     let study = Study::builder()
         .parallelism(1)
-        .budget(Budget::trials(8))
+        .budget(Budget::new_with_trials(8))
         .storage(storage)
         .sampler(sampler)
         .scheduler(scheduler)
@@ -227,7 +267,7 @@ fn the_multi_seed_protocol_fans_the_objective_and_reevaluates_on_test_seeds() {
 
     let study = Study::builder()
         .parallelism(1)
-        .budget(Budget::trials(4))
+        .budget(Budget::new_with_trials(4))
         .storage(atune::open_storage(":memory:").unwrap())
         .sampler(Arc::new(Tpe::new()))
         .create(cfg)
@@ -319,14 +359,14 @@ fn pbt_forks_a_trial_and_the_child_reads_its_parent_checkpoint() {
 
     // Pbt decides every 4 steps, exploiting the bottom half from the top half.
     // Random sampler so the population spreads.
-    let pbt = Pbt::new(4)
+    let pbt = Pbt::try_new(4)
         .unwrap()
         .with_bottom_fraction(0.5)
         .with_top_fraction(0.5);
 
     let study = Study::builder()
         .parallelism(1)
-        .budget(Budget::trials(10))
+        .budget(Budget::new_with_trials(10))
         .storage(atune::open_storage(":memory:").unwrap())
         .sampler(Arc::new(Random::new()))
         .scheduler(Arc::new(pbt))
@@ -411,7 +451,7 @@ fn tpe_dehb_and_random_each_drive_a_study_through_the_facade() {
             .with_space(lr_schema(spec));
         let study = Study::builder()
             .parallelism(1)
-            .budget(Budget::trials(20))
+            .budget(Budget::new_with_trials(20))
             .storage(Arc::new(MemStorage::new()))
             .sampler(sampler)
             .create(cfg)
@@ -447,7 +487,7 @@ fn tpe_dehb_and_random_each_drive_a_study_through_the_facade() {
         .with_sharpening(false);
     let legacy_tpe = run(Arc::new(univariate), "sampler-tpe-legacy");
     let random = run(Arc::new(Random::new()), "sampler-random");
-    let dehb = run(Arc::new(Dehb::new(1, 27).unwrap()), "sampler-dehb");
+    let dehb = run(Arc::new(Dehb::try_new(1, 27).unwrap()), "sampler-dehb");
 
     // The earlier default keeps its pin; the default, with half the 20-trial
     // budget spent on startup, must still close in on the peak and beat Random.
@@ -508,12 +548,12 @@ fn a_durable_study_resumes_from_a_reopened_backend(
             Ok(last.into())
         }
     };
-    let scheduler = || -> Arc<dyn Scheduler> { Arc::new(AshaPruner::new(4, 8, 2).unwrap()) };
+    let scheduler = || -> Arc<dyn Scheduler> { Arc::new(AshaPruner::try_new(4, 8, 2).unwrap()) };
 
     let (id, first_session) = {
         let study = Study::builder()
             .parallelism(1)
-            .budget(Budget::trials(4))
+            .budget(Budget::new_with_trials(4))
             .storage(open(&path))
             .sampler(Arc::new(Tpe::new()))
             .scheduler(scheduler())
@@ -534,7 +574,7 @@ fn a_durable_study_resumes_from_a_reopened_backend(
     let reopened = atune::open_storage(path.to_str().expect("a UTF-8 temp path")).unwrap();
     let study = Study::builder()
         .parallelism(1)
-        .budget(Budget::trials(8))
+        .budget(Budget::new_with_trials(8))
         .storage(reopened)
         .sampler(Arc::new(Tpe::new()))
         .scheduler(scheduler())
@@ -570,7 +610,7 @@ fn a_durable_study_resumes_from_a_reopened_backend(
 fn a_journal_study_resumes_through_the_facade() {
     use atune::storage::JournalStorage;
     a_durable_study_resumes_from_a_reopened_backend("study.atj", |path| {
-        Arc::new(JournalStorage::open(path).unwrap())
+        Arc::new(JournalStorage::try_new(path).unwrap())
     });
 }
 
@@ -579,7 +619,7 @@ fn a_journal_study_resumes_through_the_facade() {
 fn a_sqlite_study_resumes_through_the_facade() {
     use atune::storage::SqliteStorage;
     a_durable_study_resumes_from_a_reopened_backend("study.db", |path| {
-        Arc::new(SqliteStorage::open(path).unwrap())
+        Arc::new(SqliteStorage::try_new(path).unwrap())
     });
 }
 
@@ -623,8 +663,8 @@ printf '{"value": %s, "checkpoint": "%s/t%s-s%s", "step": 3}\n' \
         clippy::literal_string_with_formatting_args,
         reason = "`{x}` is a command-template placeholder, not a format argument"
     )]
-    let template = CommandTemplate::new("/bin/sh", [script.to_str().unwrap(), "{x}"]).unwrap();
-    let executor = Subprocess::new(schema.clone(), template)
+    let template = CommandTemplate::try_new("/bin/sh", [script.to_str().unwrap(), "{x}"]).unwrap();
+    let executor = Subprocess::try_new(schema.clone(), template)
         .unwrap()
         .export_params(DEFAULT_PARAM_PREFIX)
         .env("CHILD_RUN_ROOT", "runs")
@@ -632,10 +672,10 @@ printf '{"value": %s, "checkpoint": "%s/t%s-s%s", "step": 3}\n' \
         .working_dir(temp.path())
         .timeout(Duration::from_secs(60));
 
-    let storage = JournalStorage::open(temp.path().join("subprocess.atj")).unwrap();
+    let storage = JournalStorage::try_new(temp.path().join("subprocess.atj")).unwrap();
     let study = Study::builder()
         .parallelism(1)
-        .budget(Budget::trials(3))
+        .budget(Budget::new_with_trials(3))
         .storage(Arc::new(storage))
         .sampler(Arc::new(Tpe::new()))
         .create(
@@ -673,14 +713,14 @@ printf '{"value": %s, "checkpoint": "%s/t%s-s%s", "step": 3}\n' \
 
     // A custom prune code is honored through `optimize_with`, which takes the
     // executor as an ordinary objective.
-    let prune = Subprocess::new(
+    let prune = Subprocess::try_new(
         schema.clone(),
-        CommandTemplate::new("/bin/sh", ["-c", "exit 7"]).unwrap(),
+        CommandTemplate::try_new("/bin/sh", ["-c", "exit 7"]).unwrap(),
     )
     .unwrap()
     .prune_exit_code(7);
     let study = Study::builder()
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .create(StudyConfig::new("oniro-prune").with_space(schema))
         .unwrap();
     study.optimize_with(&prune).unwrap();
@@ -692,10 +732,10 @@ printf '{"value": %s, "checkpoint": "%s/t%s-s%s", "step": 3}\n' \
 }
 
 // ---------------------------------------------------------------------------
-// 8. The Oniro facade contract, version 1: the pinned facade item list and its fixture.
+// 8. The Oniro facade contract, version 2: the pinned facade item list and its fixture.
 // ---------------------------------------------------------------------------
 
-/// The Oniro facade contract version 1 pins, one per line, as
+/// The Oniro facade contract version 2 pins, one per line, as
 /// `<gate> <kind> <path>`.
 ///
 /// `gate` is the feature an item needs (`base` for none); `kind` is `type`,
@@ -804,7 +844,8 @@ mod oniro_facade {
         base fn atune::study::StudyConfig::with_space;
         base fn atune::study::StudyConfig::with_seed_protocol;
         base type atune::study::Budget;
-        base fn atune::study::Budget::trials;
+        base fn atune::study::Budget::new;
+        base fn atune::study::Budget::new_with_trials;
         base fn atune::study::Budget::with_fidelity_units;
         base fn atune::study::Budget::with_deadline_millis;
         base type atune::study::Direction;
@@ -900,14 +941,31 @@ mod oniro_facade {
         // Search spaces.
         base type atune::space::SpaceSchema;
         base type atune::space::Distribution;
+        base fn atune::space::Distribution::try_new_with_float_options;
+        base fn atune::space::Distribution::try_new_with_int_options;
+        base type atune::space::Scale;
+        base variant atune::space::Scale::Linear;
+        base variant atune::space::Scale::Log;
         base type atune::space::ParamValue;
         base fn atune::space::ParamValue::as_f64;
         base fn atune::space::dsl::parse;
+        base type atune::space::dsl::NamedDistribution;
+        base fn atune::space::dsl::parse_named as fn(
+            &'static str,
+        ) -> atune::Result<atune::space::dsl::NamedDistribution>;
+        base type atune::space::dsl::GrowingDistribution;
+        base fn atune::space::dsl::parse_growing as fn(
+            &'static str,
+        ) -> atune::Result<atune::space::dsl::GrowingDistribution>;
+        base type atune::space::dsl::GrowingSchema;
         base fn atune::space::dsl::parse_schema as fn(
             [(&'static str, &'static str); 1],
         ) -> atune::Result<atune::space::SpaceSchema>;
         base fn atune::space::dsl::parse_schema_growing as fn(
             [(&'static str, &'static str); 1],
+        ) -> crate::GrowingSchema;
+        base fn atune::space::dsl::parse_schema_lines_growing as fn(
+            [&'static str; 1],
         ) -> crate::GrowingSchema;
         base fn atune::space::SpaceSchema::names;
         base fn atune::space::SpaceSchema::contains;
@@ -938,7 +996,8 @@ mod oniro_facade {
         base type atune::sampler::Random;
         base fn atune::sampler::Random::new;
         base type atune::sampler::Dehb;
-        base fn atune::sampler::Dehb::with_eta;
+        base fn atune::sampler::Dehb::try_new;
+        base fn atune::sampler::Dehb::try_new_with_eta;
         base fn atune::sampler::Dehb::target_fidelity;
         base type atune::sampler::SamplerState;
         base fn atune::sampler::Sampler::infer_relative_space as fn(
@@ -979,12 +1038,12 @@ mod oniro_facade {
         base fn atune::sampler::Sampler::reseed as fn(&'static dyn atune::sampler::Sampler, u64);
         base trait atune::scheduler::Scheduler;
         base type atune::scheduler::AshaPruner;
-        base fn atune::scheduler::AshaPruner::new;
+        base fn atune::scheduler::AshaPruner::try_new;
         base fn atune::scheduler::AshaPruner::ladder;
         base type atune::scheduler::RungLadder;
         base fn atune::scheduler::RungLadder::rungs;
         base type atune::scheduler::Pbt;
-        base fn atune::scheduler::Pbt::new;
+        base fn atune::scheduler::Pbt::try_new;
         base fn atune::scheduler::Pbt::with_bottom_fraction;
         base fn atune::scheduler::Pbt::with_top_fraction;
         base fn atune::scheduler::Pbt::with_frozen as fn(
@@ -1000,7 +1059,7 @@ mod oniro_facade {
         base type atune::scheduler::RestartMode;
         base variant atune::scheduler::RestartMode::Fresh;
         base variant atune::scheduler::RestartMode::ShrinkPerturb as atune::scheduler::RestartMode;
-        base fn atune::scheduler::RestartMode::shrink_perturb;
+        base fn atune::scheduler::RestartMode::try_new_with_shrink_perturb;
 
         // Fork provenance and the recipe export.
         base type atune::study::ForkOrigin;
@@ -1051,23 +1110,25 @@ mod oniro_facade {
         // Storage: the seam, the spec-string front door and the two durable
         // backends.
         base trait atune::storage::Storage;
+        base type atune::storage::ParamWrite;
+        base type atune::storage::FencedMutation;
         base fn atune::open_storage;
         base type atune::storage::FailoverPolicy;
         base fn atune::storage::FailoverPolicy::new;
         base fn atune::storage::FailoverPolicy::with_exclusive_owner;
         base fn atune::storage::fail_over_stale;
         system type atune::storage::JournalStorage;
-        system fn atune::storage::JournalStorage::open as fn(
+        system fn atune::storage::JournalStorage::try_new as fn(
             &'static std::path::Path,
         ) -> atune::Result<atune::storage::JournalStorage>;
         sqlite type atune::storage::SqliteStorage;
-        sqlite fn atune::storage::SqliteStorage::open as fn(
+        sqlite fn atune::storage::SqliteStorage::try_new as fn(
             &'static std::path::Path,
         ) -> atune::Result<atune::storage::SqliteStorage>;
 
         // The subprocess executor and its environment handshake.
         system type atune::exec::Subprocess;
-        system fn atune::exec::Subprocess::new;
+        system fn atune::exec::Subprocess::try_new;
         system fn atune::exec::Subprocess::timeout;
         system fn atune::exec::Subprocess::prune_exit_code;
         system fn atune::exec::Subprocess::export_params as fn(
@@ -1089,7 +1150,7 @@ mod oniro_facade {
         ) -> atune::exec::Subprocess;
         system fn atune::exec::Subprocess::run;
         system type atune::exec::CommandTemplate;
-        system fn atune::exec::CommandTemplate::new as fn(
+        system fn atune::exec::CommandTemplate::try_new as fn(
             &'static str,
             [&'static str; 2],
         ) -> atune::Result<atune::exec::CommandTemplate>;
@@ -1107,20 +1168,20 @@ mod oniro_facade {
         system const atune::exec::ENV_RECIPE;
         system const atune::exec::PRUNE_EXIT_CODE;
 
-        // Added 2026-10-19 (additive): what `oniro_tuning` already calls
-        // outside the lines above — direct schema construction, the
+        // Added to the v1 Oniro facade contract as an additive change: what `oniro_tuning`
+        // already calls outside the original lines — direct schema construction, the
         // ask/tell entry, trial attributes, opaque state, and the in-run
-        // population behind `pb2`. Appended so v1's earlier lines stay a
-        // byte-identical prefix of the fixture.
-        base fn atune::space::SpaceSchema::new as fn(
+        // population behind `pb2`. These entries are retained in v2, with the
+        // fallible constructor names updated below.
+        base fn atune::space::SpaceSchema::try_new as fn(
             Vec<atune::space::ParamSpec>,
         ) -> atune::Result<atune::space::SpaceSchema>;
-        base fn atune::space::ParamSpec::new as fn(
+        base fn atune::space::ParamSpec::try_new as fn(
             &'static str,
             atune::space::Distribution,
         ) -> atune::Result<atune::space::ParamSpec>;
-        base fn atune::space::Distribution::float_log;
-        base fn atune::space::Distribution::int;
+        base fn atune::space::Distribution::try_new_with_log_float;
+        base fn atune::space::Distribution::try_new_with_int;
         base fn atune::study::Study::ask;
         base fn atune::objective::TrialCtx::set_user_attr as fn(
             &mut atune::objective::TrialCtx<'static>,
@@ -1129,7 +1190,7 @@ mod oniro_facade {
         ) -> atune::Result<()>;
         base type atune::storage::StateBlob;
         pb2 type atune::scheduler::Pb2;
-        pb2 fn atune::scheduler::Pb2::new;
+        pb2 fn atune::scheduler::Pb2::try_new;
         pb2 type atune::pb2::InRunPopulation;
         pb2 fn atune::pb2::InRunPopulation::builder;
         pb2 fn atune::pb2::InRunPopulation::members;
@@ -1150,14 +1211,13 @@ mod oniro_facade {
         pb2 type atune::pb2::Exploit;
 
         // Added as an additive change: the typed "may have committed"
-        // error, which `Error` being `#[non_exhaustive]` lets v1 grow by.
-        // Appended so the earlier lines stay a byte-identical prefix.
+        // error; `Error` being `#[non_exhaustive]` allowed it to be added to v1.
         base variant atune::Error::OutcomeUncertain;
     }
 
     /// The fixture's first lines: the contract, its version and the format.
     const HEADER: &str = "\
-# Oniro facade subset, version 1. One pinned item per line: <gate> <kind> <path>.
+# Oniro facade subset, version 2. One pinned item per line: <gate> <kind> <path>.
 # Generated by crates/atune/tests/facade_contract.rs; regenerate with
 # ATUNE_BLESS_FACADE_CONTRACT=1 cargo test -p atune --test facade_contract
 ";
@@ -1174,11 +1234,11 @@ mod oniro_facade {
 }
 
 #[test]
-fn the_oniro_facade_v1_items_resolve_and_match_the_checked_in_fixture() {
+fn the_oniro_facade_v2_items_resolve_and_match_the_checked_in_fixture() {
     // Compile-time half: every pinned path resolved, or this file did not build.
     oniro_facade::resolve();
 
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for item in oniro_facade::ITEMS {
         assert!(
             seen.insert(*item),
@@ -1187,9 +1247,9 @@ fn the_oniro_facade_v1_items_resolve_and_match_the_checked_in_fixture() {
     }
 
     let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/oniro-facade-v1.txt");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/oniro-facade-v2.txt");
     let produced = oniro_facade::render();
-    if std::env::var_os("ATUNE_BLESS_FACADE_CONTRACT").is_some() {
+    if bless_requested() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &produced).unwrap();
         return;
@@ -1198,8 +1258,8 @@ fn the_oniro_facade_v1_items_resolve_and_match_the_checked_in_fixture() {
         .expect("the Oniro facade fixture exists; regenerate with ATUNE_BLESS_FACADE_CONTRACT=1");
     assert!(
         produced == golden,
-        "the Oniro facade contract v1 item list drifted from {}.\n\
-         Removing or renaming an item is a breaking change and needs version 2 kept beside v1; \
+        "the Oniro facade contract v2 item list drifted from {}.\n\
+         Keep v1 historical and migrate Oniro before pinning v2; do not add old-name compatibility shims. \
          an addition is regenerated with ATUNE_BLESS_FACADE_CONTRACT=1.\n\
          produced:\n{produced}\ngolden:\n{golden}",
         path.display()
@@ -1207,7 +1267,7 @@ fn the_oniro_facade_v1_items_resolve_and_match_the_checked_in_fixture() {
 }
 
 // ---------------------------------------------------------------------------
-// Oniro facade contract v1 additions: drive the paths Oniro's consumer adopted after the first
+// Oniro facade contract v2 additions: drive the paths Oniro's consumer adopted after the first
 // fixture — locator-based create-or-load, growing spaces, constraints, the
 // forwarding sampler shape, failover, and the reevaluation report — through
 // the facade only.
@@ -1262,26 +1322,38 @@ impl Sampler for Forward {
     }
 }
 
-/// What `parse_schema_growing` returns: the schema and its open-bound policy.
-type GrowingSchema = atune::Result<(SpaceSchema, atune::space::SpacePolicy)>;
+/// What either growing-schema parser returns.
+type GrowingSchema = atune::Result<dsl::GrowingSchema>;
 
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "one end-to-end walk through every v1 addition reads best in order"
+    reason = "one end-to-end walk through every v2 addition reads best in order"
 )]
-fn the_oniro_facade_v1_additions_drive_a_located_constrained_study() {
+fn the_oniro_facade_v2_additions_drive_a_located_constrained_study() {
     use atune::id::WorkerId;
-    use atune::space::{ParamValue, SpacePolicy};
-    use atune::storage::{FailoverPolicy, fail_over_stale};
+    use atune::space::ParamValue;
+    use atune::storage::FailoverPolicy;
     use atune::study::{StudyLoadOutcome, StudyLocator};
 
-    let (schema, policy): (SpaceSchema, SpacePolicy) = dsl::parse_schema_growing([
+    let named = dsl::parse_named("lr = loguniform(1e-4, 1e-1)").unwrap();
+    assert_eq!(named.name, "lr");
+    assert!(matches!(named.distribution, Distribution::Float { .. }));
+
+    let parsed_growth = dsl::parse_growing("loguniform(1e-4, 1e-1, open=up)").unwrap();
+    assert!(matches!(
+        parsed_growth.distribution,
+        Distribution::Float { .. }
+    ));
+    assert!(parsed_growth.open.is_some());
+
+    let growing = dsl::parse_schema_growing([
         ("lr", "loguniform(1e-4, 1e-1, open=up)"),
         ("opt", "choice(adam, sgd)"),
         ("fixed", "int(3, 3)"),
     ])
     .unwrap();
+    let dsl::GrowingSchema { schema, policy, .. } = growing;
     assert!(!policy.is_empty());
     assert_eq!(schema.names().collect::<Vec<_>>(), ["lr", "opt", "fixed"]);
     assert!(schema.contains("lr") && !schema.contains("missing"));
@@ -1303,6 +1375,11 @@ fn the_oniro_facade_v1_additions_drive_a_located_constrained_study() {
         Some(Distribution::Int { low: 3, .. })
     ));
 
+    let line_schema =
+        dsl::parse_schema_lines_growing(["lr = loguniform(1e-4, 1e-1, open=up)"]).unwrap();
+    assert_eq!(line_schema.schema.names().collect::<Vec<_>>(), ["lr"]);
+    assert!(!line_schema.policy.is_empty());
+
     let protocol = SeedProtocol::new()
         .with_tune_seeds(2)
         .with_test_seeds(2)
@@ -1317,7 +1394,7 @@ fn the_oniro_facade_v1_additions_drive_a_located_constrained_study() {
         Study::builder()
             .parallelism(1)
             .budget(
-                Budget::trials(4)
+                Budget::new_with_trials(4)
                     .with_fidelity_units(1_000)
                     .with_deadline_millis(u64::MAX),
             )
@@ -1399,18 +1476,18 @@ fn the_oniro_facade_v1_additions_drive_a_located_constrained_study() {
 
     // Failover runs, or reports a typed capability gap.
     let failover = FailoverPolicy::new(1, WorkerId::new(u64::MAX));
-    match fail_over_stale(&*storage, id, 0, &failover) {
+    match atune::storage::fail_over_stale(&*storage, id, 0, &failover) {
         Ok(_) | Err(atune::Error::Unsupported(_)) => {}
         Err(other) => panic!("unexpected failover error: {other}"),
     }
 
     // The other adopted constructors, error paths, and accessors.
-    let dehb = Dehb::with_eta(1, 9, 3).unwrap();
+    let dehb = Dehb::try_new_with_eta(1, 9, 3).unwrap();
     // Nothing has been sampled, so no trial has a pending job.
-    assert_eq!(dehb.target_fidelity(0), None);
-    let asha = AshaPruner::new(4, 16, 2).unwrap();
+    assert_eq!(dehb.target_fidelity(0).unwrap(), None);
+    let asha = AshaPruner::try_new(4, 16, 2).unwrap();
     assert_eq!(asha.ladder().rungs(), [4, 8]);
-    let _ = Pbt::new(5).unwrap().with_frozen(["width"]);
+    let _ = Pbt::try_new(5).unwrap().with_frozen(["width"]);
     // Constraint-aware TPE asks for hydrated views, and a forwarder passes
     // the request on.
     assert!(Forward(Arc::new(Tpe::new().with_constraints(true))).reads_constraints());
@@ -1432,26 +1509,22 @@ fn the_oniro_facade_v1_additions_drive_a_located_constrained_study() {
     );
 }
 
-// The v1 additions from the later producer-queue rows: stop handle, target
+// The v2 additions from the later producer-queue rows: stop handle, target
 // value, PBT horizon and seeded ties, exclusive-owner failover, and fan sync
 // steps.
 #[test]
-fn the_oniro_facade_v1_later_additions_are_usable() {
+fn the_oniro_facade_v2_later_additions_are_usable() {
     use atune::scheduler::TieBreak;
     use atune::storage::FailoverPolicy;
     use atune::study::StopHandle;
 
     let study = Study::builder()
         .target_value(0.5)
-        .budget(Budget::trials(50))
+        .budget(Budget::new_with_trials(50))
         .create(StudyConfig::new("later-additions").with_seed(1))
         .unwrap();
     study
-        .optimize(|ctx| {
-            Ok(ctx
-                .suggest_f64("x", 0.0..=1.0, atune::space::Scale::Linear)?
-                .into())
-        })
+        .optimize(|ctx| Ok(ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?.into()))
         .unwrap();
     // The target stopped the search early, at a best value of at most 0.5.
     let best = study.best_trial().unwrap().unwrap();
@@ -1464,7 +1537,7 @@ fn the_oniro_facade_v1_later_additions_are_usable() {
     assert!(study.ask().unwrap().is_none());
     assert!(!StopHandle::new().is_stopped());
 
-    let pbt = Pbt::new(4)
+    let pbt = Pbt::try_new(4)
         .unwrap()
         .with_horizon(12)
         .with_tie_break(TieBreak::Seeded);
@@ -1495,9 +1568,13 @@ fn the_in_run_population_round_trips_through_the_facade_as_oniro_uses_it() {
     use atune::space::ParamSpec;
     use atune::storage::StateBlob;
 
-    let schema = SpaceSchema::new([
-        ParamSpec::new("lr", Distribution::float_log(1e-5, 1e-1).unwrap()).unwrap(),
-        ParamSpec::new("batch", Distribution::int(16, 256).unwrap()).unwrap(),
+    let schema = SpaceSchema::try_new([
+        ParamSpec::try_new(
+            "lr",
+            Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("batch", Distribution::try_new_with_int(16, 256).unwrap()).unwrap(),
     ])
     .unwrap();
     let build = |explore| {
@@ -1528,6 +1605,7 @@ fn the_in_run_population_round_trips_through_the_facade_as_oniro_uses_it() {
             recipient,
             donor,
             params,
+            ..
         } in &exploits
         {
             assert_ne!(
@@ -1557,4 +1635,28 @@ fn the_in_run_population_round_trips_through_the_facade_as_oniro_uses_it() {
             "{explore:?}: a restored population decides exactly as the original"
         );
     }
+}
+
+/// The switch that rewrites this file's golden: set it to `1`.
+const BLESS_FACADE_CONTRACT: &str = "ATUNE_BLESS_FACADE_CONTRACT";
+
+/// Whether [`BLESS_FACADE_CONTRACT`] asks this run to rewrite the golden.
+///
+/// Any value but `1` fails, and so does blessing under CI: a leaked or
+/// mistyped variable must not turn a golden gate into a pass that compares
+/// nothing.
+fn bless_requested() -> bool {
+    let Some(value) = std::env::var_os(BLESS_FACADE_CONTRACT) else {
+        return false;
+    };
+    assert!(
+        value == "1",
+        "{BLESS_FACADE_CONTRACT} must be unset or 1, not {}",
+        value.display()
+    );
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "{BLESS_FACADE_CONTRACT}=1 rewrites a committed golden; CI compares and never blesses"
+    );
+    true
 }

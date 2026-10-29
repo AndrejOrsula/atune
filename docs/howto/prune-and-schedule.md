@@ -36,11 +36,11 @@ comparing it across trials is the whole mechanism.
 
 {{ code_block("pruning", section="study") }}
 
-`AshaPruner::new(1, 27, 3)` is asynchronous successive halving over a resource
-ladder from 1 to 27 with reduction factor 3: at each rung a trial must be in the
-top third of the trials that have reached that rung, or it stops. *Asynchronous*
-means a trial is judged against whoever has already arrived, so no worker waits
-for a cohort to fill.
+`AshaPruner::try_new(1, 27, 3)?` is asynchronous successive halving over a
+resource ladder from 1 to 27 with reduction factor 3: at each rung a trial must
+be in the top third of the trials that have reached that rung, or it stops.
+*Asynchronous* means a trial is judged against whoever has already arrived, so
+no worker waits for a cohort to fill.
 
 The other schedulers differ in what they compare, not in how they attach:
 

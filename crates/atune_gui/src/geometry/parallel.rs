@@ -8,7 +8,6 @@
 //! (categoricals by choice index, booleans as `0/1`) and normalized over the
 //! observed range.
 
-use super::encode;
 use atune_core::study::StudyView;
 
 /// One vertical axis: a parameter (or the trailing objective), with the value
@@ -65,8 +64,11 @@ pub(crate) fn parallel_coords(view: &StudyView, obj: usize) -> ParallelCoords {
     let mut axes: Vec<Axis> = names
         .iter()
         .map(|name| {
-            let (lo, hi) =
-                super::bounds(trials.iter().filter_map(|t| t.params.get(name).map(encode)));
+            let (lo, hi) = super::shared::bounds(
+                trials
+                    .iter()
+                    .filter_map(|t| t.params.get(name).map(super::shared::encode)),
+            );
             Axis {
                 name: name.clone(),
                 lo,
@@ -74,7 +76,7 @@ pub(crate) fn parallel_coords(view: &StudyView, obj: usize) -> ParallelCoords {
             }
         })
         .collect();
-    let (obj_lo, obj_hi) = super::bounds(trials.iter().filter_map(|t| objective(t, obj)));
+    let (obj_lo, obj_hi) = super::shared::bounds(trials.iter().filter_map(|t| objective(t, obj)));
     axes.push(Axis {
         name: "objective".to_owned(),
         lo: obj_lo,
@@ -90,12 +92,12 @@ pub(crate) fn parallel_coords(view: &StudyView, obj: usize) -> ParallelCoords {
                 .map(|(name, axis)| {
                     t.params
                         .get(name)
-                        .map(encode)
-                        .map_or(0.5, |v| super::norm(v, axis.lo, axis.hi))
+                        .map(super::shared::encode)
+                        .map_or(0.5, |v| super::shared::norm(v, axis.lo, axis.hi))
                 })
                 .collect();
             let objective = objective(t, obj).unwrap_or(f64::NAN);
-            coords.push(super::norm(objective, obj_lo, obj_hi));
+            coords.push(super::shared::norm(objective, obj_lo, obj_hi));
             ParallelLine { coords, objective }
         })
         .collect();

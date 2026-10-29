@@ -2,14 +2,20 @@
 
 The on-disk format of a `.atj` study file, record by record.
 
-A journal is a plain text file, one JSON object per line: a study is the log of
-the mutations that produced it, so resuming is a replay and there is nothing to
-migrate. Records are only ever added, but a writer publishes them by staging a
-complete copy and renaming it into place under a renewable lease, and a torn
-final record is skipped on open and removed by the next write (see
-[Storage](../concepts/storage.md)). The file stays readable with the tools you already have — `wc -l` counts the
-records, `tail -f` follows a run, `grep '"kind":"set-values"'` lists the finished
-trials.
+A journal is the log of the mutations that produced a study, so resuming is a
+replay. Since format v6 it is a small file at the study path, holding the header
+and a bounded head, plus a `<journal>.d/` directory of append-only data files,
+each created and written by one writer, whose operations are JSON Lines grouped
+into immutable extents. A writer appends one extent to its own data file and
+then publishes it by
+replacing the head through a generation-bound ticket rename under a renewable
+lease; nothing already published is rewritten, and bytes past the last
+published extent, such as a torn append, are never read (see
+[Storage](../concepts/storage.md)). The operations stay readable with the tools
+you already have — `tail -f` on a data file follows a writer, and
+`grep '"kind":"set-values"'` across `<journal>.d/` lists finished trials — but a
+data file can hold records no head has published yet, so only a reader that
+walks the head's back-pointers sees exactly the study.
 
 You do not need this page to use atune. It is here for the cases where the file
 itself is the interface: reading a study from another language, auditing what a
@@ -30,9 +36,11 @@ hand-written and is never touched.
 
 ## The file
 
-Journal v6 publishes a header and bounded head at the canonical path. Operations retain [JSON Lines](https://jsonlines.org) encoding inside immutable extents in `<journal>.d/`. Each writer exclusively creates its own append-only data file. The head names the tip extent and totals; each extent names its predecessor. Readers walk only published back-pointers and apply forward. A raw data-file `grep` can include unpublished records.
+Since v6, a journal publishes a header and bounded head at the canonical path. Operations retain [JSON Lines](https://jsonlines.org) encoding inside immutable extents in `<journal>.d/`. Each writer exclusively creates its own append-only data file. The head names the tip extent and totals; each extent names its predecessor. Readers walk only published back-pointers and apply forward. A raw data-file `grep` can include unpublished records.
 
-This build writes **format version 6** (`FORMAT_VERSION` in `crates/atune_core/src/storage/journal/record.rs`). A journal whose header names a *higher* version is refused rather than guessed at; a lower one still opens read-only. Writable v1-v5 opens migrate once under the lease; stop all older handles before upgrading writers. Logical offsets remain positions in the virtual header-and-operation stream. Failed or uncertain appends seal the data file; missing or short committed extents are corruption. Each append writes one extent plus a bounded head, committed through the generation-bound ticket rename. New-file data and both directories are synced before the first referencing head. No compaction or garbage collection is implemented.
+This build writes **format version 7** (`FORMAT_VERSION` in `crates/atune_core/src/storage/journal/record.rs`). A journal whose header names a *higher* version is refused rather than guessed at; a lower one still opens read-only. Writable v1-v5 opens migrate once under the lease; stop all older handles before upgrading writers. Logical offsets remain positions in the virtual header-and-operation stream. Failed or uncertain appends seal the data file; missing or short committed extents are corruption. Each append writes one extent plus a bounded head, committed through the generation-bound ticket rename. New-file data and both directories are synced before the first referencing head.
+
+A writable v7 handle compacts online. When the next record would exceed the journal's record or byte cap, and the compacted image fits half the byte cap, the writer publishes, under its lease, a header whose `compaction` generation is one higher and one extent in a new data file: a `base` record holding the whole state as record 1, then the pending record as record 2. It then deletes the data files it listed before creating that one; the head's counted totals restart at the base. `JournalStorage::compact` does the same on demand. A reader that sees the generation rise rewinds and replays from the base. A v6 journal keeps its v6 header until its first compaction, and builds before v7 refuse a compacted or newly created v7 journal.
 
 ### The header line
 
@@ -42,6 +50,15 @@ This build writes **format version 6** (`FORMAT_VERSION` in `crates/atune_core/s
 - `atune` — The `atune_core` version that created the journal, for forensics.
 - `created_at_millis` — When the journal was created, from the creator's `Clock`.
 - `created_by` — Which worker created it.
+- `compaction` — The latest compaction, absent until the first one (v7).
+
+### The compaction marker
+
+The header's `compaction` value, present from the first compaction:
+
+- `generation` — One more than the previous compaction's, starting at 1.
+- `at_millis` — When it ran, from the compacting writer's clock.
+- `by` — Which worker ran it.
 
 ### An operation line
 
@@ -78,7 +95,17 @@ Head and extent metadata lines are capped at 2,048 bytes including their newline
 
 ## The operations
 
-There is exactly one variant per mutating `Storage` method, and the kebab-case `kind` is that method's name. A state-machine audit must follow the published head; raw data files can include unpublished operations. 22 of them:
+There is exactly one variant per mutating `Storage` method, and the kebab-case `kind` is that method's name; the one other, `base`, only compaction writes. A state-machine audit must follow the published head; raw data files can include unpublished operations. 23 of them:
+
+### `"kind": "base"`
+
+The whole state the compacted records built (v7).
+
+Only compaction writes it, only as record 1 of a journal whose header carries a `compaction`, and replay replaces its state with it rather than applying it as a change. Its payload is the snapshot side file's state mirror, so that mirror's serialized shape is part of the journal format.
+
+`Op::Base`. Fields:
+
+- `state` — The replayed state, as a snapshot stores it.
 
 ### `"kind": "create-study"`
 
@@ -329,14 +356,14 @@ and everything else as a plain JSON number.
 
 ## A whole study, byte for byte
 
-`crates/atune_core/tests/goldens/journal_full_study_v6.jsonl` — the journal of a 5-trial study, committed and compared byte for byte by `crates/atune_core/tests/journal_goldens.rs`, which also replays it back into the study that produced it. Regenerate it deliberately with `ATUNE_BLESS_JOURNAL_GOLDEN=1 cargo test -p atune_core --test journal_goldens`; the only normalised values are the writer's `atune` version and fixed-width writer filename. Extent bytes, checksums, offsets, lengths, and back-pointers remain pinned.
+`crates/atune_core/tests/goldens/journal_full_study_v7.jsonl` — the journal of a 5-trial study, committed and compared byte for byte by `crates/atune_core/tests/journal_goldens.rs`, which also replays it back into the study that produced it. Regenerate it deliberately with `ATUNE_BLESS_JOURNAL_GOLDEN=1 cargo test -p atune_core --test journal_goldens`; the only normalised values are the writer's `atune` version and fixed-width writer filename. Extent bytes, checksums, offsets, lengths, and back-pointers remain pinned.
 
-```json title="crates/atune_core/tests/goldens/journal_full_study_v6.jsonl"
-{"record":"header","format":6,"atune":"0.0.0","created_at_millis":1000000,"created_by":0}
+```json title="crates/atune_core/tests/goldens/journal_full_study_v7.jsonl"
+{"record":"header","format":7,"atune":"0.0.0","created_at_millis":1000000,"created_by":0}
 {"tip":{"file":"data-0000000000000000-00000000-0000000000000000","offset":9160,"len":331},"ops":27,"bytes":4166}
 ```
 
-```json title="crates/atune_core/tests/goldens/journal_full_study_v6.jsonl.d/data-0000000000000000-00000000-0000000000000000"
+```json title="crates/atune_core/tests/goldens/journal_full_study_v7.jsonl.d/data-0000000000000000-00000000-0000000000000000"
 {"magic":"atune.extent/6","previous":null,"first":1,"last":1,"start":90,"payload_len":239,"checksum":11805423599770331537}
 {"record":"op","seq":1,"worker":0,"at_millis":1000000,"op":{"kind":"create-study","study":0,"config":{"name":"golden","directions":["Minimize","Maximize"],"seed":167,"space":null,"resource_unit":"Steps","metric_names":["loss","reward"]}}}
 {"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":0,"len":362},"first":2,"last":2,"start":329,"payload_len":132,"checksum":6273483532505398269}

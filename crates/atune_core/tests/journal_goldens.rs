@@ -28,8 +28,8 @@
 //!
 //! # Regenerating the golden
 //!
-//! The current golden lives at `tests/goldens/journal_full_study_v6.jsonl` and its `.d` data file
-//! (format v6, immutable extents and a bounded head). When a **deliberate** format change
+//! The current golden lives at `tests/goldens/journal_full_study_v7.jsonl` and its `.d` data file
+//! (format v7, immutable extents and a bounded head). When a **deliberate** format change
 //! lands (which requires a `FORMAT_VERSION` bump), or a
 //! deliberate change alters the valid operation schedule without
 //! changing the format, regenerate it with:
@@ -44,14 +44,15 @@
 //!
 //! # Backward compatibility
 //!
-//! The previous-format goldens `tests/goldens/journal_full_study_v1.jsonl`,
-//! `tests/goldens/journal_full_study_v2.jsonl`,
-//! `tests/goldens/journal_full_study_v3.jsonl`, and
-//! `tests/goldens/journal_full_study_v4.jsonl` are **kept, unchanged**, as
-//! compatibility fixtures: the compatibility tests replay all three fixtures
-//! through this build to prove older journals still open. The v4 golden is the
-//! same raw-CRUD trace with the v4 header; lifecycle ops are covered by focused
-//! tests in the journal module.
+//! The previous-format goldens `tests/goldens/journal_full_study_v1.jsonl`
+//! through `journal_full_study_v6.jsonl` (with its `.d` data file) and
+//! `journal_policy_v6.jsonl` are **kept, unchanged**, as compatibility
+//! fixtures: the compatibility tests replay them through this build to prove
+//! older journals still open. The v4 golden is the same raw-CRUD trace with
+//! the v4 header; lifecycle ops are covered by focused tests in the journal
+//! module. A v7 journal that has never compacted differs from v6 only in its
+//! header's format number; compaction's base record is covered by focused
+//! tests in `journal_admission.rs` and the journal module.
 
 #![expect(
     clippy::unwrap_used,
@@ -70,7 +71,9 @@ use atune_core::clock::{Clock, ManualClock};
 use atune_core::id::{StudyId, WorkerId};
 use atune_core::seed_protocol::SeedProtocol;
 use atune_core::space::{Assignment, Distribution, ParamValue};
-use atune_core::storage::{Durability, JournalOptions, JournalStorage, Scope, StateBlob, Storage};
+use atune_core::storage::{
+    Durability, JournalOptions, JournalStorage, ParamWrite, Scope, StateBlob, Storage,
+};
 use atune_core::study::{Direction, StudyConfig};
 use atune_core::trial::{TrialState, TrialTemplate};
 use std::path::{Path, PathBuf};
@@ -82,6 +85,11 @@ const VERSION_PLACEHOLDER: &str = "0.0.0";
 
 /// The current committed golden, relative to the crate manifest.
 fn golden_path() -> PathBuf {
+    goldens_dir().join("journal_full_study_v7.jsonl")
+}
+
+/// The previous-format (v6) compatibility fixture, kept verbatim.
+fn v6_golden_path() -> PathBuf {
     goldens_dir().join("journal_full_study_v6.jsonl")
 }
 
@@ -121,7 +129,7 @@ fn build_full_study(path: &Path, clock: &Arc<ManualClock>) {
         .durability(Durability::Record)
         // No automatic snapshots: the log is the sole artifact the golden pins.
         .snapshot_every(None);
-    let storage = JournalStorage::with_options(path, options).unwrap();
+    let storage = JournalStorage::try_new_with_options(path, options).unwrap();
 
     let cfg = StudyConfig::new("golden")
         .with_seed(0x00A7)
@@ -145,22 +153,22 @@ fn build_full_study(path: &Path, clock: &Arc<ManualClock>) {
             &[
                 (
                     "lr".to_owned(),
-                    Distribution::float_log(1e-5, 1e-1).unwrap(),
+                    Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
                     ParamValue::F64(0.01),
                 ),
                 (
                     "opt".to_owned(),
-                    Distribution::cat_labels(["adam", "sgd"]).unwrap(),
+                    Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap(),
                     ParamValue::Cat(0),
                 ),
                 (
                     "layers".to_owned(),
-                    Distribution::int(1, 8).unwrap(),
+                    Distribution::try_new_with_int(1, 8).unwrap(),
                     ParamValue::I64(4),
                 ),
                 (
                     "use_bn".to_owned(),
-                    Distribution::boolean(),
+                    Distribution::new_with_boolean(),
                     ParamValue::Bool(true),
                 ),
             ],
@@ -193,7 +201,7 @@ fn build_full_study(path: &Path, clock: &Arc<ManualClock>) {
             t1,
             &[(
                 "lr".to_owned(),
-                Distribution::float_log(1e-5, 1e-1).unwrap(),
+                Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
                 ParamValue::F64(0.05),
             )],
         )
@@ -222,7 +230,7 @@ fn build_full_study(path: &Path, clock: &Arc<ManualClock>) {
     fixed.insert("lr", ParamValue::F64(0.001));
     fixed.insert("opt", ParamValue::Cat(1));
     storage
-        .create_trial(study, Some(TrialTemplate::fixed(fixed)))
+        .create_trial(study, Some(TrialTemplate::new_with_fixed_params(fixed)))
         .unwrap();
 
     // A persisted sampler state blob (no delta, but a record on disk).
@@ -293,7 +301,7 @@ fn a_full_study_produces_the_byte_golden() {
 
     let (produced, produced_data) = normalised_layout(&path);
 
-    if std::env::var_os("ATUNE_BLESS_JOURNAL_GOLDEN").is_some() {
+    if bless_requested() {
         std::fs::create_dir_all(golden_path().parent().unwrap()).unwrap();
         std::fs::write(golden_path(), produced.as_bytes()).unwrap();
         std::fs::create_dir_all(journal_support::data_dir(&golden_path())).unwrap();
@@ -352,7 +360,7 @@ fn the_golden_is_a_replayable_journal() {
 
     // The bytes on disk match the golden once normalised (proven by the sister
     // test); here we simply replay them.
-    let resumed = JournalStorage::open(&path).unwrap();
+    let resumed = JournalStorage::try_new(&path).unwrap();
     let study = StudyId::new(0);
     let cfg = resumed.study_config(study).unwrap();
     assert_eq!(cfg.name(), "golden");
@@ -424,6 +432,84 @@ fn the_build_is_reproducible_byte_for_byte() {
 /// under this (v5) build and replays to the same study, with every trial reading
 /// back as a single implicit replicate (an empty fan). This is the on-disk
 /// backward-compatibility promise of the `FORMAT_VERSION` 1 -> 5 bump.
+/// A v6 journal opens writable without a migration and keeps its v6 header,
+/// so builds older than v7 can still read it, until its first compaction
+/// writes v7. Its records replay unchanged on either side.
+#[test]
+fn a_v6_journal_keeps_its_header_until_it_compacts() {
+    let dir = TempDir::new("v6-compat");
+    let path = dir.join("v6.jsonl");
+    std::fs::copy(v6_golden_path(), &path).expect("copy the v6 fixture");
+    journal_support::copy_data(&v6_golden_path(), &path);
+    let header = |path: &Path| -> serde_json::Value {
+        let canonical = std::fs::read_to_string(path).unwrap();
+        serde_json::from_str(canonical.lines().next().unwrap()).unwrap()
+    };
+    assert_eq!(
+        header(&path)["format"],
+        6,
+        "the fixture must be a v6 journal"
+    );
+    let before = std::fs::read(&path).unwrap();
+
+    let writer = JournalStorage::try_new(&path).expect("a v6 journal opens writable");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "opening rewrites nothing"
+    );
+    let study = StudyId::new(0);
+    let (deltas, _) = writer
+        .sync(study, atune_core::storage::Cursor::BEGIN)
+        .unwrap();
+    assert_eq!(deltas.len(), 5, "the five trials replay");
+    writer
+        .set_study_user_attr(study, "after", serde_json::json!(6))
+        .unwrap();
+    assert_eq!(header(&path)["format"], 6, "an append keeps the v6 header");
+
+    writer.compact().expect("a v6 journal compacts");
+    let compacted = header(&path);
+    assert_eq!(compacted["format"], 7);
+    assert_eq!(compacted["compaction"]["generation"], 1);
+    assert_eq!(
+        compacted["created_at_millis"],
+        header_of(&before)["created_at_millis"]
+    );
+    drop(writer);
+
+    let resumed = JournalStorage::try_new_read_only(&path).expect("the compacted journal opens");
+    assert_eq!(resumed.ops().unwrap(), 1, "only the base is live");
+    let (after, _) = resumed
+        .sync(study, atune_core::storage::Cursor::BEGIN)
+        .unwrap();
+    assert_eq!(after.len(), 5);
+    // Debug text, because trial 4's `NaN` is unequal to itself.
+    let trials = |deltas: &[atune_core::trial::TrialDelta]| {
+        deltas
+            .iter()
+            .map(|delta| format!("{delta:?}"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        trials(&after),
+        trials(&deltas),
+        "compaction keeps every trial"
+    );
+    assert_eq!(
+        resumed.study_user_attrs(study).unwrap().get("after"),
+        Some(&serde_json::json!(6))
+    );
+    let blob = resumed.get_state(Scope::Sampler(study)).unwrap().unwrap();
+    assert!(blob.is("tpe", 1));
+}
+
+/// The decoded header line of a canonical journal's bytes.
+fn header_of(canonical: &[u8]) -> serde_json::Value {
+    let end = canonical.iter().position(|byte| *byte == b'\n').unwrap();
+    serde_json::from_slice(&canonical[..end]).unwrap()
+}
+
 #[test]
 fn a_v1_journal_opens_under_the_v5_reader() {
     // Copy the committed v1 fixture into a temp dir, so nothing in the source
@@ -440,7 +526,8 @@ fn a_v1_journal_opens_under_the_v5_reader() {
         "the fixture must be a v1 journal"
     );
 
-    let resumed = JournalStorage::open_read_only(&path).expect("a v1 journal must open under v5");
+    let resumed =
+        JournalStorage::try_new_read_only(&path).expect("a v1 journal must open under v5");
     let study = StudyId::new(0);
     let cfg = resumed.study_config(study).unwrap();
     assert_eq!(cfg.name(), "golden");
@@ -476,7 +563,8 @@ fn a_v2_journal_opens_under_the_v5_reader() {
     let path = dir.join("v2.jsonl");
     std::fs::copy(goldens_dir().join("journal_full_study_v2.jsonl"), &path)
         .expect("copy the v2 fixture");
-    let resumed = JournalStorage::open_read_only(&path).expect("a v2 journal must open under v5");
+    let resumed =
+        JournalStorage::try_new_read_only(&path).expect("a v2 journal must open under v5");
     assert_eq!(
         resumed.study_config(StudyId::new(0)).unwrap().name(),
         "golden"
@@ -494,7 +582,8 @@ fn a_v3_journal_opens_under_the_v5_reader() {
     let dir = TempDir::new("v3-compat");
     let path = dir.join("v3.jsonl");
     std::fs::copy(v3_golden_path(), &path).expect("copy the v3 fixture");
-    let resumed = JournalStorage::open_read_only(&path).expect("a v3 journal must open under v5");
+    let resumed =
+        JournalStorage::try_new_read_only(&path).expect("a v3 journal must open under v5");
     assert_eq!(
         resumed.study_config(StudyId::new(0)).unwrap().name(),
         "golden"
@@ -512,7 +601,8 @@ fn a_v4_journal_opens_under_the_v5_reader_with_empty_attrs() {
     let dir = TempDir::new("v4-compat");
     let path = dir.join("v4.jsonl");
     std::fs::copy(v4_golden_path(), &path).expect("copy the v4 fixture");
-    let resumed = JournalStorage::open_read_only(&path).expect("a v4 journal must open under v5");
+    let resumed =
+        JournalStorage::try_new_read_only(&path).expect("a v4 journal must open under v5");
     let study = StudyId::new(0);
     assert!(resumed.study_user_attrs(study).unwrap().is_empty());
     let (deltas, _) = resumed
@@ -528,7 +618,7 @@ fn a_v4_journal_opens_under_the_v5_reader_with_empty_attrs() {
 /// no blob at all, which is why the ordinary v5 golden above is unchanged and
 /// needs no serde guard.
 fn policy_golden_path() -> PathBuf {
-    goldens_dir().join("journal_policy_v6.jsonl")
+    goldens_dir().join("journal_policy_v7.jsonl")
 }
 
 /// Drives a fixed two-parameter open study through the **public** surface:
@@ -551,21 +641,27 @@ fn build_policy_study(path: &Path, clock: &Arc<ManualClock>) {
         .durability(Durability::Record)
         .snapshot_every(None);
     let storage: Arc<dyn Storage> =
-        Arc::new(JournalStorage::with_options(path, options).expect("journal opens"));
+        Arc::new(JournalStorage::try_new_with_options(path, options).expect("journal opens"));
 
-    let schema = atune_core::space::SpaceSchema::new([
-        ParamSpec::new("lr", Distribution::float_log(1e-5, 1e-2).unwrap()).unwrap(),
-        ParamSpec::new(
+    let schema = atune_core::space::SpaceSchema::try_new([
+        ParamSpec::try_new(
+            "lr",
+            Distribution::try_new_with_log_float(1e-5, 1e-2).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new(
             "width",
-            Open::around_int(256, Spread::Times(2.0)).seed().clone(),
+            Open::new_with_around_int(256, Spread::Times(2.0))
+                .seed()
+                .clone(),
         )
         .unwrap(),
     ])
     .unwrap();
     let policy = SpacePolicy::new()
-        .insert("lr", Open::log(1e-5..=1e-2).up().limit(..=1.0))
+        .insert("lr", Open::new_with_log(1e-5..=1e-2).up().limit(..=1.0))
         .unwrap()
-        .insert("width", Open::around_int(256, Spread::Times(2.0)))
+        .insert("width", Open::new_with_around_int(256, Spread::Times(2.0)))
         .unwrap();
 
     let study = Study::builder()
@@ -598,16 +694,16 @@ fn build_policy_study(path: &Path, clock: &Arc<ManualClock>) {
                 1_000_010,
             )
             .with_params(vec![
-                (
-                    "lr".to_owned(),
-                    schema.distribution("lr").unwrap().clone(),
-                    ParamValue::F64(0.000_036_641_366_160_700_356),
-                ),
-                (
-                    "width".to_owned(),
-                    schema.distribution("width").unwrap().clone(),
-                    ParamValue::I64(495),
-                ),
+                ParamWrite {
+                    name: "lr".to_owned(),
+                    distribution: schema.distribution("lr").unwrap().clone(),
+                    value: ParamValue::F64(0.000_036_641_366_160_700_356),
+                },
+                ParamWrite {
+                    name: "width".to_owned(),
+                    distribution: schema.distribution("width").unwrap().clone(),
+                    value: ParamValue::I64(495),
+                },
             ]),
         )
         .unwrap();
@@ -663,7 +759,7 @@ fn a_policy_bearing_study_produces_its_own_byte_golden() {
         "the policy lifecycle schedule must be byte-identical before blessing"
     );
 
-    if std::env::var_os("ATUNE_BLESS_JOURNAL_GOLDEN").is_some() {
+    if bless_requested() {
         std::fs::write(policy_golden_path(), produced.as_bytes()).unwrap();
         std::fs::create_dir_all(journal_support::data_dir(&policy_golden_path())).unwrap();
         std::fs::write(
@@ -705,7 +801,7 @@ fn the_policy_golden_journal_replays_its_policy() {
     let clock = Arc::new(ManualClock::new(1_000_000));
     build_policy_study(&path, &clock);
 
-    let storage: Arc<dyn Storage> = Arc::new(JournalStorage::open(&path).unwrap());
+    let storage: Arc<dyn Storage> = Arc::new(JournalStorage::try_new(&path).unwrap());
     let atune_core::study::StudyLoadOutcome::Loaded(id) = StudyLocator::new(&*storage)
         .find_only()
         .expect("locator reads")
@@ -715,40 +811,66 @@ fn the_policy_golden_journal_replays_its_policy() {
     let study = Study::builder().storage(storage).load(id).unwrap();
     assert_eq!(
         study.policy_for("lr").unwrap(),
-        Some(Open::log(1e-5..=1e-2).up().limit(..=1.0))
+        Some(Open::new_with_log(1e-5..=1e-2).up().limit(..=1.0))
     );
     assert_eq!(
         study.policy_for("width").unwrap(),
-        Some(Open::around_int(256, Spread::Times(2.0)))
+        Some(Open::new_with_around_int(256, Spread::Times(2.0)))
     );
     assert_eq!(study.policy_for("dropout").unwrap(), None);
 }
 
 #[test]
-fn committed_v6_fixture_replays_without_migration() {
-    let reader = JournalStorage::open_read_only(golden_path()).unwrap();
-    assert_eq!(
-        reader.study_config(StudyId::new(0)).unwrap().name(),
-        "golden"
-    );
-    assert_eq!(
-        reader
-            .sync(StudyId::new(0), atune_core::storage::Cursor::BEGIN)
-            .unwrap()
-            .0
-            .len(),
-        5
-    );
+fn committed_v6_and_v7_fixtures_replay_without_migration() {
+    for path in [v6_golden_path(), golden_path()] {
+        let reader = JournalStorage::try_new_read_only(&path).unwrap();
+        assert_eq!(
+            reader.study_config(StudyId::new(0)).unwrap().name(),
+            "golden"
+        );
+        assert_eq!(
+            reader
+                .sync(StudyId::new(0), atune_core::storage::Cursor::BEGIN)
+                .unwrap()
+                .0
+                .len(),
+            5
+        );
+    }
 }
 
 #[test]
 fn a_v5_journal_opens_read_only_without_migration() {
     let path = goldens_dir().join("journal_full_study_v5.jsonl");
     let before = std::fs::read(&path).unwrap();
-    let reader = JournalStorage::open_read_only(&path).unwrap();
+    let reader = JournalStorage::try_new_read_only(&path).unwrap();
     assert_eq!(
         reader.study_config(StudyId::new(0)).unwrap().name(),
         "golden"
     );
     assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+/// The switch that rewrites this file's golden: set it to `1`.
+const BLESS_JOURNAL_GOLDEN: &str = "ATUNE_BLESS_JOURNAL_GOLDEN";
+
+/// Whether [`BLESS_JOURNAL_GOLDEN`] asks this run to rewrite the golden.
+///
+/// Any value but `1` fails, and so does blessing under CI: a leaked or
+/// mistyped variable must not turn a golden gate into a pass that compares
+/// nothing.
+fn bless_requested() -> bool {
+    let Some(value) = std::env::var_os(BLESS_JOURNAL_GOLDEN) else {
+        return false;
+    };
+    assert!(
+        value == "1",
+        "{BLESS_JOURNAL_GOLDEN} must be unset or 1, not {}",
+        value.display()
+    );
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "{BLESS_JOURNAL_GOLDEN}=1 rewrites a committed golden; CI compares and never blesses"
+    );
+    true
 }

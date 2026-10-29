@@ -22,7 +22,7 @@ env:
   CURRENT_RUST: "1.98.0"
   PYTHON_VERSION: "3.10.22"
   MATURIN_VERSION: "1.15.0"
-  PIP_VERSION: "25.3"
+  PIP_VERSION: "26.2"
   TRUNK_VERSION: "0.21.14"
   UV_VERSION: "0.8.24"
   CARGO_DENY: "0.20.2"
@@ -838,7 +838,7 @@ jobs:
             -r "$PYTHON_RUNTIME_REQUIREMENTS"
           # Keep pip's normal isolated PEP 517 build: the sdist is the artifact
           # under test, and its declared maturin requirement owns the builder.
-          # pip 25.3 applies PIP_BUILD_CONSTRAINT to the isolated build
+          # pip 25.3 and newer apply PIP_BUILD_CONSTRAINT to the isolated build
           # environment; PIP_CONSTRAINT remains set to the exact plain
           # compatibility constraints for older pip behavior while retaining
           # PEP 517 isolation. The hashed build lock is downloaded first with
@@ -974,7 +974,7 @@ jobs:
                           "PIP_CONSTRAINT",
                       ],
                       "constraint_effect": (
-                          "pip 25.3 applied maturin exact to isolated PEP 517 build"
+                          f"pip {os.environ['PIP_VERSION']} applied maturin exact to isolated PEP 517 build"
                       ),
                       "constraints": [
                           f"maturin=={os.environ['MATURIN_VERSION']}",

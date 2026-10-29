@@ -20,7 +20,6 @@
     reason = "an integration test counts a handful of trials in `f64`"
 )]
 
-use atune_bench::scheduler_bench::run;
 use atune_bench::{BenchReport, LabeledCurve, LearningCurve};
 use atune_core::scheduler::{
     AshaPruner, HyperbandPruner, MedianPruner, NopScheduler, Patient, Scheduler, WilcoxonPruner,
@@ -36,12 +35,12 @@ type SchedulerFactory = Arc<dyn Fn() -> Arc<dyn Scheduler> + Send + Sync>;
 
 /// An explicit-table curve rising through the ASHA rungs 1, 3, 9.
 fn rungs(v1: f64, v3: f64, v9: f64) -> LearningCurve {
-    LearningCurve::table([(1, v1), (3, v3), (9, v9)])
+    LearningCurve::new_with_table([(1, v1), (3, v3), (9, v9)])
 }
 
 /// An explicit-table curve over the median steps 1..=5.
 fn steps5(values: [f64; 5]) -> LearningCurve {
-    LearningCurve::table([
+    LearningCurve::new_with_table([
         (1, values[0]),
         (2, values[1]),
         (3, values[2]),
@@ -74,8 +73,8 @@ fn asha_prunes_the_dominated_early_and_the_deceptive_late_and_keeps_the_winner()
         LabeledCurve::new("dominated", rungs(10.0, 20.0, 30.0)),
         LabeledCurve::new("dominated", rungs(10.0, 20.0, 30.0)),
     ];
-    let report = run(
-        Arc::new(AshaPruner::new(1, 27, 3).unwrap()),
+    let report = atune_bench::scheduler_bench::run(
+        Arc::new(AshaPruner::try_new(1, 27, 3).unwrap()),
         &scenario,
         Direction::Maximize,
         &[1, 3, 9],
@@ -151,7 +150,7 @@ fn median_keeps_the_slow_starter_prunes_the_dominated_and_cannot_catch_the_decep
     scenario.push(LabeledCurve::new("dominated", steps5([30.0; 5])));
     scenario.push(LabeledCurve::new("dominated", steps5([30.0; 5])));
 
-    let report = run(
+    let report = atune_bench::scheduler_bench::run(
         Arc::new(MedianPruner::new().with_startup_trials(5)),
         &scenario,
         Direction::Maximize,
@@ -214,8 +213,8 @@ fn asha_catches_the_deceptive_plateau_at_a_later_rung() {
         .collect();
     scenario.push(LabeledCurve::new("deceptive", rungs(95.0, 40.0, 40.0)));
 
-    let report = run(
-        Arc::new(AshaPruner::new(1, 27, 3).unwrap()),
+    let report = atune_bench::scheduler_bench::run(
+        Arc::new(AshaPruner::try_new(1, 27, 3).unwrap()),
         &scenario,
         Direction::Maximize,
         &[1, 3, 9],
@@ -256,7 +255,7 @@ fn pruning_saves_budget_without_regressing_the_best() {
     scenario.push(LabeledCurve::new("winner", steps5([99.0; 5])));
     scenario.extend(LabeledCurve::repeated("dominated", &steps5([20.0; 5]), 25));
 
-    let baseline = run(
+    let baseline = atune_bench::scheduler_bench::run(
         Arc::new(NopScheduler::new()),
         &scenario,
         Direction::Maximize,
@@ -265,7 +264,7 @@ fn pruning_saves_budget_without_regressing_the_best() {
         1,
     )
     .unwrap();
-    let pruned = run(
+    let pruned = atune_bench::scheduler_bench::run(
         Arc::new(MedianPruner::new().with_startup_trials(5)),
         &scenario,
         Direction::Maximize,
@@ -309,10 +308,11 @@ fn variance_aware_median_ignores_the_noise_a_plain_percentile_prunes() {
     // Thirty trials, all the SAME flat trend at 50 with ±8 noise; only the
     // per-trial noise realization differs (the driver keys it on the trial
     // number), so nothing here is genuinely better or worse than anything else.
-    let scenario = LabeledCurve::repeated("noise", &LearningCurve::noisy_flat(50.0, 8.0), 30);
+    let scenario =
+        LabeledCurve::repeated("noise", &LearningCurve::new_with_noisy_flat(50.0, 8.0), 30);
     let steps = [1, 2, 3, 4, 5];
     let count = |scheduler: Arc<dyn Scheduler>| {
-        run(scheduler, &scenario, Direction::Maximize, &steps, 5, 20)
+        atune_bench::scheduler_bench::run(scheduler, &scenario, Direction::Maximize, &steps, 5, 20)
             .unwrap()
             .pruned_count()
     };
@@ -324,7 +324,7 @@ fn variance_aware_median_ignores_the_noise_a_plain_percentile_prunes() {
     // (a gap must exceed ~2.5 dispersions to prune), leaves that same noise
     // essentially untouched.
     let robust = count(Arc::new(
-        MedianPruner::variance_aware()
+        MedianPruner::new_with_variance_aware()
             .with_startup_trials(8)
             .with_kappa(2.5),
     ));
@@ -359,11 +359,13 @@ fn scheduling_is_deterministic_same_seed_same_pruned_set() {
     let schedulers: Vec<(&str, SchedulerFactory)> = vec![
         (
             "asha",
-            Arc::new(|| Arc::new(AshaPruner::new(1, 27, 3).unwrap()) as Arc<dyn Scheduler>),
+            Arc::new(|| Arc::new(AshaPruner::try_new(1, 27, 3).unwrap()) as Arc<dyn Scheduler>),
         ),
         (
             "hyperband",
-            Arc::new(|| Arc::new(HyperbandPruner::new(1, 27, 3).unwrap()) as Arc<dyn Scheduler>),
+            Arc::new(|| {
+                Arc::new(HyperbandPruner::try_new(1, 27, 3).unwrap()) as Arc<dyn Scheduler>
+            }),
         ),
         (
             "median",
@@ -371,8 +373,24 @@ fn scheduling_is_deterministic_same_seed_same_pruned_set() {
         ),
     ];
     for (name, make) in schedulers {
-        let first = run(make(), &scenario, Direction::Maximize, &[1, 3, 9], 9, 55).unwrap();
-        let second = run(make(), &scenario, Direction::Maximize, &[1, 3, 9], 9, 55).unwrap();
+        let first = atune_bench::scheduler_bench::run(
+            make(),
+            &scenario,
+            Direction::Maximize,
+            &[1, 3, 9],
+            9,
+            55,
+        )
+        .unwrap();
+        let second = atune_bench::scheduler_bench::run(
+            make(),
+            &scenario,
+            Direction::Maximize,
+            &[1, 3, 9],
+            9,
+            55,
+        )
+        .unwrap();
         assert_eq!(first, second, "{name} is not reproducible");
     }
 }
@@ -393,8 +411,8 @@ fn a_pruned_trials_objective_is_its_last_intermediate_value_end_to_end() {
         LabeledCurve::new("faller", rungs(96.0, 44.0, 42.0)),
         LabeledCurve::new("dominated", rungs(10.0, 20.0, 30.0)),
     ];
-    let report = run(
-        Arc::new(AshaPruner::new(1, 27, 3).unwrap()),
+    let report = atune_bench::scheduler_bench::run(
+        Arc::new(AshaPruner::try_new(1, 27, 3).unwrap()),
         &scenario,
         Direction::Maximize,
         &[1, 3, 9],
@@ -427,10 +445,12 @@ fn hyperband_prunes_deterministically_and_saves_budget() {
         23,
     ));
 
-    let hb = || Arc::new(HyperbandPruner::new(1, 27, 3).unwrap()) as Arc<dyn Scheduler>;
+    let hb = || Arc::new(HyperbandPruner::try_new(1, 27, 3).unwrap()) as Arc<dyn Scheduler>;
     let steps = [1, 3, 9];
-    let report = run(hb(), &scenario, Direction::Maximize, &steps, 9, 4).unwrap();
-    let baseline = run(
+    let report =
+        atune_bench::scheduler_bench::run(hb(), &scenario, Direction::Maximize, &steps, 9, 4)
+            .unwrap();
+    let baseline = atune_bench::scheduler_bench::run(
         Arc::new(NopScheduler::new()),
         &scenario,
         Direction::Maximize,
@@ -449,7 +469,9 @@ fn hyperband_prunes_deterministically_and_saves_budget() {
     );
     assert_eq!(report.best_value, baseline.best_value, "best is preserved");
     // Determinism.
-    let again = run(hb(), &scenario, Direction::Maximize, &steps, 9, 4).unwrap();
+    let again =
+        atune_bench::scheduler_bench::run(hb(), &scenario, Direction::Maximize, &steps, 9, 4)
+            .unwrap();
     assert_eq!(report, again);
 }
 
@@ -462,8 +484,9 @@ fn hyperband_prunes_deterministically_and_saves_budget() {
 /// direction.
 #[test]
 fn wilcoxon_prunes_a_consistently_worse_trial_but_not_an_equal_one() {
-    let per_step =
-        |values: [f64; 8]| LearningCurve::table((0..8usize).map(|s| (s as u64, values[s])));
+    let per_step = |values: [f64; 8]| {
+        LearningCurve::new_with_table((0..8usize).map(|s| (s as u64, values[s])))
+    };
     let scenario = vec![
         // The incumbent: eight sub-evaluations at 0.0 (a perfect minimizer).
         LabeledCurve::new("incumbent", per_step([0.0; 8])),
@@ -472,7 +495,7 @@ fn wilcoxon_prunes_a_consistently_worse_trial_but_not_an_equal_one() {
         // Statistically identical to the incumbent.
         LabeledCurve::new("equal", per_step([0.0; 8])),
     ];
-    let report = run(
+    let report = atune_bench::scheduler_bench::run(
         Arc::new(WilcoxonPruner::new().with_min_pairs(5)),
         &scenario,
         Direction::Minimize,
@@ -500,10 +523,14 @@ fn wilcoxon_prunes_a_consistently_worse_trial_but_not_an_equal_one() {
 /// noisy population.
 #[test]
 fn patient_suppresses_early_prunes_that_a_bare_pruner_would_make() {
-    let scenario = LabeledCurve::repeated("noise", &LearningCurve::noisy(100.0, 0.3, 10.0), 24);
+    let scenario = LabeledCurve::repeated(
+        "noise",
+        &LearningCurve::new_with_noisy(100.0, 0.3, 10.0),
+        24,
+    );
     let steps = [1, 2, 3, 4, 5];
 
-    let bare = run(
+    let bare = atune_bench::scheduler_bench::run(
         Arc::new(MedianPruner::new().with_startup_trials(5)),
         &scenario,
         Direction::Maximize,
@@ -512,7 +539,7 @@ fn patient_suppresses_early_prunes_that_a_bare_pruner_would_make() {
         31,
     )
     .unwrap();
-    let patient = run(
+    let patient = atune_bench::scheduler_bench::run(
         Arc::new(Patient::new(
             4,
             Arc::new(MedianPruner::new().with_startup_trials(5)),
@@ -553,13 +580,13 @@ fn steps_consumed_per_scheduler_is_pinned() {
 
     let steps = [1, 3, 9];
     let total = |scheduler: Arc<dyn Scheduler>| -> u64 {
-        run(scheduler, &scenario, Direction::Maximize, &steps, 9, 8)
+        atune_bench::scheduler_bench::run(scheduler, &scenario, Direction::Maximize, &steps, 9, 8)
             .unwrap()
             .total_steps
     };
 
     let nop = total(Arc::new(NopScheduler::new()));
-    let asha = total(Arc::new(AshaPruner::new(1, 27, 3).unwrap()));
+    let asha = total(Arc::new(AshaPruner::try_new(1, 27, 3).unwrap()));
 
     // 8 trials × 9 steps with no pruning.
     assert_eq!(nop, 72, "no-op spends the full budget");
@@ -584,8 +611,8 @@ fn report_accessors_agree_with_the_outcomes() {
         LabeledCurve::new("dominated", rungs(10.0, 20.0, 30.0)),
         LabeledCurve::new("dominated", rungs(10.0, 20.0, 30.0)),
     ];
-    let report: BenchReport = run(
-        Arc::new(AshaPruner::new(1, 27, 3).unwrap()),
+    let report: BenchReport = atune_bench::scheduler_bench::run(
+        Arc::new(AshaPruner::try_new(1, 27, 3).unwrap()),
         &scenario,
         Direction::Maximize,
         &[1, 3, 9],

@@ -9,10 +9,9 @@
 use atune::error::Error as AtuneError;
 use atune::id::StudyId;
 use atune::sampler::{Grid, Qmc, Random, Sampler, Tpe};
-use atune::space::{Distribution, ParamValue, SpacePolicy, SpaceSchema, dsl};
+use atune::space::{Distribution, ParamValue, SpaceSchema, dsl};
 use atune::storage::{JournalStorage, Storage};
 use atune::study::{Direction, StudyLoadOutcome, StudyLocator, StudyReader};
-use core::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -41,6 +40,9 @@ pub(crate) enum CliError {
     /// A failure rendering `--format json` output.
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
+    /// Another process won a create-if-empty race while this command started.
+    #[error("{0}")]
+    Runtime(String),
 }
 
 impl CliError {
@@ -54,13 +56,79 @@ impl CliError {
     pub(crate) const fn exit_code(&self) -> i32 {
         match self {
             Self::Usage(_) => 2,
-            Self::Atune(_) | Self::Io(_) | Self::Json(_) => 1,
+            Self::Atune(_) | Self::Io(_) | Self::Json(_) | Self::Runtime(_) => 1,
         }
     }
 }
 
 /// The crate-wide result alias.
 pub(crate) type CliResult<T> = Result<T, CliError>;
+
+/// Writes one complete stdout payload, treating a closed downstream pipe as
+/// normal command termination.
+pub(crate) fn write_stdout(text: &str) -> CliResult<()> {
+    use std::io::Write as _;
+
+    match std::io::stdout().lock().write_all(text.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// A streamed stdout that remembers whether the downstream pipe closed, so a
+/// command whose writer error unwinds through a library can still end quietly,
+/// as [`write_stdout`] does. Wrap it in any buffering, not the reverse,
+/// so a closed pipe found while flushing is seen too.
+pub(crate) struct WatchedStdout {
+    stdout: std::io::StdoutLock<'static>,
+    closed: bool,
+}
+
+impl WatchedStdout {
+    /// Locks stdout for one streamed payload.
+    pub(crate) fn lock() -> Self {
+        Self {
+            stdout: std::io::stdout().lock(),
+            closed: false,
+        }
+    }
+
+    /// Whether a write or flush found the downstream pipe closed.
+    pub(crate) const fn closed(&self) -> bool {
+        self.closed
+    }
+
+    fn watch<T>(&mut self, result: std::io::Result<T>) -> std::io::Result<T> {
+        if let Err(error) = &result
+            && error.kind() == std::io::ErrorKind::BrokenPipe
+        {
+            self.closed = true;
+        }
+        result
+    }
+}
+
+impl std::io::Write for WatchedStdout {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let result = std::io::Write::write(&mut self.stdout, buf);
+        self.watch(result)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let result = std::io::Write::flush(&mut self.stdout);
+        self.watch(result)
+    }
+}
+
+/// Writes one diagnostic line to stderr, best effort: a closed or failing
+/// stderr neither panics, as `eprintln!` would, nor changes the command's
+/// result.
+pub(crate) fn write_stderr_line(text: &str) {
+    use std::io::Write as _;
+
+    let _ = writeln!(std::io::stderr().lock(), "{text}");
+}
 
 /// Opens (creating if absent) the journal at `path`.
 ///
@@ -73,7 +141,7 @@ pub(crate) type CliResult<T> = Result<T, CliError>;
 /// [`CliError::Atune`] if the file cannot be created or read or is not a
 /// journal.
 pub(crate) fn open_journal(path: &Path) -> CliResult<Arc<JournalStorage>> {
-    Ok(Arc::new(JournalStorage::open(path)?))
+    Ok(Arc::new(JournalStorage::try_new(path)?))
 }
 
 /// Loads the study a **read-only** viewer (`top`, `report`) points at.
@@ -111,7 +179,7 @@ pub(crate) fn load_study_read_only(path: &Path) -> CliResult<StudyReader> {
     let Some(study_id) = locate_study(storage.as_ref())? else {
         return Err(no_study_yet(path));
     };
-    Ok(StudyReader::new(storage, study_id)?)
+    Ok(StudyReader::try_new(storage, study_id)?)
 }
 
 /// Whether `path` is being used as a non-filesystem storage specification.
@@ -157,7 +225,7 @@ pub(crate) fn locate_study(storage: &dyn Storage) -> CliResult<Option<StudyId>> 
 ///
 /// [`CliError::Usage`] if no parameters were given; [`CliError::Atune`] if any
 /// spec fails to parse or a name is duplicated.
-pub(crate) fn parse_params(entries: &[String]) -> CliResult<(SpaceSchema, SpacePolicy)> {
+pub(crate) fn parse_params(entries: &[String]) -> CliResult<dsl::GrowingSchema> {
     if entries.is_empty() {
         return Err(CliError::usage(
             "no parameters to tune: pass at least one --param name=spec",
@@ -193,7 +261,7 @@ pub(crate) fn build_sampler(
                      define-by-run `ask`",
                 )
             })?;
-            Arc::new(Grid::new(space.clone())?)
+            Arc::new(Grid::try_new(space.clone())?)
         }
     })
 }
@@ -250,6 +318,8 @@ pub(crate) fn render_value(dist: Option<&Distribution>, value: &ParamValue) -> S
 /// added by the caller stays structural while a newline in the field becomes
 /// a visible literal escape.
 pub(crate) fn escape_plain_text(value: &str) -> String {
+    use core::fmt::Write as _;
+
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
         match character {

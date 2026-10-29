@@ -2,7 +2,18 @@
 //! meets finalization backpressure still records the trial, and the loop's
 //! seam admission neither drops decisions silently nor reads on refusal.
 
-use super::*;
+#[cfg(feature = "system")]
+use super::support::{HookedStorage, LeaseHooks};
+use crate::clock::ManualClock;
+use crate::error::{Error, Result};
+use crate::objective::{Outcome, TrialCtx};
+use crate::scheduler::{Command, Decision, Scheduler};
+use crate::storage::{MemStorage, OutboxPhase, Storage, TerminalOutcome, TrialLifecycleStorage};
+use crate::study::{Budget, Study, StudyConfig, StudyView};
+use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
 use crate::study::StudyEvent;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{OnceLock, Weak};
@@ -45,12 +56,12 @@ impl Gate {
     fn hold(&self) -> Result<()> {
         self.entered
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("gate entered sender mutex poisoned")
             .send(())
             .map_err(|error| Error::Scheduler(format!("gate observer left: {error}")))?;
         self.release
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("gate release receiver mutex poisoned")
             .recv_timeout(DIAGNOSTIC)
             .map_err(|error| Error::Scheduler(format!("gate never released: {error}")))
     }
@@ -279,7 +290,7 @@ fn a_parallel_startup_failure_commits_failed_state_free() {
         .clock(Arc::new(ManualClock::new(0)))
         .scheduler(Arc::clone(&scheduler) as Arc<dyn Scheduler>)
         .parallelism(2)
-        .budget(Budget::trials(4))
+        .budget(Budget::new_with_trials(4))
         .create(StudyConfig::new("parallel-startup-failure"))
         .unwrap();
 
@@ -335,7 +346,7 @@ fn a_state_free_retry_after_a_failed_handoff_commits_once() {
     hooks
         .acquire_script
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .expect("finalization script mutex poisoned")
         .extend([
             // Another handle holds the durable claim: commit state-free.
             Error::Backpressure("injected: finalization held elsewhere".into()),
@@ -366,7 +377,7 @@ fn a_state_free_retry_after_a_failed_handoff_commits_once() {
         hooks
             .acquire_script
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("finalization script mutex poisoned")
             .is_empty(),
         "every scripted admission was consumed"
     );
@@ -423,7 +434,7 @@ impl tracing::Subscriber for StudyEvents {
         event.record(&mut name);
         self.seen
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("event capture mutex poisoned")
             .push(name.0);
     }
 
@@ -513,7 +524,7 @@ fn an_ask_refused_by_backpressure_reads_no_snapshot() {
             *probe
                 .outcome
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((refused, reads));
+                .expect("state-free probe mutex poisoned") = Some((refused, reads));
         }
     };
     let study = Arc::new(

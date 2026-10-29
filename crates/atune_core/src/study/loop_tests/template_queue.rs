@@ -1,6 +1,16 @@
 //! The template-queue guard: a failed ask never consumes an enqueued configuration.
 
-use super::*;
+use super::support;
+use super::support::{
+    FAULT_CREATE_TRIAL, FAULT_INFER_SPACE, FAULT_LOST_RACE, FAULT_NONE, FAULT_SAMPLE_RELATIVE,
+    FAULT_WRITE_PARAMS, FaultySampler, FaultyStorage,
+};
+use crate::clock::ManualClock;
+use crate::space::{Assignment, ParamValue, Scale};
+use crate::study::{Study, StudyConfig};
+use crate::trial::TrialTemplate;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 // ------------------------------------------------- the template-queue guard
 
@@ -29,13 +39,15 @@ fn a_failed_ask_returns_its_template_to_the_queue() {
             .create(
                 StudyConfig::new("guarded")
                     .with_seed(89)
-                    .with_space(one_param_space()),
+                    .with_space(support::one_param_space()),
             )
             .unwrap();
 
         let mut fixed = Assignment::new();
         fixed.insert("x", ParamValue::F64(0.125));
-        study.enqueue(TrialTemplate::fixed(fixed)).unwrap();
+        study
+            .enqueue(TrialTemplate::new_with_fixed_params(fixed))
+            .unwrap();
 
         switch.store(fault, Ordering::SeqCst);
         let err = study
@@ -69,18 +81,20 @@ fn a_restored_template_keeps_its_place_in_the_queue() {
         .create(
             StudyConfig::new("ordered")
                 .with_seed(97)
-                .with_space(one_param_space()),
+                .with_space(support::one_param_space()),
         )
         .unwrap();
 
     for value in [0.125_f64, 0.375, 0.625] {
         let mut fixed = Assignment::new();
         fixed.insert("x", ParamValue::F64(value));
-        study.enqueue(TrialTemplate::fixed(fixed)).unwrap();
+        study
+            .enqueue(TrialTemplate::new_with_fixed_params(fixed))
+            .unwrap();
     }
 
     switch.store(FAULT_LOST_RACE, Ordering::SeqCst);
-    study.ask().expect_err("lost queue race must fail the ask");
+    let _ = study.ask().expect_err("lost queue race must fail the ask");
     switch.store(FAULT_NONE, Ordering::SeqCst);
 
     let mut served = Vec::new();

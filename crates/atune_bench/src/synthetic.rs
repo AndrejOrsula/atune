@@ -65,7 +65,7 @@ pub enum LearningCurve {
 impl LearningCurve {
     /// A smooth monotone-saturating curve rising from `0` toward `asymptote`.
     #[must_use]
-    pub const fn saturating(asymptote: f64, rate: f64) -> Self {
+    pub const fn new_with_saturating(asymptote: f64, rate: f64) -> Self {
         Self::Saturating {
             asymptote,
             rate,
@@ -77,7 +77,7 @@ impl LearningCurve {
     /// A saturating trend with a bounded deterministic wobble of amplitude
     /// `noise` (in the same units as the value).
     #[must_use]
-    pub const fn noisy(asymptote: f64, rate: f64, noise: f64) -> Self {
+    pub const fn new_with_noisy(asymptote: f64, rate: f64, noise: f64) -> Self {
         Self::Saturating {
             asymptote,
             rate,
@@ -91,7 +91,7 @@ impl LearningCurve {
     /// A set of these with distinct per-trial seeds differs **only** by its
     /// noise — the fixture the variance-aware pruner must not prune.
     #[must_use]
-    pub const fn noisy_flat(level: f64, noise: f64) -> Self {
+    pub const fn new_with_noisy_flat(level: f64, noise: f64) -> Self {
         Self::Saturating {
             asymptote: level,
             rate: 1.0,
@@ -104,10 +104,10 @@ impl LearningCurve {
     ///
     /// Best early, mediocre late — the shape a myopic pruner is tempted to
     /// promote and a good one eventually catches once the late bloomers overtake
-    /// it. A convenience wrapper over [`saturating`](LearningCurve::saturating).
+    /// it. A convenience wrapper over [`saturating`](LearningCurve::new_with_saturating).
     #[must_use]
-    pub const fn deceptive(plateau: f64) -> Self {
-        Self::saturating(plateau, 2.0)
+    pub const fn new_with_deceptive(plateau: f64) -> Self {
+        Self::new_with_saturating(plateau, 2.0)
     }
 
     /// The **slow-starter** family: rises slowly (low `rate`) to a **high**
@@ -116,12 +116,12 @@ impl LearningCurve {
     /// Worst early, best late — the trial a pruner must not cut so long as it is
     /// above the pruning bar at the rungs it passes.
     #[must_use]
-    pub const fn slow_starter(asymptote: f64) -> Self {
-        Self::saturating(asymptote, 0.35)
+    pub const fn new_with_slow_starter(asymptote: f64) -> Self {
+        Self::new_with_saturating(asymptote, 0.35)
     }
 
     /// An explicit `(step, value)` table (see [`Table`](LearningCurve::Table)).
-    pub fn table<I>(points: I) -> Self
+    pub fn new_with_table<I>(points: I) -> Self
     where
         I: IntoIterator<Item = (u64, f64)>,
     {
@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn saturating_is_monotone_and_approaches_its_asymptote() {
-        let curve = LearningCurve::saturating(100.0, 0.5);
+        let curve = LearningCurve::new_with_saturating(100.0, 0.5);
         assert_eq!(curve.value_at(0, 0), 0.0, "starts at the floor");
         let mut previous = f64::NEG_INFINITY;
         for step in 0..50 {
@@ -273,8 +273,8 @@ mod tests {
 
     #[test]
     fn deceptive_beats_slow_starter_early_and_loses_late() {
-        let deceptive = LearningCurve::deceptive(50.0);
-        let slow = LearningCurve::slow_starter(100.0);
+        let deceptive = LearningCurve::new_with_deceptive(50.0);
+        let slow = LearningCurve::new_with_slow_starter(100.0);
         assert!(
             deceptive.value_at(1, 0) > slow.value_at(1, 0),
             "deceptive leads at step 1"
@@ -287,7 +287,7 @@ mod tests {
 
     #[test]
     fn noise_is_bounded_deterministic_and_per_trial_independent() {
-        let curve = LearningCurve::noisy_flat(50.0, 8.0);
+        let curve = LearningCurve::new_with_noisy_flat(50.0, 8.0);
         // Deterministic: same seed and step, same value.
         assert_eq!(curve.value_at(3, 42), curve.value_at(3, 42));
         // Bounded: the trend is 50, noise amplitude 8 -> within [42, 58].
@@ -308,7 +308,7 @@ mod tests {
 
     #[test]
     fn a_table_is_right_continuous_and_total() {
-        let curve = LearningCurve::table([(1, 10.0), (3, 20.0), (9, 30.0)]);
+        let curve = LearningCurve::new_with_table([(1, 10.0), (3, 20.0), (9, 30.0)]);
         assert_eq!(
             curve.value_at(0, 0),
             10.0,
@@ -323,7 +323,7 @@ mod tests {
             "carried forward from the last knot"
         );
         // An empty table is NaN everywhere, not a panic.
-        assert!(LearningCurve::table([]).value_at(5, 0).is_nan());
+        assert!(LearningCurve::new_with_table([]).value_at(5, 0).is_nan());
     }
 
     #[test]
@@ -338,7 +338,8 @@ mod tests {
 
     #[test]
     fn labeled_curves_repeat_cleanly() {
-        let bank = LabeledCurve::repeated("noise", &LearningCurve::noisy_flat(50.0, 5.0), 4);
+        let bank =
+            LabeledCurve::repeated("noise", &LearningCurve::new_with_noisy_flat(50.0, 5.0), 4);
         assert_eq!(bank.len(), 4);
         assert!(bank.iter().all(|c| c.label == "noise"));
     }

@@ -8,8 +8,8 @@ use atune_facade::{Mabc as CoreMabc, OnlineTuner as CoreOnlineTuner, PbtLite as 
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
-use crate::enums::direction_member;
-use crate::errors::{AtuneError, err_to_py};
+use crate::enums;
+use crate::errors::{self, AtuneError};
 use crate::state_blob;
 
 /// The clustered sliding-window UCB policy for `OnlineTuner`.
@@ -24,7 +24,7 @@ impl Mabc {
     #[pyo3(signature = (window=DEFAULT_WINDOW, exploration=DEFAULT_EXPLORATION))]
     fn new(window: u32, exploration: f64) -> Self {
         Self {
-            inner: CoreMabc::ucb(window).exploration(exploration),
+            inner: CoreMabc::new_with_ucb(window).exploration(exploration),
         }
     }
 }
@@ -62,7 +62,7 @@ pub(crate) struct OnlineTuner {
 impl OnlineTuner {
     #[new]
     #[pyo3(signature = (clusters, *, direction="maximize", seed=0, policy=None, flush_every=None))]
-    fn new(
+    fn try_new(
         clusters: &Bound<'_, PyAny>,
         direction: &str,
         seed: u64,
@@ -102,7 +102,7 @@ impl OnlineTuner {
     /// The optimization direction, as a `StudyDirection` member.
     #[getter]
     fn direction<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        direction_member(py, self.inner.direction())
+        enums::direction_member(py, self.inner.direction())
     }
 
     /// `True` when the round just observed lands on a flush-interval boundary,
@@ -114,7 +114,11 @@ impl OnlineTuner {
 
     /// Compact UTF-8 JSON bytes of the Rust `StateBlob`, including kind/version.
     fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        state_blob::encode(py, &self.inner.snapshot().map_err(err_to_py)?, "online")
+        state_blob::encode(
+            py,
+            &self.inner.snapshot().map_err(errors::err_to_py)?,
+            "online",
+        )
     }
 
     /// Restores a snapshot into a tuner with the same clusters and policy.
@@ -125,7 +129,7 @@ impl OnlineTuner {
     fn restore(&mut self, snapshot: &Bound<'_, PyBytes>) -> PyResult<()> {
         self.inner
             .restore(&state_blob::decode(snapshot, "online")?)
-            .map_err(err_to_py)
+            .map_err(errors::err_to_py)
     }
 }
 
@@ -159,7 +163,7 @@ fn build_tuner(
         builder = builder.flush_every(interval);
     }
     Ok(OnlineTuner {
-        inner: builder.build().map_err(err_to_py)?,
+        inner: builder.build().map_err(errors::err_to_py)?,
     })
 }
 

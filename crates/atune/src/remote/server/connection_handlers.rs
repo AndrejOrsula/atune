@@ -1,5 +1,10 @@
 //! connection admission and dispatch.
 
+#[cfg(test)]
+use super::DEFAULT_PAGE_SESSION_TTL;
+#[cfg(test)]
+use super::config::{DEFAULT_MAX_IMPORT_STAGING_BYTES, DEFAULT_MAX_IMPORT_STAGING_ENTRIES};
+use super::request_handlers;
 use super::{
     Arc, AtomicImportCapability, AtomicImportRequestEnvelope, AtomicImportV1Request, BufReader,
     CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER, ClientHello, ClientRole, ConnectionSlot,
@@ -7,14 +12,13 @@ use super::{
     ImportSessionCache, Instant, LifecycleCapability, LifecycleRequestEnvelope, MAX_FRAME_BYTES,
     OutboxPagesCapability, PageSessionCache, REQUEST_ID_UNKNOWN, ReplayCoordinator, ReplayDecision,
     Request, RequestEnvelope, ResponseEnvelopeRef, SEQ_UNKNOWN, ServerHello, Storage, TcpStream,
-    WIRE_VERSION, WireError, WireResult, execute_with_capabilities, new_import_owner, read_frame,
-    read_frame_with_deadline, set_io_deadline, set_io_timeouts, trim_outbox_page_response,
-    write_frame, write_frame_with_deadline, write_response, write_response_atomic_import_commit,
+    WIRE_VERSION, WireError, WireResult,
 };
-#[cfg(test)]
-use super::{
-    DEFAULT_MAX_IMPORT_STAGING_BYTES, DEFAULT_MAX_IMPORT_STAGING_ENTRIES, DEFAULT_PAGE_SESSION_TTL,
-};
+use crate::remote::wire::{self, StorageErrorEscapingCapability};
+
+/// Handshakes contain only version and capability metadata; keep unauthenticated
+/// peers from making the server buffer a general request-sized frame.
+const MAX_HANDSHAKE_FRAME_BYTES: usize = 4 * 1024;
 
 #[cfg(test)]
 pub(super) fn handle_connection(
@@ -25,7 +29,7 @@ pub(super) fn handle_connection(
     incarnation: u64,
     slot: ConnectionSlot,
 ) {
-    let import_sessions = ImportSessionCache::with_limits(
+    let import_sessions = ImportSessionCache::new_with_limits(
         incarnation,
         DEFAULT_MAX_IMPORT_STAGING_ENTRIES,
         DEFAULT_MAX_IMPORT_STAGING_BYTES,
@@ -62,7 +66,7 @@ pub(super) fn handle_connection_with_import(
     incarnation: u64,
     _slot: ConnectionSlot,
 ) {
-    let import_owner = new_import_owner();
+    let import_owner = super::new_import_owner();
     let _import_owner_guard = ImportOwnerGuard {
         cache: import_sessions.as_ref(),
         owner: import_owner,
@@ -71,7 +75,7 @@ pub(super) fn handle_connection_with_import(
     // A partitioned or stalled peer must not pin this handler thread forever: a
     // read that times out returns an error below, the thread returns, and the
     // connection frees itself (FIX C).
-    set_io_timeouts(&stream);
+    wire::set_io_timeouts(&stream);
     let mut reader = BufReader::new(stream);
     let Some(capabilities) = handshake_with_capabilities(
         &mut reader,
@@ -87,7 +91,7 @@ pub(super) fn handle_connection_with_import(
         return;
     };
     loop {
-        let bytes = match read_frame(&mut reader, MAX_FRAME_BYTES) {
+        let bytes = match wire::read_frame(&mut reader, MAX_FRAME_BYTES) {
             Ok(Some(bytes)) => bytes,
             // A clean EOF at a frame boundary: the peer is done.
             Ok(None) => break,
@@ -109,7 +113,7 @@ pub(super) fn handle_connection_with_import(
                 // the number it does not.
                 let response =
                     WireResult::Err(WireError::Storage(format!("bad request frame: {err}")));
-                let _ = write_frame(
+                let _ = wire::write_frame(
                     reader.get_ref(),
                     &ResponseEnvelopeRef {
                         seq: SEQ_UNKNOWN,
@@ -168,7 +172,11 @@ pub(super) fn handle_connection_with_import(
                 false,
             ),
         };
-        if let Err(err) = trim_outbox_page_response(seq, request_id, &mut response, MAX_FRAME_BYTES)
+        if let WireResult::Err(error) = &mut response {
+            error.encode_storage_literal_for_connection(capabilities.storage_error_escaping_v1);
+        }
+        if let Err(err) =
+            wire::trim_outbox_page_response(seq, request_id, &mut response, MAX_FRAME_BYTES)
         {
             tracing::warn!(
                 target: "atune::remote",
@@ -181,9 +189,9 @@ pub(super) fn handle_connection_with_import(
         // is replaced by a small aligned error frame instead of a giant one that
         // would desync the client (FIX A).
         let write_result = if atomic_import_commit {
-            write_response_atomic_import_commit(reader.get_ref(), seq, request_id, &response)
+            wire::write_response_atomic_import_commit(reader.get_ref(), seq, request_id, &response)
         } else {
-            write_response(reader.get_ref(), seq, request_id, &response)
+            wire::write_response(reader.get_ref(), seq, request_id, &response)
         };
         if let Err(err) = write_result {
             tracing::warn!(
@@ -242,6 +250,7 @@ pub(super) struct NegotiatedCapabilities {
     pub(super) outbox_pages: bool,
     pub(super) atomic_import_v1: bool,
     pub(super) finalization_ownership_v1: bool,
+    pub(super) storage_error_escaping_v1: bool,
     pub(super) role: ClientRole,
 }
 
@@ -268,27 +277,29 @@ pub(super) fn handshake_with_capabilities(
     incarnation: u64,
 ) -> Option<NegotiatedCapabilities> {
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    set_io_deadline(reader.get_ref(), deadline);
-    let Ok(Some(bytes)) = read_frame_with_deadline(reader, MAX_FRAME_BYTES, deadline) else {
+    wire::set_io_deadline(reader.get_ref(), deadline);
+    let Ok(Some(bytes)) =
+        wire::read_frame_with_deadline(reader, MAX_HANDSHAKE_FRAME_BYTES, deadline)
+    else {
         return None;
     };
-    set_io_deadline(reader.get_ref(), deadline);
+    wire::set_io_deadline(reader.get_ref(), deadline);
     let Ok(client) = serde_json::from_slice::<ClientHello>(&bytes) else {
         let hello = rejected_hello(incarnation, None);
-        set_io_deadline(reader.get_ref(), deadline);
-        let _ = write_frame_with_deadline(reader.get_ref(), &hello, deadline);
+        wire::set_io_deadline(reader.get_ref(), deadline);
+        let _ = wire::write_frame_with_deadline(reader.get_ref(), &hello, deadline);
         return None;
     };
     if client.atune_wire != WIRE_VERSION {
         let hello = rejected_hello(incarnation, None);
-        set_io_deadline(reader.get_ref(), deadline);
-        if write_frame_with_deadline(reader.get_ref(), &hello, deadline).is_err() {
+        wire::set_io_deadline(reader.get_ref(), deadline);
+        if wire::write_frame_with_deadline(reader.get_ref(), &hello, deadline).is_err() {
             return None;
         }
         return None;
     }
     if let Some(capability) = client.lifecycle
-        && capability.version != crate::remote::wire::LIFECYCLE_VERSION
+        && capability.version != wire::LIFECYCLE_VERSION
     {
         let hello = rejected_hello(
             incarnation,
@@ -300,15 +311,15 @@ pub(super) fn handshake_with_capabilities(
                 ),
             }),
         );
-        set_io_deadline(reader.get_ref(), deadline);
-        if write_frame_with_deadline(reader.get_ref(), &hello, deadline).is_err() {
+        wire::set_io_deadline(reader.get_ref(), deadline);
+        if wire::write_frame_with_deadline(reader.get_ref(), &hello, deadline).is_err() {
             return None;
         }
         return None;
     }
 
     if let Some(capability) = client.outbox_pages
-        && capability.version != crate::remote::wire::OUTBOX_PAGES_VERSION
+        && capability.version != wire::OUTBOX_PAGES_VERSION
     {
         let hello = rejected_hello(
             incarnation,
@@ -320,15 +331,15 @@ pub(super) fn handshake_with_capabilities(
                 ),
             }),
         );
-        set_io_deadline(reader.get_ref(), deadline);
-        if write_frame_with_deadline(reader.get_ref(), &hello, deadline).is_err() {
+        wire::set_io_deadline(reader.get_ref(), deadline);
+        if wire::write_frame_with_deadline(reader.get_ref(), &hello, deadline).is_err() {
             return None;
         }
         return None;
     }
 
     if let Some(capability) = client.atomic_import
-        && capability.version != crate::remote::wire::ATOMIC_IMPORT_VERSION
+        && capability.version != wire::ATOMIC_IMPORT_VERSION
     {
         let hello = rejected_hello(
             incarnation,
@@ -340,12 +351,12 @@ pub(super) fn handshake_with_capabilities(
                 ),
             }),
         );
-        set_io_deadline(reader.get_ref(), deadline);
-        let _ = write_frame_with_deadline(reader.get_ref(), &hello, deadline);
+        wire::set_io_deadline(reader.get_ref(), deadline);
+        let _ = wire::write_frame_with_deadline(reader.get_ref(), &hello, deadline);
         return None;
     }
     if let Some(capability) = client.finalization_ownership
-        && capability.version != crate::remote::wire::FINALIZATION_OWNERSHIP_VERSION
+        && capability.version != wire::FINALIZATION_OWNERSHIP_VERSION
     {
         let hello = rejected_hello(
             incarnation,
@@ -357,8 +368,26 @@ pub(super) fn handshake_with_capabilities(
                 ),
             }),
         );
-        set_io_deadline(reader.get_ref(), deadline);
-        let _ = write_frame_with_deadline(reader.get_ref(), &hello, deadline);
+        wire::set_io_deadline(reader.get_ref(), deadline);
+        let _ = wire::write_frame_with_deadline(reader.get_ref(), &hello, deadline);
+        return None;
+    }
+
+    if let Some(capability) = client.storage_error_escaping
+        && capability.version != wire::STORAGE_ERROR_ESCAPING_VERSION
+    {
+        let hello = rejected_hello(
+            incarnation,
+            Some(WireError::Incompatible {
+                param: "remote.storage_error_escaping".to_owned(),
+                reason: format!(
+                    "client advertised unsupported storage-error escaping version {}",
+                    capability.version
+                ),
+            }),
+        );
+        wire::set_io_deadline(reader.get_ref(), deadline);
+        let _ = wire::write_frame_with_deadline(reader.get_ref(), &hello, deadline);
         return None;
     }
 
@@ -374,23 +403,59 @@ pub(super) fn handshake_with_capabilities(
             .then_some(AtomicImportCapability::CURRENT),
         finalization_ownership: (backend_has_lifecycle && client.finalization_ownership.is_some())
             .then_some(FinalizationOwnershipCapability::CURRENT),
+        storage_error_escaping: client
+            .storage_error_escaping
+            .map(|_| StorageErrorEscapingCapability::CURRENT),
         error: None,
         server_incarnation: incarnation,
         role: client.role,
         page_tokens: true,
     };
-    set_io_deadline(reader.get_ref(), deadline);
-    if write_frame_with_deadline(reader.get_ref(), &hello, deadline).is_err() {
+    wire::set_io_deadline(reader.get_ref(), deadline);
+    if wire::write_frame_with_deadline(reader.get_ref(), &hello, deadline).is_err() {
         return None;
     }
-    set_io_timeouts(reader.get_ref());
+    wire::set_io_timeouts(reader.get_ref());
     Some(NegotiatedCapabilities {
         lifecycle_v1: negotiated,
         outbox_pages: backend_has_lifecycle && client.outbox_pages.is_some(),
         atomic_import_v1: backend_has_atomic_import && client.atomic_import.is_some(),
         finalization_ownership_v1: backend_has_lifecycle && client.finalization_ownership.is_some(),
+        storage_error_escaping_v1: client.storage_error_escaping.is_some(),
         role: client.role,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn oversized_pre_auth_frame_is_rejected_before_the_handshake_deadline() {
+    use std::io::Write as _;
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("listener binds");
+    let address = listener.local_addr().expect("listener has an address");
+    let (done, received) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("peer connects");
+        let mut reader = BufReader::new(stream);
+        let started = Instant::now();
+        let accepted = handshake_with_capabilities(&mut reader, true, false, 7).is_some();
+        done.send((accepted, started.elapsed()))
+            .expect("test receiver remains live");
+    });
+
+    let mut peer = TcpStream::connect(address).expect("connect to handshake server");
+    peer.write_all(&vec![b'x'; MAX_HANDSHAKE_FRAME_BYTES + 1])
+        .expect("send more than the pre-auth cap without a newline");
+    let (accepted, elapsed) = received
+        .recv_timeout(HANDSHAKE_TIMEOUT + std::time::Duration::from_secs(2))
+        .expect("oversized pre-auth frame is rejected");
+    assert!(!accepted, "an oversized hello cannot negotiate");
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "oversized hello was not rejected promptly: {elapsed:?}"
+    );
+    drop(peer);
+    server.join().expect("handshake thread joins");
 }
 
 pub(super) fn rejected_hello(incarnation: u64, error: Option<WireError>) -> ServerHello {
@@ -401,6 +466,7 @@ pub(super) fn rejected_hello(incarnation: u64, error: Option<WireError>) -> Serv
         outbox_pages: None,
         atomic_import: None,
         finalization_ownership: None,
+        storage_error_escaping: None,
         error,
         server_incarnation: incarnation,
         role: ClientRole::Writer,
@@ -416,9 +482,11 @@ pub(super) fn dispatch(backend: &dyn Storage, lifecycle_v1: bool, request: Reque
         outbox_pages: true,
         atomic_import_v1: true,
         finalization_ownership_v1: true,
+        storage_error_escaping_v1: false,
         role: ClientRole::Writer,
     };
-    match execute_with_capabilities(backend, capabilities, None, None, 0, request) {
+    match request_handlers::execute_with_capabilities(backend, capabilities, None, None, 0, request)
+    {
         Ok(payload) => WireResult::Ok(payload),
         Err(err) => WireResult::Err(WireError::from_error(&err)),
     }
@@ -441,6 +509,7 @@ pub(super) fn dispatch_with_replay(
         outbox_pages: true,
         atomic_import_v1: true,
         finalization_ownership_v1: true,
+        storage_error_escaping_v1: false,
         role,
     };
     dispatch_with_replay_capabilities(
@@ -470,7 +539,7 @@ pub(super) fn dispatch_with_replay_capabilities(
         return WireResult::Err(WireError::ObserverReadOnly);
     }
     let Some((operation_id, is_mutation, attempt)) = request.lifecycle_operation() else {
-        return match execute_with_capabilities(
+        return match request_handlers::execute_with_capabilities(
             backend,
             capabilities,
             Some(page_sessions),
@@ -492,7 +561,7 @@ pub(super) fn dispatch_with_replay_capabilities(
         });
     }
     if !is_mutation {
-        return match execute_with_capabilities(
+        return match request_handlers::execute_with_capabilities(
             backend,
             capabilities,
             Some(page_sessions),
@@ -518,46 +587,31 @@ pub(super) fn dispatch_with_replay_capabilities(
         Err(error) => return WireResult::Err(error),
     };
     match replay.decide(operation_id, canonical_request, attempt) {
-        ReplayDecision::Return(response) => *response,
-        ReplayDecision::Wait { inflight, permit } => {
-            let response = inflight.wait_until(permit.deadline);
+        Err(error) => WireResult::Err(error),
+        Ok(ReplayDecision::Return(response)) => *response,
+        Ok(ReplayDecision::Wait {
+            inflight,
+            shutdown,
+            permit,
+        }) => {
+            let response = match inflight.wait_until(permit.deadline, &shutdown) {
+                Ok(response) => response,
+                Err(error) => WireResult::Err(error),
+            };
             drop(permit);
             response
         }
-        ReplayDecision::Execute(owner) => {
-            // A backend is outside this module's panic policy. Keep the
-            // unwind at the replay boundary so the in-flight ledger entry is
-            // always completed and same-operation waiters cannot deadlock.
-            // The panic hook still observes the original panic; this catch
-            // only turns the network-facing operation into a typed failure.
-            let response = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                execute_with_capabilities(
-                    backend,
-                    capabilities,
-                    Some(page_sessions),
-                    import_sessions,
-                    import_owner,
-                    request,
-                )
-            })) {
-                Ok(Ok(payload)) => WireResult::Ok(payload),
-                Ok(Err(err)) => WireResult::Err(WireError::from_error(&err)),
-                Err(_) => {
-                    let response = WireResult::Err(WireError::Storage(
-                        "remote lifecycle backend panicked during the operation".to_owned(),
-                    ));
-                    // Complete the replay entry before reporting the panic.
-                    // A subscriber is application code and may itself panic;
-                    // it must never strand same-operation waiters while trying
-                    // to render this diagnostic.
-                    ReplayCoordinator::finish(owner, response.clone());
-                    tracing::error!(
-                        target: "atune::remote",
-                        event = "lifecycle_backend_panic",
-                        "remote lifecycle backend panicked"
-                    );
-                    return response;
-                }
+        Ok(ReplayDecision::Execute(owner)) => {
+            let response = match request_handlers::execute_with_capabilities(
+                backend,
+                capabilities,
+                Some(page_sessions),
+                import_sessions,
+                import_owner,
+                request,
+            ) {
+                Ok(payload) => WireResult::Ok(payload),
+                Err(err) => WireResult::Err(WireError::from_error(&err)),
             };
             ReplayCoordinator::finish(owner, response.clone());
             response

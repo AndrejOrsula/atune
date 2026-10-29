@@ -2,15 +2,16 @@
 
 #[cfg(test)]
 use super::ClientRole;
+use super::paging_handlers;
 use super::{
     AbandonRequest, AtomicImportRequestEnvelope, AtomicImportResponseEnvelope,
     AtomicImportV1Request, AtomicImportV1Response, ClaimRequest, Error, FailStaleRequest,
     FencedMutationRequest, ImportSessionCache, LifecycleRequestEnvelope, LifecycleStateWriteRepr,
     LifecycleV1Request, LifecycleV1Response, NegotiatedCapabilities, PageSessionCache, Payload,
     RenewRequest, Request, ReserveAndCreateRequest, Result, Storage, StudyId, TerminalRequest,
-    TrialId, WireF64, WorkerId, batch_from_repr, lifecycle_batch_from_repr, page_snapshot,
-    page_sync, page_trial,
+    TrialId, WireF64, WorkerId,
 };
+use crate::remote::wire;
 
 #[expect(
     clippy::too_many_lines,
@@ -57,7 +58,7 @@ pub(super) fn execute_with_capabilities(
             Payload::Bool(backend.try_transition(trial, from, to)?)
         }
         Request::WriteParams { trial, batch } => {
-            backend.write_params(trial, &batch_from_repr(batch))?;
+            backend.write_params(trial, &wire::batch_from_repr(batch))?;
             Payload::Unit
         }
         Request::Report {
@@ -98,7 +99,7 @@ pub(super) fn execute_with_capabilities(
             let sessions = page_sessions.ok_or_else(|| {
                 Error::Unsupported("remote page sessions are not available".to_owned())
             })?;
-            page_sync(backend, sessions, study, cursor, limit, session)?
+            paging_handlers::page_sync(backend, sessions, study, cursor, limit, session)?
         }
         Request::GetTrial {
             trial,
@@ -109,7 +110,7 @@ pub(super) fn execute_with_capabilities(
             let sessions = page_sessions.ok_or_else(|| {
                 Error::Unsupported("remote page sessions are not available".to_owned())
             })?;
-            page_trial(backend, sessions, trial, from, limit, session)?
+            paging_handlers::page_trial(backend, sessions, trial, from, limit, session)?
         }
         Request::Snapshot {
             request,
@@ -119,7 +120,7 @@ pub(super) fn execute_with_capabilities(
             let sessions = page_sessions.ok_or_else(|| {
                 Error::Unsupported("remote page sessions are not available".to_owned())
             })?;
-            page_snapshot(backend, sessions, &request, limit, session)?
+            paging_handlers::page_snapshot(backend, sessions, &request, limit, session)?
         }
         Request::AtomicImport { request } => {
             if !capabilities.atomic_import_v1 {
@@ -184,12 +185,13 @@ pub(super) fn execute_with_capabilities(
 pub(super) fn execute_lifecycle(
     backend: &dyn Storage,
     envelope: LifecycleRequestEnvelope,
-) -> Result<crate::remote::wire::LifecycleResponseEnvelope> {
+) -> Result<wire::LifecycleResponseEnvelope> {
     let capabilities = NegotiatedCapabilities {
         lifecycle_v1: true,
         outbox_pages: true,
         atomic_import_v1: true,
         finalization_ownership_v1: true,
+        storage_error_escaping_v1: false,
         role: ClientRole::Writer,
     };
     execute_lifecycle_with_capabilities(backend, capabilities, envelope)
@@ -203,7 +205,7 @@ pub(super) fn execute_lifecycle_with_capabilities(
     backend: &dyn Storage,
     capabilities: NegotiatedCapabilities,
     envelope: LifecycleRequestEnvelope,
-) -> Result<crate::remote::wire::LifecycleResponseEnvelope> {
+) -> Result<wire::LifecycleResponseEnvelope> {
     let LifecycleRequestEnvelope::LifecycleV1(request) = &envelope;
     if request.request.requires_finalization_ownership() && !capabilities.finalization_ownership_v1
     {
@@ -288,7 +290,7 @@ pub(super) fn execute_lifecycle_with_capabilities(
                         target: target.into(),
                         worker: WorkerId::new(worker),
                         heartbeat_millis,
-                        params: lifecycle_batch_from_repr(params)?,
+                        params: wire::lifecycle_batch_from_repr(params)?,
                         state,
                         operation: correlation,
                     })?;
@@ -413,9 +415,7 @@ pub(super) fn execute_lifecycle_with_capabilities(
             }
         }
     };
-    Ok(crate::remote::wire::LifecycleResponseEnvelope::LifecycleV1(
-        response,
-    ))
+    Ok(wire::LifecycleResponseEnvelope::LifecycleV1(response))
 }
 
 // =========================================================================

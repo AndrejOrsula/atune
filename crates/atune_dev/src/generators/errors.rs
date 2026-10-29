@@ -18,7 +18,7 @@
 //! that is gated by a `#[cfg]` this generator has no rule for, stops the run.
 
 use crate::error::{Error, Result};
-use crate::generated_doc::{GeneratedDoc, repo_root};
+use crate::generated_doc::GeneratedDoc;
 use crate::markdown;
 use std::fmt::Write as _;
 use syn::punctuated::Punctuated;
@@ -47,7 +47,7 @@ impl GeneratedDoc for ErrorCatalog {
     }
 
     fn render(&self) -> Result<String> {
-        let source = std::fs::read_to_string(repo_root().join(SOURCE))
+        let source = std::fs::read_to_string(crate::generated_doc::repo_root().join(SOURCE))
             .map_err(|io| Error::io(SOURCE, io))?;
         let parsed = syn::parse_file(&source).map_err(|error| {
             Error::unclassifiable(GENERATOR, format!("{SOURCE} does not parse: {error}"))

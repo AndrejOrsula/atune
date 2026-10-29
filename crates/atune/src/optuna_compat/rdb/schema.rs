@@ -3,7 +3,7 @@
 use atune_core::error::Result;
 use rusqlite::params;
 
-use super::sql;
+use super::writer;
 
 /// Optuna 5.0.0's `version_info.schema_version` (read off its own output).
 const OPTUNA_SCHEMA_VERSION: i64 = 12;
@@ -138,7 +138,7 @@ CREATE INDEX ix_trials_study_id ON trials (study_id);
 /// Creates the schema in `tx` and stamps the versions Optuna reads back.
 pub(super) fn create(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     tx.execute_batch(SCHEMA)
-        .map_err(|err| sql("creating the schema", &err))?;
+        .map_err(|err| writer::sql("creating the schema", &err))?;
 
     // The version stamps Optuna's loader checks before deciding not to migrate.
     tx.execute(
@@ -146,11 +146,11 @@ pub(super) fn create(tx: &rusqlite::Transaction<'_>) -> Result<()> {
          VALUES (1, ?1, ?2)",
         params![OPTUNA_SCHEMA_VERSION, OPTUNA_LIBRARY_VERSION],
     )
-    .map_err(|err| sql("stamping version_info", &err))?;
+    .map_err(|err| writer::sql("stamping version_info", &err))?;
     tx.execute(
         "INSERT INTO alembic_version (version_num) VALUES (?1)",
         params![OPTUNA_ALEMBIC_VERSION],
     )
-    .map_err(|err| sql("stamping alembic_version", &err))?;
+    .map_err(|err| writer::sql("stamping alembic_version", &err))?;
     Ok(())
 }

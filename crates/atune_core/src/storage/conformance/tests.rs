@@ -1,0 +1,337 @@
+use crate::error::{Error, Result};
+use crate::id::{StudyId, TrialId};
+use crate::space::{Distribution, ParamValue};
+use crate::storage::{Cursor, MemStorage, Scope, StateBlob, Storage};
+use crate::study::StudyConfig;
+use crate::trial::{TrialState, TrialTemplate};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// The suite's own tests: a battery that cannot fail is worthless, so each
+// headline invariant is re-checked against a backend that deliberately
+// violates exactly that one invariant, and the check must panic.
+
+use crate::storage::conformance;
+
+/// Asserts that `check` rejects a backend carrying `defect`.
+///
+/// The joined thread captures the panic payload; only the fact that it
+/// panicked is asserted here.
+fn must_reject(defect: Defect, check: fn(&dyn Fn() -> Box<dyn Storage>), check_name: &str) {
+    let factory = move || Box::new(BrokenStorage::new(defect)) as Box<dyn Storage>;
+    let outcome = std::thread::spawn(move || check(&factory)).join();
+    match outcome {
+        Err(_) => {}
+        Ok(()) => {
+            panic!(
+                "{check_name} passed against a backend that {defect:?} — the check does not bite"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_headline_invariant_is_actually_enforced() {
+    must_reject(
+        Defect::SkipsATrialNumber,
+        conformance::check_contiguous_trial_numbers,
+        "check_contiguous_trial_numbers",
+    );
+    must_reject(
+        Defect::ReportsALostRaceAsAnError,
+        conformance::check_lost_transitions_are_ok_false,
+        "check_lost_transitions_are_ok_false",
+    );
+    must_reject(
+        Defect::LetsFinishedTrialsBeWritten,
+        conformance::check_finished_trials_are_immutable,
+        "check_finished_trials_are_immutable",
+    );
+    must_reject(
+        Defect::SkipsTheCompatibilityGate,
+        conformance::check_distribution_compatibility_gate,
+        "check_distribution_compatibility_gate",
+    );
+    must_reject(
+        Defect::WritesParamsOneByOne,
+        conformance::check_write_params_is_atomic,
+        "check_write_params_is_atomic",
+    );
+    must_reject(
+        Defect::IgnoresARepeatedReportStep,
+        conformance::check_intermediate_values_are_ordered_and_keyed_by_step,
+        "check_intermediate_values_are_ordered_and_keyed_by_step",
+    );
+    must_reject(
+        Defect::IgnoresTheSyncCursor,
+        conformance::check_sync_returns_deltas_after_the_cursor,
+        "check_sync_returns_deltas_after_the_cursor",
+    );
+    must_reject(
+        Defect::MovesTheCursorBackwards,
+        conformance::check_sync_at_head_is_empty_and_idempotent,
+        "check_sync_at_head_is_empty_and_idempotent",
+    );
+    must_reject(
+        Defect::InventsItsOwnHeartbeatTime,
+        conformance::check_heartbeat_records_the_supplied_timestamp,
+        "check_heartbeat_records_the_supplied_timestamp",
+    );
+    must_reject(
+        Defect::DropsTheTemplate,
+        conformance::check_create_trial_honours_the_template,
+        "check_create_trial_honours_the_template",
+    );
+    must_reject(
+        Defect::SwallowsTheErrorText,
+        conformance::check_error_text_survives_onto_a_failed_trial,
+        "check_error_text_survives_onto_a_failed_trial",
+    );
+    must_reject(
+        Defect::LosesDeltasWhenPaging,
+        conformance::check_sync_limited_pages_fold_to_one_full_sync,
+        "check_sync_limited_pages_fold_to_one_full_sync",
+    );
+    must_reject(
+        Defect::ClaimsMoreOnAFullPage,
+        conformance::check_sync_limited_pages_fold_to_one_full_sync,
+        "check_sync_limited_pages_fold_to_one_full_sync",
+    );
+}
+
+/// The reference backend must, of course, still pass everything.
+#[test]
+fn the_reference_backend_passes_the_whole_suite() {
+    super::run_all(&(|| Box::new(MemStorage::new()) as Box<dyn Storage>));
+}
+
+#[test]
+fn locator_rejects_a_backend_without_the_catalog_capability() {
+    let storage = BrokenStorage::new(Defect::SkipsATrialNumber);
+    let locator = crate::study::StudyLocator::new(&storage);
+    assert!(matches!(
+        locator.find_by_name("anything"),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+/// One deliberately broken invariant, for the suite's own tests.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Defect {
+    /// Leaves a gap in the per-study trial numbering.
+    SkipsATrialNumber,
+    /// Turns a lost `try_transition` race into an error.
+    ReportsALostRaceAsAnError,
+    /// Pretends a write to a finished trial succeeded.
+    LetsFinishedTrialsBeWritten,
+    /// Accepts an incompatible distribution for an existing name.
+    SkipsTheCompatibilityGate,
+    /// Applies a parameter batch entry by entry, so a failure leaves debris.
+    WritesParamsOneByOne,
+    /// Drops a report whose step was already seen instead of overwriting it.
+    IgnoresARepeatedReportStep,
+    /// Returns the whole study from every `sync`, cursor or no cursor.
+    IgnoresTheSyncCursor,
+    /// Hands back a cursor that moves backwards.
+    MovesTheCursorBackwards,
+    /// Substitutes a timestamp of its own for the caller's.
+    InventsItsOwnHeartbeatTime,
+    /// Creates the trial but throws the [`TrialTemplate`] away.
+    DropsTheTemplate,
+    /// Accepts `set_error` and records nothing.
+    SwallowsTheErrorText,
+    /// Truncates a bounded sync to the page but returns the *head* cursor, so
+    /// every delta it left out is silently skipped.
+    LosesDeltasWhenPaging,
+    /// Marks an exactly full page as truncated, so the caller always comes
+    /// back for an empty page that the bound never cut off.
+    ClaimsMoreOnAFullPage,
+}
+
+/// A [`MemStorage`](crate::storage::MemStorage) with exactly one invariant
+/// sabotaged, used to prove the checks above are not decorative.
+#[cfg(test)]
+#[derive(Debug)]
+struct BrokenStorage {
+    inner: MemStorage,
+    defect: Defect,
+    creations: AtomicU64,
+}
+
+#[cfg(test)]
+impl BrokenStorage {
+    fn new(defect: Defect) -> Self {
+        Self {
+            inner: MemStorage::new(),
+            defect,
+            creations: AtomicU64::new(0),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Storage for BrokenStorage {
+    fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
+        self.inner.create_study(cfg)
+    }
+
+    fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
+        self.inner.study_config(study)
+    }
+
+    fn create_trial(
+        &self,
+        study: StudyId,
+        template: Option<TrialTemplate>,
+    ) -> Result<crate::trial::TrialRecord> {
+        if self.defect == Defect::SkipsATrialNumber {
+            let nth = self.creations.fetch_add(1, Ordering::SeqCst);
+            if nth == 3 {
+                // Burn a number: the caller never sees this one.
+                self.inner.create_trial(study, None)?;
+            }
+        }
+        if self.defect == Defect::DropsTheTemplate {
+            // The exact shape of a backend that forgets enqueued trials and
+            // fork lineage: everything else about creation is correct.
+            return self.inner.create_trial(study, None);
+        }
+        self.inner.create_trial(study, template)
+    }
+
+    fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
+        let outcome = self.inner.try_transition(trial, from, to)?;
+        if !outcome && self.defect == Defect::ReportsALostRaceAsAnError {
+            return Err(Error::LostRace);
+        }
+        Ok(outcome)
+    }
+
+    fn write_params(
+        &self,
+        trial: TrialId,
+        batch: &[(String, Distribution, ParamValue)],
+    ) -> Result<()> {
+        match self.defect {
+            Defect::WritesParamsOneByOne => {
+                for entry in batch {
+                    self.inner
+                        .write_params(trial, core::slice::from_ref(entry))?;
+                }
+                Ok(())
+            }
+            Defect::SkipsTheCompatibilityGate | Defect::LetsFinishedTrialsBeWritten => {
+                match self.inner.write_params(trial, batch) {
+                    Err(Error::Incompatible { .. } | Error::Conflict(_)) => Ok(()),
+                    other => other,
+                }
+            }
+            _ => self.inner.write_params(trial, batch),
+        }
+    }
+
+    fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
+        if self.defect == Defect::IgnoresARepeatedReportStep
+            && let Ok(frozen) = self.inner.get_trial(trial)
+            && frozen.intermediates.iter().any(|(seen, _)| *seen == step)
+        {
+            return Ok(());
+        }
+        match self.inner.report(trial, step, values) {
+            Err(Error::Conflict(_)) if self.defect == Defect::LetsFinishedTrialsBeWritten => Ok(()),
+            other => other,
+        }
+    }
+
+    fn set_values(&self, trial: TrialId, values: &[f64]) -> Result<()> {
+        match self.inner.set_values(trial, values) {
+            Err(Error::Conflict(_)) if self.defect == Defect::LetsFinishedTrialsBeWritten => Ok(()),
+            other => other,
+        }
+    }
+
+    fn set_error(&self, trial: TrialId, message: &str) -> Result<()> {
+        if self.defect == Defect::SwallowsTheErrorText {
+            // Reports success, records nothing — the failure mode that loses
+            // the most interesting data a tuning run produces.
+            return self.inner.get_trial(trial).map(|_| ());
+        }
+        match self.inner.set_error(trial, message) {
+            Err(Error::Conflict(_)) if self.defect == Defect::LetsFinishedTrialsBeWritten => Ok(()),
+            other => other,
+        }
+    }
+
+    fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()> {
+        let stamp = if self.defect == Defect::InventsItsOwnHeartbeatTime {
+            now_millis.wrapping_add(1)
+        } else {
+            now_millis
+        };
+        match self.inner.heartbeat(trial, stamp) {
+            Err(Error::Conflict(_)) if self.defect == Defect::LetsFinishedTrialsBeWritten => Ok(()),
+            other => other,
+        }
+    }
+
+    fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
+        self.inner.put_state(scope, blob)
+    }
+
+    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+        self.inner.get_state(scope)
+    }
+
+    fn sync(
+        &self,
+        study: StudyId,
+        cursor: Cursor,
+    ) -> Result<(Vec<crate::trial::TrialDelta>, Cursor)> {
+        match self.defect {
+            Defect::IgnoresTheSyncCursor => self.inner.sync(study, Cursor::BEGIN),
+            Defect::MovesTheCursorBackwards => {
+                let (deltas, _) = self.inner.sync(study, cursor)?;
+                Ok((deltas, Cursor::BEGIN))
+            }
+            _ => self.inner.sync(study, cursor),
+        }
+    }
+
+    fn sync_limited(
+        &self,
+        study: StudyId,
+        cursor: Cursor,
+        max_trials: usize,
+    ) -> Result<crate::storage::SyncPage> {
+        if self.defect == Defect::LosesDeltasWhenPaging {
+            let (mut deltas, next) = self.inner.sync(study, cursor)?;
+            let more = max_trials != 0 && deltas.len() > max_trials;
+            if more {
+                deltas.truncate(max_trials);
+            }
+            // The defect: the cursor covers changes this page never handed out.
+            return Ok(crate::storage::SyncPage {
+                deltas,
+                cursor: next,
+                more,
+            });
+        }
+        let mut page = self.inner.sync_limited(study, cursor, max_trials)?;
+        if self.defect == Defect::ClaimsMoreOnAFullPage
+            && max_trials != 0
+            && page.deltas.len() == max_trials
+            && !page.more
+        {
+            page.more = true;
+            page.cursor = page
+                .deltas
+                .last()
+                .map_or(cursor, |delta| Cursor::new(delta.seq));
+        }
+        Ok(page)
+    }
+
+    fn get_trial(&self, trial: TrialId) -> Result<crate::trial::FrozenTrial> {
+        self.inner.get_trial(trial)
+    }
+}

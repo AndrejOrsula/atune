@@ -5,7 +5,6 @@
 //! built by [`atune::study::StudySnapshot::recipe`]; this module is the CLI
 //! shell around it.
 
-use std::io::{self, Write as _};
 use std::path::Path;
 
 use crate::cli::RecipeArgs;
@@ -25,6 +24,8 @@ use crate::summary;
 /// in the study; [`CliError::Atune`] for a backend fault or an inconsistent
 /// lineage; [`CliError::Io`] if the output cannot be written.
 pub(crate) fn recipe(args: &RecipeArgs) -> CliResult<()> {
+    use std::io::Write as _;
+
     if !common::is_remote_storage_spec(&args.study) && !args.study.exists() {
         return Err(CliError::usage(format!(
             "no study in `{}` — run `atune run` or `atune ask` first",
@@ -49,14 +50,12 @@ pub(crate) fn recipe(args: &RecipeArgs) -> CliResult<()> {
     json.push('\n');
 
     if let Some(path) = args.out.as_deref().filter(|path| *path != Path::new("-")) {
-        let plan = atune::output::OutputPlan::new(reader.backing_paths(), &[path])?;
+        let plan = atune::output::OutputPlan::try_new(reader.backing_paths(), &[path])?;
         let mut staged = plan.stage(path)?;
         staged.file_mut().write_all(json.as_bytes())?;
         staged.publish()?;
     } else {
-        let mut stdout = io::stdout().lock();
-        stdout.write_all(json.as_bytes())?;
-        stdout.flush()?;
+        common::write_stdout(&json)?;
     }
     summary::emit_observer_status(reader.consistency(), reader.pending_finalizations());
     Ok(())

@@ -35,7 +35,7 @@ struct PatientTracker {
 /// dips for one report and is pruned by an over-eager inner rule even though it
 /// was about to recover ([prune and
 /// schedule](https://andrejorsula.github.io/atune/latest/howto/prune-and-schedule/)). Compose it over any
-/// pruner: `Patient::new(3, Arc::new(AshaPruner::new(1, 27, 3)?))`.
+/// pruner: `Patient::new(3, Arc::new(AshaPruner::try_new(1, 27, 3)?))`.
 ///
 /// # Why it tracks per-trial state
 ///
@@ -88,20 +88,20 @@ impl Patient {
 
     /// Selects which objective dimension defines "improvement" (default `0`).
     #[must_use]
-    pub fn with_objective(mut self, obj: usize) -> Self {
-        self.obj = obj;
+    pub fn with_objective(mut self, objective_index: usize) -> Self {
+        self.obj = objective_index;
         self
     }
 
     /// Updates the trial's tracker with `value` and returns its staleness — the
     /// number of consecutive reports without a new best.
     ///
-    /// A poisoned lock degrades to `0` (fully patient — never let the inner
-    /// prune), which is the safe direction.
-    fn observe(&self, trial: TrialId, value: f64, direction: Direction) -> u32 {
-        let Ok(mut trackers) = self.trackers.lock() else {
-            return 0;
-        };
+    /// Refuses to make a decision from unavailable tracker state.
+    fn observe(&self, trial: TrialId, value: f64, direction: Direction) -> Result<u32> {
+        let mut trackers = self
+            .trackers
+            .lock()
+            .map_err(|_| Self::poisoned_trackers_error())?;
         let tracker = trackers.entry(trial).or_insert_with(|| PatientTracker {
             best: direction.worst_value(),
             stale: 0,
@@ -112,15 +112,29 @@ impl Patient {
         } else {
             tracker.stale = tracker.stale.saturating_add(1);
         }
-        tracker.stale
+        Ok(tracker.stale)
+    }
+
+    /// Checks tracker availability before a population callback is invoked.
+    /// The guard is dropped here, so the mutex is never held across a callback.
+    fn ensure_trackers_available(&self) -> Result<()> {
+        self.trackers
+            .lock()
+            .map(|_| ())
+            .map_err(|_| Self::poisoned_trackers_error())
+    }
+
+    fn poisoned_trackers_error() -> Error {
+        Error::Scheduler("Patient tracker mutex is poisoned".to_owned())
     }
 
     /// Resolves the configured objective against the report's declared shape.
     ///
-    /// Patient cannot validate the selector in `with_objective` because the
-    /// study's objective count is supplied only at the scheduler seam. Fail
-    /// closed here instead of silently tracking objective zero or pretending a
-    /// missing selected value was a valid report.
+    /// Patient cannot validate `objective_index` in
+    /// [`with_objective`](Self::with_objective) because the study's objective
+    /// count is supplied only at the scheduler seam. Fail closed here instead of
+    /// silently tracking objective zero or pretending a missing selected value
+    /// was a valid report.
     fn selected_value(&self, study: &StudyView, values: &[f64]) -> Result<(Direction, f64)> {
         let direction =
             study
@@ -172,6 +186,7 @@ impl Scheduler for Patient {
             .iter()
             .map(|report| self.selected_value(study, &report.values))
             .collect::<Result<_>>()?;
+        self.ensure_trackers_available()?;
         let mut decisions = self.inner.on_population_report(study, reports)?;
         if decisions.len() != reports.len() {
             return Err(Error::Scheduler(format!(
@@ -180,10 +195,9 @@ impl Scheduler for Patient {
                 reports.len()
             )));
         }
-        for ((report, (direction, value)), response) in
-            reports.iter().zip(selected).zip(&mut decisions)
-        {
-            let stale = self.observe(report.trial.id, value, direction);
+        let report_decisions = reports.iter().zip(selected).zip(&mut decisions);
+        for ((report, (direction, value)), response) in report_decisions {
+            let stale = self.observe(report.trial.id, value, direction)?;
             if response.decision == Decision::Prune && stale < self.patience {
                 response.decision = Decision::Continue;
             }
@@ -199,7 +213,7 @@ impl Scheduler for Patient {
         values: &[f64],
     ) -> Result<Decision> {
         let (direction, value) = self.selected_value(study, values)?;
-        let stale = self.observe(trial.id, value, direction);
+        let stale = self.observe(trial.id, value, direction)?;
 
         let decision = self.inner.on_report(study, trial, step, values)?;
         if decision == Decision::Prune && stale < self.patience {
@@ -231,5 +245,156 @@ impl Scheduler for Patient {
     /// Restores the wrapped scheduler's state; Patient has no state of its own.
     fn restore_state(&self, blob: &SchedulerState) -> Result<()> {
         self.inner.restore_state(blob)
+    }
+}
+
+#[cfg(test)]
+mod poison_tests {
+    use super::Patient;
+    use crate::error::{Error, Result};
+    use crate::id::{StudyId, TrialId, TrialNumber};
+    use crate::scheduler::{
+        Command, Decision, PopulationDecision, PopulationReport, PopulationReportMode, Scheduler,
+    };
+    use crate::study::{Direction, StudyView};
+    use crate::trial::{FrozenTrial, TrialMeta};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct CallbackSpy {
+        calls: AtomicUsize,
+    }
+
+    impl Scheduler for CallbackSpy {
+        fn on_report(&self, _: &StudyView, _: &TrialMeta, _: u64, _: &[f64]) -> Result<Decision> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Decision::Prune)
+        }
+
+        fn population_report_mode(&self) -> PopulationReportMode {
+            PopulationReportMode::Batched
+        }
+
+        fn on_population_report(
+            &self,
+            _: &StudyView,
+            reports: &[PopulationReport],
+        ) -> Result<Vec<PopulationDecision>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(reports
+                .iter()
+                .map(|report| PopulationDecision {
+                    trial: report.trial.id,
+                    decision: Decision::Prune,
+                })
+                .collect())
+        }
+
+        fn on_trial_end(&self, _: &StudyView, _: &FrozenTrial) -> Result<Vec<Command>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+    }
+
+    fn poison(patient: Arc<Patient>) {
+        let join = std::thread::spawn(move || {
+            let _guard = patient.trackers.lock().unwrap();
+            panic!("poison Patient tracker mutex");
+        })
+        .join();
+        assert!(join.is_err(), "the poisoning thread must panic");
+    }
+
+    fn patient() -> (Arc<Patient>, Arc<CallbackSpy>) {
+        let inner = Arc::new(CallbackSpy {
+            calls: AtomicUsize::new(0),
+        });
+        (
+            Arc::new(Patient::new(1, Arc::<CallbackSpy>::clone(&inner))),
+            inner,
+        )
+    }
+
+    #[test]
+    fn poisoned_tracker_returns_scheduler_error_from_on_report() {
+        let (patient, inner) = patient();
+        poison(Arc::clone(&patient));
+        let view = StudyView::new(StudyId::new(1), vec![Direction::Minimize], None);
+
+        assert!(matches!(
+            patient.on_report(
+                &view,
+                &TrialMeta::new(TrialId::new(1), TrialNumber::new(0), 0),
+                1,
+                &[1.0]
+            ),
+            Err(Error::Scheduler(_))
+        ));
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn poisoned_tracker_rejects_population_before_inner_callback() {
+        let (patient, inner) = patient();
+        poison(Arc::clone(&patient));
+        let view = StudyView::new(StudyId::new(1), vec![Direction::Minimize], None);
+        let report = PopulationReport::new(
+            TrialMeta::new(TrialId::new(1), TrialNumber::new(0), 0),
+            1,
+            vec![1.0],
+        );
+
+        assert!(matches!(
+            patient.on_population_report(&view, &[report]),
+            Err(Error::Scheduler(_))
+        ));
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn poisoned_tracker_does_not_block_cleanup_callback() {
+        let (patient, inner) = patient();
+        poison(Arc::clone(&patient));
+        let view = StudyView::new(StudyId::new(1), vec![Direction::Minimize], None);
+        let trial = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), StudyId::new(1), 0);
+
+        assert_eq!(
+            patient.on_trial_end(&view, &trial).unwrap(),
+            [] as [Command; 0]
+        );
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn healthy_tracker_preserves_report_and_population_pruning() {
+        let (patient, inner) = patient();
+        let view = StudyView::new(StudyId::new(1), vec![Direction::Minimize], None);
+        let trial = TrialMeta::new(TrialId::new(1), TrialNumber::new(0), 0);
+        assert_eq!(
+            patient.on_report(&view, &trial, 1, &[1.0]).unwrap(),
+            Decision::Continue
+        );
+        assert_eq!(
+            patient.on_report(&view, &trial, 2, &[1.0]).unwrap(),
+            Decision::Prune
+        );
+
+        let population_patient = Patient::new(
+            1,
+            Arc::new(CallbackSpy {
+                calls: AtomicUsize::new(0),
+            }),
+        );
+        let report = PopulationReport::new(trial, 1, vec![1.0]);
+        let decisions = population_patient
+            .on_population_report(&view, std::slice::from_ref(&report))
+            .unwrap();
+        assert_eq!(decisions[0].decision, Decision::Continue);
+        let decisions = population_patient
+            .on_population_report(&view, &[report])
+            .unwrap();
+        assert_eq!(decisions[0].decision, Decision::Prune);
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
     }
 }

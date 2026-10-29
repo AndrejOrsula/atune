@@ -55,7 +55,10 @@
 //! [`reevaluate`]: atune::study::Study::reevaluate
 //! [`replicate_seed`]: atune::objective::TrialCtx::replicate_seed
 
-use atune::prelude::*;
+use atune::{
+    Aggregate, Budget, Direction, Error, FrozenTrial, Outcome, Pairing, ParamValue, Result, Scale,
+    SeedProtocol, Study, StudyConfig, TrialCtx,
+};
 
 /// The study's name, which is also the parity block's `study` field.
 const STUDY: &str = "multiseed";
@@ -178,7 +181,7 @@ fn main() -> Result<()> {
 
     let study = Study::builder()
         .parallelism(THREADS)
-        .budget(Budget::trials(TRIALS))
+        .budget(Budget::new_with_trials(TRIALS))
         .seed_protocol(
             SeedProtocol::new()
                 .with_tune_seeds(TUNE_SEEDS)

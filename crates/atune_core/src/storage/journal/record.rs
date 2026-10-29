@@ -1,10 +1,11 @@
 //! The on-disk record format: one JSON object per line.
 //!
 //! The virtual journal stream begins with a [`Header`], followed by JSON Lines
-//! [`OpRecord`] values. V1-v5 store that stream directly; v6 stores operations
-//! in checksummed immutable extents and publishes a bounded tip head. Physical
-//! v6 data files may contain unpublished tails, so a raw `grep` is not a
-//! committed-history query.
+//! [`OpRecord`] values. V1-v5 store that stream directly; v6 and v7 store
+//! operations in checksummed immutable extents and publish a bounded tip head.
+//! Physical data files may contain unpublished tails, so a raw `grep` is not a
+//! committed-history query. A compacted v7 journal's stream starts over at an
+//! [`Op::Base`] record that carries the whole state the compacted records built.
 //!
 //! # Why the floats are special
 //!
@@ -30,6 +31,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 
 use super::admission::{self, JournalLimits};
+use super::state::StateRepr;
 
 /// The journal format version this build writes.
 ///
@@ -67,7 +69,17 @@ use super::admission::{self, JournalLimits};
 ///   per-writer data files; extents chain by back-pointers. Writable legacy
 ///   journals migrate once after all older handles stop. Virtual offsets stay
 ///   in the header-and-operation stream; unreferenced tails never replay.
-pub(super) const FORMAT_VERSION: u32 = 6;
+/// - **v7**: online compaction. A compacted journal's header carries a
+///   [`Compaction`] and its stream starts over at one [`Op::Base`] record, so
+///   the record and byte caps count the live journal, not its lifetime. The
+///   framing is v6's. A v6 journal keeps its header until its first
+///   compaction, so older builds read it until then; new journals and
+///   migrated v1-v5 journals are v7.
+pub(super) const FORMAT_VERSION: u32 = 7;
+
+/// The first format stored as extents behind a bounded head (v6). Older
+/// formats are one JSON Lines stream in the canonical file.
+pub(super) const FIRST_EXTENT_FORMAT: u32 = 6;
 
 // =========================================================================
 // floats
@@ -337,10 +349,6 @@ pub(super) enum TerminalOutcomeOp {
 /// One line of a journal.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "kebab-case")]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a line is transiently encoded or decoded once; boxing would complicate the persisted mirror"
-)]
 pub(super) enum Line {
     /// The first line of the file.
     Header(Header),
@@ -363,18 +371,45 @@ pub(super) struct Header {
     pub created_at_millis: u64,
     /// Which worker created it.
     pub created_by: WorkerId,
+    /// The latest compaction, absent until the first one (v7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<Compaction>,
 }
 
 impl Header {
     /// The header this build writes.
-    pub(super) fn current(created_at_millis: u64, created_by: WorkerId) -> Self {
+    pub(super) fn new(created_at_millis: u64, created_by: WorkerId) -> Self {
         Self {
             format: FORMAT_VERSION,
             atune: env!("CARGO_PKG_VERSION").to_owned(),
             created_at_millis,
             created_by,
+            compaction: None,
         }
     }
+
+    /// How many times the journal has been compacted.
+    pub(super) fn generation(&self) -> u64 {
+        self.compaction
+            .as_ref()
+            .map_or(0, |compaction| compaction.generation)
+    }
+}
+
+/// Which compaction produced the journal's current stream.
+///
+/// A compaction keeps the journal's identity (`atune`, `created_at_millis`,
+/// `created_by`) and raises `generation`, which is how a reader that cached
+/// the previous header tells a compaction from a replaced file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Compaction {
+    /// One more than the previous compaction's, starting at 1.
+    pub generation: u64,
+    /// When it ran, from the compacting writer's clock.
+    pub at_millis: u64,
+    /// Which worker ran it.
+    pub by: WorkerId,
 }
 
 /// One mutation, with its provenance.
@@ -443,12 +478,24 @@ impl From<OutboxEffectKey> for OutboxEffectKeyRepr {
 
 /// One mutation.
 ///
-/// There is exactly one variant per mutating [`Storage`](crate::storage::Storage)
-/// method, and the kebab-case tag is the method's name. A state-machine audit
-/// must follow the published head; raw data files can include unpublished ops.
+/// There is one variant per mutating [`Storage`](crate::storage::Storage)
+/// method, and the kebab-case tag is the method's name, plus [`Op::Base`],
+/// which only compaction writes. A state-machine audit must follow the
+/// published head; raw data files can include unpublished ops.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub(super) enum Op {
+    /// The whole state the compacted records built (v7).
+    ///
+    /// Only compaction writes it, only as record 1 of a journal whose header
+    /// carries a `compaction`, and replay replaces its state with it rather
+    /// than applying it as a change. Its payload is the snapshot side file's
+    /// state mirror, so that mirror's serialized shape is part of the journal
+    /// format.
+    Base {
+        /// The replayed state, as a snapshot stores it.
+        state: Box<StateRepr>,
+    },
     /// A study was created.
     CreateStudy {
         /// The identity assigned by the writer (derived from replay position).
@@ -755,16 +802,19 @@ pub(super) fn decode_limited(bytes: &[u8], at_byte: u64, limits: JournalLimits) 
 mod tests {
     use super::{
         CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER, Distribution, Line, Op, OpRecord, StudyConfig,
-        StudyId, WorkerId, decode,
+        StudyId, WorkerId,
     };
     use crate::error::Error;
     use crate::space::{CatChoices, ParamSpec, SpaceSchema};
 
     fn categorical_line() -> Line {
-        let choices = CatChoices::new(["a"]).unwrap();
-        let space =
-            SpaceSchema::new([ParamSpec::new("choice", Distribution::cat(choices)).unwrap()])
-                .unwrap();
+        let choices = CatChoices::try_new(["a"]).unwrap();
+        let space = SpaceSchema::try_new([ParamSpec::try_new(
+            "choice",
+            Distribution::new_with_categorical_choices(choices),
+        )
+        .unwrap()])
+        .unwrap();
         Line::Op(OpRecord {
             seq: 1,
             worker: WorkerId::new(0),
@@ -786,7 +836,7 @@ mod tests {
             let json = serde_json::to_string(&categorical_line())
                 .unwrap()
                 .replace(old, newer);
-            let error = decode(json.as_bytes(), 17).unwrap_err();
+            let error = super::decode(json.as_bytes(), 17).unwrap_err();
             assert!(
                 matches!(
                     &error,

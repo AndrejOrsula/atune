@@ -209,7 +209,7 @@ fn a_torn_tail_from_a_non_atomic_append_is_never_applied() {
 
     // Two records: create-study (seq 1) and create-trial (seq 2).
     {
-        let writer = JournalStorage::with_options(&path, quiet_options(0)).unwrap();
+        let writer = JournalStorage::try_new_with_options(&path, quiet_options(0)).unwrap();
         let study = writer
             .create_study(StudyConfig::new("nfs").with_seed(1))
             .unwrap();
@@ -226,7 +226,7 @@ fn a_torn_tail_from_a_non_atomic_append_is_never_applied() {
     raw_append(&data_path, &record[..split]);
 
     // A reader must ignore the partial tail entirely.
-    let reader = JournalStorage::with_options(&path, quiet_options(9)).unwrap();
+    let reader = JournalStorage::try_new_with_options(&path, quiet_options(9)).unwrap();
     let before = reader.get_trial(TrialId::new(0)).unwrap();
     assert_eq!(
         before.heartbeat_millis, None,
@@ -250,7 +250,7 @@ fn a_torn_tail_from_a_non_atomic_append_is_never_applied() {
         None
     );
     let sealed = std::fs::read(&data_path).unwrap();
-    let writer = JournalStorage::with_options(&path, quiet_options(0)).unwrap();
+    let writer = JournalStorage::try_new_with_options(&path, quiet_options(0)).unwrap();
     writer.heartbeat(TrialId::new(0), 777).unwrap();
     assert_ne!(journal_support::tip_path(&path), data_path);
     assert_eq!(std::fs::read(&data_path).unwrap(), sealed);
@@ -275,9 +275,9 @@ fn a_reader_converges_once_writes_are_visible() {
     // A reader opened before the study even exists (a worker that started
     // first). Its cursor is derived from file content, not memory, so it will
     // pick up whatever the writer commits.
-    let reader = JournalStorage::with_options(&path, quiet_options(9)).unwrap();
+    let reader = JournalStorage::try_new_with_options(&path, quiet_options(9)).unwrap();
 
-    let writer = JournalStorage::with_options(&path, quiet_options(0)).unwrap();
+    let writer = JournalStorage::try_new_with_options(&path, quiet_options(0)).unwrap();
     let study = writer
         .create_study(StudyConfig::new("converge").with_seed(2))
         .unwrap();
@@ -291,7 +291,7 @@ fn a_reader_converges_once_writes_are_visible() {
     assert_eq!(deltas.len(), 8);
     // A fresh handle derives the very same cursor from the file: a cursor names
     // a position in the log, identical across clients.
-    let latecomer = JournalStorage::with_options(&path, quiet_options(7)).unwrap();
+    let latecomer = JournalStorage::try_new_with_options(&path, quiet_options(7)).unwrap();
     let (all, cursor2) = latecomer.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(all.len(), 8);
     assert_eq!(cursor, cursor2);
@@ -302,7 +302,7 @@ fn a_reader_that_sees_the_file_shrink_fails_cleanly() {
     let dir = TempDir::new("shrink");
     let path = dir.join("study.jsonl");
 
-    let reader = JournalStorage::with_options(&path, quiet_options(9)).unwrap();
+    let reader = JournalStorage::try_new_with_options(&path, quiet_options(9)).unwrap();
     let study = reader
         .create_study(StudyConfig::new("shrink").with_seed(3))
         .unwrap();
@@ -343,7 +343,7 @@ fn a_torn_snapshot_falls_back_to_the_log() {
     let snapshot_path = dir.join("study.jsonl.snapshot");
 
     let (study, trial) = {
-        let storage = JournalStorage::with_options(
+        let storage = JournalStorage::try_new_with_options(
             &path,
             JournalOptions::new()
                 .worker(WorkerId::new(0))
@@ -365,7 +365,7 @@ fn a_torn_snapshot_falls_back_to_the_log() {
     // the log is replayed in full — the study is intact.
     std::fs::write(&snapshot_path, &good[..good.len() / 2]).unwrap();
 
-    let resumed = JournalStorage::open(&path).unwrap();
+    let resumed = JournalStorage::try_new(&path).unwrap();
     assert_eq!(resumed.get_trial(trial).unwrap().state, TrialState::Waiting);
     assert_eq!(resumed.study_config(study).unwrap().name(), "snap");
 }
@@ -380,7 +380,7 @@ fn concurrent_snapshot_publishers_never_expose_a_torn_snapshot() {
     // Build a study with enough state that a snapshot is a non-trivial file.
     let expected_trials = 40_usize;
     {
-        let storage = JournalStorage::with_options(&path, quiet_options(0)).unwrap();
+        let storage = JournalStorage::try_new_with_options(&path, quiet_options(0)).unwrap();
         let study = storage
             .create_study(StudyConfig::new("race").with_seed(5))
             .unwrap();
@@ -394,7 +394,7 @@ fn concurrent_snapshot_publishers_never_expose_a_torn_snapshot() {
     // snapshot path must each be atomic, so a reader always loads a whole
     // snapshot or none — never a torn one.
     let publishers: Vec<Arc<JournalStorage>> = (1..=3)
-        .map(|w| Arc::new(JournalStorage::with_options(&path, quiet_options(w)).unwrap()))
+        .map(|w| Arc::new(JournalStorage::try_new_with_options(&path, quiet_options(w)).unwrap()))
         .collect();
 
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -422,7 +422,7 @@ fn concurrent_snapshot_publishers_never_expose_a_torn_snapshot() {
     while started.elapsed() < Duration::from_millis(400)
         || (opens <= 5 && started.elapsed() < Duration::from_secs(30))
     {
-        let reader = JournalStorage::open(&path).expect("open never sees a torn snapshot");
+        let reader = JournalStorage::try_new(&path).expect("open never sees a torn snapshot");
         let (deltas, _) = reader.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
         assert_eq!(
             deltas.len(),
@@ -456,7 +456,7 @@ fn nfs_worker_child() {
     let path = PathBuf::from(std::env::var("ATUNE_NFS_PATH").unwrap());
     let worker: u64 = std::env::var("ATUNE_NFS_WORKER").unwrap().parse().unwrap();
     let per: usize = std::env::var("ATUNE_NFS_PER").unwrap().parse().unwrap();
-    let storage = match JournalStorage::with_options(&path, quiet_options(worker)) {
+    let storage = match JournalStorage::try_new_with_options(&path, quiet_options(worker)) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("nfs worker {worker}: open failed: {err}");
@@ -494,12 +494,12 @@ fn nfs_real_filesystem_contention() {
         base.is_absolute(),
         "ATUNE_NFS_DIR must be an absolute scratch path; refusing to call a relative path live-NFS evidence"
     );
-    let dir = TempDir::borrowed(base.join(format!("run-{}", std::process::id())));
+    let dir = TempDir::new_with_path(base.join(format!("run-{}", std::process::id())));
     let filesystem = require_real_nfs_mount(dir.path());
     let path = dir.join("study.jsonl");
     // A fresh study for the workers to share.
     {
-        let storage = JournalStorage::with_options(&path, quiet_options(0)).unwrap();
+        let storage = JournalStorage::try_new_with_options(&path, quiet_options(0)).unwrap();
         let study = storage
             .create_study(StudyConfig::new("nfs-real").with_seed(1))
             .unwrap();
@@ -519,7 +519,7 @@ fn nfs_real_filesystem_contention() {
     // The observer clock is intentionally maximally skewed; reclaim is based
     // on local unchanged-epoch observation, not this shared-clock value.
     let stale_clock = Arc::new(ManualClock::new(u64::MAX));
-    let reclaimer = JournalStorage::with_options(
+    let reclaimer = JournalStorage::try_new_with_options(
         &path,
         JournalOptions::new()
             .worker(WorkerId::new(701))
@@ -587,7 +587,7 @@ fn nfs_real_filesystem_contention() {
         "every NFS worker must succeed; got {codes:?}"
     );
 
-    let storage = JournalStorage::with_options(&path, quiet_options(0)).unwrap();
+    let storage = JournalStorage::try_new_with_options(&path, quiet_options(0)).unwrap();
     let (deltas, _) = storage.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
     let mut numbers: Vec<u64> = deltas.iter().map(|d| d.trial.number.get()).collect();
     numbers.sort_unstable();

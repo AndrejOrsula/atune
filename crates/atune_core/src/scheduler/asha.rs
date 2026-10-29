@@ -16,8 +16,8 @@
 // the scheduler seam — `docs/extending/scheduler.md`;
 // the pruned-adopts-last-intermediate rule — `docs/concepts/study-and-trial.md`.
 
-use super::rung::{RungLadder, RungTable, competitors_at_rung, is_promotable};
-use super::{Decision, Scheduler, SchedulerState};
+use super::api::{Decision, FanReportMode, Scheduler, SchedulerState};
+use super::rung::{self, RungLadder, RungTable};
 use crate::error::Result;
 use crate::study::{Direction, StudyView};
 use crate::trial::TrialMeta;
@@ -38,7 +38,7 @@ pub const DEFAULT_REDUCTION_FACTOR: u32 = 3;
 ///    rung is never gated there, a safe omission — it is never wrongly pruned.)
 /// 2. Otherwise gather the values of every trial that reached this rung — from
 ///    the typed [`StudyView`], not a side-table — and apply
-///    [`is_promotable`]: promoted iff in the top `1/η`,
+///    [`is_promotable`](crate::scheduler::is_promotable): promoted iff in the top `1/η`,
 ///    with the first `η − 1` arrivals promoted optimistically so a rung baseline
 ///    can form. Promote → [`Decision::Continue`]; otherwise [`Decision::Prune`].
 ///
@@ -78,7 +78,7 @@ pub const DEFAULT_REDUCTION_FACTOR: u32 = 3;
 /// use atune_core::scheduler::AshaPruner;
 ///
 /// // Rungs at 1, 3, 9 env-steps (η = 3), finishing at 27.
-/// let asha = AshaPruner::new(1, 27, 3)?;
+/// let asha = AshaPruner::try_new(1, 27, 3)?;
 /// assert_eq!(asha.ladder().rungs(), [1, 3, 9]);
 /// # Ok::<(), atune_core::Error>(())
 /// ```
@@ -97,10 +97,10 @@ impl AshaPruner {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`](crate::error::Error::InvalidSpace) for a nonsense
-    /// ladder — see [`RungLadder::new`].
-    pub fn new(min_resource: u64, max_resource: u64, reduction_factor: u32) -> Result<Self> {
+    /// ladder — see [`RungLadder::try_new`].
+    pub fn try_new(min_resource: u64, max_resource: u64, reduction_factor: u32) -> Result<Self> {
         Ok(Self {
-            ladder: RungLadder::new(min_resource, max_resource, reduction_factor)?,
+            ladder: RungLadder::try_new(min_resource, max_resource, reduction_factor)?,
             obj: 0,
         })
     }
@@ -110,14 +110,14 @@ impl AshaPruner {
     ///
     /// # Errors
     ///
-    /// As [`new`](AshaPruner::new).
-    pub fn with_default_eta(min_resource: u64, max_resource: u64) -> Result<Self> {
-        Self::new(min_resource, max_resource, DEFAULT_REDUCTION_FACTOR)
+    /// As [`try_new`](AshaPruner::try_new).
+    pub fn try_new_with_default_eta(min_resource: u64, max_resource: u64) -> Result<Self> {
+        Self::try_new(min_resource, max_resource, DEFAULT_REDUCTION_FACTOR)
     }
 
     /// Builds an ASHA pruner from an already-constructed ladder.
     #[must_use]
-    pub const fn from_ladder(ladder: RungLadder) -> Self {
+    pub const fn new_with_ladder(ladder: RungLadder) -> Self {
         Self { ladder, obj: 0 }
     }
 
@@ -149,7 +149,13 @@ impl AshaPruner {
     ///
     /// Split out of [`on_report`](Scheduler::on_report) so it is testable without
     /// the loop.
-    fn decide(&self, view: &StudyView, step: u64, value: f64) -> Decision {
+    fn decide(
+        &self,
+        view: &StudyView,
+        reporter: crate::id::TrialNumber,
+        step: u64,
+        value: f64,
+    ) -> Decision {
         let [direction] = view.directions() else {
             return Decision::Continue; // multi-objective: nothing to rank by
         };
@@ -159,7 +165,7 @@ impl AshaPruner {
         let Some(resource) = self.ladder.resource_at(rung) else {
             return Decision::Continue;
         };
-        self.decide_in_bracket(view, resource, value, *direction, |_| true)
+        self.decide_in_bracket(view, resource, reporter, value, *direction, |_| true)
     }
 
     /// The promotion decision within one bracket, shared with
@@ -171,15 +177,20 @@ impl AshaPruner {
         &self,
         view: &StudyView,
         resource: u64,
+        reporter: crate::id::TrialNumber,
         value: f64,
         direction: Direction,
         in_bracket: impl Fn(crate::id::TrialNumber) -> bool,
     ) -> Decision {
-        let mut competing = competitors_at_rung(view, resource, self.obj, in_bracket);
-        // The reporting trial is not in the view (created after the ask-time
-        // sync), so add its own value: the rule ranks it among the occupants.
+        // A resumed reporter can already sit in the ask-time view with an
+        // earlier value at this rung; it never competes against itself.
+        let mut competing = rung::competitors_at_rung(view, resource, self.obj, |number| {
+            number != reporter && in_bracket(number)
+        });
+        // Add the reporter's current value: the rule ranks it among the
+        // occupants.
         competing.push(value);
-        if is_promotable(&competing, value, direction, self.ladder.reduction_factor()) {
+        if rung::is_promotable(&competing, value, direction, self.ladder.reduction_factor()) {
             Decision::Continue
         } else {
             Decision::Prune
@@ -187,9 +198,15 @@ impl AshaPruner {
     }
 }
 
+impl From<RungLadder> for AshaPruner {
+    fn from(ladder: RungLadder) -> Self {
+        Self::new_with_ladder(ladder)
+    }
+}
+
 impl Scheduler for AshaPruner {
-    fn fan_report_mode(&self) -> super::FanReportMode {
-        super::FanReportMode::AlignedAggregate
+    fn fan_report_mode(&self) -> FanReportMode {
+        FanReportMode::AlignedAggregate
     }
 
     /// Promotes or prunes at each rung; see the [type docs](AshaPruner).
@@ -200,14 +217,14 @@ impl Scheduler for AshaPruner {
     fn on_report(
         &self,
         study: &StudyView,
-        _trial: &TrialMeta,
+        trial: &TrialMeta,
         step: u64,
         values: &[f64],
     ) -> Result<Decision> {
         let Some(&value) = values.get(self.obj) else {
             return Ok(Decision::Continue);
         };
-        Ok(self.decide(study, step, value))
+        Ok(self.decide(study, trial.number, step, value))
     }
 
     /// `None`: the rung table is derived from the [`StudyView`], not persisted
@@ -243,14 +260,14 @@ mod tests {
     }
 
     fn meta() -> TrialMeta {
-        TrialMeta::derive(TrialId::new(9), TrialNumber::new(9), 0)
+        TrialMeta::new_with_study_seed(TrialId::new(9), TrialNumber::new(9), 0)
     }
 
     /// A trial in the top 1/η at a hand-constructed rung is promoted; one below
     /// it is pruned.
     #[test]
     fn promotes_the_top_fraction_and_prunes_the_rest_at_a_rung() {
-        let asha = AshaPruner::new(1, 27, 3).unwrap(); // rungs 1, 3, 9
+        let asha = AshaPruner::try_new(1, 27, 3).unwrap(); // rungs 1, 3, 9
         let mut v = view(Direction::Minimize);
         // Five trials that reached rung 3 with values 10..50.
         for (n, value) in [10.0, 20.0, 30.0, 40.0, 50.0].into_iter().enumerate() {
@@ -279,9 +296,27 @@ mod tests {
         );
     }
 
+    /// a resumed reporter already present in the ask-time view is removed
+    /// from its own competitor set before its current report is ranked.
+    #[test]
+    fn reporter_already_in_view_is_not_counted_twice() {
+        let asha = AshaPruner::try_new(1, 9, 2).unwrap();
+        let mut v = view(Direction::Minimize);
+        // The reporter's earlier value remains in the view on a repeated rung
+        // report. Counting it alongside the current value changes the promotion
+        // threshold and incorrectly promotes value 2.
+        v.upsert(occupant(9, &[(1, 3.0)]));
+        v.upsert(occupant(10, &[(1, 1.0)]));
+        v.upsert(occupant(11, &[(1, 3.0)]));
+        assert_eq!(
+            asha.on_report(&v, &meta(), 1, &[2.0]).unwrap(),
+            Decision::Prune
+        );
+    }
+
     #[test]
     fn the_first_trials_at_a_rung_are_promoted() {
-        let asha = AshaPruner::new(1, 27, 3).unwrap();
+        let asha = AshaPruner::try_new(1, 27, 3).unwrap();
         // Empty history, one trial: promoted (optimistic bootstrap), not a panic.
         assert_eq!(
             asha.on_report(&view(Direction::Minimize), &meta(), 1, &[0.5])
@@ -292,7 +327,7 @@ mod tests {
 
     #[test]
     fn a_diverged_trial_is_pruned_at_a_rung() {
-        let asha = AshaPruner::new(1, 27, 3).unwrap();
+        let asha = AshaPruner::try_new(1, 27, 3).unwrap();
         let mut v = view(Direction::Minimize);
         for (n, value) in [1.0, 2.0, 3.0, 4.0, 5.0].into_iter().enumerate() {
             v.upsert(occupant(n as u64, &[(1, value), (3, value)]));
@@ -305,7 +340,7 @@ mod tests {
 
     #[test]
     fn maximize_promotes_the_high_values() {
-        let asha = AshaPruner::new(1, 27, 3).unwrap();
+        let asha = AshaPruner::try_new(1, 27, 3).unwrap();
         let mut v = view(Direction::Maximize);
         for (n, value) in [10.0, 20.0, 30.0, 40.0, 50.0].into_iter().enumerate() {
             v.upsert(occupant(n as u64, &[(1, value), (3, value)]));
@@ -322,7 +357,7 @@ mod tests {
 
     #[test]
     fn multi_objective_studies_are_never_pruned() {
-        let asha = AshaPruner::new(1, 27, 3).unwrap();
+        let asha = AshaPruner::try_new(1, 27, 3).unwrap();
         let mut v = StudyView::new(STUDY, vec![Direction::Minimize, Direction::Maximize], None);
         for n in 0..5 {
             let mut t = occupant(n, &[(3, 0.0)]);
@@ -337,7 +372,7 @@ mod tests {
 
     #[test]
     fn a_single_fidelity_ladder_never_prunes_and_has_no_state() {
-        let asha = AshaPruner::new(5, 5, 3).unwrap(); // no rungs
+        let asha = AshaPruner::try_new(5, 5, 3).unwrap(); // no rungs
         assert!(asha.ladder().is_empty());
         assert_eq!(
             asha.on_report(&view(Direction::Minimize), &meta(), 5, &[1.0])
@@ -349,7 +384,7 @@ mod tests {
 
     #[test]
     fn rung_table_reads_the_view() {
-        let asha = AshaPruner::new(1, 27, 3).unwrap();
+        let asha = AshaPruner::try_new(1, 27, 3).unwrap();
         let mut v = view(Direction::Minimize);
         v.upsert(occupant(0, &[(1, 0.5), (3, 0.4), (9, 0.3)]));
         v.upsert(occupant(1, &[(1, 0.7), (3, 0.6)]));
@@ -372,8 +407,8 @@ mod tests {
     fn run_scheduled(seed: u64) -> Vec<(u64, TrialState, Option<f64>)> {
         let study = Study::builder()
             .clock(Arc::new(ManualClock::new(0)))
-            .scheduler(Arc::new(AshaPruner::new(1, 27, 3).unwrap()))
-            .budget(Budget::trials(30))
+            .scheduler(Arc::new(AshaPruner::try_new(1, 27, 3).unwrap()))
+            .budget(Budget::new_with_trials(30))
             .create(StudyConfig::new("asha-e2e").with_seed(seed))
             .unwrap();
 
@@ -402,8 +437,8 @@ mod tests {
     fn asha_prunes_through_the_loop_and_adopts_the_last_intermediate() {
         let study = Study::builder()
             .clock(Arc::new(ManualClock::new(0)))
-            .scheduler(Arc::new(AshaPruner::new(1, 27, 3).unwrap()))
-            .budget(Budget::trials(30))
+            .scheduler(Arc::new(AshaPruner::try_new(1, 27, 3).unwrap()))
+            .budget(Budget::new_with_trials(30))
             .create(StudyConfig::new("asha-adopt").with_seed(7))
             .unwrap();
         study

@@ -14,7 +14,6 @@
 //!   that no generator has to know they exist.
 
 use crate::error::{Error, Result};
-use crate::generated_doc::repo_root;
 use crate::markdown;
 use std::path::Path;
 use syn::{Attribute, Expr, ExprLit, Item, Lit, Meta};
@@ -60,7 +59,7 @@ pub fn walk_all(generator: &'static str, directory: &str) -> Result<Vec<SourceFi
 fn parse(generator: &'static str, directory: &str, skip_tests: bool) -> Result<Vec<SourceFile>> {
     let mut relative: Vec<String> = Vec::new();
     collect(
-        repo_root().join(directory).as_path(),
+        crate::generated_doc::repo_root().join(directory).as_path(),
         directory,
         skip_tests,
         &mut relative,
@@ -69,8 +68,8 @@ fn parse(generator: &'static str, directory: &str, skip_tests: bool) -> Result<V
 
     let mut parsed = Vec::with_capacity(relative.len());
     for path in relative {
-        let source =
-            std::fs::read_to_string(repo_root().join(&path)).map_err(|io| Error::io(&path, io))?;
+        let source = std::fs::read_to_string(crate::generated_doc::repo_root().join(&path))
+            .map_err(|io| Error::io(&path, io))?;
         let file = syn::parse_file(&source).map_err(|error| {
             Error::unclassifiable(generator, format!("{path} does not parse: {error}"))
         })?;
@@ -296,7 +295,7 @@ mod tests {
         let files = walk("test", "crates/atune_core/src/storage").unwrap();
         let mem = files
             .iter()
-            .find(|file| file.path == "crates/atune_core/src/storage/mem.rs")
+            .find(|file| file.path == "crates/atune_core/src/storage/mem/mem_storage.rs")
             .unwrap();
         let summary = items(&mem.file)
             .into_iter()
@@ -310,5 +309,29 @@ mod tests {
             .unwrap();
         assert!(!summary.contains('\n'), "{summary}");
         assert!(summary.len() > 10, "{summary}");
+    }
+
+    #[test]
+    fn the_walk_reads_moved_out_of_line_source_files() {
+        let files = walk("test", "crates/atune_py/src/ownership").unwrap();
+        let parked = files
+            .iter()
+            .find(|file| file.path == "crates/atune_py/src/ownership/parked.rs")
+            .expect("the out-of-line ownership module is part of the source tree");
+        let constructor = items(&parked.file).into_iter().find_map(|item| match item {
+            syn::Item::Impl(implementation)
+                if matches!(implementation.self_ty.as_ref(), syn::Type::Path(path)
+                        if path.path.is_ident("ParkedTrial")) =>
+            {
+                implementation.items.iter().find_map(|item| match item {
+                    syn::ImplItem::Fn(method) if method.sig.ident == "try_new" => {
+                        Some(method.sig.ident.to_string())
+                    }
+                    _ => None,
+                })
+            }
+            _ => None,
+        });
+        assert_eq!(constructor.as_deref(), Some("try_new"));
     }
 }

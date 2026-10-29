@@ -2,8 +2,8 @@
 //!
 //! Observers receive committed lifecycle changes. They are intentionally
 //! synchronous and non-fallible: use them to enqueue lightweight notifications,
-//! not to perform blocking I/O. A panicking observer is isolated from the study
-//! state machine and reported through [`tracing`].
+//! not to perform blocking I/O. Observer panics propagate to the caller after
+//! the lifecycle event has committed; they do not roll back that event.
 
 use crate::id::{StudyId, TrialId, TrialNumber, WorkerId};
 use crate::telemetry::OperationId;
@@ -139,11 +139,10 @@ pub enum StudyEvent {
 ///
 /// Implementations must return quickly and should not panic. Delivery is
 /// synchronous with the operation that emits it. Parallel operations and
-/// separate handles may invoke an observer concurrently. When panics unwind,
-/// observer panics are caught, logged through `tracing`, and do not become study
-/// errors; the observer stays registered and receives later events, so a
-/// deterministic panic is logged once per event. With `panic = "abort"`, a
-/// panic aborts the process.
+/// separate handles may invoke an observer concurrently. A panic unwinds to
+/// the operation that emitted the event. The event is already committed and
+/// remains committed; observer delivery does not provide rollback. With
+/// `panic = "abort"`, a panic aborts the process.
 ///
 /// Events can be delivered from inside the study's finalization, so an
 /// observer must not block on a [`Study::optimize`](crate::study::Study::optimize)
@@ -295,12 +294,5 @@ pub(crate) fn emit(observer: Option<&dyn StudyObserver>, event: StudyEvent) {
     let Some(observer) = observer else {
         return;
     };
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer.on_event(&event))).is_err()
-    {
-        tracing::warn!(
-            target: "atune_core::study",
-            event = ?event,
-            "study observer panicked; lifecycle continues"
-        );
-    }
+    observer.on_event(&event);
 }

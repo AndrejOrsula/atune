@@ -4,11 +4,7 @@
 
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Stroke, pos2};
 
-use super::paint::{
-    colorbar, cross, diamond, frame_and_axes, learner_text, nearest, paint_cartpole,
-    paint_contours, paint_distribution, paint_trials, panel_titles, point_line, pointer_params,
-    screen_mapper, titles, tooltip, trial_lines, unit_to_screen, value_name,
-};
+use super::paint;
 use super::{
     BEST, Colors, NEWEST, POLICY_HOLD, POLICY_RATE, Replay, Session, TITLE_HEIGHT, TPE_GOOD,
     UNIT_UV, compact,
@@ -46,11 +42,11 @@ impl Session {
         let painter = ui.painter_at(area);
         let problem = self.controller.config().problem.clone();
         let (title, subtitle) = self.function_titles(&problem, drawing);
-        titles(&painter, area, plot, &title, &subtitle, palette);
+        paint::titles(&painter, area, plot, &title, &subtitle, palette);
         if let Some(map) = &self.function_map {
             painter.image(map.texture.id(), plot, UNIT_UV, Color32::WHITE);
             if self.view.contours {
-                paint_contours(&painter, plot, &map.contours, palette.contour);
+                paint::paint_contours(&painter, plot, &map.contours, palette.contour);
             }
         } else if let Some(job) = &self.landscape {
             match &job.texture {
@@ -62,19 +58,33 @@ impl Session {
                 }
             }
         }
-        frame_and_axes(&painter, plot, &problem, palette);
-        colorbar(&painter, plot, Ramp::Value);
-        let to_screen = screen_mapper(&problem, plot);
+        paint::frame_and_axes(&painter, plot, &problem, palette);
+        paint::colorbar(&painter, plot, Ramp::Value);
+        let to_screen = paint::screen_mapper(&problem, plot);
         for minimizer in problem.minimizers() {
             if let Some(centre) = to_screen(minimizer) {
-                cross(&painter, centre, 6.0, Stroke::new(1.5, Color32::WHITE));
+                paint::cross(&painter, centre, 6.0, Stroke::new(1.5, Color32::WHITE));
             }
         }
-        if let Some(distribution) = self.controller.cmaes_distribution() {
-            paint_distribution(&painter.with_clip_rect(plot), plot, &distribution);
+        match self.controller.cmaes_distribution() {
+            Ok(Some(distribution)) => {
+                self.algorithm_error = None;
+                paint::paint_distribution(&painter.with_clip_rect(plot), plot, &distribution);
+            }
+            Ok(None) => self.algorithm_error = None,
+            Err(error) => self.algorithm_error = Some(error.to_string()),
+        }
+        if let Some(error) = &self.algorithm_error {
+            painter.text(
+                pos2(plot.left() + 8.0, plot.top() + 8.0),
+                Align2::LEFT_TOP,
+                format!("CMA-ES state unavailable: {error}"),
+                FontId::proportional(12.0),
+                Color32::LIGHT_RED,
+            );
         }
         let records = self.controller.records();
-        paint_trials(&painter, records, &to_screen, true);
+        paint::paint_trials(&painter, records, &to_screen, true);
         if let Some(good) = belief::tpe_good(&self.controller) {
             for record in records.iter().filter(|r| good.contains(&r.number)) {
                 if let Some(at) = to_screen(&record.params) {
@@ -110,7 +120,7 @@ impl Session {
                 .hover_pos()
                 .map(|pointer| self.function_reading(&problem, plot, pointer));
             if let Some(lines) = reading {
-                response.on_hover_ui_at_pointer(|ui| tooltip(ui, &lines));
+                response.on_hover_ui_at_pointer(|ui| paint::tooltip(ui, &lines));
             }
         }
         animating
@@ -152,17 +162,17 @@ impl Session {
         plot: Rect,
         pointer: Pos2,
     ) -> Vec<String> {
-        if let Some(record) = nearest(self.controller.records(), problem, plot, pointer) {
-            return trial_lines(problem, record);
+        if let Some(record) = paint::nearest(self.controller.records(), problem, plot, pointer) {
+            return paint::trial_lines(problem, record);
         }
-        let Some(point) = pointer_params(problem, plot, pointer) else {
+        let Some(point) = paint::pointer_params(problem, plot, pointer) else {
             return Vec::new();
         };
         vec![
-            point_line(problem, point),
+            paint::point_line(problem, point),
             format!(
                 "{} = {}",
-                value_name(problem),
+                paint::value_name(problem),
                 compact(problem.evaluate(&point))
             ),
         ]
@@ -177,7 +187,7 @@ impl Session {
         let ready = self
             .model
             .shown
-            .is_some_and(|(g, _, m)| g == self.controller.generation() && m == map);
+            .is_some_and(|key| key.generation == self.controller.generation() && key.map == map);
         let subtitle = match &self.model.picture {
             Some(picture) => {
                 let whose = if self.controller.config().sampler == SamplerChoice::GpEi {
@@ -188,14 +198,14 @@ impl Session {
                 format!(
                     "{whose} · {} trials · {}",
                     picture.points,
-                    learner_text(&problem, map.reading())
+                    paint::learner_text(&problem, map.reading())
                 )
             }
             None if ready => format!("appears after {} completed trials", belief::MIN_POINTS),
             None => "fitting…".to_owned(),
         };
-        let title = learner_text(&problem, map.title());
-        titles(&painter, area, plot, &title, &subtitle, palette);
+        let title = paint::learner_text(&problem, map.title());
+        paint::titles(&painter, area, plot, &title, &subtitle, palette);
         let ramp = match map {
             ModelMap::Deviation => Ramp::Deviation,
             ModelMap::Improvement => Ramp::Improvement,
@@ -204,40 +214,40 @@ impl Session {
         if let Some(picture) = &self.model.picture {
             painter.image(picture.texture.id(), plot, UNIT_UV, Color32::WHITE);
             if self.view.contours {
-                paint_contours(&painter, plot, &picture.contours, palette.contour);
+                paint::paint_contours(&painter, plot, &picture.contours, palette.contour);
             }
         } else {
             painter.rect_filled(plot, 0.0, palette.empty);
         }
-        frame_and_axes(&painter, plot, &problem, palette);
-        colorbar(&painter, plot, ramp);
-        let to_screen = screen_mapper(&problem, plot);
+        paint::frame_and_axes(&painter, plot, &problem, palette);
+        paint::colorbar(&painter, plot, ramp);
+        let to_screen = paint::screen_mapper(&problem, plot);
         let records = self.controller.records();
-        paint_trials(&painter, records, &to_screen, false);
+        paint::paint_trials(&painter, records, &to_screen, false);
         if let Some(at) = self.controller.best().and_then(|b| to_screen(&b.params)) {
             painter.circle_stroke(at, 7.5, Stroke::new(2.5, BEST));
         }
         if let Some(marker) = self.model.picture.as_ref().and_then(|p| p.marker) {
-            let at = unit_to_screen(plot, marker[0], marker[1]);
-            diamond(&painter, at, 7.0);
+            let at = paint::unit_to_screen(plot, marker[0], marker[1]);
+            paint::diamond(&painter, at, 7.0);
         }
         let response = ui.interact(plot, ui.scope_id().with("atune-model-map"), Sense::hover());
         let reading = response.hover_pos().and_then(|pointer| {
             self.model.picture.as_ref()?;
-            if let Some(record) = nearest(records, &problem, plot, pointer) {
-                let lines = trial_lines(&problem, record);
+            if let Some(record) = paint::nearest(records, &problem, plot, pointer) {
+                let lines = paint::trial_lines(&problem, record);
                 let unit = heatmap::unit_point(&problem, &record.params)?;
                 let at = lines.len();
                 return Some((lines, unit, at));
             }
-            let point = pointer_params(&problem, plot, pointer)?;
+            let point = paint::pointer_params(&problem, plot, pointer)?;
             let unit = heatmap::unit_point(&problem, &point)?;
             Some((
                 vec![
-                    point_line(&problem, point),
+                    paint::point_line(&problem, point),
                     format!(
                         "{} = {}",
-                        value_name(&problem),
+                        paint::value_name(&problem),
                         compact(problem.evaluate(&point))
                     ),
                 ],
@@ -256,7 +266,7 @@ impl Session {
                 ui.ctx().request_repaint();
             }
             lines.insert(at, line);
-            response.on_hover_ui_at_pointer(|ui| tooltip(ui, &lines));
+            response.on_hover_ui_at_pointer(|ui| paint::tooltip(ui, &lines));
         }
     }
 
@@ -384,14 +394,14 @@ impl Session {
             pos2(area.right() - 6.0, area.bottom() - 2.0),
         );
         let Some(replay) = &self.replay else {
-            panel_titles(
+            paint::panel_titles(
                 &painter,
                 area,
                 "Best policy",
                 "appears after the first completed trial",
                 palette,
             );
-            paint_cartpole(&painter, scene, None, palette);
+            paint::paint_cartpole(&painter, scene, None, palette);
             return false;
         };
         let params = problem
@@ -401,7 +411,7 @@ impl Session {
             .map(|(bound, value)| format!("{} {value:.2}", bound.label))
             .collect::<Vec<_>>()
             .join(" · ");
-        panel_titles(
+        paint::panel_titles(
             &painter,
             area,
             &format!("Best policy · trial {}", replay.number),
@@ -426,7 +436,7 @@ impl Session {
             let step = ((elapsed * POLICY_RATE).floor() as usize).min(steps);
             (step, true)
         };
-        paint_cartpole(&painter, scene, replay.states.get(step), palette);
+        paint::paint_cartpole(&painter, scene, replay.states.get(step), palette);
         let ending = if steps < cartpole::MAX_STEPS as usize {
             "the pole falls"
         } else {
@@ -462,7 +472,7 @@ impl Session {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
         let problem = self.controller.config().problem.clone();
-        let to_params = |pos: Pos2| pointer_params(&problem, plot, pos);
+        let to_params = |pos: Pos2| paint::pointer_params(&problem, plot, pos);
         let radius = self.brush.size.radius();
         let add = |stroke: &mut Vec<[f64; 2]>, pos: Option<Pos2>| {
             let Some(point) = pos.and_then(to_params) else {

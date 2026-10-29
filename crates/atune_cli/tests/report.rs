@@ -15,6 +15,15 @@
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(unix)]
+use std::fs::File;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::process::{Command, Output, Stdio};
+
 use atune::space::{
     Assignment, Distribution, Open, ParamSpec, ParamValue, Scale, SpacePolicy, SpaceSchema,
 };
@@ -26,7 +35,7 @@ use atune::trial::TrialTemplate;
 /// intermediate curve on the first), one pruned, one failed. Drops the write
 /// handle before returning so a reader can open the journal.
 fn populate(path: &Path) {
-    let storage = Arc::new(JournalStorage::open(path).unwrap());
+    let storage = Arc::new(JournalStorage::try_new(path).unwrap());
     let cfg = StudyConfig::new("cli-report-study")
         .with_seed(7)
         .with_directions([Direction::Maximize])
@@ -54,11 +63,25 @@ fn populate(path: &Path) {
     study.tell_failed(ctx, "diverged").unwrap();
 }
 
+#[cfg(unix)]
+fn output_with_closed_stdout(args: &[&str], study: &Path) -> Output {
+    let (reader, writer) = UnixStream::pair().unwrap();
+    drop(reader);
+    let stdout = Stdio::from(File::from(OwnedFd::from(writer)));
+
+    Command::new(assert_cmd::cargo::cargo_bin("atune"))
+        .args(args)
+        .arg(study)
+        .stdout(stdout)
+        .output()
+        .unwrap()
+}
+
 /// Builds a constrained minimizing study where the objective-best trial is
 /// infeasible and a later trial never declared constraints. Read-only viewers
 /// must use the hydrated snapshot's feasibility-first winner (#1).
 fn populate_constrained(path: &Path) {
-    let storage = Arc::new(JournalStorage::open(path).unwrap());
+    let storage = Arc::new(JournalStorage::try_new(path).unwrap());
     let cfg = StudyConfig::new("cli-constrained-study")
         .with_directions([Direction::Minimize])
         .unwrap();
@@ -78,7 +101,7 @@ fn populate_constrained(path: &Path) {
 /// least-violating trials #1 and #2 trade objectives and must be the only
 /// canonical front members, in trial-number order.
 fn populate_constrained_multi(path: &Path) {
-    let storage = Arc::new(JournalStorage::open(path).unwrap());
+    let storage = Arc::new(JournalStorage::try_new(path).unwrap());
     let cfg = StudyConfig::new("cli-multi-constrained")
         .with_directions([Direction::Minimize, Direction::Minimize])
         .unwrap();
@@ -105,12 +128,15 @@ fn populate_constrained_multi(path: &Path) {
 /// The report must replay that policy just as `doctor` does, suppressing the
 /// policy-free boundary advice on the already-braked side.
 fn populate_policy(path: &Path) {
-    let storage = Arc::new(JournalStorage::open(path).unwrap());
-    let schema =
-        SpaceSchema::new([ParamSpec::new("x", Distribution::float(0.0, 100.0).unwrap()).unwrap()])
-            .unwrap();
+    let storage = Arc::new(JournalStorage::try_new(path).unwrap());
+    let schema = SpaceSchema::try_new([ParamSpec::try_new(
+        "x",
+        Distribution::try_new_with_float(0.0, 100.0).unwrap(),
+    )
+    .unwrap()])
+    .unwrap();
     let policy = SpacePolicy::new()
-        .insert("x", Open::linear(0.0..=100.0).up().limit(..=150.0))
+        .insert("x", Open::new_with_linear(0.0..=100.0).up().limit(..=150.0))
         .unwrap();
     let cfg = StudyConfig::new("cli-policy-study")
         .with_directions([Direction::Minimize])
@@ -130,7 +156,9 @@ fn populate_policy(path: &Path) {
     {
         let mut assignment = Assignment::new();
         assignment.insert("x", ParamValue::F64(x));
-        study.enqueue(TrialTemplate::fixed(assignment)).unwrap();
+        study
+            .enqueue(TrialTemplate::new_with_fixed_params(assignment))
+            .unwrap();
     }
     for objective in 0..16_u64 {
         let mut ctx = study.ask().unwrap().unwrap();
@@ -205,6 +233,29 @@ fn report_to_stdout_streams_the_html() {
     assert!(html.starts_with("<!DOCTYPE html>"));
     assert!(html.contains("cli-report-study"));
     assert!(html.contains("<svg"));
+}
+
+#[cfg(unix)]
+#[test]
+fn closed_stdout_is_normal_termination_for_report_and_importance() {
+    let dir = tempfile::tempdir().unwrap();
+    let atj = dir.path().join("s.atj");
+    populate(&atj);
+
+    let outputs = ["report", "importance"].map(|command| {
+        (
+            command,
+            output_with_closed_stdout(&[command, "--study"], &atj),
+        )
+    });
+    for (command, output) in outputs {
+        assert!(
+            output.status.success(),
+            "{command} stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty(), "{command} wrote stderr on EPIPE");
+    }
 }
 
 #[test]

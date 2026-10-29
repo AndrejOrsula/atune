@@ -41,9 +41,7 @@
 )]
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
-use super::{
-    PedAnova, evaluate, evaluate_conditional, normalized, param_importances, top_quantile,
-};
+use super::{PedAnova, normalized, param_importances};
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::sampler::Grid;
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
@@ -109,7 +107,7 @@ fn get(importances: &[(String, f64)], name: &str) -> f64 {
 /// ahead of a feasible trial.
 #[test]
 fn constrained_target_population_excludes_infeasible_objective_winner() {
-    let dist = Distribution::float(0.0, 10.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 10.0).unwrap();
     let assignment = |value| {
         let mut params = Assignment::new();
         params.insert("x", ParamValue::F64(value));
@@ -138,7 +136,7 @@ fn constrained_target_population_excludes_infeasible_objective_winner() {
     feasible_b.constraints = vec![-1.0];
 
     let trials = vec![(&infeasible, 0.0), (&feasible_a, 10.0), (&feasible_b, 20.0)];
-    let top = top_quantile(&trials, Direction::Minimize);
+    let top = super::evaluator::top_quantile(&trials, Direction::Minimize);
     assert_eq!(top, vec![1, 2]);
 }
 
@@ -147,7 +145,7 @@ fn constrained_target_population_excludes_infeasible_objective_winner() {
 /// to a dimension that has not reached feasibility.
 #[test]
 fn equal_constraint_violation_uses_trial_number_only() {
-    let dist = Distribution::float(0.0, 10.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 10.0).unwrap();
     let assignment = |value| {
         let mut params = Assignment::new();
         params.insert("x", ParamValue::F64(value));
@@ -176,7 +174,10 @@ fn equal_constraint_violation_uses_trial_number_only() {
     third.constraints = vec![1.0];
 
     let trials = vec![(&first, 10.0), (&second, 0.0), (&third, 5.0)];
-    assert_eq!(top_quantile(&trials, Direction::Minimize), vec![0, 1]);
+    assert_eq!(
+        super::evaluator::top_quantile(&trials, Direction::Minimize),
+        vec![0, 1]
+    );
 }
 
 /// The member boundary is trial-number ordered when an equal-violation group
@@ -184,7 +185,7 @@ fn equal_constraint_violation_uses_trial_number_only() {
 /// must not admit a later trial past the boundary.
 #[test]
 fn equal_constraint_violation_uses_trial_number_at_cutoff() {
-    let dist = Distribution::float(0.0, 10.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 10.0).unwrap();
     let mut rows = Vec::new();
     for number in 0..6u64 {
         let mut params = Assignment::new();
@@ -208,18 +209,66 @@ fn equal_constraint_violation_uses_trial_number_at_cutoff() {
         .map(|trial| (trial, trial.single_objective_value().unwrap()))
         .collect();
 
-    assert_eq!(top_quantile(&trials, Direction::Minimize), vec![0, 1]);
+    assert_eq!(
+        super::evaluator::top_quantile(&trials, Direction::Minimize),
+        vec![0, 1]
+    );
+}
+
+/// Finite constraint vectors remain ranked when their scalar sums overflow.
+#[test]
+fn overflowing_constraint_sums_keep_importance_quality_order() {
+    let dist = Distribution::try_new_with_float(0.0, 10.0).unwrap();
+    let mut worse_params = Assignment::new();
+    worse_params.insert("x", ParamValue::F64(0.0));
+    let mut worse = complete(
+        0,
+        worse_params,
+        BTreeMap::from([("x".to_owned(), dist.clone())]),
+        0.0,
+    );
+    worse.constraints = vec![1.5e308, 1.0e308];
+
+    let mut better_params = Assignment::new();
+    better_params.insert("x", ParamValue::F64(1.0));
+    let mut better = complete(
+        1,
+        better_params,
+        BTreeMap::from([("x".to_owned(), dist.clone())]),
+        10.0,
+    );
+    better.constraints = vec![1.0e308, 1.0e308];
+
+    let mut middle_params = Assignment::new();
+    middle_params.insert("x", ParamValue::F64(2.0));
+    let mut middle = complete(
+        2,
+        middle_params,
+        BTreeMap::from([("x".to_owned(), dist)]),
+        20.0,
+    );
+    middle.constraints = vec![1.2e308, 1.0e308];
+
+    let trials = vec![(&worse, 0.0), (&better, 10.0), (&middle, 20.0)];
+    assert_eq!(
+        super::evaluator::top_quantile(&trials, Direction::Minimize),
+        vec![1, 2]
+    );
 }
 
 /// The study-facing importance entry point reads one canonical hydrated
 /// snapshot; the raw `StudyView` function remains the compatibility seam.
 #[test]
 fn snapshot_importance_uses_the_hydrated_population() {
-    let space =
-        SpaceSchema::new([ParamSpec::new("x", Distribution::int(0, 2).unwrap()).unwrap()]).unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new(
+        "x",
+        Distribution::try_new_with_int(0, 2).unwrap(),
+    )
+    .unwrap()])
+    .unwrap();
     let study = Study::builder()
-        .sampler(Arc::new(Grid::new(space).unwrap()))
-        .budget(Budget::trials(3))
+        .sampler(Arc::new(Grid::try_new(space).unwrap()))
+        .budget(Budget::new_with_trials(3))
         .create(StudyConfig::new("snapshot-importance"))
         .unwrap();
     study
@@ -237,7 +286,7 @@ fn snapshot_importance_uses_the_hydrated_population() {
         .filter_map(|trial| trial.single_objective_value().map(|value| (trial, value)))
         .collect();
     assert_eq!(
-        top_quantile(&hydrated_trials, Direction::Minimize),
+        super::evaluator::top_quantile(&hydrated_trials, Direction::Minimize),
         vec![1, 2]
     );
 
@@ -246,7 +295,10 @@ fn snapshot_importance_uses_the_hydrated_population() {
         .completed()
         .filter_map(|trial| trial.single_objective_value().map(|value| (trial, value)))
         .collect();
-    assert_eq!(top_quantile(&raw_trials, Direction::Minimize), vec![0, 1]);
+    assert_eq!(
+        super::evaluator::top_quantile(&raw_trials, Direction::Minimize),
+        vec![0, 1]
+    );
     assert_eq!(
         super::param_importances_snapshot(&snapshot, 0).unwrap(),
         param_importances(snapshot.view(), 0).unwrap()
@@ -257,7 +309,7 @@ fn snapshot_importance_uses_the_hydrated_population() {
 /// single-objective study and must not alter its importances.
 #[test]
 fn single_objective_importance_rejects_extra_values() {
-    let dist = Distribution::float(0.0, 10.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 10.0).unwrap();
     let make = |number: u64, x: f64| {
         let mut params = Assignment::new();
         params.insert("x", ParamValue::F64(x));
@@ -286,7 +338,7 @@ fn single_objective_importance_rejects_extra_values() {
 /// two-objective study and must not alter either objective's importances.
 #[test]
 fn multi_objective_importance_rejects_extra_values() {
-    let dist = Distribution::float(0.0, 10.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 10.0).unwrap();
     let make = |number: u64, x: f64| {
         let mut params = Assignment::new();
         params.insert("x", ParamValue::F64(x));
@@ -343,8 +395,8 @@ fn multi_objective_importance_rejects_extra_values() {
 /// divergence is zero.
 #[test]
 fn hand_derived_categorical_golden() {
-    let c1 = Distribution::cat_labels(["a", "b"]).unwrap();
-    let c2 = Distribution::cat_labels(["x", "y"]).unwrap();
+    let c1 = Distribution::try_new_with_categorical_labels(["a", "b"]).unwrap();
+    let c2 = Distribution::try_new_with_categorical_labels(["x", "y"]).unwrap();
     // (c1 index, c2 index) for the eight enqueued trials.
     let rows = [
         (0, 0),
@@ -395,7 +447,7 @@ fn hand_derived_categorical_golden() {
 /// (minimize), ten trials. Optuna computes `importance = 0.13399993908456437`.
 #[test]
 fn numeric_path_golden() {
-    let dist = Distribution::float(0.0, 10.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 10.0).unwrap();
     let xs = [0.1, 0.5, 0.9, 1.3, 2.0, 3.5, 5.0, 6.5, 8.0, 9.7];
     let trials = xs
         .iter()
@@ -638,9 +690,9 @@ fn realistic_golden() {
         ),
     ];
 
-    let x1 = Distribution::float(-10.0, 10.0).unwrap();
-    let x2 = Distribution::float_log(1e-3, 1e3).unwrap();
-    let c = Distribution::cat_labels(["a", "b", "c"]).unwrap();
+    let x1 = Distribution::try_new_with_float(-10.0, 10.0).unwrap();
+    let x2 = Distribution::try_new_with_log_float(1e-3, 1e3).unwrap();
+    let c = Distribution::try_new_with_categorical_labels(["a", "b", "c"]).unwrap();
     let choice = |label: &str| match label {
         "a" => 0,
         "b" => 1,
@@ -703,9 +755,9 @@ fn realistic_golden() {
 fn realistic_golden_global_reference() {
     // Same 40 trials, condensed: reuse the builder from the local golden by
     // reconstructing the view here.
-    let x1 = Distribution::float(-10.0, 10.0).unwrap();
-    let x2 = Distribution::float_log(1e-3, 1e3).unwrap();
-    let c = Distribution::cat_labels(["a", "b", "c"]).unwrap();
+    let x1 = Distribution::try_new_with_float(-10.0, 10.0).unwrap();
+    let x2 = Distribution::try_new_with_log_float(1e-3, 1e3).unwrap();
+    let c = Distribution::try_new_with_categorical_labels(["a", "b", "c"]).unwrap();
     let rows: [(f64, f64, u32, f64); 40] = [
         (-2.50919762305275, 506.1576888752306, 0, 6.334846350772088),
         (
@@ -860,7 +912,7 @@ fn realistic_golden_global_reference() {
         })
         .collect();
 
-    let raw = evaluate(&view_of(trials), 0, false).unwrap();
+    let raw = super::evaluator::evaluate(&view_of(trials), 0, false).unwrap();
     assert!(
         (get(&raw, "x1") - 0.114_975_586_511_554_07).abs() < 1e-6,
         "x1 = {}",
@@ -895,7 +947,7 @@ fn is_deterministic() {
 /// Two or fewer trials cannot carve out a top set: every importance is 0.0.
 #[test]
 fn few_trials_are_all_zero() {
-    let dist = Distribution::float(0.0, 10.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 10.0).unwrap();
     let one = |number: u64, x: f64| {
         let mut params = Assignment::new();
         params.insert("x", ParamValue::F64(x));
@@ -923,8 +975,8 @@ fn few_trials_are_all_zero() {
 /// real one.
 #[test]
 fn single_valued_param_is_zero() {
-    let x = Distribution::float(0.0, 10.0).unwrap();
-    let pinned = Distribution::cat_labels(["only"]).unwrap(); // one choice -> single-valued
+    let x = Distribution::try_new_with_float(0.0, 10.0).unwrap();
+    let pinned = Distribution::try_new_with_categorical_labels(["only"]).unwrap(); // one choice -> single-valued
     let xs = [0.1, 0.5, 0.9, 1.3, 2.0, 3.5, 5.0, 6.5, 8.0, 9.7];
     let trials = xs
         .iter()
@@ -953,8 +1005,8 @@ fn single_valued_param_is_zero() {
 /// intersection — handled without a panic, never mis-encoded.
 #[test]
 fn define_by_run_param_is_excluded_without_panic() {
-    let x = Distribution::float(0.0, 10.0).unwrap();
-    let extra = Distribution::float(0.0, 1.0).unwrap();
+    let x = Distribution::try_new_with_float(0.0, 10.0).unwrap();
+    let extra = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let xs = [0.1, 0.5, 0.9, 1.3, 2.0, 3.5, 5.0, 6.5, 8.0, 9.7];
     let trials = xs
         .iter()
@@ -983,7 +1035,7 @@ fn define_by_run_param_is_excluded_without_panic() {
 /// An out-of-range objective index is a typed error, not a panic.
 #[test]
 fn objective_out_of_range_errors() {
-    let dist = Distribution::float(0.0, 10.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 10.0).unwrap();
     let mut params = Assignment::new();
     params.insert("x", ParamValue::F64(1.0));
     let trial = complete(0, params, BTreeMap::from([("x".to_owned(), dist)]), 1.0);
@@ -1002,11 +1054,11 @@ fn objective_out_of_range_errors() {
 /// The objective is minimized and dominated by `x`, with the other parameters
 /// contributing progressively less, so the importances are non-degenerate.
 fn mixed_study(n: u64, seed: u64) -> (Vec<FrozenTrial>, [&'static str; 3]) {
-    let x_dist = Distribution::float(-5.0, 5.0).unwrap();
-    let lr_dist = Distribution::float_log(1e-4, 1e-1).unwrap();
-    let depth_dist = Distribution::int(1, 12).unwrap();
+    let x_dist = Distribution::try_new_with_float(-5.0, 5.0).unwrap();
+    let lr_dist = Distribution::try_new_with_log_float(1e-4, 1e-1).unwrap();
+    let depth_dist = Distribution::try_new_with_int(1, 12).unwrap();
     let opts = ["adam", "sgd", "rmsprop"];
-    let opt_dist = Distribution::cat_labels(opts).unwrap();
+    let opt_dist = Distribution::try_new_with_categorical_labels(opts).unwrap();
     let opt_bonus = [0.0, 0.3, 0.6];
 
     let mut rng = SplitMix64::new(seed);
@@ -1082,8 +1134,8 @@ impl SplitMix64 {
 /// grid must rank `wide` strictly above it.
 #[test]
 fn a_float_range_wider_than_f64_max_still_resolves_importance() {
-    let wide = Distribution::float(f64::MIN, f64::MAX).unwrap();
-    let narrow = Distribution::float(0.0, 1.0).unwrap();
+    let wide = Distribution::try_new_with_float(f64::MIN, f64::MAX).unwrap();
+    let narrow = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let dists: BTreeMap<String, Distribution> = [
         ("wide".to_owned(), wide.clone()),
         ("narrow".to_owned(), narrow),
@@ -1119,30 +1171,20 @@ fn a_float_range_wider_than_f64_max_still_resolves_importance() {
 
 // ----------------------------------------- 4. live-Optuna cross-check
 
-/// `true` if `python3 -c "import optuna"` succeeds — the gate for the
-/// cross-check, matching the Optuna export round-trip's probe-and-skip.
-fn optuna_importable() -> bool {
-    std::process::Command::new("python3")
-        .args(["-c", "import optuna"])
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
-}
-
 /// The strongest proof of faithfulness: on a freshly generated mixed-kind study,
 /// `atune`'s `param_importances` and Optuna's `PedAnovaImportanceEvaluator`
-/// (fed the *same* trials) must agree to 1e-6. Skipped, with a notice, when
-/// Optuna is not importable.
+/// (fed the *same* trials) must agree to 1e-6.
+///
+/// Part of the explicit Optuna interop gate, like the Optuna round trips: it
+/// runs the interpreter `ATUNE_OPTUNA_PYTHON` names, and a missing Optuna
+/// fails it rather than letting it pass without running.
 #[test]
+#[ignore = "requires Optuna 5.0.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
 fn cross_check_against_live_optuna() {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
 
-    if !optuna_importable() {
-        eprintln!("skipping PED-ANOVA cross-check: `python3 -c import optuna` failed");
-        return;
-    }
-
+    let python = std::env::var_os("ATUNE_OPTUNA_PYTHON").unwrap_or_else(|| "python3".into());
     let (trials, opts) = mixed_study(64, 0xA71E_5EED);
 
     // Build the exchange document: parameter specs plus every trial, with the
@@ -1175,6 +1217,7 @@ fn cross_check_against_live_optuna() {
 
     const SCRIPT: &str = r#"
 import optuna, json, sys
+assert optuna.__version__ == "5.0.0", optuna.__version__
 optuna.logging.set_verbosity(optuna.logging.CRITICAL)
 from optuna.distributions import FloatDistribution, IntDistribution, CategoricalDistribution
 from optuna.trial import create_trial
@@ -1204,14 +1247,14 @@ imp = PedAnovaImportanceEvaluator().evaluate(study)
 print(json.dumps(dict(imp)))
 "#;
 
-    let mut child = Command::new("python3")
+    let mut child = Command::new(&python)
         .arg("-c")
         .arg(SCRIPT)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn python3");
+        .expect("spawn the Optuna interpreter");
     child
         .stdin
         .take()
@@ -1267,8 +1310,8 @@ print(json.dumps(dict(imp)))
 /// identically.
 #[test]
 fn conditional_hand_derived_golden() {
-    let kind = Distribution::cat_labels(["a", "b"]).unwrap();
-    let sub = Distribution::cat_labels(["p", "q"]).unwrap();
+    let kind = Distribution::try_new_with_categorical_labels(["a", "b"]).unwrap();
+    let sub = Distribution::try_new_with_categorical_labels(["p", "q"]).unwrap();
     // (kind index, sub index when kind = a, objective).
     let rows = [
         (0, Some(0), 0.0),
@@ -1336,8 +1379,8 @@ fn conditional_matches_default_on_fixed_space() {
         let (trials, _) = mixed_study(n, seed);
         let view = view_of(trials);
         for local in [true, false] {
-            let default = evaluate(&view, 0, local).unwrap();
-            let conditional = evaluate_conditional(&view, 0, local).unwrap();
+            let default = super::evaluator::evaluate(&view, 0, local).unwrap();
+            let conditional = super::evaluator::evaluate_conditional(&view, 0, local).unwrap();
             assert_eq!(default.len(), conditional.len());
             for ((d_name, d_value), (c_name, c_value)) in default.iter().zip(&conditional) {
                 assert_eq!(d_name, c_name);
@@ -1357,9 +1400,9 @@ fn conditional_matches_default_on_fixed_space() {
 /// single-valued parameter scores `0.0`. Tiny studies score everything `0.0`.
 #[test]
 fn conditional_regime_edge_cases() {
-    let x = Distribution::float(0.0, 10.0).unwrap();
-    let narrow = Distribution::float(0.0, 5.0).unwrap();
-    let fixed = Distribution::int(3, 3).unwrap();
+    let x = Distribution::try_new_with_float(0.0, 10.0).unwrap();
+    let narrow = Distribution::try_new_with_float(0.0, 5.0).unwrap();
+    let fixed = Distribution::try_new_with_int(3, 3).unwrap();
     let trials: Vec<FrozenTrial> = (0..12_u32)
         .map(|number| {
             let v = f64::from(number);
@@ -1456,8 +1499,8 @@ fn conditional_regime_edge_cases() {
 /// The default evaluator drops `y` (absent from the `b` trials) entirely.
 #[test]
 fn conditional_branch_presence_hand_derived_score() {
-    let kind = Distribution::cat_labels(["a", "b"]).unwrap();
-    let y = Distribution::cat_labels(["0", "1", "2"]).unwrap();
+    let kind = Distribution::try_new_with_categorical_labels(["a", "b"]).unwrap();
+    let y = Distribution::try_new_with_categorical_labels(["0", "1", "2"]).unwrap();
     let view_with = |n_absent: usize| {
         // (y index on the `a` branch, or `None` for a `b` trial; objective).
         let branch =
@@ -1507,7 +1550,7 @@ fn conditional_branch_presence_hand_derived_score() {
     assert_eq!(default.len(), 1, "{default:?}");
     assert_eq!(default[0].0, "kind");
     assert_eq!(get(&default, "kind"), get(&conditional, "kind"));
-    assert_eq!(evaluate(&view, 0, true).unwrap(), default);
+    assert_eq!(super::evaluator::evaluate(&view, 0, true).unwrap(), default);
 
     // More absent trials dilute `y`'s region share: same branch, same top set,
     // smaller score.
@@ -1525,11 +1568,11 @@ fn conditional_branch_presence_hand_derived_score() {
 /// under `tree`, `width` (float) under `mlp` and `tree`.
 fn conditional_study(n: u64, seed: u64) -> (Vec<FrozenTrial>, [&'static str; 3]) {
     let models = ["mlp", "tree", "linear"];
-    let model_dist = Distribution::cat_labels(models).unwrap();
-    let x_dist = Distribution::float(-5.0, 5.0).unwrap();
-    let lr_dist = Distribution::float_log(1e-4, 1e-1).unwrap();
-    let depth_dist = Distribution::int(1, 12).unwrap();
-    let width_dist = Distribution::float(0.0, 1.0).unwrap();
+    let model_dist = Distribution::try_new_with_categorical_labels(models).unwrap();
+    let x_dist = Distribution::try_new_with_float(-5.0, 5.0).unwrap();
+    let lr_dist = Distribution::try_new_with_log_float(1e-4, 1e-1).unwrap();
+    let depth_dist = Distribution::try_new_with_int(1, 12).unwrap();
+    let width_dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let base = [0.5, 0.2, 1.0];
 
     let mut rng = SplitMix64::new(seed);

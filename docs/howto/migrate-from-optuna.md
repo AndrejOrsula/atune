@@ -100,10 +100,14 @@ meaning rather than in spelling:
 - **`callbacks=` requires `n_jobs=1`** and raises otherwise. A callback runs on the
   thread that finished the trial and the `Study` handle is not thread-safe, so the
   combination is refused instead of failing inside your callback.
+  If a callback raises, later callbacks for that trial are skipped, the run
+  continues, and atune re-raises the first Python exception after the run; the
+  already recorded trial state does not change.
 - **`catch=` only silences the re-raise.** atune's default is already stronger than
-  Optuna's fail-fast: the run always completes, every raising trial is recorded
-  `failed`, and the first exception is re-raised afterwards. `catch=` drops that
-  final raise; it cannot make a study end sooner or later.
+  Optuna's fail-fast: the run always completes, every trial whose Python
+  objective raises an exception is recorded `failed`, and the first exception
+  is re-raised afterwards. `catch=` drops that final raise; it cannot make a
+  study end sooner or later.
 
 `gc_after_trial=` and `show_progress_bar=` do not exist.
 

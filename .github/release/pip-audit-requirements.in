@@ -1,0 +1,8 @@
+# Direct pin for the CI Python lock advisory scan (rust.yml `deny` job).
+pip-audit==2.9.0
+
+# filelock 4.2.1 fixes GHSA-8mx5-7m5m-r77g and GHSA-69hj-f68j-2879 (2026-10-28),
+# which affect every earlier release, and requires Python >=3.11; the scan runs
+# on CI's pinned CPython 3.12, so this lock starts at 3.11 (check_python_locks.py).
+# https://pypi.org/project/filelock/4.2.1/
+filelock==4.2.1

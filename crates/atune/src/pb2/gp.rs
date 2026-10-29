@@ -20,13 +20,13 @@
 //!
 //! Two constructors:
 //!
-//! - [`TvGp::with_hyperparameters`] — explicit `(ε, ℓ, σ_f², σ_n²)` and **no**
+//! - [`TvGp::try_new_with_hyperparameters`] — explicit `(ε, ℓ, σ_f², σ_n²)` and **no**
 //!   standardization (targets used verbatim). This is the seam the exact
 //!   goldens pin.
-//! - [`TvGp::fit`] — the deterministic heuristic fit the scheduler uses:
+//! - [`TvGp::try_new`] — the deterministic heuristic fit the scheduler uses:
 //!   standardize `y` to zero mean / unit variance, take `ℓ` as the **median
 //!   pairwise distance** of the `θ` (the same median heuristic
-//!   [`Gp::fit`](crate::gp::Gp) uses), fix `σ_f² = 1` and `σ_n² = 1e-6`, and
+//!   [`Gp::try_new`](crate::gp::Gp) uses), fix `σ_f² = 1` and `σ_n² = 1e-6`, and
 //!   choose the forgetting rate `ε` from a fixed grid by **maximizing the log
 //!   marginal likelihood** — the deterministic stand-in for PB2's
 //!   `m.optimize()` (which fits `ε` by marginal likelihood too), with no ambient
@@ -35,7 +35,7 @@
 // the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
 
 use super::kernel::{MAX_EPSILON, TvKernel};
-use crate::gp::linalg::{Cholesky, count_as_f64, dot};
+use crate::gp::linalg::Cholesky;
 use crate::gp::{HALF_LN_2PI, euclidean_distance, standardize_labeled};
 use atune_core::error::{Error, Result};
 
@@ -61,7 +61,7 @@ const LENGTHSCALE_FLOOR: f64 = 1e-6;
 /// seed — which is the property the whole determinism story rests on.
 const EPSILON_GRID: [f64; 6] = [0.0, 0.1, 0.2, 0.3, 0.4, MAX_EPSILON];
 
-/// The `σ_n²` grid [`TvGp::fit_noisy`] searches jointly with [`EPSILON_GRID`],
+/// The `σ_n²` grid [`TvGp::try_new_with_noise`] searches jointly with [`EPSILON_GRID`],
 /// as fractions of the unit (standardized) signal variance: from PB2's jitter to
 /// a signal-to-noise ratio of one.
 const NOISE_GRID: [f64; 6] = [NOISE_VARIANCE, 1e-3, 1e-2, 0.1, 0.3, 1.0];
@@ -132,8 +132,8 @@ fn ensure_rectangular(thetas: &[Vec<f64>]) -> Result<()> {
 
 /// A fitted time-varying Gaussian process over augmented `(t, θ)` inputs.
 ///
-/// Construct with [`TvGp::with_hyperparameters`] (explicit hyperparameters, no
-/// standardization — the golden seam) or [`TvGp::fit`] (the scheduler's
+/// Construct with [`TvGp::try_new_with_hyperparameters`] (explicit hyperparameters, no
+/// standardization — the golden seam) or [`TvGp::try_new`] (the scheduler's
 /// deterministic heuristic fit). See the [module documentation](self).
 #[derive(Debug)]
 pub struct TvGp {
@@ -168,7 +168,7 @@ impl TvGp {
     /// `θ` rows of unequal width (checked before any kernel work), or the
     /// covariance cannot be made positive definite even after the jitter
     /// escalation.
-    pub fn with_hyperparameters(
+    pub fn try_new_with_hyperparameters(
         times: &[f64],
         thetas: &[Vec<f64>],
         targets: &[f64],
@@ -177,7 +177,7 @@ impl TvGp {
         signal_variance: f64,
         noise_variance: f64,
     ) -> Result<Self> {
-        Self::build(
+        Self::try_new_with_kernel(
             times.to_vec(),
             thetas.to_vec(),
             targets.to_vec(),
@@ -199,7 +199,7 @@ impl TvGp {
     /// [`Error::Sampler`] when the inputs are empty, disagree in length, carry
     /// `θ` rows of unequal width (checked before any kernel work), or the
     /// covariance is non-PD for **every** grid `ε` even after jitter.
-    pub fn fit(times: &[f64], thetas: &[Vec<f64>], targets: &[f64]) -> Result<Self> {
+    pub fn try_new(times: &[f64], thetas: &[Vec<f64>], targets: &[f64]) -> Result<Self> {
         if targets.is_empty() {
             return Err(Error::Sampler("pb2 tv-gp fit needs an observation".into()));
         }
@@ -207,7 +207,7 @@ impl TvGp {
         let (mean, std, standardized) = standardize(targets)?;
         let lengthscale = heuristic_lengthscale(thetas);
         let epsilon = Self::select_epsilon(times, thetas, &standardized, lengthscale);
-        Self::build(
+        Self::try_new_with_kernel(
             times.to_vec(),
             thetas.to_vec(),
             standardized,
@@ -218,13 +218,13 @@ impl TvGp {
         )
     }
 
-    /// Fits a TV-GP like [`TvGp::fit`], but also estimates the observation
+    /// Fits a TV-GP like [`TvGp::try_new`], but also estimates the observation
     /// noise: `(ε, σ_n²)` jointly maximize the log marginal likelihood over the
     /// `ε` grid × a fixed noise grid (fractions of the unit signal variance).
     ///
     /// RL improvement signals are noisy; with the fixed `1e-6` jitter of
-    /// [`TvGp::fit`] the GP interpolates noise and the UCB chases it. This
-    /// constructor leaves [`TvGp::fit`] (and so [`Pb2`](super::Pb2)'s seeded
+    /// [`TvGp::try_new`] the GP interpolates noise and the UCB chases it. This
+    /// constructor leaves [`TvGp::try_new`] (and so [`Pb2`](super::Pb2)'s seeded
     /// output) unchanged. Fully deterministic: grids, no optimizer, no seed.
     ///
     /// # Errors
@@ -232,7 +232,7 @@ impl TvGp {
     /// [`Error::Sampler`] when the inputs are empty, disagree in length, carry
     /// `θ` rows of unequal width (checked before any kernel work), or the
     /// covariance is non-PD for every grid point even after jitter.
-    pub fn fit_noisy(times: &[f64], thetas: &[Vec<f64>], targets: &[f64]) -> Result<Self> {
+    pub fn try_new_with_noise(times: &[f64], thetas: &[Vec<f64>], targets: &[f64]) -> Result<Self> {
         if targets.is_empty() {
             return Err(Error::Sampler("pb2 tv-gp fit needs an observation".into()));
         }
@@ -251,7 +251,7 @@ impl TvGp {
                 }
             }
         }
-        Self::build(
+        Self::try_new_with_kernel(
             times.to_vec(),
             thetas.to_vec(),
             standardized,
@@ -293,7 +293,7 @@ impl TvGp {
     }
 
     /// The shared construction: assemble `K`, factor it, solve for `α`.
-    fn build(
+    fn try_new_with_kernel(
         times: Vec<f64>,
         thetas: Vec<Vec<f64>>,
         std_targets: Vec<f64>,
@@ -371,7 +371,7 @@ impl TvGp {
             thetas.push(theta.clone());
             std_targets.push(0.0);
         }
-        Self::build(
+        Self::try_new_with_kernel(
             times,
             thetas,
             std_targets,
@@ -403,23 +403,42 @@ impl TvGp {
     /// for a prediction.
     #[must_use]
     pub fn posterior_standardized(&self, t: f64, theta: &[f64]) -> (f64, f64) {
+        self.cross_covariance(t, theta)
+            .map_or((f64::NAN, f64::NAN), |cross| {
+                (self.mean_from(&cross), self.variance_from(&cross))
+            })
+    }
+
+    /// The kernel row between `(t, theta)` and every training input, or `None`
+    /// for a query of the wrong width (whose moments are `NaN`).
+    fn cross_covariance(&self, t: f64, theta: &[f64]) -> Option<Vec<f64>> {
         if self
             .thetas
             .first()
             .is_some_and(|row| row.len() != theta.len())
         {
-            return (f64::NAN, f64::NAN);
+            return None;
         }
-        let cross: Vec<f64> = self
-            .times
-            .iter()
-            .zip(self.thetas.iter())
-            .map(|(&ti, thi)| self.kernel.eval(t, theta, ti, thi))
-            .collect();
-        let mean = dot(&cross, &self.alpha);
-        let whitened = self.chol.solve_lower(&cross);
-        let variance = (self.kernel.signal_variance() - dot(&whitened, &whitened)).max(0.0);
-        (mean, variance)
+        Some(
+            self.times
+                .iter()
+                .zip(self.thetas.iter())
+                .map(|(&ti, thi)| self.kernel.eval(t, theta, ti, thi))
+                .collect(),
+        )
+    }
+
+    /// The standardized posterior mean from a [cross-covariance row](Self::cross_covariance).
+    fn mean_from(&self, cross: &[f64]) -> f64 {
+        crate::gp::linalg::dot(cross, &self.alpha)
+    }
+
+    /// The standardized posterior variance from a
+    /// [cross-covariance row](Self::cross_covariance): the one triangular
+    /// solve, which a mean-only query skips.
+    fn variance_from(&self, cross: &[f64]) -> f64 {
+        let whitened = self.chol.solve_lower(cross);
+        (self.kernel.signal_variance() - crate::gp::linalg::dot(&whitened, &whitened)).max(0.0)
     }
 
     /// The **GP-UCB** acquisition `μ(t, θ) + β·σ(t, θ)` in standardized space,
@@ -432,8 +451,15 @@ impl TvGp {
     /// (`σ > 0`), so the `argmax` over `θ` is identical either way.
     #[must_use]
     pub fn ucb(&self, variance_model: &Self, t: f64, theta: &[f64], beta: f64) -> f64 {
-        let (mean, _) = self.posterior_standardized(t, theta);
-        let (_, variance) = variance_model.posterior_standardized(t, theta);
+        // Each model contributes only the moment it is used for, so the mean
+        // model skips its variance solve. Bit-identical to reading both
+        // moments from `posterior_standardized`.
+        let mean = self
+            .cross_covariance(t, theta)
+            .map_or(f64::NAN, |cross| self.mean_from(&cross));
+        let variance = variance_model
+            .cross_covariance(t, theta)
+            .map_or(f64::NAN, |cross| variance_model.variance_from(&cross));
         beta.mul_add(variance.max(0.0).sqrt(), mean)
     }
 
@@ -504,9 +530,9 @@ fn log_marginal_likelihood(
     let covariance = covariance_matrix(times, thetas, kernel, noise_variance);
     let chol = Cholesky::factor(&covariance, n, 0.0)?;
     let alpha = chol.solve(targets);
-    let quad = dot(targets, &alpha);
+    let quad = crate::gp::linalg::dot(targets, &alpha);
     let logdet = chol.log_det();
-    Some(0.5f64.mul_add(-quad, -0.5 * logdet) - count_as_f64(n) * HALF_LN_2PI)
+    Some(0.5f64.mul_add(-quad, -0.5 * logdet) - crate::gp::linalg::count_as_f64(n) * HALF_LN_2PI)
 }
 
 #[cfg(test)]
@@ -540,8 +566,8 @@ mod tests {
             .map(|i| (f64::from(i * 7919 % 101) / 101.0) - 0.5)
             .collect();
         let smooth: Vec<f64> = thetas.iter().map(|t| (3.0 * t[0]).sin()).collect();
-        let noisy_fit = TvGp::fit_noisy(&times, &thetas, &noise).unwrap();
-        let smooth_fit = TvGp::fit_noisy(&times, &thetas, &smooth).unwrap();
+        let noisy_fit = TvGp::try_new_with_noise(&times, &thetas, &noise).unwrap();
+        let smooth_fit = TvGp::try_new_with_noise(&times, &thetas, &smooth).unwrap();
         assert!(
             noisy_fit.noise_variance() >= 0.1,
             "{}",
@@ -553,7 +579,9 @@ mod tests {
             smooth_fit.noise_variance()
         );
         assert_eq!(
-            TvGp::fit(&times, &thetas, &noise).unwrap().noise_variance(),
+            TvGp::try_new(&times, &thetas, &noise)
+                .unwrap()
+                .noise_variance(),
             1e-6
         );
     }
@@ -608,11 +636,11 @@ mod tests {
         }
         assert_eq!((best.0, best.1), (0.5, 0.3), "independent oracle choice");
         close(best.2, -7.461_850_452_1, 1e-9, "oracle LML");
-        let fit = TvGp::fit_noisy(&times, &thetas, &targets).unwrap();
+        let fit = TvGp::try_new_with_noise(&times, &thetas, &targets).unwrap();
         close(fit.lengthscale(), lengthscale, 1e-12, "median lengthscale");
         assert_eq!((fit.epsilon(), fit.noise_variance()), (best.0, best.1));
         let standardized: Vec<f64> = targets.iter().map(|y| (y - mean) / std).collect();
-        let explicit = TvGp::with_hyperparameters(
+        let explicit = TvGp::try_new_with_hyperparameters(
             &times,
             &thetas,
             &standardized,
@@ -634,7 +662,7 @@ mod tests {
     fn golden_gp() -> TvGp {
         // (t, θ, y): (0,[0.2],1.0), (1,[0.8],-0.5), (2,[0.5],0.3); ε=0.2, ℓ=0.4,
         // σ_f²=1.0, σ_n²=1e-6. Explicit hyperparameters, no standardization.
-        TvGp::with_hyperparameters(
+        TvGp::try_new_with_hyperparameters(
             &[0.0, 1.0, 2.0],
             &[vec![0.2], vec![0.8], vec![0.5]],
             &[1.0, -0.5, 0.3],
@@ -690,7 +718,7 @@ mod tests {
 
     /// THE GP-UCB GOLDEN: `μ + β·σ` at the
     /// interpolation query with `β = 2`, against the `mpmath` reference. With
-    /// `with_hyperparameters` (no standardization) the standardized UCB equals the
+    /// `try_new_with_hyperparameters` (no standardization) the standardized UCB equals the
     /// raw one.
     #[test]
     fn tv_gp_ucb_matches_the_independent_oracle() {
@@ -755,8 +783,8 @@ mod tests {
         let times = [0.0, 0.25, 0.5, 0.75, 1.0];
         let thetas = [vec![0.1], vec![0.3], vec![0.5], vec![0.7], vec![0.9]];
         let targets = [0.2, 0.5, 0.9, 0.6, 0.1];
-        let a = TvGp::fit(&times, &thetas, &targets).unwrap();
-        let b = TvGp::fit(&times, &thetas, &targets).unwrap();
+        let a = TvGp::try_new(&times, &thetas, &targets).unwrap();
+        let b = TvGp::try_new(&times, &thetas, &targets).unwrap();
         assert_eq!(a.epsilon(), b.epsilon());
         assert_eq!(a.lengthscale(), b.lengthscale());
         assert_eq!(
@@ -776,7 +804,7 @@ mod tests {
         let thetas = [vec![0.5], vec![0.5]];
         let targets = [-1e308, 1e308];
 
-        if let Ok(gp) = TvGp::fit(&times, &thetas, &targets) {
+        if let Ok(gp) = TvGp::try_new(&times, &thetas, &targets) {
             assert!(gp.std_targets.iter().all(|value| value.is_finite()));
             assert!(gp.alpha.iter().all(|value| value.is_finite()));
             let (mean, variance) = gp.posterior(0.5, &[0.5]);
@@ -795,7 +823,7 @@ mod tests {
         let times = [0.0, 1.0];
         let thetas = [vec![0.25], vec![0.75]];
         let targets = [1e308, 1e308];
-        let gp = TvGp::fit(&times, &thetas, &targets)
+        let gp = TvGp::try_new(&times, &thetas, &targets)
             .expect("a finite constant target has representable variance");
         let (mean, variance) = gp.posterior(0.5, &[0.5]);
         assert!(mean.is_finite(), "accepted TV-GP has finite mean: {mean}");
@@ -809,10 +837,18 @@ mod tests {
     /// Degenerate inputs are refused cleanly, never a panic.
     #[test]
     fn degenerate_inputs_are_refused() {
-        TvGp::fit(&[], &[], &[]).unwrap_err();
+        let _ = TvGp::try_new(&[], &[], &[]).unwrap_err();
 
-        TvGp::with_hyperparameters(&[0.0], &[vec![0.5]], &[1.0, 2.0], 0.1, 0.4, 1.0, 1e-6)
-            .expect_err("length mismatch is refused");
+        let _ = TvGp::try_new_with_hyperparameters(
+            &[0.0],
+            &[vec![0.5]],
+            &[1.0, 2.0],
+            0.1,
+            0.4,
+            1.0,
+            1e-6,
+        )
+        .expect_err("length mismatch is refused");
     }
 
     /// **Ragged `θ` rows are refused before any kernel work.** Every
@@ -826,9 +862,10 @@ mod tests {
         let ragged = [vec![0.1, 0.2], vec![0.3], vec![0.5, 0.6]];
         let targets = [0.2, 0.5, 0.9];
         let refusals = [
-            TvGp::fit(&times, &ragged, &targets).unwrap_err(),
-            TvGp::fit_noisy(&times, &ragged, &targets).unwrap_err(),
-            TvGp::with_hyperparameters(&times, &ragged, &targets, 0.1, 0.4, 1.0, 1e-6).unwrap_err(),
+            TvGp::try_new(&times, &ragged, &targets).unwrap_err(),
+            TvGp::try_new_with_noise(&times, &ragged, &targets).unwrap_err(),
+            TvGp::try_new_with_hyperparameters(&times, &ragged, &targets, 0.1, 0.4, 1.0, 1e-6)
+                .unwrap_err(),
         ];
         for error in refusals {
             let message = error.to_string();
@@ -842,11 +879,12 @@ mod tests {
         // The same data, rectangular, fits through every constructor (the
         // oracle goldens above pin that a well-formed fit is unchanged).
         let rectangular = [vec![0.1, 0.2], vec![0.3, 0.4], vec![0.5, 0.6]];
-        let fitted = TvGp::fit(&times, &rectangular, &targets).unwrap();
+        let fitted = TvGp::try_new(&times, &rectangular, &targets).unwrap();
         let (mean, variance) = fitted.posterior(0.5, &[0.3, 0.4]);
         assert!(mean.is_finite() && variance.is_finite());
-        TvGp::fit_noisy(&times, &rectangular, &targets).unwrap();
-        TvGp::with_hyperparameters(&times, &rectangular, &targets, 0.1, 0.4, 1.0, 1e-6).unwrap();
+        TvGp::try_new_with_noise(&times, &rectangular, &targets).unwrap();
+        TvGp::try_new_with_hyperparameters(&times, &rectangular, &targets, 0.1, 0.4, 1.0, 1e-6)
+            .unwrap();
 
         // A pending row of the wrong width cannot pad the variance model: the
         // caller falls back to the pending-free variance.

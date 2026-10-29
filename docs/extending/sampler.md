@@ -43,14 +43,12 @@ and calls it from every worker thread. Any interior mutability therefore goes
 behind a lock — and a sampler that needs none is a better sampler.
 
 **What to import**, since the excerpts below begin after the example's own `use`
-block. Against `atune_core` — the normal dependency for a plugin —
-`atune_core::prelude::*` covers the trait and every type in its signatures, and
-the two names it does not carry are `atune_core::seed::seed_for_name` (the
-per-name mixing, deliberately one path segment away) and
-`atune_core::study::Study`, which you need to *run* a study in a test of your
-sampler. Against the facade, as the example does, `atune::prelude::*` carries
-`Study`, `StudyView` and the built-ins, and `Assignment` and `TrialMeta` come
-from `atune::{space, trial}`.
+block. A plugin that implements the core seam imports its trait and signature
+types from their owning modules, plus `atune_core::seed::seed_for_name` for
+per-name mixing and `atune_core::study::Study` to run a study in a test. A
+facade user imports `Study`, `StudyView` and built-ins from `atune`, and
+`Assignment` and `TrialMeta` from `atune::{space, trial}`. The runnable example
+shows the explicit imports while depending on the facade alone.
 
 ## The implementation
 
@@ -115,7 +113,7 @@ because a user cannot infer it from the outside:
 |---|---|---|
 | **Stateless** | The assignment for trial *n* is a pure function of `(study seed, n, space)`. A 16-worker study evaluates exactly the configuration set a 1-worker study does. | You read only the trial's metadata and the space. `Stratified`, `Random`, `Grid` and `Qmc` are here. |
 | **History-dependent** | Single worker, fixed seed: reproducible. Several workers: *replayable* — the recorded history explains every draw, but a rerun may differ because which trials had finished when you were asked is thread scheduling. | You read the study view. `Tpe`, `GpEi` and `Carbs` are here. |
-| **Stateful** | The same as history-dependent, plus: a study torn down and resumed must reproduce, bit for bit, what a never-closed study would have sampled next. | You carry something that cannot be recomputed from history. `Dehb`, `Nsga2` and `Cmaes` are here. |
+| **Stateful** | The same as history-dependent, plus: a study torn down and resumed must reproduce, bit for bit, what a never-closed study would have sampled next. | You carry something that cannot be recomputed from history. `Dehb`, `Nsga2`, `Nsga3` and `Cmaes` are here. |
 
 The boundary is not a formality — [Determinism](../concepts/determinism.md) is
 the contract, and the difference between the first row and the other two is

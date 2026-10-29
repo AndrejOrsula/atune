@@ -79,6 +79,12 @@ impl OutboxKey {
     }
 }
 
+impl From<crate::storage::TrialOwnerToken> for OutboxKey {
+    fn from(token: crate::storage::TrialOwnerToken) -> Self {
+        Self::from_token(token)
+    }
+}
+
 const fn default_worker() -> WorkerId {
     WorkerId::new(0)
 }
@@ -237,13 +243,13 @@ impl OutboxEffectIntent {
 
     /// Creates a durable resume-command intent.
     #[must_use]
-    pub const fn resume(id: u32, trial: TrialId) -> Self {
+    pub const fn new_with_resume(id: u32, trial: TrialId) -> Self {
         Self::new(id, OutboxEffect::Resume { trial })
     }
 
     /// Creates a durable replacement-creation intent.
     #[must_use]
-    pub const fn replacement(id: u32, replacement: ReplacementSpec) -> Self {
+    pub const fn new_with_replacement(id: u32, replacement: ReplacementSpec) -> Self {
         Self::new(id, OutboxEffect::CreateReplacement(replacement))
     }
 

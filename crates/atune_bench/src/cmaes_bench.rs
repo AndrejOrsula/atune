@@ -18,14 +18,14 @@
 //! > axis-aligned searcher (uniform random, or a TPE that models each dimension
 //! > with its own 1-D density) has no representation for.
 //!
-//! [`Landscape::rotated_ellipsoid`] is that problem, and it is built so the two
+//! [`Landscape::try_new_with_rotated_ellipsoid`] is that problem, and it is built so the two
 //! ingredients can be separated rather than asserted as a bundle:
 //!
 //! | Fixture | Conditioning | Frame | What it isolates |
 //! |---|---|---|---|
-//! | [`Landscape::sphere`] | `1` | — | the baseline every sampler must clear |
-//! | [`Landscape::ellipsoid`] | `1e4` | axis-aligned | conditioning **alone** — an axis-aligned searcher can still solve it coordinate by coordinate |
-//! | [`Landscape::rotated_ellipsoid`] | `1e4` | rotated | conditioning **off the coordinate frame** — the covariance is the only way in |
+//! | [`Landscape::try_new_with_sphere`] | `1` | — | the baseline every sampler must clear |
+//! | [`Landscape::try_new_with_ellipsoid`] | `1e4` | axis-aligned | conditioning **alone** — an axis-aligned searcher can still solve it coordinate by coordinate |
+//! | [`Landscape::try_new_with_rotated_ellipsoid`] | `1e4` | rotated | conditioning **off the coordinate frame** — the covariance is the only way in |
 //!
 //! If CMA-ES could not beat an axis-aligned searcher on the third row, its
 //! covariance update would be wrong; that is a finding, not a tuning problem, and
@@ -39,7 +39,7 @@
 //! it the answer before the first generation and make every margin below a
 //! measurement of the fixture rather than of the sampler. The shift is
 //! irrational-looking and never lands on a Sobol node, for the same reason
-//! [`Problem::shifted_sphere`](crate::problem::Problem::shifted_sphere) exists.
+//! [`Problem::new_with_shifted_sphere`](crate::problem::Problem::new_with_shifted_sphere) exists.
 //!
 //! # How the claims are stated
 //!
@@ -142,7 +142,7 @@ impl Landscape {
     ///
     /// [`Error::InvalidSpace`](atune_core::Error::InvalidSpace) if the box is
     /// degenerate — which the named constructors never produce.
-    fn build(
+    fn try_new_with_definition(
         name: &str,
         dim: usize,
         low: f64,
@@ -152,9 +152,9 @@ impl Landscape {
     ) -> Result<Self> {
         let mut specs = Vec::with_capacity(dim);
         for i in 0..dim {
-            specs.push(ParamSpec::new(
+            specs.push(ParamSpec::try_new(
                 format!("x{i}"),
-                Distribution::float(low, high)?,
+                Distribution::try_new_with_float(low, high)?,
             )?);
         }
         Ok(Self {
@@ -164,7 +164,7 @@ impl Landscape {
             shift: default_shift(dim, low, high),
             rotation: rotate.then(|| rotation_matrix(dim)),
             kind,
-            schema: SpaceSchema::new(specs)?,
+            schema: SpaceSchema::try_new(specs)?,
         })
     }
 
@@ -177,8 +177,8 @@ impl Landscape {
     ///
     /// [`Error::InvalidSpace`](atune_core::Error::InvalidSpace) if a bound is not
     /// finite or a name repeats — which this constructor never produces.
-    pub fn sphere(dim: usize) -> Result<Self> {
-        Self::build("sphere", dim, -5.12, 5.12, Kind::Sphere, false)
+    pub fn try_new_with_sphere(dim: usize) -> Result<Self> {
+        Self::try_new_with_definition("sphere", dim, -5.12, 5.12, Kind::Sphere, false)
     }
 
     /// The **Rosenbrock** banana over `[-5, 5]^dim`.
@@ -193,8 +193,8 @@ impl Landscape {
     ///
     /// [`Error::InvalidSpace`](atune_core::Error::InvalidSpace) if a bound is not
     /// finite or a name repeats — which this constructor never produces.
-    pub fn rosenbrock(dim: usize) -> Result<Self> {
-        Self::build("rosenbrock", dim, -5.0, 5.0, Kind::Rosenbrock, false)
+    pub fn try_new_with_rosenbrock(dim: usize) -> Result<Self> {
+        Self::try_new_with_definition("rosenbrock", dim, -5.0, 5.0, Kind::Rosenbrock, false)
     }
 
     /// The **Rastrigin** lattice over `[-5.12, 5.12]^dim`.
@@ -207,8 +207,8 @@ impl Landscape {
     ///
     /// [`Error::InvalidSpace`](atune_core::Error::InvalidSpace) if a bound is not
     /// finite or a name repeats — which this constructor never produces.
-    pub fn rastrigin(dim: usize) -> Result<Self> {
-        Self::build("rastrigin", dim, -5.12, 5.12, Kind::Rastrigin, false)
+    pub fn try_new_with_rastrigin(dim: usize) -> Result<Self> {
+        Self::try_new_with_definition("rastrigin", dim, -5.12, 5.12, Kind::Rastrigin, false)
     }
 
     /// The **axis-aligned ellipsoid**, `Σ cond^(i/(d−1))·(xᵢ − cᵢ)²` over
@@ -223,8 +223,8 @@ impl Landscape {
     ///
     /// [`Error::InvalidSpace`](atune_core::Error::InvalidSpace) if a bound is not
     /// finite or a name repeats — which this constructor never produces.
-    pub fn ellipsoid(dim: usize, condition: f64) -> Result<Self> {
-        Self::build(
+    pub fn try_new_with_ellipsoid(dim: usize, condition: f64) -> Result<Self> {
+        Self::try_new_with_definition(
             "ellipsoid",
             dim,
             -5.0,
@@ -249,8 +249,8 @@ impl Landscape {
     ///
     /// [`Error::InvalidSpace`](atune_core::Error::InvalidSpace) if a bound is not
     /// finite or a name repeats — which this constructor never produces.
-    pub fn rotated_ellipsoid(dim: usize, condition: f64) -> Result<Self> {
-        Self::build(
+    pub fn try_new_with_rotated_ellipsoid(dim: usize, condition: f64) -> Result<Self> {
+        Self::try_new_with_definition(
             "rotated_ellipsoid",
             dim,
             -5.0,
@@ -713,7 +713,7 @@ fn build_study(
     Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .sampler(sampler)
-        .budget(Budget::trials(budget))
+        .budget(Budget::new_with_trials(budget))
         .create(config)
 }
 
@@ -748,7 +748,7 @@ fn report_from_study(landscape: &Landscape, study: &Study, label: &str) -> Resul
 #[cfg(test)]
 #[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
-    use super::{CONDITION, Landscape, Searcher, rayleigh, rotation_matrix, run};
+    use super::{CONDITION, Landscape, Searcher};
     use atune_core::space::{Assignment, ParamValue};
 
     /// The assignment at problem coordinates `coords`.
@@ -763,11 +763,11 @@ mod tests {
     #[test]
     fn every_landscape_is_zero_at_its_declared_minimizer() {
         let all = [
-            Landscape::sphere(4).unwrap(),
-            Landscape::rosenbrock(4).unwrap(),
-            Landscape::rastrigin(4).unwrap(),
-            Landscape::ellipsoid(4, CONDITION).unwrap(),
-            Landscape::rotated_ellipsoid(4, CONDITION).unwrap(),
+            Landscape::try_new_with_sphere(4).unwrap(),
+            Landscape::try_new_with_rosenbrock(4).unwrap(),
+            Landscape::try_new_with_rastrigin(4).unwrap(),
+            Landscape::try_new_with_ellipsoid(4, CONDITION).unwrap(),
+            Landscape::try_new_with_rotated_ellipsoid(4, CONDITION).unwrap(),
         ];
         for landscape in &all {
             let value = landscape.eval(&point(landscape.shift()));
@@ -781,21 +781,21 @@ mod tests {
 
     #[test]
     fn rastrigin_stays_zero_at_its_minimizer_past_u16_dimensions() {
-        let landscape = Landscape::rastrigin(70_000).unwrap();
+        let landscape = Landscape::try_new_with_rastrigin(70_000).unwrap();
         let value = landscape.eval(&point(landscape.shift()));
         assert!(value.abs() < 1e-9, "f(minimizer) = {value}");
     }
 
     #[test]
     fn a_missing_coordinate_yields_nan_not_a_panic() {
-        let landscape = Landscape::sphere(3).unwrap();
+        let landscape = Landscape::try_new_with_sphere(3).unwrap();
         assert!(landscape.eval(&Assignment::new()).is_nan());
     }
 
     #[test]
     fn the_rotation_is_orthogonal_and_mixes_every_axis() {
         for dim in [2usize, 3, 4, 5, 8] {
-            let r = rotation_matrix(dim);
+            let r = super::rotation_matrix(dim);
             // RᵀR = I to floating-point tolerance.
             for i in 0..dim {
                 for j in 0..dim {
@@ -821,26 +821,26 @@ mod tests {
     #[test]
     fn rayleigh_reads_one_for_the_identity() {
         let identity = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
-        assert!((rayleigh(&identity, &[1.0, 0.0]) - 1.0).abs() < 1e-12);
-        assert!((rayleigh(&identity, &[3.0, 4.0]) - 1.0).abs() < 1e-12);
+        assert!((super::rayleigh(&identity, &[1.0, 0.0]) - 1.0).abs() < 1e-12);
+        assert!((super::rayleigh(&identity, &[3.0, 4.0]) - 1.0).abs() < 1e-12);
         let stretched = vec![vec![9.0, 0.0], vec![0.0, 1.0]];
-        assert!((rayleigh(&stretched, &[1.0, 0.0]) - 9.0).abs() < 1e-12);
+        assert!((super::rayleigh(&stretched, &[1.0, 0.0]) - 9.0).abs() < 1e-12);
     }
 
     #[test]
     fn a_run_is_a_pure_function_of_its_inputs() {
-        let landscape = Landscape::sphere(3).unwrap();
+        let landscape = Landscape::try_new_with_sphere(3).unwrap();
         for searcher in Searcher::ALL {
-            let a = run(searcher, &landscape, 40, 5).unwrap();
-            let b = run(searcher, &landscape, 40, 5).unwrap();
+            let a = super::run(searcher, &landscape, 40, 5).unwrap();
+            let b = super::run(searcher, &landscape, 40, 5).unwrap();
             assert_eq!(a, b, "{} is not reproducible", searcher.label());
         }
     }
 
     #[test]
     fn the_curve_is_monotone_and_full_length() {
-        let landscape = Landscape::rotated_ellipsoid(4, CONDITION).unwrap();
-        let report = run(Searcher::Cmaes, &landscape, 64, 1).unwrap();
+        let landscape = Landscape::try_new_with_rotated_ellipsoid(4, CONDITION).unwrap();
+        let report = super::run(Searcher::Cmaes, &landscape, 64, 1).unwrap();
         assert_eq!(report.evaluations(), 64);
         for window in report.curve.windows(2) {
             assert!(window[1] <= window[0], "best-so-far must never rise");

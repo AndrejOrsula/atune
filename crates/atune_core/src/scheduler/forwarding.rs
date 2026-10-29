@@ -1,6 +1,6 @@
 //! Private forwarding support for scheduler decorators.
 
-use super::{
+use super::api::{
     Command, Decision, FanReportMode, PopulationDecision, PopulationReport, PopulationReportMode,
     Scheduler, SchedulerState,
 };

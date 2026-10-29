@@ -47,8 +47,9 @@ limits.
   bookkeeping while Python objective calls serialize on the GIL. Outside
   `optimize`, the study reads and the user-attribute accessors also release
   the GIL around storage, so other Python threads keep running while one of
-  them waits on disk; `ask`, `tell`, the `Trial` methods and history import
-  still hold it. Free-threaded CPython builds are not shipped.
+  them waits on disk. Selected `Trial` operations also detach during core
+  context work; other trial accessors, `ask`, `tell`, and history import still
+  hold the GIL. Free-threaded CPython builds are not shipped.
 - **Run-loop behavior**: `n_trials=None` runs until something else stops the
   study; `timeout` means start no new trial after the deadline, while any
   in-flight trial finishes. `max_resource=` (keyword-only) stops starting
@@ -57,9 +58,15 @@ limits.
   counted from `Trial.report` steps less any fork's inherited prefix; the
   crossing trial finishes. `Study.stop()` makes the same request from an
   objective or callback. Callbacks run once per finished trial and need `n_jobs=1`. `catch` only
-  drops the final re-raise: a raising trial is still recorded `failed` and the
-  run completes either way. `gc_after_trial` and `show_progress_bar` are
-  absent.
+  drops the final re-raise: a Python exception from an objective still records
+  that trial as `failed`, and the run completes either way. `gc_after_trial`
+  and `show_progress_bar` are absent.
+- **Parked `ask`/`tell` cleanup**: Dropping an untold trial during normal cleanup
+  finalizes it as `failed`. If Rust is already unwinding, atune defers
+  finalization callbacks, then drops the parked context and lease; the trial can
+  remain `running` until cleanup retries after unwind or stale-lease failover.
+  PyO3's normal unraisable-error boundary handles panics during Python object
+  deallocation; atune adds no panic catch there.
 - **Samplers** (`atune.samplers`): `Random`, `Grid` (exhaustive over a
   `search_space` dict), `Tpe`, `Qmc`, `Dehb`, `Nsga2` (multi-objective),
   `Nsga3` (many-objective, with reference-point niching), `CmaEs`, `GpEi`,

@@ -8,10 +8,10 @@
 //! the trials.
 
 use crate::id::TrialNumber;
-use crate::pareto::total_violation;
+use crate::pareto::ViolationRank;
 use crate::space::{Distribution, ParamValue};
 use crate::trial::{FrozenTrial, TrialState};
-use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
@@ -43,7 +43,7 @@ struct Node {
 struct Scalar {
     state: TrialState,
     objective: Option<f64>,
-    violation: f64,
+    violation: ViolationRank,
     float: Option<(Arc<str>, f64)>,
 }
 
@@ -64,7 +64,7 @@ impl Scalar {
         Self {
             state: trial.state,
             objective: trial.single_objective_value(),
-            violation: total_violation(&trial.constraints),
+            violation: ViolationRank::from_constraints(&trial.constraints),
             float,
         }
     }
@@ -98,7 +98,7 @@ fn collect_scalar(node: &Node, rows: &mut Vec<ScalarEntry>) {
 fn scalar_value(
     entry: &ScalarEntry,
     name: &str,
-) -> (u64, TrialState, Option<f64>, f64, Option<f64>) {
+) -> (u64, TrialState, Option<f64>, ViolationRank, Option<f64>) {
     let scalar = &entry.scalar;
     let value = match &scalar.float {
         Some((cached_name, value)) if cached_name.as_ref() == name => Some(*value),
@@ -108,7 +108,7 @@ fn scalar_value(
         entry.number,
         scalar.state,
         scalar.objective,
-        scalar.violation,
+        scalar.violation.clone(),
         value,
     )
 }
@@ -357,7 +357,7 @@ impl Trials {
     pub(super) fn scalar_float_history<'a>(
         &'a self,
         name: &'a str,
-    ) -> impl Iterator<Item = (u64, TrialState, Option<f64>, f64, Option<f64>)> + 'a {
+    ) -> impl Iterator<Item = (u64, TrialState, Option<f64>, ViolationRank, Option<f64>)> + 'a {
         // Bound each rebuild to 128 rows. Immutable blocks survive view clones
         // and unrelated path updates; large nodes are traversal boundaries.
         const BLOCK_ROWS: usize = 128;
@@ -423,14 +423,14 @@ impl Trials {
     }
 }
 
-struct Iter<'a> {
-    stack: Vec<&'a Node>,
-    next: Option<&'a Node>,
+struct Iter<'trials> {
+    stack: Vec<&'trials Node>,
+    next: Option<&'trials Node>,
     pending_only: bool,
 }
 
-impl<'a> Iter<'a> {
-    fn next_node(&mut self) -> Option<&'a Node> {
+impl<'trials> Iter<'trials> {
+    fn next_node(&mut self) -> Option<&'trials Node> {
         loop {
             while let Some(node) = self.next.take() {
                 if self.pending_only && node.pending == 0 {
@@ -448,8 +448,8 @@ impl<'a> Iter<'a> {
     }
 }
 
-impl<'a> Iterator for Iter<'a> {
-    type Item = (TrialNumber, &'a FrozenTrial);
+impl<'trials> Iterator for Iter<'trials> {
+    type Item = (TrialNumber, &'trials FrozenTrial);
     fn next(&mut self) -> Option<Self::Item> {
         self.next_node().map(|node| (node.key, node.trial.as_ref()))
     }
@@ -469,6 +469,8 @@ impl PartialEq for Trials {
 
 impl Serialize for Trials {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
         let mut map = serializer.serialize_map(Some(self.len()))?;
         for (key, trial) in self.iter() {
             map.serialize_entry(&key, trial)?;
@@ -492,6 +494,7 @@ impl<'de> Deserialize<'de> for Trials {
 mod tests {
     use super::*;
     use crate::id::{StudyId, TrialId};
+    use std::collections::BTreeSet;
 
     fn verify(link: &Link) -> (usize, usize) {
         let Some(node) = link else { return (0, 0) };
@@ -521,7 +524,7 @@ mod tests {
                     trial.number.get(),
                     trial.state,
                     trial.single_objective_value(),
-                    total_violation(&trial.constraints),
+                    ViolationRank::from_constraints(&trial.constraints),
                     trial.params.get("x").and_then(ParamValue::as_f64),
                 )
             })
@@ -629,14 +632,11 @@ mod tests {
                         .filter(|trial| is_pending(trial))
                         .collect::<Vec<_>>()
                 );
-                let names: std::collections::BTreeSet<_> = reference
+                let names: BTreeSet<_> = reference
                     .values()
                     .flat_map(|trial| trial.params.names().map(String::as_str))
                     .collect();
-                assert_eq!(
-                    trials.names().collect::<std::collections::BTreeSet<_>>(),
-                    names
-                );
+                assert_eq!(trials.names().collect::<BTreeSet<_>>(), names);
                 assert_eq!(
                     trials.iter().collect::<Vec<_>>(),
                     reference

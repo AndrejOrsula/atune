@@ -3,11 +3,10 @@ use super::{
     FrozenTrial, LeaseGuard, Ordering, PendingReplacement, Queued, RETRY_STATE, ReservationOutcome,
     ReserveAndCreateRequest, Result, RetryRecord, SpaceSchema, StartTrial, Study, StudyEvent,
     StudyView, TerminalOutcome, TrialCtx, TrialId, TrialLifecycleStorage, TrialMeta,
-    TrialOwnerToken, TrialRuntime, TrialState, TrialTemplate, WriteScope, combine_errors,
-    sole_value,
+    TrialOwnerToken, TrialRuntime, TrialState, TrialTemplate, WriteScope,
 };
-use crate::seed::{Stream, seed_for};
-use crate::study::lineage::LINEAGE_STATE;
+use crate::seed::Stream;
+use crate::storage::ParamWrite;
 use crate::study::{ForkOrigin, Restart};
 use crate::telemetry::{Metric, OperationId, Outcome};
 
@@ -248,8 +247,9 @@ impl Study {
                     pending.restart,
                 )
             } else {
-                let (template, attempt, retry_of) =
-                    queued.map_or((None, 0, None), |(t, attempt, of)| (Some(t), attempt, of));
+                let (template, attempt, retry_of) = queued.map_or((None, 0, None), |queued| {
+                    (Some(queued.template), queued.attempt, queued.retry_of)
+                });
                 let mut reservation_request =
                     ReserveAndCreateRequest::new(self.id, self.budget.max_trials)
                         .with_operation(operation);
@@ -303,7 +303,7 @@ impl Study {
         };
 
         // ---- 4. the trial's seeds, derived from the *number* ---------------
-        let meta = TrialMeta::derive(trial, record.number, self.config.seed());
+        let meta = TrialMeta::new_with_study_seed(trial, record.number, self.config.seed());
 
         // A forked child starts from its parent's latest checkpoint reference
         // (`docs/extending/objective-and-executor.md`): resolve it now so the objective (and the subprocess it
@@ -315,10 +315,14 @@ impl Study {
         let (parent_checkpoint, parent_step, replicate_parents) =
             match template.as_ref().and_then(|t| t.parent) {
                 Some(parent) => match self.checkpoint_origin(parent) {
-                    Ok((Some((step, reference)), replicates)) => {
-                        (Some(reference), Some(step), replicates)
-                    }
-                    Ok((None, replicates)) => (None, None, replicates),
+                    Ok(origin) => match origin.latest {
+                        Some(checkpoint) => (
+                            Some(checkpoint.reference),
+                            Some(checkpoint.step),
+                            origin.replicates,
+                        ),
+                        None => (None, None, origin.replicates),
+                    },
                     Err(error) => {
                         return Err(self.reservation_failure(
                             lifecycle,
@@ -346,7 +350,11 @@ impl Study {
                     parent_step,
                     Some(Restart::new(
                         restart.mode,
-                        seed_for(self.config.seed(), record.number.get(), Stream::Restart),
+                        crate::seed::seed_for(
+                            self.config.seed(),
+                            record.number.get(),
+                            Stream::Restart,
+                        ),
                     )),
                 )),
                 (None, Some(parent)) => Some(ForkOrigin::new(parent, parent_step, None)),
@@ -356,7 +364,12 @@ impl Study {
         let lineage_state = match origin
             .as_ref()
             .map(|origin| {
-                LINEAGE_STATE.prepare_write(self.storage.as_ref(), self.id, trial, origin)
+                crate::study::lineage::LINEAGE_STATE.prepare_write(
+                    self.storage.as_ref(),
+                    self.id,
+                    trial,
+                    origin,
+                )
             })
             .transpose()
         {
@@ -429,7 +442,7 @@ impl Study {
                 continue;
             }
             let value = if dist.is_single_valued() {
-                match sole_value(dist) {
+                match crate::study::runtime::sole_value(dist) {
                     Ok(value) => value,
                     Err(error) => {
                         return Err(self.reservation_failure(
@@ -463,7 +476,11 @@ impl Study {
                 ));
             }
             relative.insert(name, value);
-            batch.push((name.to_owned(), dist.clone(), value));
+            batch.push(ParamWrite {
+                name: name.to_owned(),
+                distribution: dist.clone(),
+                value,
+            });
         }
 
         // ---- 6/7. parameters, side state, owner and heartbeat are one claim -
@@ -508,7 +525,7 @@ impl Study {
                 }
             }
         };
-        let lease =
+        let mut lease =
             match LeaseGuard::start(&self.storage, Arc::clone(&self.clock), token, operation) {
                 Ok(lease) => lease,
                 Err(error) => {
@@ -523,7 +540,7 @@ impl Study {
                     );
                     return Err(match cleanup {
                         Ok(()) => error,
-                        Err(cleanup) => combine_errors(
+                        Err(cleanup) => super::coordination::combine_errors(
                             "trial startup failed and durable terminal cleanup failed",
                             &error,
                             &cleanup,
@@ -531,7 +548,19 @@ impl Study {
                     });
                 }
             };
-        self.begin_trial_operation(trial, operation);
+        if let Err(error) = self.begin_trial_operation(trial, operation) {
+            lease.stop();
+            let cleanup =
+                self.fail_unstarted_state_free(lifecycle, token, meta.number, &error, operation);
+            return Err(match cleanup {
+                Ok(()) => error,
+                Err(cleanup) => super::coordination::combine_errors(
+                    "operation registration failed and durable terminal cleanup failed",
+                    &error,
+                    &cleanup,
+                ),
+            });
+        }
         self.emit(StudyEvent::TrialStateChanged {
             study: self.id,
             trial,
@@ -751,38 +780,8 @@ impl Study {
             let operation = OperationId::next();
             // Every error below that leaves the trial `Paused` hands the
             // popped target back first, so this handle never drops a resume.
-            let lifecycle = match self.lifecycle() {
-                Ok(lifecycle) => lifecycle,
-                Err(error) => {
-                    self.lock_resume_queue()?.push_front(target);
-                    return Err(error);
-                }
-            };
-            let claim = ClaimRequest::new(ClaimTarget::paused(target), self.worker, now)
-                .with_operation(operation);
-            let token = match lifecycle.claim(claim) {
-                Ok(token) => token,
-                Err(Error::LeaseLost) => continue,
-                Err(error) => {
-                    let observation = match lifecycle.observe(target) {
-                        Ok(observation) => observation,
-                        Err(observe) => {
-                            self.lock_resume_queue()?.push_front(target);
-                            return Err(observe);
-                        }
-                    };
-                    if observation.state() == TrialState::Running
-                        && observation.owner() == Some(self.worker)
-                        && observation.epoch() > 0
-                    {
-                        TrialOwnerToken::from_parts(target, self.worker, observation.epoch())
-                    } else if observation.state() == TrialState::Paused {
-                        self.lock_resume_queue()?.push_front(target);
-                        return Err(error);
-                    } else {
-                        continue;
-                    }
-                }
+            let Some((lifecycle, token)) = self.claim_resume_target(target, operation, now)? else {
+                continue;
             };
 
             let lease =
@@ -793,7 +792,7 @@ impl Study {
                             self.rollback_resumed_claim(lifecycle, target, token, &error);
                         return Err(match rollback {
                             Ok(()) => error,
-                            Err(cleanup) => combine_errors(
+                            Err(cleanup) => super::coordination::combine_errors(
                                 "resume setup failed and rollback cleanup failed",
                                 &error,
                                 &cleanup,
@@ -801,13 +800,13 @@ impl Study {
                         });
                     }
                 };
-            let ctx = match self.build_resume_ctx(record, lease, operation) {
+            let mut ctx = match self.build_resume_ctx(record, lease, operation) {
                 Ok(ctx) => ctx,
                 Err(error) => {
                     let rollback = self.rollback_resumed_claim(lifecycle, target, token, &error);
                     return Err(match rollback {
                         Ok(()) => error,
-                        Err(cleanup) => combine_errors(
+                        Err(cleanup) => super::coordination::combine_errors(
                             "resume setup failed and rollback cleanup failed",
                             &error,
                             &cleanup,
@@ -815,7 +814,34 @@ impl Study {
                     });
                 }
             };
-            self.begin_trial_operation(target, operation);
+            if let Err(error) = self.begin_trial_operation(target, operation) {
+                ctx.stop_lease();
+                let pause = lifecycle.fenced_mutate(crate::storage::FencedMutationRequest::new(
+                    token,
+                    FencedMutation::Pause,
+                ));
+                let queue = self.lock_resume_queue().map(|mut queue| {
+                    queue.push_front(target);
+                });
+                let cleanup = match (pause, queue) {
+                    (Ok(()), Ok(())) => Ok(()),
+                    (Err(pause), Ok(())) => Err(pause),
+                    (Ok(()), Err(queue)) => Err(queue),
+                    (Err(pause), Err(queue)) => Err(super::coordination::combine_errors(
+                        "resume rollback and queue restoration both failed",
+                        &pause,
+                        &queue,
+                    )),
+                };
+                return Err(match cleanup {
+                    Ok(()) => error,
+                    Err(cleanup) => super::coordination::combine_errors(
+                        "operation registration failed and resume rollback failed",
+                        &error,
+                        &cleanup,
+                    ),
+                });
+            }
             self.emit(StudyEvent::TrialStateChanged {
                 study: self.id,
                 trial: target,
@@ -827,6 +853,50 @@ impl Study {
             });
             return Ok(Some(ctx));
         }
+    }
+
+    /// Claims one queued paused trial, restoring it to the queue when a
+    /// backend error leaves it paused and skipping a lost wake.
+    fn claim_resume_target(
+        &self,
+        target: TrialId,
+        operation: OperationId,
+        now: u64,
+    ) -> Result<Option<(&dyn TrialLifecycleStorage, TrialOwnerToken)>> {
+        let lifecycle = match self.lifecycle() {
+            Ok(lifecycle) => lifecycle,
+            Err(error) => {
+                self.lock_resume_queue()?.push_front(target);
+                return Err(error);
+            }
+        };
+        let claim = ClaimRequest::new(ClaimTarget::new_with_paused(target), self.worker, now)
+            .with_operation(operation);
+        let token = match lifecycle.claim(claim) {
+            Ok(token) => token,
+            Err(Error::LeaseLost) => return Ok(None),
+            Err(error) => {
+                let observation = match lifecycle.observe(target) {
+                    Ok(observation) => observation,
+                    Err(observe) => {
+                        self.lock_resume_queue()?.push_front(target);
+                        return Err(observe);
+                    }
+                };
+                if observation.state() == TrialState::Running
+                    && observation.owner() == Some(self.worker)
+                    && observation.epoch() > 0
+                {
+                    TrialOwnerToken::new(target, self.worker, observation.epoch())
+                } else if observation.state() == TrialState::Paused {
+                    self.lock_resume_queue()?.push_front(target);
+                    return Err(error);
+                } else {
+                    return Ok(None);
+                }
+            }
+        };
+        Ok(Some((lifecycle, token)))
     }
 
     /// Returns a claimed resume to `Paused`; if that atomic rollback itself
@@ -863,7 +933,7 @@ impl Study {
                         // `ask` skips it as no longer `Paused`, and an orphaned
                         // `Running` row is left to stale-lease fail-over.
                         self.lock_resume_queue()?.push_front(target);
-                        Err(combine_errors(
+                        Err(super::coordination::combine_errors(
                             "resume pause rollback and terminal fallback failed",
                             &pause_error,
                             &terminal_error,
@@ -895,9 +965,9 @@ impl Study {
         // policy's bound counts every failure of the lineage, not only those
         // after the latest wake.
         let attempt = self.retry_record(target)?.map_or(0, |retry| retry.attempt);
-        let (latest, replicate_parents) = self.checkpoint_origin(target)?;
-        let (checkpoint, checkpoint_step) = match latest {
-            Some((step, reference)) => (Some(reference), Some(step)),
+        let origin = self.checkpoint_origin(target)?;
+        let (checkpoint, checkpoint_step) = match origin.latest {
+            Some(checkpoint) => (Some(checkpoint.reference), Some(checkpoint.step)),
             None => (None, None),
         };
         Ok(TrialCtx::new(
@@ -913,7 +983,7 @@ impl Study {
                 sampler: &*self.sampler,
                 scheduler: &*self.scheduler,
                 view,
-                space: SpaceSchema::empty(),
+                space: SpaceSchema::new(),
                 relative: Assignment::new(),
                 // The trial's recorded distributions ride along (evaluated
                 // before `record.params` moves the record): a resumed
@@ -933,7 +1003,7 @@ impl Study {
                 restart: None,
                 evaluation: None,
                 recipe: None,
-                replicate_parents,
+                replicate_parents: origin.replicates,
                 fan: None,
                 // A resumed trial is live, not finished: only its *parameters*
                 // are settled, and it may still record constraints and

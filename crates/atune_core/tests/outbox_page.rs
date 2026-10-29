@@ -185,7 +185,7 @@ fn done_records_and_completed_effects_are_returned() {
     let source = reservation(&storage, study);
     let source_trial = source.trial_id();
     let token = claim(&storage, source, 1);
-    let intent = FinalizationIntent::new().with_effect(OutboxEffectIntent::replacement(
+    let intent = FinalizationIntent::new().with_effect(OutboxEffectIntent::new_with_replacement(
         7,
         ReplacementSpec::new(TrialTemplate::default(), 1, Some(source_trial)),
     ));
@@ -196,7 +196,7 @@ fn done_records_and_completed_effects_are_returned() {
             intent,
         )
         .expect("terminal with effect");
-    let effect = OutboxEffectIntent::replacement(
+    let effect = OutboxEffectIntent::new_with_replacement(
         7,
         ReplacementSpec::new(TrialTemplate::default(), 1, Some(source_trial)),
     )
@@ -284,10 +284,11 @@ fn oversized_candidate_after_admitted_items_returns_progress_cursor() {
             )
         })
         .collect::<Assignment>();
-    let large_intent = FinalizationIntent::new().with_effect(OutboxEffectIntent::replacement(
-        1,
-        ReplacementSpec::new(TrialTemplate::fixed(fixed), 0, None),
-    ));
+    let large_intent =
+        FinalizationIntent::new().with_effect(OutboxEffectIntent::new_with_replacement(
+            1,
+            ReplacementSpec::new(TrialTemplate::new_with_fixed_params(fixed), 0, None),
+        ));
     let large_key = storage
         .trial_lifecycle()
         .expect("lifecycle capability")

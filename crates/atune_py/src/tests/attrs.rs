@@ -2,7 +2,7 @@
 
 use pyo3::prelude::*;
 
-use super::run;
+use super::support;
 
 /// User attributes cross the binding as JSON-shaped Python values and survive
 /// the ask/tell terminal transition.
@@ -10,7 +10,7 @@ use super::run;
 fn user_attrs_round_trip() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"user_attrs",
             cr#"
@@ -98,7 +98,7 @@ frozen_round_trip = frozen_attrs == {"metrics": {"losses": [1, 2], "ok": True}}
 fn reserved_user_attrs_are_rejected() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"reserved_user_attrs",
             cr#"
@@ -139,7 +139,7 @@ study.tell(trial, 2.0)
 fn objective_trial_attrs_round_trip() {
     crate::init_python();
     Python::attach(|py| {
-        let module = run(
+        let module = support::run(
             py,
             c"objective_user_attrs",
             cr#"

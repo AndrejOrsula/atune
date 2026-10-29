@@ -98,6 +98,7 @@ define_id! {
 #[cfg(test)]
 mod tests {
     use super::{StudyId, TrialId, TrialNumber, WorkerId};
+    use std::collections::HashSet;
 
     #[test]
     fn round_trips_through_raw_u64() {
@@ -123,7 +124,7 @@ mod tests {
             ]
         );
 
-        let mut set = std::collections::HashSet::new();
+        let mut set = HashSet::new();
         assert!(set.insert(TrialNumber::new(1)));
         assert!(!set.insert(TrialNumber::new(1)));
     }

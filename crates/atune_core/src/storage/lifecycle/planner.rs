@@ -3,12 +3,11 @@
 
 #[cfg(test)]
 use super::TrialReservation;
+use super::validation;
 use super::{
-    CONSTRAINT_SCOPE_PREFIX, ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutation,
-    FencedMutationRequest, FinalizedStateRequest, ParamWrite, TerminalOutcome, TerminalRequest,
-    TrialOwnerToken, named_trial_scope_id, plan_state_replacement,
+    ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutation, FencedMutationRequest,
+    FinalizedStateRequest, ParamWrite, TerminalOutcome, TerminalRequest, TrialOwnerToken,
 };
-use crate::attrs::validate_user_attr_key;
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, WorkerId};
 use crate::space::Distribution;
@@ -100,7 +99,7 @@ impl LifecycleEffectTarget {
 /// serialization and durable application local.
 #[doc(hidden)]
 #[derive(Debug)]
-pub struct LifecycleFacts<'a> {
+pub struct LifecycleFacts<'lifecycle_data> {
     trial: LifecycleTrialFacts,
     objectives: usize,
     constraint_arity: Option<u32>,
@@ -108,13 +107,13 @@ pub struct LifecycleFacts<'a> {
     next_number: u64,
     study_seq: u64,
     next_trial: TrialId,
-    seen: &'a BTreeMap<String, Distribution>,
-    states: &'a BTreeMap<Scope, StateBlob>,
-    outbox: Option<&'a OutboxRecord>,
-    effect_targets: &'a [LifecycleEffectTarget],
+    seen: &'lifecycle_data BTreeMap<String, Distribution>,
+    states: &'lifecycle_data BTreeMap<Scope, StateBlob>,
+    outbox: Option<&'lifecycle_data OutboxRecord>,
+    effect_targets: &'lifecycle_data [LifecycleEffectTarget],
 }
 
-impl<'a> LifecycleFacts<'a> {
+impl<'lifecycle_data> LifecycleFacts<'lifecycle_data> {
     /// Creates bounded facts for one lifecycle planning decision.
     #[must_use]
     #[expect(clippy::too_many_arguments, reason = "the fact boundary is explicit")]
@@ -126,10 +125,10 @@ impl<'a> LifecycleFacts<'a> {
         next_number: u64,
         study_seq: u64,
         next_trial: TrialId,
-        seen: &'a BTreeMap<String, Distribution>,
-        states: &'a BTreeMap<Scope, StateBlob>,
-        outbox: Option<&'a OutboxRecord>,
-        effect_targets: &'a [LifecycleEffectTarget],
+        seen: &'lifecycle_data BTreeMap<String, Distribution>,
+        states: &'lifecycle_data BTreeMap<Scope, StateBlob>,
+        outbox: Option<&'lifecycle_data OutboxRecord>,
+        effect_targets: &'lifecycle_data [LifecycleEffectTarget],
     ) -> Self {
         Self {
             trial,
@@ -150,26 +149,26 @@ impl<'a> LifecycleFacts<'a> {
 /// One lifecycle request presented to the pure semantic planner.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
-pub enum LifecycleRequest<'a> {
+pub enum LifecycleRequest<'request> {
     /// Claim a reservation or paused trial.
-    Claim(&'a ClaimRequest),
+    Claim(&'request ClaimRequest),
     /// Apply an owner/epoch-fenced mutation.
-    Fenced(&'a FencedMutationRequest),
+    Fenced(&'request FencedMutationRequest),
     /// Commit a terminal outcome and its initial intent.
     Terminal {
         /// The owner-fenced terminal request.
-        request: &'a TerminalRequest,
+        request: &'request TerminalRequest,
         /// The finalization intent to persist with the terminal outcome.
-        intent: &'a FinalizationIntent,
+        intent: &'request FinalizationIntent,
     },
     /// Conditionally win stale-worker failure.
-    FailStale(&'a FailStaleRequest),
+    FailStale(&'request FailStaleRequest),
     /// Advance one outbox phase.
-    AdvanceOutbox(&'a OutboxAdvanceRequest),
+    AdvanceOutbox(&'request OutboxAdvanceRequest),
     /// Create the replacement described by one outbox effect.
     CreateReplacement(OutboxEffectKey),
     /// Replace state on a terminal lifecycle-managed trial.
-    FinalizedState(&'a FinalizedStateRequest),
+    FinalizedState(&'request FinalizedStateRequest),
 }
 
 /// A validated semantic lifecycle plan.
@@ -232,7 +231,7 @@ fn scope_belongs_to_trial(scope: &Scope, study: StudyId, trial: TrialId) -> bool
     match scope {
         Scope::Trial(candidate) => *candidate == trial,
         Scope::Named(candidate_study, name) => {
-            *candidate_study == study && named_trial_scope_id(name) == Some(trial)
+            *candidate_study == study && validation::named_trial_scope_id(name) == Some(trial)
         }
         Scope::Study(_) | Scope::Sampler(_) | Scope::Scheduler(_) => false,
     }
@@ -243,13 +242,19 @@ fn is_constraint_scope(scope: &Scope, study: StudyId, trial: TrialId) -> bool {
         scope,
         Scope::Named(candidate_study, name)
             if *candidate_study == study
-                && name == &format!("{CONSTRAINT_SCOPE_PREFIX}{}", trial.get())
+                && name
+                    == &format!("{}{}", validation::CONSTRAINT_SCOPE_PREFIX, trial.get())
     )
 }
 
 fn validate_param_batch(seen: &BTreeMap<String, Distribution>, batch: &[ParamWrite]) -> Result<()> {
     let mut in_batch: BTreeMap<&str, &Distribution> = BTreeMap::new();
-    for (name, dist, value) in batch {
+    for param in batch {
+        let ParamWrite {
+            name,
+            distribution: dist,
+            value,
+        } = param;
         dist.validate()?;
         let recorded = seen
             .get(name.as_str())
@@ -274,7 +279,7 @@ fn validate_param_batch(seen: &BTreeMap<String, Distribution>, batch: &[ParamWri
 }
 
 fn validate_scope_state(facts: &LifecycleFacts<'_>, scope: &Scope, blob: &StateBlob) -> Result<()> {
-    plan_state_replacement(facts.states.get(scope), blob)
+    validation::plan_state_replacement(facts.states.get(scope), blob)
 }
 
 fn validate_effect(
@@ -470,7 +475,7 @@ pub fn plan_lifecycle(
                 }
                 FencedMutation::Report { .. } => false,
                 FencedMutation::SetUserAttr { key, .. } => {
-                    validate_user_attr_key(key)?;
+                    crate::attrs::validate_user_attr_key(key)?;
                     false
                 }
                 FencedMutation::PutState { scope, blob } => {
@@ -823,7 +828,7 @@ mod planner_tests {
             &[],
         );
         let request = ClaimRequest::new(
-            ClaimTarget::Reservation(super::TrialReservation::from_parts(trial)),
+            ClaimTarget::Reservation(super::TrialReservation::new(trial)),
             WorkerId::new(11),
             1,
         )
@@ -837,7 +842,7 @@ mod planner_tests {
         let study = StudyId::new(3);
         let trial = TrialId::new(7);
         let key = OutboxKey::new(trial, WorkerId::new(11), 1);
-        let effect = OutboxEffectIntent::replacement(
+        let effect = OutboxEffectIntent::new_with_replacement(
             4,
             ReplacementSpec::new(TrialTemplate::default(), 1, Some(trial)),
         );
@@ -945,7 +950,7 @@ mod planner_tests {
         let study = StudyId::new(3);
         let trial = TrialId::new(7);
         let key = OutboxKey::new(trial, WorkerId::new(11), 1);
-        let effect = OutboxEffectIntent::resume(4, trial);
+        let effect = OutboxEffectIntent::new_with_resume(4, trial);
         let record = OutboxRecord {
             key,
             terminal: super::TerminalOutcome::Failed("done".into()),

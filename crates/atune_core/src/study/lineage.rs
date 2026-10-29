@@ -96,6 +96,7 @@ impl ForkOrigin {
 }
 
 /// One trial's place in the fork genealogy.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct LineageEntry {
     /// Storage-global identity.
@@ -120,6 +121,26 @@ pub struct LineageEntry {
 }
 
 impl LineageEntry {
+    /// Creates a lineage entry with its full reconstructed data.
+    #[must_use]
+    pub fn new(
+        trial: TrialId,
+        number: TrialNumber,
+        parent: Option<TrialId>,
+        mutation: Assignment,
+        value: Option<f64>,
+        origin: Option<ForkOrigin>,
+    ) -> Self {
+        Self {
+            trial,
+            number,
+            parent,
+            mutation,
+            value,
+            origin,
+        }
+    }
+
     /// `true` if this trial is a plain fork of another: it records a parent and
     /// is not a restart.
     #[must_use]
@@ -513,7 +534,7 @@ mod tests {
         view.upsert(reporting(trial(1, Some(id(0)), 0.12, 3.0), &[8, 12]));
         view.upsert(reporting(trial(2, Some(id(1)), 0.12, 2.0), &[12, 16]));
         view.upsert(reporting(trial(3, None, 0.1, 4.0), &[4]));
-        let shrink = RestartMode::shrink_perturb(0.4, 0.1).unwrap();
+        let shrink = RestartMode::try_new_with_shrink_perturb(0.4, 0.1).unwrap();
         let origins = BTreeMap::from([
             (id(1), ForkOrigin::new(id(0), Some(4), None)),
             (

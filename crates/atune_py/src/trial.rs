@@ -8,19 +8,20 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use atune_facade::objective::TrialCtx;
 use atune_facade::scheduler::RestartMode;
 use atune_facade::seed::Stream;
-use atune_facade::space::{CatChoices, Distribution, Open, Spread};
+use atune_facade::space::{CatChoices, Distribution, Open, Scale, Spread};
 use atune_facade::study::Evaluation;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
 
-use crate::convert::categorical_choice;
-use crate::errors::{AtuneError, err_to_py};
-use crate::ownership::{BorrowedCtx, ParkedTrial, trial_user_attrs};
+use crate::convert;
+use crate::errors::{self, AtuneError};
+use crate::ownership;
+use crate::ownership::{BorrowedCtx, ParkedTrial};
 
 /// The handle a Python objective receives for the trial under evaluation.
 ///
@@ -66,7 +67,10 @@ impl Trial {
     }
 
     /// Builds a handle over a study-owned parked context.
-    pub(crate) fn from_parked(owner: Arc<ParkedTrial>, study: Arc<atune_facade::Study>) -> Self {
+    pub(crate) fn new_with_parked(
+        owner: Arc<ParkedTrial>,
+        study: Arc<atune_facade::Study>,
+    ) -> Self {
         Self {
             source: TrialSource::Parked(owner),
             study,
@@ -75,9 +79,13 @@ impl Trial {
     }
 
     /// Whether this is the exact active parked operation.
-    pub(crate) fn points_to(&self, owner: &Arc<ParkedTrial>) -> bool {
-        matches!(&self.source, TrialSource::Parked(candidate)
-            if Arc::ptr_eq(candidate, owner) && candidate.is_active())
+    pub(crate) fn points_to(&self, owner: &Arc<ParkedTrial>) -> PyResult<bool> {
+        match &self.source {
+            TrialSource::Parked(candidate) if Arc::ptr_eq(candidate, owner) => {
+                candidate.is_active()
+            }
+            _ => Ok(false),
+        }
     }
 
     /// Runs a live-context operation through the appropriate owner.
@@ -88,26 +96,35 @@ impl Trial {
         }
     }
 
+    /// Runs a Rust-only live-context operation with the GIL detached.
+    ///
+    /// `Python::detach` keeps this on the calling OS thread, preserving
+    /// `BorrowedCtx`'s owner-thread check while storage waits release the GIL.
+    fn with_ctx_detached<R: Send>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut TrialCtx<'static>) -> PyResult<R> + Send,
+    ) -> PyResult<R> {
+        py.detach(|| self.with_ctx(f))
+    }
+
     /// Commits one complete declaration before core finalizes or yields the
     /// evaluation. Never publish a partial vector: its arity is study-wide.
     pub(crate) fn flush_constraints(&self) -> PyResult<()> {
         self.with_ctx(|ctx| {
-            let values = self
-                .constraints
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let values = lock_constraints(&self.constraints)?.clone();
             let (keys, values) = crate::constraints::ordered(&values);
             crate::constraints::validate_keys(&self.study, &keys)?;
             if !keys.is_empty()
                 && !self
                     .study
                     .user_attrs()
-                    .map_err(err_to_py)?
+                    .map_err(errors::err_to_py)?
                     .contains_key(crate::constraints::KEYS_ATTR)
             {
                 // A held-out replay can declare test constraints, but must not
                 // establish metadata on its finished source study.
-                let snapshot = self.study.snapshot().map_err(err_to_py)?;
+                let snapshot = self.study.snapshot().map_err(errors::err_to_py)?;
                 let replay = snapshot
                     .view()
                     .all()
@@ -118,17 +135,55 @@ impl Trial {
             }
             if !keys.is_empty() {
                 ctx.set_user_attr(crate::constraints::KEYS_ATTR, serde_json::json!(keys))
-                    .map_err(err_to_py)?;
+                    .map_err(errors::err_to_py)?;
             }
-            ctx.record_constraints(&values).map_err(err_to_py)
+            ctx.record_constraints(&values).map_err(errors::err_to_py)
         })
+    }
+}
+
+fn lock_constraints(
+    constraints: &Mutex<BTreeMap<String, f64>>,
+) -> PyResult<MutexGuard<'_, BTreeMap<String, f64>>> {
+    constraints
+        .lock()
+        .map_err(|_| AtuneError::new_err("trial constraint state is poisoned"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lock_constraints;
+    use crate::errors::AtuneError;
+    use pyo3::Python;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    #[test]
+    fn poisoned_constraint_state_returns_typed_error() {
+        let constraints = Mutex::new(BTreeMap::<String, f64>::new());
+        let joined = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = constraints.lock().unwrap();
+                    panic!("poison the test constraint map");
+                })
+                .join()
+        });
+        assert!(joined.is_err(), "the scoped worker must observe its panic");
+
+        Python::attach(|py| {
+            let error = lock_constraints(&constraints).unwrap_err();
+            assert!(error.is_instance_of::<AtuneError>(py));
+        });
     }
 }
 
 impl Drop for Trial {
     fn drop(&mut self) {
         match &self.source {
-            TrialSource::Parked(owner) => owner.close(),
+            TrialSource::Parked(owner) => {
+                let _ = owner.close();
+            }
             TrialSource::Borrowed { ctx, .. } => ctx.retire(),
         }
     }
@@ -169,7 +224,7 @@ impl Trial {
             TrialSource::Parked(owner) => owner.user_attrs()?,
             TrialSource::Borrowed { ctx, study } => {
                 let id = ctx.with_ctx(|ctx| Ok(ctx.meta().id))?;
-                trial_user_attrs(study, id).map_err(err_to_py)?
+                ownership::trial_user_attrs(study, id).map_err(errors::err_to_py)?
             }
         };
         crate::dto::user_attrs_dict(py, &attrs)
@@ -186,9 +241,11 @@ impl Trial {
                 "atune_py.constraint_keys is binding-owned metadata",
             ));
         }
-        self.with_ctx(|ctx| {
-            let value = crate::dto::json_from_py(value)?;
-            ctx.set_user_attr(key.to_owned(), value).map_err(err_to_py)
+        let py = value.py();
+        let value = crate::dto::json_from_py(value)?;
+        let key = key.to_owned();
+        self.with_ctx_detached(py, move |ctx| {
+            ctx.set_user_attr(key, value).map_err(errors::err_to_py)
         })
     }
 
@@ -200,10 +257,7 @@ impl Trial {
     fn set_constraint(&self, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let duplicate = self.with_ctx(|_| {
             let value = crate::constraints::finite_float(value)?;
-            let mut values = self
-                .constraints
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut values = lock_constraints(&self.constraints)?;
             if values.contains_key(key) {
                 return Ok(true);
             }
@@ -225,13 +279,7 @@ impl Trial {
     /// copy does not change the trial; use `set_constraint` to declare a value.
     #[getter]
     fn constraints(&self) -> PyResult<BTreeMap<String, f64>> {
-        self.with_ctx(|_| {
-            Ok(self
-                .constraints
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone())
-        })
+        self.with_ctx(|_| Ok(lock_constraints(&self.constraints)?.clone()))
     }
 
     /// Suggests a float in `[low, high]`.
@@ -242,15 +290,18 @@ impl Trial {
     #[pyo3(signature = (name, low, high, *, log=false, step=None))]
     fn suggest_float(
         &self,
+        py: Python<'_>,
         name: &str,
         low: f64,
         high: f64,
         log: bool,
         step: Option<f64>,
     ) -> PyResult<f64> {
-        let dist = Distribution::new_float(low, high, log, step).map_err(err_to_py)?;
-        self.with_ctx(|ctx| {
-            let value = ctx.suggest(name, &dist).map_err(err_to_py)?;
+        let scale = if log { Scale::Log } else { Scale::Linear };
+        let dist = Distribution::try_new_with_float_options(low, high, scale, step)
+            .map_err(errors::err_to_py)?;
+        self.with_ctx_detached(py, |ctx| {
+            let value = ctx.suggest(name, &dist).map_err(errors::err_to_py)?;
             value
                 .as_f64()
                 .ok_or_else(|| AtuneError::new_err(format!("parameter `{name}` is not a float")))
@@ -262,10 +313,20 @@ impl Trial {
     /// `log=True` samples uniformly in the logarithm (and forces `step=1`);
     /// `step` discretizes onto a grid anchored at `low`.
     #[pyo3(signature = (name, low, high, *, log=false, step=1))]
-    fn suggest_int(&self, name: &str, low: i64, high: i64, log: bool, step: i64) -> PyResult<i64> {
-        let dist = Distribution::new_int(low, high, log, step).map_err(err_to_py)?;
-        self.with_ctx(|ctx| {
-            let value = ctx.suggest(name, &dist).map_err(err_to_py)?;
+    fn suggest_int(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        low: i64,
+        high: i64,
+        log: bool,
+        step: i64,
+    ) -> PyResult<i64> {
+        let scale = if log { Scale::Log } else { Scale::Linear };
+        let dist = Distribution::try_new_with_int_options(low, high, scale, step)
+            .map_err(errors::err_to_py)?;
+        self.with_ctx_detached(py, |ctx| {
+            let value = ctx.suggest(name, &dist).map_err(errors::err_to_py)?;
             value
                 .as_i64()
                 .ok_or_else(|| AtuneError::new_err(format!("parameter `{name}` is not an integer")))
@@ -295,6 +356,7 @@ impl Trial {
     )]
     fn suggest_open_float(
         &self,
+        py: Python<'_>,
         name: &str,
         low: Option<f64>,
         high: Option<f64>,
@@ -307,7 +369,9 @@ impl Trial {
     ) -> PyResult<f64> {
         let open = match (low, high, around) {
             (Some(low), Some(high), None) => {
-                let dist = Distribution::new_float(low, high, log, None).map_err(err_to_py)?;
+                let scale = if log { Scale::Log } else { Scale::Linear };
+                let dist = Distribution::try_new_with_float_options(low, high, scale, None)
+                    .map_err(errors::err_to_py)?;
                 reject_spread(name, times, plus)?;
                 Open::new(dist)
             }
@@ -318,12 +382,14 @@ impl Trial {
                          logarithmic, `plus` linear); drop `log=True`"
                     )));
                 }
-                Open::around(center, spread_of(name, times, plus)?)
+                Open::new_with_around(center, spread_of(name, times, plus)?)
             }
             _ => return Err(seed_union_error(name)),
         };
         let open = shape_open(name, open, sides, limit)?;
-        self.with_ctx(|ctx| ctx.suggest_open_f64(name, open).map_err(err_to_py))
+        self.with_ctx_detached(py, |ctx| {
+            ctx.suggest_open_f64(name, open).map_err(errors::err_to_py)
+        })
     }
 
     /// Suggests an integer whose range **may exceed the seed you pass** —
@@ -336,6 +402,7 @@ impl Trial {
     )]
     fn suggest_open_int(
         &self,
+        py: Python<'_>,
         name: &str,
         low: Option<i64>,
         high: Option<i64>,
@@ -348,7 +415,9 @@ impl Trial {
     ) -> PyResult<i64> {
         let open = match (low, high, around) {
             (Some(low), Some(high), None) => {
-                let dist = Distribution::new_int(low, high, log, 1).map_err(err_to_py)?;
+                let scale = if log { Scale::Log } else { Scale::Linear };
+                let dist = Distribution::try_new_with_int_options(low, high, scale, 1)
+                    .map_err(errors::err_to_py)?;
                 reject_spread(name, times, plus)?;
                 Open::new(dist)
             }
@@ -359,12 +428,14 @@ impl Trial {
                          logarithmic, `plus` linear); drop `log=True`"
                     )));
                 }
-                Open::around_int(center, spread_of(name, times, plus)?)
+                Open::new_with_around_int(center, spread_of(name, times, plus)?)
             }
             _ => return Err(seed_union_error(name)),
         };
         let open = shape_open(name, open, sides, limit)?;
-        self.with_ctx(|ctx| ctx.suggest_open_int(name, open).map_err(err_to_py))
+        self.with_ctx_detached(py, |ctx| {
+            ctx.suggest_open_int(name, open).map_err(errors::err_to_py)
+        })
     }
 
     /// Suggests one of `choices`, returning the **original** chosen object.
@@ -390,13 +461,15 @@ impl Trial {
         }
         let typed = choices
             .iter()
-            .map(|choice| categorical_choice(choice.bind(py)))
+            .map(|choice| convert::categorical_choice(choice.bind(py)))
             .collect::<PyResult<Vec<_>>>()?;
-        let distribution = Distribution::cat(CatChoices::from_typed(typed).map_err(err_to_py)?);
-        self.with_ctx(|ctx| {
+        let distribution = Distribution::new_with_categorical_choices(
+            CatChoices::try_new_with_typed_choices(typed).map_err(errors::err_to_py)?,
+        );
+        let index = self.with_ctx_detached(py, |ctx| {
             let index = ctx
                 .suggest(name, &distribution)
-                .map_err(err_to_py)?
+                .map_err(errors::err_to_py)?
                 .as_cat()
                 .ok_or_else(|| {
                     AtuneError::new_err(format!("parameter `{name}` is not categorical"))
@@ -406,23 +479,24 @@ impl Trial {
                     "parameter `{name}`: chosen index {index} does not fit this platform"
                 ))
             })?;
-            choices
-                .get(index)
-                .map(|choice| choice.clone_ref(py))
-                .ok_or_else(|| {
-                    AtuneError::new_err(format!(
-                        "parameter `{name}`: chosen index {index} is out of range"
-                    ))
-                })
-        })
+            Ok(index)
+        })?;
+        choices
+            .get(index)
+            .map(|choice| choice.clone_ref(py))
+            .ok_or_else(|| {
+                AtuneError::new_err(format!(
+                    "parameter `{name}`: chosen index {index} is out of range"
+                ))
+            })
     }
 
     /// Suggests a boolean.
-    fn suggest_bool(&self, name: &str) -> PyResult<bool> {
-        self.with_ctx(|ctx| {
+    fn suggest_bool(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
+        self.with_ctx_detached(py, |ctx| {
             let value = ctx
-                .suggest(name, &Distribution::boolean())
-                .map_err(err_to_py)?;
+                .suggest(name, &Distribution::new_with_boolean())
+                .map_err(errors::err_to_py)?;
             value
                 .as_bool()
                 .ok_or_else(|| AtuneError::new_err(format!("parameter `{name}` is not a boolean")))
@@ -451,8 +525,10 @@ impl Trial {
     /// stop the trial — the sentinel is meant to propagate out of the objective
     /// (see [Prune and
     /// schedule](https://andrejorsula.github.io/atune/latest/howto/prune-and-schedule/)).
-    fn report(&self, value: f64, step: u64) -> PyResult<()> {
-        self.with_ctx(|ctx| ctx.report(step, &[value]).map_err(err_to_py))
+    fn report(&self, py: Python<'_>, value: f64, step: u64) -> PyResult<()> {
+        self.with_ctx_detached(py, |ctx| {
+            ctx.report(step, &[value]).map_err(errors::err_to_py)
+        })
     }
 
     /// Whether the trial should stop now (pruned or paused).
@@ -468,7 +544,7 @@ impl Trial {
         self.with_ctx(|ctx| match ctx.should_stop() {
             Ok(()) => Ok(false),
             Err(error) if error.is_pruned() || error.is_paused() => Ok(true),
-            Err(error) => Err(err_to_py(error)),
+            Err(error) => Err(errors::err_to_py(error)),
         })
     }
 
@@ -486,7 +562,10 @@ impl Trial {
     /// Records a checkpoint **reference** (an opaque string atune never reads)
     /// at resource `step`, for a later fork or resume to start from.
     fn record_checkpoint(&self, step: u64, reference: String) -> PyResult<()> {
-        self.with_ctx(|ctx| ctx.record_checkpoint(step, reference).map_err(err_to_py))
+        self.with_ctx(|ctx| {
+            ctx.record_checkpoint(step, reference)
+                .map_err(errors::err_to_py)
+        })
     }
 
     /// The checkpoint reference this trial should start from, if any (a forked
@@ -546,7 +625,7 @@ impl Trial {
     fn recipe<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
         let json = self.with_ctx(|ctx| {
             ctx.recipe()
-                .map(|recipe| recipe.to_json().map_err(err_to_py))
+                .map(|recipe| recipe.to_json().map_err(errors::err_to_py))
                 .transpose()
         })?;
         json.map(|json| py.import("json")?.call_method1("loads", (json,)))

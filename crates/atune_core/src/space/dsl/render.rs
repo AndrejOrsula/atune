@@ -26,7 +26,7 @@ use core::fmt::{self, Write as _};
 /// ```
 /// use atune_core::space::{dsl, Distribution, Open};
 ///
-/// let dist = Distribution::float_log(1e-5, 1e-2)?;
+/// let dist = Distribution::try_new_with_log_float(1e-5, 1e-2)?;
 /// let open = Open::new(dist.clone()).up().limit(..=1.0);
 /// assert_eq!(
 ///     dsl::render_growing(&dist, Some(&open)),

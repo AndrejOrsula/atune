@@ -1,6 +1,15 @@
 //! Entry points: builder-created studies and the two `optimize` forms.
 
-use super::*;
+use super::support;
+use crate::clock::ManualClock;
+use crate::error::Result;
+use crate::objective::{Outcome, TrialCtx};
+use crate::scheduler::{Decision, NopScheduler, Scheduler, ScriptedSchedulerCapability};
+use crate::space::Scale;
+use crate::storage::{MemStorage, Storage};
+use crate::study::{Budget, Study, StudyConfig, StudyView};
+use crate::trial::TrialMeta;
+use std::sync::Arc;
 
 // -------------------------------------------------------- the entry points
 
@@ -21,7 +30,7 @@ fn both_entry_points_agree_and_a_closure_needs_no_annotation() {
         // No `.storage(..)` either: in-memory is the default.
         let study = Study::builder()
             .clock(Arc::new(ManualClock::new(0)))
-            .budget(Budget::trials(8))
+            .budget(Budget::new_with_trials(8))
             .create(StudyConfig::new("entry-points").with_seed(103))
             .unwrap();
 
@@ -37,7 +46,7 @@ fn both_entry_points_agree_and_a_closure_needs_no_annotation() {
                 .optimize(|ctx| Ok(ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?.into()))
                 .unwrap();
         }
-        assignments(&study)
+        support::assignments(&study)
     };
 
     assert_eq!(run(false).len(), 8, "the default storage really stores");

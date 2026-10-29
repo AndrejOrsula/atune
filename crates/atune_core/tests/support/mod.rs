@@ -60,7 +60,7 @@ impl TempDir {
     /// # Panics
     ///
     /// If the directory cannot be created.
-    pub fn borrowed(path: PathBuf) -> Self {
+    pub fn new_with_path(path: PathBuf) -> Self {
         std::fs::create_dir_all(&path).expect("create borrowed test directory");
         Self { path, owned: false }
     }

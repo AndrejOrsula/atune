@@ -176,7 +176,7 @@ fn concurrency_worker_child() {
     let worker: u64 = std::env::var("ATUNE_CONC_WORKER").unwrap().parse().unwrap();
     let study = StudyId::new(0); // every test's parent creates this first.
 
-    let storage = match JournalStorage::with_options(&path, worker_options(worker)) {
+    let storage = match JournalStorage::try_new_with_options(&path, worker_options(worker)) {
         Ok(storage) => storage,
         Err(err) => {
             eprintln!("worker {worker} could not open the journal: {err}");
@@ -214,7 +214,7 @@ fn concurrency_worker_child() {
                             trial,
                             &[(
                                 "lr".to_owned(),
-                                Distribution::float(0.0, 1.0).ok()?,
+                                Distribution::try_new_with_float(0.0, 1.0).ok()?,
                                 ParamValue::F64(0.5),
                             )],
                         )
@@ -245,7 +245,7 @@ fn concurrency_worker_child() {
 /// Creates study 0 in a fresh journal and drops the handle, leaving the file
 /// durable for the worker children to share.
 fn seed_study(path: &Path, name: &str) {
-    let storage = JournalStorage::with_options(path, worker_options(0)).unwrap();
+    let storage = JournalStorage::try_new_with_options(path, worker_options(0)).unwrap();
     let study = storage
         .create_study(StudyConfig::new(name).with_seed(1))
         .unwrap();
@@ -299,7 +299,7 @@ fn processes_race_to_create_the_catalog() {
         "catalog contenders must not fail; codes {codes:?}"
     );
 
-    let storage = JournalStorage::with_options(&path, worker_options(0)).unwrap();
+    let storage = JournalStorage::try_new_with_options(&path, worker_options(0)).unwrap();
     let listed = StudyLocator::new(&storage).list_studies().unwrap();
     assert_eq!(
         listed,
@@ -307,7 +307,7 @@ fn processes_race_to_create_the_catalog() {
     );
     drop(storage);
 
-    let reopened = JournalStorage::with_options(&path, worker_options(0)).unwrap();
+    let reopened = JournalStorage::try_new_with_options(&path, worker_options(0)).unwrap();
     assert_eq!(
         StudyLocator::new(&reopened).list_studies().unwrap(),
         vec![StudySummary::new(StudyId::new(0), "catalog-race")]
@@ -336,7 +336,7 @@ fn processes_never_gap_or_repeat_a_number() {
     // Reopen and read the whole study: exactly WORKERS * PER_WORKER trials,
     // numbered 0..N with no gap and no repeat. Any lost or torn append would
     // show up as a missing number here.
-    let storage = JournalStorage::with_options(&path, worker_options(0)).unwrap();
+    let storage = JournalStorage::try_new_with_options(&path, worker_options(0)).unwrap();
     let (deltas, _) = storage.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
     let mut numbers: Vec<u64> = deltas.iter().map(|d| d.trial.number.get()).collect();
     numbers.sort_unstable();
@@ -373,7 +373,7 @@ fn process_global_trial_budget_never_overshoots() {
         "every budget contender must finish cleanly; got {codes:?}"
     );
 
-    let storage = JournalStorage::with_options(&path, worker_options(0)).unwrap();
+    let storage = JournalStorage::try_new_with_options(&path, worker_options(0)).unwrap();
     let (deltas, _) = storage.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
     assert_eq!(deltas.len() as u64, GLOBAL_BUDGET);
     assert_eq!(
@@ -396,7 +396,7 @@ fn exactly_one_process_wins_a_transition() {
     seed_study(&path, "transition");
     {
         // One trial, left Waiting, for all workers to fight over.
-        let storage = JournalStorage::with_options(&path, worker_options(0)).unwrap();
+        let storage = JournalStorage::try_new_with_options(&path, worker_options(0)).unwrap();
         let trial = storage.create_trial(StudyId::new(0), None).unwrap();
         assert_eq!(trial.id, TrialId::new(0));
     }
@@ -424,7 +424,7 @@ fn exactly_one_process_wins_a_transition() {
     );
 
     // The winner's transition is the one the file records.
-    let storage = JournalStorage::with_options(&path, worker_options(0)).unwrap();
+    let storage = JournalStorage::try_new_with_options(&path, worker_options(0)).unwrap();
     assert_eq!(
         storage.get_trial(TrialId::new(0)).unwrap().state,
         TrialState::Running
@@ -449,7 +449,7 @@ fn interleaved_process_writers_lose_nothing_and_become_visible() {
     // A reader handle opened *before* the writers finish — standing in for
     // "worker N observing workers 1..N". It catches up on the tail repeatedly
     // and must eventually see every trial every other process wrote.
-    let reader = JournalStorage::with_options(&path, worker_options(99)).unwrap();
+    let reader = JournalStorage::try_new_with_options(&path, worker_options(99)).unwrap();
     let started = Instant::now();
     let observed = loop {
         let (deltas, _) = reader.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
@@ -478,7 +478,7 @@ fn interleaved_process_writers_lose_nothing_and_become_visible() {
     // parameters and objective intact. No torn record could pass this: a
     // half-written record is discarded, which would drop a trial and fail the
     // count.
-    let storage = JournalStorage::with_options(&path, worker_options(0)).unwrap();
+    let storage = JournalStorage::try_new_with_options(&path, worker_options(0)).unwrap();
     let (deltas, _) = storage.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
     assert_eq!(deltas.len(), total, "no writes may be lost");
     let mut numbers: Vec<u64> = deltas.iter().map(|d| d.trial.number.get()).collect();
@@ -549,7 +549,7 @@ fn a_legacy_lock_times_out_until_manually_removed() {
     let lock_path = dir.join("study.jsonl.lock");
     let clock = Arc::new(ManualClock::new(ACQUIRED_AT));
 
-    let storage = JournalStorage::with_options(
+    let storage = JournalStorage::try_new_with_options(
         &path,
         JournalOptions::new()
             .worker(WorkerId::new(1))

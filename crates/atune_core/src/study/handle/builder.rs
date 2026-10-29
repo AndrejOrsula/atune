@@ -4,7 +4,7 @@ use super::{
     Arc, AtomicU64, BTreeMap, Budget, CachedView, Clock, Error, FanReportMode, FinalizationRuntime,
     GrowthCache, Mutex, NopScheduler, OperationId, Queued, Random, Result, RetryPolicy, Sampler,
     Scheduler, ScriptedSchedulerCapability, SeedProtocol, SpacePolicy, Storage, Study, StudyConfig,
-    StudyEvent, StudyId, StudyObserver, StudyView, VecDeque, WorkerId, attach_finished_constraints,
+    StudyEvent, StudyId, StudyObserver, StudyView, VecDeque, WorkerId,
 };
 #[cfg(doc)]
 use super::{TrialCtx, TrialLifecycleStorage};
@@ -23,9 +23,9 @@ use super::{TrialCtx, TrialLifecycleStorage};
 /// | clock | [`SystemClock`](crate::clock::SystemClock) with the `system` feature, otherwise a [`ManualClock`](crate::clock::ManualClock) frozen at `0` |
 /// | observer | none (structured tracing events are still emitted) |
 /// | worker | `WorkerId(0)` |
-/// | budget | [`Budget::unbounded`] |
+/// | budget | [`Budget::new`] |
 /// | parallelism | `1` |
-/// | retry policy | [`RetryPolicy::none`] |
+/// | retry policy | [`RetryPolicy::new`] |
 ///
 /// ```
 /// use atune_core::clock::ManualClock;
@@ -34,11 +34,11 @@ use super::{TrialCtx, TrialLifecycleStorage};
 /// use atune_core::study::{Study, StudyConfig};
 /// use std::sync::Arc;
 ///
-/// let space = SpaceSchema::new([
-///     ParamSpec::new("opt", Distribution::cat_labels(["adam", "sgd"])?)?,
+/// let space = SpaceSchema::try_new([
+///     ParamSpec::try_new("opt", Distribution::try_new_with_categorical_labels(["adam", "sgd"])?)?,
 /// ])?;
 /// let study = Study::builder()
-///     .sampler(Arc::new(Grid::new(space.clone())?))
+///     .sampler(Arc::new(Grid::try_new(space.clone())?))
 ///     .clock(Arc::new(ManualClock::new(0)))
 ///     .create(StudyConfig::new("grid").with_space(space))?;
 ///
@@ -141,9 +141,9 @@ impl StudyBuilder {
             clock: None,
             observer: None,
             worker: WorkerId::new(0),
-            budget: Budget::unbounded(),
+            budget: Budget::new(),
             parallelism: 1,
-            retry: RetryPolicy::none(),
+            retry: RetryPolicy::new(),
             protocol: None,
             policy: SpacePolicy::new(),
             shared_queue: None,
@@ -535,7 +535,7 @@ impl StudyBuilder {
             .as_ref()
             .is_some_and(|sampler| sampler.reads_constraints())
         {
-            attach_finished_constraints(storage.as_ref(), id, &mut deltas)?;
+            super::queries::attach_finished_constraints(storage.as_ref(), id, &mut deltas)?;
         }
         // Fold complete snapshots into the warm view. From BEGIN the resolved
         // sync contract yields one latest snapshot per trial, while later

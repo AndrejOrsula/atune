@@ -1,6 +1,19 @@
 //! Failure and retry: a failed trial is recorded, hidden from samplers and retried.
 
-use super::*;
+use super::support;
+use crate::clock::ManualClock;
+use crate::error::{Error, Result};
+use crate::id::TrialId;
+use crate::objective::{Outcome, TrialCtx};
+use crate::scheduler::{Command, Decision, Scheduler};
+use crate::space::{Assignment, Scale};
+#[cfg(feature = "system")]
+use crate::storage::{MemStorage, Storage};
+use crate::study::{Budget, Direction, RetryPolicy, Study, StudyConfig, StudyView};
+use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 // --------------------------------------------------------- failure and retry
 
@@ -11,12 +24,12 @@ use super::*;
 fn a_failing_trial_is_recorded_invisible_and_retried_with_the_same_params() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(3))
-        .retry_policy(RetryPolicy::times(2))
+        .budget(Budget::new_with_trials(3))
+        .retry_policy(RetryPolicy::new_with_max_retries(2))
         .create(
             StudyConfig::new("retries")
                 .with_seed(37)
-                .with_space(one_param_space()),
+                .with_space(support::one_param_space()),
         )
         .unwrap();
 
@@ -80,12 +93,12 @@ fn a_sequential_retry_map_is_fixed() {
     let retries_by_number = || {
         let study = Study::builder()
             .clock(Arc::new(ManualClock::new(0)))
-            .budget(Budget::trials(16))
-            .retry_policy(RetryPolicy::times(1))
+            .budget(Budget::new_with_trials(16))
+            .retry_policy(RetryPolicy::new_with_max_retries(1))
             .create(
                 StudyConfig::new("retry-map")
                     .with_seed(1)
-                    .with_space(one_param_space()),
+                    .with_space(support::one_param_space()),
             )
             .unwrap();
 
@@ -114,7 +127,7 @@ fn a_sequential_retry_map_is_fixed() {
                 )
             })
             .collect();
-        (map, assignments(&study))
+        (map, support::assignments(&study))
     };
 
     let (map, params) = retries_by_number();
@@ -139,7 +152,7 @@ fn a_sequential_retry_map_is_fixed() {
         assert_eq!(
             map[number],
             Some(1),
-            "RetryPolicy::times(1) gives exactly one extra attempt"
+            "RetryPolicy::new_with_max_retries(1) gives exactly one extra attempt"
         );
         assert_eq!(
             params[number],
@@ -154,7 +167,7 @@ fn a_sequential_retry_map_is_fixed() {
 fn without_a_policy_a_failed_trial_is_not_retried() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .create(StudyConfig::new("no-retry").with_seed(41))
         .unwrap();
 
@@ -180,7 +193,7 @@ fn without_a_policy_a_failed_trial_is_not_retried() {
 fn a_wrong_shaped_outcome_fails_only_its_trial() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(
             StudyConfig::new("shape")
                 .with_seed(43)
@@ -207,33 +220,47 @@ fn a_wrong_shaped_outcome_fails_only_its_trial() {
     );
 }
 
-/// A panicking objective is recorded as a failed trial instead of poisoning
-/// the study — where the platform lets the panic be caught.
+/// A panicking objective unwinds through the sequential worker boundary. Its
+/// live trial remains `Running`, and retry policy creates no fabricated
+/// failure or retry child.
 #[cfg(feature = "system")]
 #[test]
-fn a_panicking_objective_fails_only_its_trial() {
+fn a_panicking_objective_leaves_running_trial_without_retry() {
+    let storage = Arc::new(MemStorage::new());
     let study = Study::builder()
+        .storage(Arc::<MemStorage>::clone(&storage))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
+        .retry_policy(RetryPolicy::new_with_max_retries(1))
         .create(StudyConfig::new("panic").with_seed(47))
         .unwrap();
+    let attempts = AtomicUsize::new(0);
 
-    // The default hook would print the backtrace of a panic we expect.
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-    let result = study.optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
-        assert!(ctx.meta().number.get() != 0, "objective exploded");
-        Ok(1.0.into())
+    let joined = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                study.optimize(|_ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    panic!("objective exploded")
+                })
+            })
+            .join()
     });
-    std::panic::set_hook(previous);
-    result.unwrap();
+    assert!(
+        joined.is_err(),
+        "the sequential objective panic must unwind"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
 
     let view = study.view().unwrap();
-    assert_eq!(view.failed().count(), 1);
-    assert_eq!(view.completed().count(), 1, "the study kept going");
-    let failed = view.failed().next().unwrap();
-    let error = failed.error.clone().unwrap_or_default();
-    assert!(error.contains("objective exploded"), "{error}");
+    assert_eq!(view.all().count(), 1, "no retry trial was created");
+    let trial = view.all().next().unwrap();
+    assert_eq!(trial.state, TrialState::Running);
+    assert_eq!(
+        storage.get_trial(trial.id).unwrap().state,
+        TrialState::Running
+    );
+    assert_eq!(study.retry_record(trial.id).unwrap(), None);
 }
 
 /// Pauses trial 1 on its report and resumes it when trial 2 ends.
@@ -277,8 +304,8 @@ impl Scheduler for PauseRetryChild {
 fn a_resumed_retry_child_keeps_its_attempt() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(4))
-        .retry_policy(RetryPolicy::times(1))
+        .budget(Budget::new_with_trials(4))
+        .retry_policy(RetryPolicy::new_with_max_retries(1))
         .scheduler(Arc::new(PauseRetryChild::default()))
         .create(StudyConfig::new("resumed-retry-child").with_seed(53))
         .unwrap();

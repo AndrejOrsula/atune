@@ -34,8 +34,9 @@
 //!
 //! 1. **Determinism is derived, not stored.** The framework hands each trial a
 //!    [`sampler_seed`] that is already a pure function of `(study seed, trial
-//!    number)`. Mixing it with the parameter *name* through [`seed_for_name`] —
-//!    the same derivation [`Random`] uses — is what makes a value depend on
+//!    number)`. Mixing it with the parameter *name* through
+//!    [`seed::seed_for_name`] —
+//!    the same derivation [`atune::Random`] uses — is what makes a value depend on
 //!    `(study seed, trial number, parameter name)` and nothing else: not on the
 //!    worker that ran the trial, not on the order the space is iterated in, and
 //!    not on which *other* parameters exist.
@@ -50,16 +51,16 @@
 //!    unchanged for an `int`, a `bool` or a categorical parameter.
 //!
 //! [`sampler_seed`]: atune::trial::TrialMeta::sampler_seed
-//! [`seed_for_name`]: atune::atune_core::seed::seed_for_name
+//! [`seed::seed_for_name`]: atune::atune_core::seed::seed_for_name
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use atune::atune_core::seed::seed_for_name;
-use atune::prelude::*;
+use atune::atune_core::seed;
 use atune::space::{Assignment, Distribution, ParamSpec, SpaceSchema};
 use atune::study::StudyView;
 use atune::trial::TrialMeta;
+use atune::{Budget, Error, ParamValue, Result, Sampler, Scale, Study, StudyConfig};
 
 /// The study's name.
 const STUDY: &str = "custom_sampler";
@@ -106,7 +107,7 @@ impl Stratified {
     /// [`Error::InvalidSpace`] if `strata` is zero: "no strata" is not a
     /// degenerate stratification, it is a division by zero, and a constructor
     /// that accepted it would fail later inside a worker thread.
-    fn new(strata: u32) -> Result<Self> {
+    fn try_new(strata: u32) -> Result<Self> {
         if strata == 0 {
             return Err(Error::InvalidSpace(
                 "a stratified sampler needs at least one stratum".to_owned(),
@@ -117,7 +118,7 @@ impl Stratified {
 
     /// Draws one parameter — the whole sampler in one function.
     ///
-    /// `trial.number` picks the stratum and `seed_for_name(trial.sampler_seed,
+    /// `trial.number` picks the stratum and `seed::seed_for_name(trial.sampler_seed,
     /// name)` jitters inside it, so two parameters of one trial land in the same
     /// stratum index but at different points of it, and the same parameter of two
     /// consecutive trials lands in different strata.
@@ -128,7 +129,7 @@ impl Stratified {
     /// distribution, propagated verbatim.
     fn draw(self, trial: &TrialMeta, name: &str, dist: &Distribution) -> Result<ParamValue> {
         let stratum = trial.number.get() % u64::from(self.strata);
-        let jitter = fraction(seed_for_name(trial.sampler_seed, name));
+        let jitter = fraction(seed::seed_for_name(trial.sampler_seed, name));
         #[allow(
             clippy::cast_precision_loss,
             reason = "`stratum` is smaller than `strata`, a u32, so the conversion is exact"
@@ -159,7 +160,7 @@ impl Sampler for Stratified {
     /// [`sample_independent`](Sampler::sample_independent) instead, and this
     /// sampler answers both the same way.
     fn infer_relative_space(&self, study: &StudyView) -> Result<SpaceSchema> {
-        Ok(study.space().cloned().unwrap_or_else(SpaceSchema::empty))
+        Ok(study.space().cloned().unwrap_or_else(SpaceSchema::new))
     }
 
     /// Draws every parameter of the joint space.
@@ -222,17 +223,17 @@ fn bowl(x: f64, y: f64) -> f64 {
 // --8<-- [end:objective]
 
 fn main() -> Result<()> {
-    let space = SpaceSchema::new([
-        ParamSpec::new("x", Distribution::float(LOW, HIGH)?)?,
-        ParamSpec::new("y", Distribution::float(LOW, HIGH)?)?,
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new("x", Distribution::try_new_with_float(LOW, HIGH)?)?,
+        ParamSpec::try_new("y", Distribution::try_new_with_float(LOW, HIGH)?)?,
     ])?;
 
     // --8<-- [start:register]
     // Registering a sampler is one line: the study takes an `Arc<dyn Sampler>`,
-    // and an out-of-tree type goes in exactly where `Tpe` or `Random` would.
+    // and an out-of-tree type goes exactly where atune's built-in samplers go.
     let study = Study::builder()
-        .sampler(Arc::new(Stratified::new(STRATA)?))
-        .budget(Budget::trials(TRIALS))
+        .sampler(Arc::new(Stratified::try_new(STRATA)?))
+        .budget(Budget::new_with_trials(TRIALS))
         .create(
             StudyConfig::new(STUDY)
                 .with_seed(SEED)

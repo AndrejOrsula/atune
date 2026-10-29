@@ -91,18 +91,19 @@ struct Var {
     /// Inclusive upper bound.
     high: f64,
     /// Sample uniformly in `ln(value)` instead of `value` — [`Problem::schema`]
-    /// then emits [`Distribution::float_log`]. Every classic constructor is
-    /// linear; only [`Problem::log_sphere`] sets this, because the log growth
-    /// factor is the calibration a benchmark most needs to move and a harness
-    /// whose every arm is linear cannot measure it.
+    /// then emits [`Distribution::try_new_with_log_float`]. Every classic constructor is
+    /// linear; only [`Problem::new_with_log_sphere_centered`] and
+    /// [`Problem::new_with_log_sphere_displaced`] set this, because the log
+    /// growth factor is the calibration a benchmark most needs to move and a
+    /// harness whose every arm is linear cannot measure it.
     log: bool,
 }
 
 /// A synthetic benchmark problem: a boxed continuous domain and a pure
 /// objective to minimize.
 ///
-/// Build one with a named constructor ([`Problem::sphere`],
-/// [`Problem::rastrigin`], [`Problem::ackley`], [`Problem::branin`]) and hand it
+/// Build one with a named constructor ([`Problem::new_with_sphere`],
+/// [`Problem::new_with_rastrigin`], [`Problem::new_with_ackley`], [`Problem::new_with_branin`]) and hand it
 /// to [`harness::optimize`](crate::harness::optimize).
 #[derive(Debug, Clone)]
 pub struct Problem {
@@ -152,13 +153,13 @@ impl Problem {
         let mut specs = Vec::with_capacity(self.vars.len());
         for var in &self.vars {
             let dist = if var.log {
-                Distribution::float_log(var.low, var.high)?
+                Distribution::try_new_with_log_float(var.low, var.high)?
             } else {
-                Distribution::float(var.low, var.high)?
+                Distribution::try_new_with_float(var.low, var.high)?
             };
-            specs.push(ParamSpec::new(var.name.clone(), dist)?);
+            specs.push(ParamSpec::try_new(var.name.clone(), dist)?);
         }
-        SpaceSchema::new(specs)
+        SpaceSchema::try_new(specs)
     }
 
     /// Evaluates the objective at `assignment`.
@@ -184,7 +185,7 @@ impl Problem {
     }
 
     /// Builds a problem from named ranges and an objective, unshifted.
-    fn build(
+    fn new_with_objective(
         name: &str,
         ranges: Vec<(String, f64, f64)>,
         objective: fn(&[f64]) -> f64,
@@ -247,14 +248,14 @@ impl Problem {
     /// cannot be a runtime argument; each arm is its own named constructor
     /// with its centre baked in.
     ///
-    /// [`Problem::log_sphere_centered`] puts `c = 1`; pick `low < 1 < high`
+    /// [`Problem::new_with_log_sphere_centered`] puts `c = 1`; pick `low < 1 < high`
     /// and the optimum is inside the box (the control arm).
     #[must_use]
-    pub fn log_sphere_centered(dim: usize, low: f64, high: f64) -> Self {
+    pub fn new_with_log_sphere_centered(dim: usize, low: f64, high: f64) -> Self {
         fn objective(point: &[f64]) -> f64 {
             point.iter().map(|&v| v.ln() * v.ln()).sum()
         }
-        let mut problem = Self::build(
+        let mut problem = Self::new_with_objective(
             "log_sphere(c=1)",
             Self::boxed(dim, low, high),
             objective,
@@ -266,13 +267,13 @@ impl Problem {
         problem
     }
 
-    /// The misplaced arm of [`Problem::log_sphere_centered`]: the same
+    /// The misplaced arm of [`Problem::new_with_log_sphere_centered`]: the same
     /// objective with its centre at `c = 10`. Pick a box whose `high` sits
     /// below `10` — say `[1e-4, 1e-1]`, three decades short, the classic
     /// too-timid learning-rate guess — and the optimum is outside it by a
     /// factor of `high / 10`.
     #[must_use]
-    pub fn log_sphere_displaced(dim: usize, low: f64, high: f64) -> Self {
+    pub fn new_with_log_sphere_displaced(dim: usize, low: f64, high: f64) -> Self {
         fn objective(point: &[f64]) -> f64 {
             point
                 .iter()
@@ -282,7 +283,7 @@ impl Problem {
                 })
                 .sum()
         }
-        let mut problem = Self::build(
+        let mut problem = Self::new_with_objective(
             "log_sphere(c=10)",
             Self::boxed(dim, low, high),
             objective,
@@ -305,8 +306,8 @@ impl Problem {
     /// origin. This is the problem on which a learning sampler must beat uniform
     /// random cleanly — if it cannot separate here, nothing else matters.
     #[must_use]
-    pub fn sphere(dim: usize) -> Self {
-        Self::build(
+    pub fn new_with_sphere(dim: usize) -> Self {
+        Self::new_with_objective(
             &format!("sphere{dim}d"),
             Self::boxed(dim, -5.12, 5.12),
             kernel::sphere,
@@ -318,16 +319,16 @@ impl Problem {
     ///
     /// The offset `cᵢ` alternates `+1.234 / −2.345` so the minimizer is at a
     /// point that is **not** a Sobol grid node — unlike the centered
-    /// [`sphere`](Problem::sphere), whose optimum a Sobol point lands on exactly
+    /// [`sphere`](Problem::new_with_sphere), whose optimum a Sobol point lands on exactly
     /// at index 1. This is the problem on which the Sobol-beats-random claim is a
     /// genuine low-discrepancy-coverage result rather than a lucky exact hit.
     /// Minimum `0` at `c`.
     #[must_use]
-    pub fn shifted_sphere(dim: usize) -> Self {
+    pub fn new_with_shifted_sphere(dim: usize) -> Self {
         // `fn` pointers cannot close over the offset, so the shift lives in the
         // `offsets` field that `eval` subtracts before applying the plain
         // sum-of-squares.
-        let mut problem = Self::build(
+        let mut problem = Self::new_with_objective(
             &format!("shifted_sphere{dim}d"),
             Self::boxed(dim, -5.12, 5.12),
             kernel::sphere,
@@ -342,7 +343,7 @@ impl Problem {
     /// The **ill-scaled ellipsoid**, `f(x) = Σ 10^(2i/(d−1))·(xᵢ − cᵢ)²`, over
     /// `[-5.12, 5.12]^dim` with the minimizer shifted **off** the Sobol grid.
     ///
-    /// A smooth convex bowl like the [`sphere`](Problem::sphere), but **badly
+    /// A smooth convex bowl like the [`sphere`](Problem::new_with_sphere), but **badly
     /// anisotropic**: the per-axis curvature spans a factor of `100` (condition
     /// number `10^2` for `dim ≥ 2`), so the correlation length of the objective
     /// is genuinely different along each axis. A single median-heuristic
@@ -352,7 +353,7 @@ impl Problem {
     /// the `HyperFit::Mle`-vs-`HyperFit::MedianHeuristic` ablation runs here.
     ///
     /// The offset `cᵢ` alternates `+1.234 / −2.345` exactly as
-    /// [`shifted_sphere`](Problem::shifted_sphere), so the optimum is not a Sobol
+    /// [`shifted_sphere`](Problem::new_with_shifted_sphere), so the optimum is not a Sobol
     /// warmup node (no "lucky exact hit" — the vacuous-oracle trap,
     /// `docs/project/contributing.md#numerical-validation`).
     /// Minimum `0` at `c`.
@@ -361,8 +362,8 @@ impl Problem {
         clippy::cast_precision_loss,
         reason = "the dimension count and index are tiny; casting to f64 is exact"
     )]
-    pub fn ill_scaled_ellipsoid(dim: usize) -> Self {
-        let mut problem = Self::build(
+    pub fn new_with_ill_scaled_ellipsoid(dim: usize) -> Self {
+        let mut problem = Self::new_with_objective(
             &format!("ill_scaled_ellipsoid{dim}d"),
             Self::boxed(dim, -5.12, 5.12),
             |x| {
@@ -398,8 +399,8 @@ impl Problem {
         clippy::cast_precision_loss,
         reason = "the dimension count is tiny; casting it to f64 is exact"
     )]
-    pub fn rastrigin(dim: usize) -> Self {
-        Self::build(
+    pub fn new_with_rastrigin(dim: usize) -> Self {
+        Self::new_with_objective(
             &format!("rastrigin{dim}d"),
             Self::boxed(dim, -5.12, 5.12),
             |x| kernel::rastrigin(x.len() as f64, x),
@@ -417,8 +418,8 @@ impl Problem {
         clippy::cast_precision_loss,
         reason = "the dimension count is tiny; casting it to f64 is exact"
     )]
-    pub fn ackley(dim: usize) -> Self {
-        Self::build(
+    pub fn new_with_ackley(dim: usize) -> Self {
+        Self::new_with_objective(
             &format!("ackley{dim}d"),
             Self::boxed(dim, -32.768, 32.768),
             |x| {
@@ -441,8 +442,8 @@ impl Problem {
         clippy::many_single_char_names,
         reason = "a, b, c, r, s, t are the standard, conventionally-named Branin coefficients"
     )]
-    pub fn branin() -> Self {
-        Self::build(
+    pub fn new_with_branin() -> Self {
+        Self::new_with_objective(
             "branin",
             vec![("x0".to_owned(), -5.0, 10.0), ("x1".to_owned(), 0.0, 15.0)],
             |x| {
@@ -506,7 +507,7 @@ impl CostProblem {
     /// `5`, a cost rate of `ln(20)` (cost ranges `1..20`), and an affordability cap
     /// at `r = 0.25`.
     #[must_use]
-    pub fn resource_bowl(tuning_dims: usize) -> Self {
+    pub fn new_with_resource_bowl(tuning_dims: usize) -> Self {
         let offsets = (0..tuning_dims)
             .map(|i| if i % 2 == 0 { 1.234 } else { -2.345 })
             .collect();
@@ -529,13 +530,16 @@ impl CostProblem {
     pub fn schema(&self) -> Result<SpaceSchema> {
         let mut specs = Vec::with_capacity(self.tuning_dims + 1);
         for i in 0..self.tuning_dims {
-            specs.push(ParamSpec::new(
+            specs.push(ParamSpec::try_new(
                 format!("x{i}"),
-                Distribution::float(-Self::TUNING_BOUND, Self::TUNING_BOUND)?,
+                Distribution::try_new_with_float(-Self::TUNING_BOUND, Self::TUNING_BOUND)?,
             )?);
         }
-        specs.push(ParamSpec::new("r", Distribution::float(0.0, 1.0)?)?);
-        SpaceSchema::new(specs)
+        specs.push(ParamSpec::try_new(
+            "r",
+            Distribution::try_new_with_float(0.0, 1.0)?,
+        )?);
+        SpaceSchema::try_new(specs)
     }
 
     /// Evaluates the problem at `assignment`, returning `(performance loss, cost)`
@@ -601,12 +605,27 @@ mod tests {
     fn each_problem_is_zero_or_its_optimum_at_the_known_minimizer() {
         // Sphere / Rastrigin / Ackley all minimize to 0 at the origin.
         for dim in [2usize, 3, 5] {
-            assert!(Problem::sphere(dim).eval(&point(&vec![0.0; dim])).abs() < 1e-12);
-            assert!(Problem::rastrigin(dim).eval(&point(&vec![0.0; dim])).abs() < 1e-9);
-            assert!(Problem::ackley(dim).eval(&point(&vec![0.0; dim])).abs() < 1e-9);
+            assert!(
+                Problem::new_with_sphere(dim)
+                    .eval(&point(&vec![0.0; dim]))
+                    .abs()
+                    < 1e-12
+            );
+            assert!(
+                Problem::new_with_rastrigin(dim)
+                    .eval(&point(&vec![0.0; dim]))
+                    .abs()
+                    < 1e-9
+            );
+            assert!(
+                Problem::new_with_ackley(dim)
+                    .eval(&point(&vec![0.0; dim]))
+                    .abs()
+                    < 1e-9
+            );
         }
         // Branin's three global minimizers all reach ≈ 0.397887.
-        let branin = Problem::branin();
+        let branin = Problem::new_with_branin();
         for (x0, x1) in [(-PI_APPROX, 12.275), (PI_APPROX, 2.275), (9.424_778, 2.475)] {
             let v = branin.eval(&point(&[x0, x1]));
             assert!((v - 0.397_887).abs() < 1e-3, "branin({x0},{x1}) = {v}");
@@ -617,9 +636,9 @@ mod tests {
 
     #[test]
     fn the_schema_has_one_float_per_dimension_in_order() {
-        let schema = Problem::sphere(3).schema().unwrap();
+        let schema = Problem::new_with_sphere(3).schema().unwrap();
         assert_eq!(schema.names().collect::<Vec<_>>(), ["x0", "x1", "x2"]);
-        let branin = Problem::branin().schema().unwrap();
+        let branin = Problem::new_with_branin().schema().unwrap();
         assert_eq!(branin.len(), 2);
     }
 
@@ -628,12 +647,12 @@ mod tests {
         let mut a = Assignment::new();
         a.insert("x0", ParamValue::I64(3)); // wrong kind
         // x1 missing entirely.
-        assert!(Problem::branin().eval(&a).is_nan());
+        assert!(Problem::new_with_branin().eval(&a).is_nan());
     }
 
     #[test]
     fn the_cost_problem_is_cheap_at_low_resource_and_rewards_tuning() {
-        let problem = CostProblem::resource_bowl(2);
+        let problem = CostProblem::new_with_resource_bowl(2);
         // The schema is x0, x1, then the resource r.
         assert_eq!(
             problem.schema().unwrap().names().collect::<Vec<_>>(),

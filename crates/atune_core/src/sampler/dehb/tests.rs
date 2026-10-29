@@ -8,9 +8,10 @@
 
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
-use super::{
-    Dehb, MAX_TOTAL_POP_SIZE, MIN_POP_SIZE, Schedule, bracket_schedule, pop_cap, should_replace,
-};
+use super::sampler::STATE_VERSION;
+use super::state::{DehbState, MIN_DONORS, MIN_POP_SIZE, Schedule, ScheduleCursor};
+use super::{Dehb, MAX_TOTAL_POP_SIZE};
+use super::{sampler, state};
 use crate::clock::ManualClock;
 use crate::error::Result;
 use crate::id::{StudyId, TrialId, TrialNumber};
@@ -27,9 +28,9 @@ use std::sync::Arc;
 
 /// A two-parameter continuous space — the workhorse for the loop tests.
 fn bowl_space() -> SpaceSchema {
-    SpaceSchema::new([
-        ParamSpec::new("x", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
-        ParamSpec::new("y", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
+    SpaceSchema::try_new([
+        ParamSpec::try_new("x", Distribution::try_new_with_float(-5.0, 5.0).unwrap()).unwrap(),
+        ParamSpec::try_new("y", Distribution::try_new_with_float(-5.0, 5.0).unwrap()).unwrap(),
     ])
     .unwrap()
 }
@@ -38,19 +39,39 @@ fn bowl_space() -> SpaceSchema {
 /// log-scaled float, log-scaled int, stepped float, stepped int, categorical and
 /// boolean. Used to prove every bred config lands in its declared support.
 fn mixed_space() -> SpaceSchema {
-    SpaceSchema::new([
-        ParamSpec::new("lr", Distribution::float_log(1e-5, 1e-1).unwrap()).unwrap(),
-        ParamSpec::new("plain", Distribution::float(-2.0, 7.5).unwrap()).unwrap(),
-        ParamSpec::new("stepped", Distribution::float_step(0.0, 1.0, 0.25).unwrap()).unwrap(),
-        ParamSpec::new("hidden", Distribution::int_log(16, 512).unwrap()).unwrap(),
-        ParamSpec::new("epochs", Distribution::int(1, 16).unwrap()).unwrap(),
-        ParamSpec::new("stepped_int", Distribution::int_step(0, 100, 7).unwrap()).unwrap(),
-        ParamSpec::new(
-            "opt",
-            Distribution::cat_labels(["adam", "sgd", "rmsprop"]).unwrap(),
+    SpaceSchema::try_new([
+        ParamSpec::try_new(
+            "lr",
+            Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
         )
         .unwrap(),
-        ParamSpec::new("amp", Distribution::boolean()).unwrap(),
+        ParamSpec::try_new(
+            "plain",
+            Distribution::try_new_with_float(-2.0, 7.5).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new(
+            "stepped",
+            Distribution::try_new_with_stepped_float(0.0, 1.0, 0.25).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new(
+            "hidden",
+            Distribution::try_new_with_log_int(16, 512).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("epochs", Distribution::try_new_with_int(1, 16).unwrap()).unwrap(),
+        ParamSpec::try_new(
+            "stepped_int",
+            Distribution::try_new_with_stepped_int(0, 100, 7).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new(
+            "opt",
+            Distribution::try_new_with_categorical_labels(["adam", "sgd", "rmsprop"]).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("amp", Distribution::new_with_boolean()).unwrap(),
     ])
     .unwrap()
 }
@@ -62,7 +83,7 @@ fn view(space: Option<SpaceSchema>) -> StudyView {
 
 /// Trial metadata for trial `n` under study seed `seed`.
 fn meta(n: u64, seed: u64) -> TrialMeta {
-    TrialMeta::derive(TrialId::new(100 + n), TrialNumber::new(n), seed)
+    TrialMeta::new_with_study_seed(TrialId::new(100 + n), TrialNumber::new(n), seed)
 }
 
 /// A finished trial record for trial `n` carrying `params` and `value`.
@@ -110,20 +131,42 @@ fn round(
 /// reuses `RungLadder`'s validation.
 #[test]
 fn the_fidelity_ladder_is_the_rungs_plus_the_finish_line() {
-    let dehb = Dehb::new(1, 27).unwrap();
+    let dehb = Dehb::try_new(1, 27).unwrap();
     assert_eq!(dehb.fidelities(), [1, 3, 9, 27]);
     assert_eq!(dehb.min_fidelity(), 1);
     assert_eq!(dehb.max_fidelity(), 27);
     assert_eq!(dehb.reduction_factor(), 3);
 
     // eta = 2 over a shorter range.
-    let dehb2 = Dehb::with_eta(2, 16, 2).unwrap();
+    let dehb2 = Dehb::try_new_with_eta(2, 16, 2).unwrap();
     assert_eq!(dehb2.fidelities(), [2, 4, 8, 16]);
 
     // A nonsense ladder is refused, not clamped — RungLadder's contract.
-    Dehb::new(0, 10).expect_err("a fidelity of 0 is nonsense");
-    Dehb::new(10, 5).expect_err("max below min");
-    Dehb::with_eta(1, 10, 1).expect_err("eta 1 never grows");
+    let _ = Dehb::try_new(0, 10).expect_err("a fidelity of 0 is nonsense");
+    let _ = Dehb::try_new(10, 5).expect_err("max below min");
+    let _ = Dehb::try_new_with_eta(1, 10, 1).expect_err("eta 1 never grows");
+}
+
+#[test]
+fn target_fidelity_returns_a_typed_error_for_poisoned_state() {
+    let dehb = Dehb::try_new(1, 9).unwrap();
+
+    std::thread::scope(|scope| {
+        let join = scope.spawn(|| {
+            let _state = dehb.state.lock().unwrap();
+            panic!("poison the DEHB state for this regression test");
+        });
+        assert!(
+            join.join().is_err(),
+            "the test worker must panic under lock"
+        );
+    });
+
+    assert!(matches!(
+        dehb.target_fidelity(0),
+        Err(crate::error::Error::Sampler(message))
+            if message == "dehb state lock was poisoned"
+    ));
 }
 
 /// The Hyperband bracket schedule: bracket 0 is the full ladder with the most
@@ -131,24 +174,27 @@ fn the_fidelity_ladder_is_the_rungs_plus_the_finish_line() {
 #[test]
 fn the_bracket_schedule_is_standard_hyperband() {
     // n_fid = 3, eta = 3.
-    let (indices0, ns0) = bracket_schedule(3, 3, 0);
+    let (indices0, ns0) = state::bracket_schedule(3, 3, 0);
     assert_eq!(indices0, [0, 1, 2], "bracket 0 spans the whole ladder");
     // s = 2, n0 = floor(3/3) * 3^2 = 9 -> [9, 3, 1]
     assert_eq!(ns0, [9, 3, 1]);
 
-    let (indices1, ns1) = bracket_schedule(3, 3, 1);
+    let (indices1, ns1) = state::bracket_schedule(3, 3, 1);
     assert_eq!(indices1, [1, 2], "bracket 1 starts one rung up");
     // s = 1, n0 = floor(3/2) * 3 = 3 -> [3, 1]
     assert_eq!(ns1, [3, 1]);
 
-    let (indices2, ns2) = bracket_schedule(3, 3, 2);
+    let (indices2, ns2) = state::bracket_schedule(3, 3, 2);
     assert_eq!(indices2, [2], "the last bracket is the top fidelity only");
     // s = 0, n0 = floor(3/1) * 3^0 = 3 -> [3]: the no-early-stopping bracket
     // runs three configurations straight at the maximum fidelity.
     assert_eq!(ns2, [3]);
 
     // The cycle repeats.
-    assert_eq!(bracket_schedule(3, 3, 3), bracket_schedule(3, 3, 0));
+    assert_eq!(
+        state::bracket_schedule(3, 3, 3),
+        state::bracket_schedule(3, 3, 0)
+    );
 }
 
 /// Population sizes are the per-fidelity maximum across a Hyperband cycle, and
@@ -156,7 +202,7 @@ fn the_bracket_schedule_is_standard_hyperband() {
 #[test]
 fn population_sizes_are_the_cycle_maximum_and_the_total_is_capped() {
     // 1..27 at eta = 3 is a FOUR-fidelity ladder: [1, 3, 9, 27].
-    let schedule = Schedule::new(1, 27, 3).unwrap();
+    let schedule = Schedule::try_new(1, 27, 3).unwrap();
     assert_eq!(schedule.n_fid(), 4);
     // Bracket 0 = [27, 9, 3, 1] over fidelities 0..3; bracket 1 = [9, 3, 1] over
     // 1..3; bracket 2 = [6, 2] over 2..3; bracket 3 = [4] at fidelity 3. Each
@@ -175,7 +221,7 @@ fn population_sizes_are_the_cycle_maximum_and_the_total_is_capped() {
 
     // A realistic *wide* RL ladder: 1k → 10M env steps at eta = 3 is ten
     // fidelities. Before the total cap this asked for 4312 individuals.
-    let rl = Schedule::new(1_000, 10_000_000, 3).unwrap();
+    let rl = Schedule::try_new(1_000, 10_000_000, 3).unwrap();
     assert_eq!(rl.n_fid(), 10);
     assert!(
         total(&rl) <= MAX_TOTAL_POP_SIZE,
@@ -190,7 +236,7 @@ fn population_sizes_are_the_cycle_maximum_and_the_total_is_capped() {
 
     // A pathological ladder (eta = 2 up to a huge maximum) must not demand an
     // unbounded population either, and building it does not panic or hang.
-    let wide = Schedule::new(1, u64::MAX, 2).unwrap();
+    let wide = Schedule::try_new(1, u64::MAX, 2).unwrap();
     assert!(wide.n_fid() > 10, "the ladder really is wide");
     assert!(
         total(&wide) <= MAX_TOTAL_POP_SIZE.max(wide.n_fid() * MIN_POP_SIZE),
@@ -199,10 +245,10 @@ fn population_sizes_are_the_cycle_maximum_and_the_total_is_capped() {
     );
     for i in 0..wide.n_fid() {
         assert!(
-            (1..=pop_cap(wide.n_fid())).contains(&wide.pop_size(i)),
+            (1..=state::pop_cap(wide.n_fid())).contains(&wide.pop_size(i)),
             "fidelity {i} population {} is outside [1, {}]",
             wide.pop_size(i),
-            pop_cap(wide.n_fid())
+            state::pop_cap(wide.n_fid())
         );
     }
 }
@@ -215,7 +261,7 @@ fn population_sizes_are_the_cycle_maximum_and_the_total_is_capped() {
 #[test]
 fn a_wide_rl_ladder_keeps_the_state_blob_small() {
     let space = mixed_space(); // eight parameters, every distribution kind
-    let dehb = Dehb::with_eta(1_000, 10_000_000, 3).unwrap();
+    let dehb = Dehb::try_new_with_eta(1_000, 10_000_000, 3).unwrap();
     let v = view(Some(space.clone()));
     for n in 0..40_u64 {
         let _ = dehb.sample_relative(&v, &meta(n, 17), &space).unwrap();
@@ -249,7 +295,7 @@ fn a_wide_rl_ladder_keeps_the_state_blob_small() {
 #[test]
 fn every_generated_config_is_inside_its_declared_support() {
     let space = mixed_space();
-    let dehb = Dehb::new(1, 27).unwrap();
+    let dehb = Dehb::try_new(1, 27).unwrap();
     let v = view(Some(space.clone()));
 
     for n in 0..120_u64 {
@@ -287,10 +333,13 @@ fn every_generated_config_is_inside_its_declared_support() {
 /// dimension, so the child is always the mutant there.
 #[test]
 fn a_one_dimensional_space_is_clean() {
-    let space =
-        SpaceSchema::new([ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap()])
-            .unwrap();
-    let dehb = Dehb::new(1, 9).unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new(
+        "x",
+        Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+    )
+    .unwrap()])
+    .unwrap();
+    let dehb = Dehb::try_new(1, 9).unwrap();
     let v = view(Some(space.clone()));
     for n in 0..40_u64 {
         let assignment = dehb.sample_relative(&v, &meta(n, 5), &space).unwrap();
@@ -310,7 +359,7 @@ fn a_one_dimensional_space_is_clean() {
 /// code every one of 30 breedings had zero real donors.
 #[test]
 fn a_single_fidelity_ladder_is_refused_not_silently_random_search() {
-    let err = Dehb::new(5, 5).unwrap_err();
+    let err = Dehb::try_new(5, 5).unwrap_err();
     assert!(
         matches!(err, crate::error::Error::InvalidSpace(_)),
         "a single-budget ladder must be an InvalidSpace error, got {err:?}"
@@ -319,10 +368,10 @@ fn a_single_fidelity_ladder_is_refused_not_silently_random_search() {
         format!("{err}").contains("min_fidelity"),
         "the message must name what is wrong: {err}"
     );
-    Dehb::with_eta(5, 5, 2).expect_err("…for every eta");
+    let _ = Dehb::try_new_with_eta(5, 5, 2).expect_err("…for every eta");
 
     // The smallest ladder that IS multi-fidelity still works: two budgets.
-    let dehb = Dehb::new(5, 15).unwrap();
+    let dehb = Dehb::try_new(5, 15).unwrap();
     assert_eq!(dehb.fidelities(), [5, 15]);
     // And its lower fidelity holds a real population, so rand/1 has genuine
     // donors to draw from once anything has been evaluated.
@@ -357,7 +406,7 @@ fn a_single_fidelity_ladder_is_refused_not_silently_random_search() {
             .iter()
             .filter(|f| f.is_some())
             .count()
-            >= super::MIN_DONORS,
+            >= MIN_DONORS,
         "…and they get evaluated, so a higher rung's donor pool is drawn from real survivors \
          rather than being filled entirely with fresh uniform vectors"
     );
@@ -369,7 +418,7 @@ fn a_single_fidelity_ladder_is_refused_not_silently_random_search() {
 fn an_under_filled_population_is_filled_not_a_panic() {
     // The top fidelity's population is size 1, so its donor pool starts empty
     // and must be filled to three before a rand/1 mutation is possible.
-    let dehb = Dehb::new(1, 3).unwrap(); // fidelities [1, 3]
+    let dehb = Dehb::try_new(1, 3).unwrap(); // fidelities [1, 3]
     let space = bowl_space();
     let v = view(Some(space.clone()));
     {
@@ -401,36 +450,36 @@ fn an_under_filled_population_is_filled_not_a_panic() {
 #[test]
 fn selection_accepts_equals_and_refuses_every_non_finite_loss() {
     assert!(
-        should_replace(None, 1.0),
+        sampler::should_replace(None, 1.0),
         "an unevaluated slot always yields"
     );
-    assert!(should_replace(Some(1.0), 0.5), "better wins");
+    assert!(sampler::should_replace(Some(1.0), 0.5), "better wins");
     assert!(
-        should_replace(Some(1.0), 1.0),
+        sampler::should_replace(Some(1.0), 1.0),
         "equal wins — it keeps the population moving across plateaus"
     );
-    assert!(!should_replace(Some(1.0), 1.5), "worse loses");
+    assert!(!sampler::should_replace(Some(1.0), 1.5), "worse loses");
     assert!(
-        !should_replace(Some(1.0), f64::NAN),
+        !sampler::should_replace(Some(1.0), f64::NAN),
         "a diverged child loses"
     );
     assert!(
-        !should_replace(None, f64::NAN),
+        !sampler::should_replace(None, f64::NAN),
         "…even against an empty slot"
     );
     // ±inf is the standard report of a diverged/infeasible configuration, and it
     // cannot be persisted in the JSON state blob (`StateBlob::encode` refuses a
     // non-finite float). It is refused rather than stored.
     assert!(
-        !should_replace(Some(1.0), f64::INFINITY),
+        !sampler::should_replace(Some(1.0), f64::INFINITY),
         "an infinite loss loses"
     );
     assert!(
-        !should_replace(None, f64::INFINITY),
+        !sampler::should_replace(None, f64::INFINITY),
         "…even against an empty slot"
     );
     assert!(
-        !should_replace(Some(1.0), f64::NEG_INFINITY),
+        !sampler::should_replace(Some(1.0), f64::NEG_INFINITY),
         "and a −inf loss cannot win either, however good it looks"
     );
 }
@@ -446,7 +495,7 @@ fn selection_accepts_equals_and_refuses_every_non_finite_loss() {
 #[test]
 fn a_higher_budget_population_is_grown_from_the_one_below() {
     let space = bowl_space();
-    let dehb = Dehb::new(1, 9).unwrap(); // fidelities [1, 3, 9]
+    let dehb = Dehb::try_new(1, 9).unwrap(); // fidelities [1, 3, 9]
     let v = view(Some(space.clone()));
 
     // Bracket 0 of a 3-fidelity ladder allocates 9 configs at fidelity 0, then 3
@@ -455,7 +504,7 @@ fn a_higher_budget_population_is_grown_from_the_one_below() {
     let mut fidelity_of_trial = Vec::new();
     for n in 0..9_u64 {
         let assignment = dehb.sample_relative(&v, &meta(n, 77), &space).unwrap();
-        fidelity_of_trial.push(dehb.target_fidelity(n).unwrap());
+        fidelity_of_trial.push(dehb.target_fidelity(n).unwrap().unwrap());
         // Descending losses, so trial 0 is the worst and trial 8 the best.
         tell(
             &dehb,
@@ -489,7 +538,7 @@ fn a_higher_budget_population_is_grown_from_the_one_below() {
     let promoted_vectors: Vec<Vec<f64>> = (9..12_u64)
         .map(|n| {
             let _ = dehb.sample_relative(&v, &meta(n, 77), &space).unwrap();
-            let fidelity = dehb.target_fidelity(n).unwrap();
+            let fidelity = dehb.target_fidelity(n).unwrap().unwrap();
             assert_eq!(fidelity, 3, "trial {n} must step up to the second budget");
             let state = dehb.state.lock().unwrap();
             state.trial_jobs[&n].vector.clone()
@@ -517,7 +566,7 @@ fn a_higher_budget_population_is_grown_from_the_one_below() {
 #[test]
 fn later_cycles_breed_instead_of_promoting() {
     let space = bowl_space();
-    let dehb = Dehb::new(1, 9).unwrap();
+    let dehb = Dehb::try_new(1, 9).unwrap();
     let v = view(Some(space.clone()));
 
     // Drive well past the first cycle (bracket 0 = 13 jobs, 1 = 4, 2 = 1) and
@@ -600,13 +649,13 @@ fn job_vector(dehb: &Dehb, n: u64) -> Vec<f64> {
 #[test]
 fn two_asks_at_a_promoting_rung_never_issue_the_same_vector() {
     let space = bowl_space();
-    let dehb = Dehb::new(1, 9).unwrap();
+    let dehb = Dehb::try_new(1, 9).unwrap();
     let v = view(Some(space.clone()));
     let (survivor, _) = one_promotion_in_flight(&dehb, &v, &space);
 
     let _ = dehb.sample_relative(&v, &meta(10, 7), &space).unwrap();
     assert_eq!(
-        dehb.target_fidelity(10),
+        dehb.target_fidelity(10).unwrap(),
         Some(3),
         "trial 10 asks the same rung"
     );
@@ -645,14 +694,14 @@ fn a_promotion_reservation_is_released_when_its_trial_finishes() {
         ("template", |_| finished(9, Assignment::new(), 0.0)),
     ];
     for (what, finish) in finishes {
-        let dehb = Dehb::new(1, 9).unwrap();
+        let dehb = Dehb::try_new(1, 9).unwrap();
         let (survivor, promoted) = one_promotion_in_flight(&dehb, &v, &space);
         let _ = dehb.sample_relative(&v, &meta(10, 7), &space).unwrap();
         assert_ne!(job_vector(&dehb, 10), survivor, "{what}: still reserved");
 
         dehb.after_trial(&v, &finish(promoted)).unwrap();
         assert!(
-            dehb.target_fidelity(9).is_none(),
+            dehb.target_fidelity(9).unwrap().is_none(),
             "{what}: the finished trial's job is consumed"
         );
         let _ = dehb.sample_relative(&v, &meta(11, 7), &space).unwrap();
@@ -664,7 +713,7 @@ fn a_promotion_reservation_is_released_when_its_trial_finishes() {
     }
 
     // A promotion that wins its slot is held by the rung, which keeps it out.
-    let dehb = Dehb::new(1, 9).unwrap();
+    let dehb = Dehb::try_new(1, 9).unwrap();
     let (survivor, promoted) = one_promotion_in_flight(&dehb, &v, &space);
     let _ = dehb.sample_relative(&v, &meta(10, 7), &space).unwrap();
     tell(&dehb, &v, 9, promoted, 0.5);
@@ -696,25 +745,25 @@ fn a_job_the_view_reports_failed_is_released_at_the_next_ask() {
         view
     };
 
-    let running = Dehb::new(1, 9).unwrap();
+    let running = Dehb::try_new(1, 9).unwrap();
     let (survivor, _) = one_promotion_in_flight(&running, &v, &space);
     let _ = running
         .sample_relative(&with_trial_9(TrialState::Running), &meta(10, 7), &space)
         .unwrap();
     assert_eq!(
-        running.target_fidelity(9),
+        running.target_fidelity(9).unwrap(),
         Some(3),
         "a running trial keeps its job"
     );
     assert_ne!(job_vector(&running, 10), survivor);
 
-    let abandoned = Dehb::new(1, 9).unwrap();
+    let abandoned = Dehb::try_new(1, 9).unwrap();
     let (survivor, _) = one_promotion_in_flight(&abandoned, &v, &space);
     let _ = abandoned
         .sample_relative(&with_trial_9(TrialState::Failed), &meta(10, 7), &space)
         .unwrap();
     assert!(
-        abandoned.target_fidelity(9).is_none(),
+        abandoned.target_fidelity(9).unwrap().is_none(),
         "the abandoned trial's job is released"
     );
     assert_eq!(
@@ -731,11 +780,11 @@ fn a_job_the_view_reports_failed_is_released_at_the_next_ask() {
 fn a_restore_between_two_asks_keeps_the_promotion_reserved() {
     let space = bowl_space();
     let v = view(Some(space.clone()));
-    let dehb = Dehb::new(1, 9).unwrap();
+    let dehb = Dehb::try_new(1, 9).unwrap();
     let (survivor, _) = one_promotion_in_flight(&dehb, &v, &space);
     let blob = dehb.state().unwrap().unwrap();
 
-    let resumed = Dehb::new(1, 9).unwrap();
+    let resumed = Dehb::try_new(1, 9).unwrap();
     resumed.restore_state(&blob).unwrap();
     let _ = resumed.sample_relative(&v, &meta(10, 7), &space).unwrap();
     assert_ne!(
@@ -761,7 +810,7 @@ fn an_orphaned_job_does_not_corrupt_a_restored_population() {
     let space = bowl_space();
     let v = view(Some(space.clone()));
 
-    let dehb = Dehb::new(1, 9).unwrap();
+    let dehb = Dehb::try_new(1, 9).unwrap();
     // Two jobs asked and told: a clean trial boundary, so this is what a
     // persist would have captured.
     for n in 0..2_u64 {
@@ -779,17 +828,17 @@ fn an_orphaned_job_does_not_corrupt_a_restored_population() {
     // Now a third job is asked but never told — the teardown window.
     let _ = dehb.sample_relative(&v, &meta(2, 5), &space).unwrap();
     assert!(
-        dehb.target_fidelity(2).is_some(),
+        dehb.target_fidelity(2).unwrap().is_some(),
         "an in-flight job exposes its target budget"
     );
 
     // The resumed handle restores the last *boundary* state, which never knew
     // about job 2. Telling that orphan back must be a clean no-op.
-    let resumed = Dehb::new(1, 9).unwrap();
+    let resumed = Dehb::try_new(1, 9).unwrap();
     resumed.restore_state(&boundary_blob).unwrap();
     let before = resumed.state.lock().unwrap().clone();
     assert!(
-        resumed.target_fidelity(2).is_none(),
+        resumed.target_fidelity(2).unwrap().is_none(),
         "the restored handle has no record of the orphaned job"
     );
     let orphan = finished(2, Assignment::new(), -1e9);
@@ -806,7 +855,7 @@ fn an_orphaned_job_does_not_corrupt_a_restored_population() {
 #[test]
 fn an_unknown_trial_leaves_the_populations_untouched() {
     let space = bowl_space();
-    let dehb = Dehb::new(1, 9).unwrap();
+    let dehb = Dehb::try_new(1, 9).unwrap();
     let v = view(Some(space.clone()));
     let _ = dehb.sample_relative(&v, &meta(0, 3), &space).unwrap();
     let before = dehb.state.lock().unwrap().clone();
@@ -834,13 +883,13 @@ fn an_unknown_trial_leaves_the_populations_untouched() {
 #[test]
 fn a_template_trial_is_dropped_instead_of_poisoning_the_population() {
     let space = bowl_space();
-    let dehb = Dehb::new(1, 9).unwrap();
+    let dehb = Dehb::try_new(1, 9).unwrap();
     let v = view(Some(space.clone()));
 
-    // Trial 0: an enqueued `TrialTemplate::fixed({x: 0, y: 0})` — the optimum.
+    // Trial 0: an enqueued `TrialTemplate::new_with_fixed_params({x: 0, y: 0})` — the optimum.
     // DEHB still breeds a vector for it (the loop always samples).
     let bred = dehb.sample_relative(&v, &meta(0, 3), &space).unwrap();
-    let template = TrialTemplate::fixed(fixed_point(&space, 0.5));
+    let template = TrialTemplate::new_with_fixed_params(fixed_point(&space, 0.5));
     assert_ne!(
         template.fixed, bred,
         "the template must differ from the bred draw for this test to bite"
@@ -913,7 +962,7 @@ fn fixed_point(space: &SpaceSchema, unit: f64) -> Assignment {
 
 #[test]
 fn the_relative_space_is_the_declared_one_and_independent_falls_back_to_uniform() {
-    let dehb = Dehb::new(1, 9).unwrap();
+    let dehb = Dehb::try_new(1, 9).unwrap();
     let space = bowl_space();
 
     let declared = view(Some(space.clone()));
@@ -924,7 +973,7 @@ fn the_relative_space_is_the_declared_one_and_independent_falls_back_to_uniform(
     let dynamic = view(None);
     assert!(dehb.infer_relative_space(&dynamic).unwrap().is_empty());
     let m = meta(4, 12);
-    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     assert_eq!(
         dehb.sample_independent(&dynamic, &m, "x", &dist).unwrap(),
         crate::sampler::Random::new()
@@ -934,7 +983,7 @@ fn the_relative_space_is_the_declared_one_and_independent_falls_back_to_uniform(
     );
     // An empty relative space yields an empty assignment rather than an error.
     assert!(
-        dehb.sample_relative(&dynamic, &m, &SpaceSchema::empty())
+        dehb.sample_relative(&dynamic, &m, &SpaceSchema::new())
             .unwrap()
             .is_empty()
     );
@@ -942,7 +991,7 @@ fn the_relative_space_is_the_declared_one_and_independent_falls_back_to_uniform(
 
 #[test]
 fn the_de_knobs_are_validated_and_readable() {
-    let dehb = Dehb::new(1, 9)
+    let dehb = Dehb::try_new(1, 9)
         .unwrap()
         .with_mutation_factor(0.7)
         .with_crossover_prob(0.9)
@@ -951,13 +1000,13 @@ fn the_de_knobs_are_validated_and_readable() {
     assert_eq!(dehb.crossover_prob(), 0.9);
 
     // Nonsense knobs are repaired rather than propagated into the arithmetic.
-    let repaired = Dehb::new(1, 9)
+    let repaired = Dehb::try_new(1, 9)
         .unwrap()
         .with_mutation_factor(-3.0)
         .with_crossover_prob(4.0);
     assert_eq!(repaired.mutation_factor(), 0.0);
     assert_eq!(repaired.crossover_prob(), 1.0);
-    let nan = Dehb::new(1, 9)
+    let nan = Dehb::try_new(1, 9)
         .unwrap()
         .with_mutation_factor(f64::NAN)
         .with_crossover_prob(f64::NAN);
@@ -971,7 +1020,7 @@ fn the_de_knobs_are_validated_and_readable() {
 #[test]
 fn a_multi_objective_study_is_never_selected_on_but_still_releases_its_jobs() {
     let space = bowl_space();
-    let dehb = Dehb::new(1, 9).unwrap();
+    let dehb = Dehb::try_new(1, 9).unwrap();
     let multi = StudyView::new(
         StudyId::new(1),
         vec![Direction::Minimize, Direction::Maximize],
@@ -1004,7 +1053,7 @@ fn a_multi_objective_study_is_never_selected_on_but_still_releases_its_jobs() {
 #[test]
 fn failing_trials_do_not_leak_pending_jobs() {
     let space = bowl_space();
-    let dehb = Dehb::new(1, 9).unwrap();
+    let dehb = Dehb::try_new(1, 9).unwrap();
     let v = view(Some(space.clone()));
 
     for n in 0..60_u64 {
@@ -1014,7 +1063,7 @@ fn failing_trials_do_not_leak_pending_jobs() {
         trial.values = None; // what storage records for a failure
         dehb.after_trial(&v, &trial).unwrap();
         assert!(
-            dehb.target_fidelity(n).is_none(),
+            dehb.target_fidelity(n).unwrap().is_none(),
             "trial {n} has finished, so it no longer reports a target fidelity"
         );
     }
@@ -1041,13 +1090,13 @@ fn failing_trials_do_not_leak_pending_jobs() {
 #[test]
 fn the_state_blob_is_typed_versioned_and_json_safe() {
     let space = bowl_space();
-    let dehb = Dehb::new(1, 27).unwrap();
+    let dehb = Dehb::try_new(1, 27).unwrap();
     let v = view(Some(space.clone()));
     for n in 0..12_u64 {
         let _ = dehb.sample_relative(&v, &meta(n, 8), &space).unwrap();
     }
     let blob = dehb.state().unwrap().expect("DEHB is stateful");
-    assert!(blob.is("dehb", super::STATE_VERSION));
+    assert!(blob.is("dehb", STATE_VERSION));
 
     // No non-finite number anywhere in the payload: the coordinates are all in
     // [0, 1] and an unevaluated fitness is `null` by being `Option::None`.
@@ -1063,7 +1112,7 @@ fn the_state_blob_is_typed_versioned_and_json_safe() {
 /// into garbage.
 #[test]
 fn restoring_a_foreign_blob_is_an_error() {
-    let dehb = Dehb::new(1, 9).unwrap();
+    let dehb = Dehb::try_new(1, 9).unwrap();
     let foreign = StateBlob::new("cmaes", 1, serde_json::json!({}));
     assert!(matches!(
         dehb.restore_state(&foreign),
@@ -1083,11 +1132,158 @@ fn restoring_a_foreign_blob_is_an_error() {
     ));
 }
 
+fn initialized_dehb_blob() -> StateBlob {
+    let space = bowl_space();
+    let v = view(Some(space.clone()));
+    let dehb = Dehb::try_new(1, 9).unwrap();
+    let _ = dehb.sample_relative(&v, &meta(0, 404), &space).unwrap();
+    dehb.state().unwrap().unwrap()
+}
+
+fn assert_bad_restore_is_atomic(blob: &StateBlob) {
+    let live = Dehb::try_new(1, 9).unwrap();
+    let valid = initialized_dehb_blob();
+    live.restore_state(&valid).unwrap();
+    let before = live.state().unwrap().unwrap();
+    let error = live.restore_state(blob).unwrap_err();
+    assert!(
+        matches!(error, crate::error::Error::Sampler(_)),
+        "malformed same-ladder state must be a sampler error: {error:?}"
+    );
+    assert_eq!(live.state().unwrap().unwrap(), before);
+}
+
+fn assert_decode_error_is_atomic(blob: &StateBlob) {
+    let live = Dehb::try_new(1, 9).unwrap();
+    let valid = initialized_dehb_blob();
+    live.restore_state(&valid).unwrap();
+    let before = live.state().unwrap().unwrap();
+    assert!(live.restore_state(blob).is_err());
+    assert_eq!(live.state().unwrap().unwrap(), before);
+}
+
+#[test]
+fn restoring_same_ladder_state_with_empty_subpopulations_is_atomic() {
+    let mut bad = initialized_dehb_blob();
+    bad.data["subpops"] = serde_json::json!([]);
+    assert_bad_restore_is_atomic(&bad);
+}
+
+#[test]
+fn restoring_same_ladder_state_with_short_parent_counters_is_atomic() {
+    let mut bad = initialized_dehb_blob();
+    bad.data["parent_counter"] = serde_json::json!([]);
+    assert_bad_restore_is_atomic(&bad);
+}
+
+#[test]
+fn restoring_same_ladder_state_with_invalid_cursor_is_atomic() {
+    let mut bad = initialized_dehb_blob();
+    bad.data["cursor"]["rung"] = serde_json::json!(usize::MAX);
+    bad.data["cursor"]["config"] = serde_json::json!(usize::MAX);
+    assert_bad_restore_is_atomic(&bad);
+}
+
+#[test]
+fn restoring_same_ladder_state_with_exhausted_max_iteration_cursor_is_atomic() {
+    let mut bad = initialized_dehb_blob();
+    bad.data["cursor"]["iteration"] = serde_json::json!(u64::MAX);
+    bad.data["cursor"]["rung"] = serde_json::json!(2);
+    bad.data["cursor"]["config"] = serde_json::json!(0);
+    assert_bad_restore_is_atomic(&bad);
+}
+
+#[test]
+fn exhausted_cursor_advance_is_a_typed_error_without_partial_mutation() {
+    let space = bowl_space();
+    let v = view(Some(space.clone()));
+    let dehb = Dehb::try_new(1, 9).unwrap();
+    let _ = dehb.sample_relative(&v, &meta(0, 404), &space).unwrap();
+    {
+        let mut state = dehb.state.lock().unwrap();
+        state.cursor = ScheduleCursor {
+            iteration: u64::MAX,
+            rung: 2,
+            config: 0,
+        };
+    }
+    let before = dehb.state.lock().unwrap().clone();
+    let result = dehb.sample_relative(&v, &meta(1, 404), &space);
+    assert!(matches!(result, Err(crate::error::Error::Sampler(_))));
+    assert_eq!(*dehb.state.lock().unwrap(), before);
+}
+
+#[test]
+fn restoring_same_ladder_state_with_invalid_pending_job_is_atomic() {
+    let mut bad = initialized_dehb_blob();
+    bad.data["trial_jobs"]["0"] = serde_json::json!({
+        "fidelity": 999,
+        "slot": 999,
+        "vector": []
+    });
+    assert_bad_restore_is_atomic(&bad);
+}
+
+#[test]
+fn restoring_same_ladder_state_with_bad_population_values_is_atomic() {
+    let mut out_of_range = initialized_dehb_blob();
+    out_of_range.data["subpops"][0]["vectors"][0][0] = serde_json::json!(1.01);
+    assert_bad_restore_is_atomic(&out_of_range);
+
+    let mut wrong_dimension = initialized_dehb_blob();
+    wrong_dimension.data["subpops"][0]["vectors"][0] = serde_json::json!([0.5]);
+    assert_bad_restore_is_atomic(&wrong_dimension);
+
+    let mut short_fitness = initialized_dehb_blob();
+    short_fitness.data["subpops"][0]["fitness"] = serde_json::json!([]);
+    assert_bad_restore_is_atomic(&short_fitness);
+
+    let mut counter_out_of_range = initialized_dehb_blob();
+    counter_out_of_range.data["parent_counter"][0] = serde_json::json!(usize::MAX);
+    assert_bad_restore_is_atomic(&counter_out_of_range);
+
+    let mut malformed_job_vector = initialized_dehb_blob();
+    malformed_job_vector.data["trial_jobs"]["0"]["vector"] = serde_json::json!([0.5]);
+    assert_bad_restore_is_atomic(&malformed_job_vector);
+}
+
+#[test]
+fn restoring_state_with_a_non_number_vector_coordinate_is_atomic() {
+    // JSON has no representation for NaN or infinity. A null in an f64 vector
+    // is therefore a decode-time rejection and must also leave live state alone.
+    let mut malformed = initialized_dehb_blob();
+    malformed.data["subpops"][0]["vectors"][0][0] = serde_json::Value::Null;
+    assert_decode_error_is_atomic(&malformed);
+}
+
+#[test]
+fn valid_default_and_live_states_restore_at_schedule_boundaries() {
+    let fresh = Dehb::try_new(1, 9).unwrap();
+    let fresh_blob = fresh.state().unwrap().unwrap();
+    let fresh_resume = Dehb::try_new(1, 9).unwrap();
+    fresh_resume.restore_state(&fresh_blob).unwrap();
+    assert_eq!(fresh_resume.state().unwrap().unwrap(), fresh_blob);
+
+    let space = bowl_space();
+    let v = view(Some(space.clone()));
+    let original = Dehb::try_new(1, 9).unwrap();
+    for n in 0..36_u64 {
+        let value = f64::from(u32::try_from(n).unwrap());
+        let _ = round(&original, &v, &space, n, 404, value);
+        let blob = original.state().unwrap().unwrap();
+        let resumed = Dehb::try_new(1, 9).unwrap();
+        resumed
+            .restore_state(&blob)
+            .unwrap_or_else(|error| panic!("writer state at trial {n} rejected: {error:?}"));
+        assert_eq!(resumed.state().unwrap().unwrap(), blob);
+    }
+}
+
 /// **Restoring into a different fidelity ladder is a clean error, never a panic.**
 ///
 /// Everything shaped `n_fid` — the subpopulations, the parent counters, the
-/// promotion queues — belongs to the ladder that saved it. A `Dehb::new(1, 9)`
-/// state (three fidelities) inside a `Dehb::new(1, 27)` sampler (four) used to be
+/// promotion queues — belongs to the ladder that saved it. A `Dehb::try_new(1, 9)`
+/// state (three fidelities) inside a `Dehb::try_new(1, 27)` sampler (four) used to be
 /// accepted and then indexed out of bounds on the *next* ask, inside
 /// `sample_relative`. Now the restore itself refuses it, and the sampler that
 /// refused it still works.
@@ -1097,7 +1293,7 @@ fn restoring_a_state_from_another_ladder_is_an_error_not_a_panic() {
     let v = view(Some(space.clone()));
 
     // A real, populated three-fidelity state.
-    let narrow = Dehb::new(1, 9).unwrap();
+    let narrow = Dehb::try_new(1, 9).unwrap();
     for n in 0..6_u64 {
         let _ = round(
             &narrow,
@@ -1111,7 +1307,7 @@ fn restoring_a_state_from_another_ladder_is_an_error_not_a_panic() {
     let blob = narrow.state().unwrap().unwrap();
 
     // The exact reproduction: resume it into a four-fidelity ladder.
-    let wide = Dehb::new(1, 27).unwrap();
+    let wide = Dehb::try_new(1, 27).unwrap();
     let err = wide.restore_state(&blob).unwrap_err();
     assert!(
         matches!(err, crate::error::Error::Sampler(_)),
@@ -1131,14 +1327,14 @@ fn restoring_a_state_from_another_ladder_is_an_error_not_a_panic() {
     }
 
     // The reduction factor is part of the identity too, not just the endpoints.
-    let same_ends_other_eta = Dehb::with_eta(1, 9, 2).unwrap();
-    same_ends_other_eta
+    let same_ends_other_eta = Dehb::try_new_with_eta(1, 9, 2).unwrap();
+    let _ = same_ends_other_eta
         .restore_state(&blob)
         .expect_err("a different eta is a different ladder");
 
     // A **matched** ladder still restores and continues identically — the
     // rejection must not be a blanket refusal.
-    let resumed = Dehb::new(1, 9).unwrap();
+    let resumed = Dehb::try_new(1, 9).unwrap();
     resumed.restore_state(&blob).unwrap();
     assert_eq!(
         narrow.sample_relative(&v, &meta(6, 404), &space).unwrap(),
@@ -1150,7 +1346,7 @@ fn restoring_a_state_from_another_ladder_is_an_error_not_a_panic() {
     // the schedule — which `restore_state` no longer lets anyone build, so this
     // stands in for a future format drift — makes the ask path return an error
     // rather than index out of bounds.
-    let drifted = Dehb::new(1, 27).unwrap();
+    let drifted = Dehb::try_new(1, 27).unwrap();
     let _ = drifted.sample_relative(&v, &meta(0, 404), &space).unwrap();
     {
         let mut state = drifted.state.lock().unwrap();
@@ -1178,7 +1374,7 @@ fn restoring_a_state_from_another_ladder_is_an_error_not_a_panic() {
 #[test]
 fn an_infinite_loss_is_refused_and_the_state_round_trips() {
     let space = bowl_space();
-    let dehb = Dehb::new(1, 9).unwrap();
+    let dehb = Dehb::try_new(1, 9).unwrap();
     let v = view(Some(space.clone()));
 
     // A few honest trials first, so there are real fitnesses to preserve.
@@ -1246,9 +1442,9 @@ fn an_infinite_loss_is_refused_and_the_state_round_trips() {
     let blob = dehb.state().unwrap().unwrap();
     let text = serde_json::to_string(&blob).unwrap();
     let parsed: StateBlob = serde_json::from_str(&text).unwrap();
-    let decoded: super::DehbState = parsed.decode().unwrap();
+    let decoded: DehbState = parsed.decode().unwrap();
     assert_eq!(decoded, after, "the decoded state is the live state");
-    let re_encoded = StateBlob::encode("dehb", super::STATE_VERSION, &decoded).unwrap();
+    let re_encoded = StateBlob::encode("dehb", STATE_VERSION, &decoded).unwrap();
     assert_eq!(re_encoded, blob, "decode → encode must be a fixed point");
 }
 
@@ -1263,7 +1459,7 @@ fn a_restored_sampler_breeds_the_identical_next_config() {
     let space = mixed_space();
     let v = view(Some(space.clone()));
 
-    let original = Dehb::new(1, 27).unwrap();
+    let original = Dehb::try_new(1, 27).unwrap();
     for n in 0..20_u64 {
         let _ = round(
             &original,
@@ -1280,7 +1476,7 @@ fn a_restored_sampler_breeds_the_identical_next_config() {
     // Round-trip through JSON text, exactly as storage does.
     let text = serde_json::to_string(&blob).unwrap();
     let parsed: StateBlob = serde_json::from_str(&text).unwrap();
-    let resumed = Dehb::new(1, 27).unwrap();
+    let resumed = Dehb::try_new(1, 27).unwrap();
     resumed.restore_state(&parsed).unwrap();
 
     let next_original = original
@@ -1307,11 +1503,11 @@ fn a_restored_sampler_breeds_the_identical_next_config() {
 /// Hyperband scheduler has decision points.
 fn bowl(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
     let x = ctx
-        .suggest("x", &Distribution::float(-5.0, 5.0)?)?
+        .suggest("x", &Distribution::try_new_with_float(-5.0, 5.0)?)?
         .as_f64()
         .unwrap();
     let y = ctx
-        .suggest("y", &Distribution::float(-5.0, 5.0)?)?
+        .suggest("y", &Distribution::try_new_with_float(-5.0, 5.0)?)?
         .as_f64()
         .unwrap();
     let value = x.mul_add(x, y * y);
@@ -1340,9 +1536,9 @@ fn collect_xy(study: &Study) -> Vec<(f64, f64)> {
 fn dehb_study(storage: Arc<dyn Storage>, trials: u64) -> Study {
     Study::builder()
         .storage(storage)
-        .sampler(Arc::new(Dehb::new(1, 27).unwrap()))
+        .sampler(Arc::new(Dehb::try_new(1, 27).unwrap()))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(trials))
+        .budget(Budget::new_with_trials(trials))
         .create(
             StudyConfig::new("dehb")
                 .with_seed(2026)
@@ -1362,24 +1558,24 @@ fn dehb_study(storage: Arc<dyn Storage>, trials: u64) -> Study {
 /// that pins two of its four parameters.
 #[test]
 fn a_single_valued_parameter_does_not_silently_stop_selection() {
-    let pinned_int = Distribution::int(3, 3).unwrap();
-    let pinned_cat = Distribution::cat_labels(["adam"]).unwrap();
-    let x = Distribution::float(-5.0, 5.0).unwrap();
-    let steps = Distribution::int_log(16, 512).unwrap();
-    let space = SpaceSchema::new([
-        ParamSpec::new("pinned", pinned_int.clone()).unwrap(),
-        ParamSpec::new("only", pinned_cat.clone()).unwrap(),
-        ParamSpec::new("x", x.clone()).unwrap(),
-        ParamSpec::new("hidden", steps.clone()).unwrap(),
+    let pinned_int = Distribution::try_new_with_int(3, 3).unwrap();
+    let pinned_cat = Distribution::try_new_with_categorical_labels(["adam"]).unwrap();
+    let x = Distribution::try_new_with_float(-5.0, 5.0).unwrap();
+    let steps = Distribution::try_new_with_log_int(16, 512).unwrap();
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new("pinned", pinned_int.clone()).unwrap(),
+        ParamSpec::try_new("only", pinned_cat.clone()).unwrap(),
+        ParamSpec::try_new("x", x.clone()).unwrap(),
+        ParamSpec::try_new("hidden", steps.clone()).unwrap(),
     ])
     .unwrap();
 
-    let dehb = Arc::new(Dehb::new(1, 27).unwrap());
+    let dehb = Arc::new(Dehb::try_new(1, 27).unwrap());
     let study = Study::builder()
         .storage(Arc::new(MemStorage::new()))
         .sampler(Arc::clone(&dehb) as Arc<dyn Sampler>)
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(24))
+        .budget(Budget::new_with_trials(24))
         .create(
             StudyConfig::new("dehb-pinned")
                 .with_seed(7)
@@ -1473,9 +1669,9 @@ fn a_reopened_dehb_study_continues_identically() {
     };
     let resumed_study = Study::builder()
         .storage(Arc::clone(&storage))
-        .sampler(Arc::new(Dehb::new(1, 27).unwrap()))
+        .sampler(Arc::new(Dehb::try_new(1, 27).unwrap()))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(2 * HALF as u64))
+        .budget(Budget::new_with_trials(2 * HALF as u64))
         .load(id)
         .unwrap();
     resumed_study.optimize(bowl).unwrap();
@@ -1500,10 +1696,10 @@ fn a_reopened_dehb_study_continues_identically() {
 fn dehb_pairs_with_the_hyperband_scheduler() {
     let study = Study::builder()
         .storage(Arc::new(MemStorage::new()))
-        .sampler(Arc::new(Dehb::new(1, 27).unwrap()))
-        .scheduler(Arc::new(HyperbandPruner::new(1, 27, 3).unwrap()))
+        .sampler(Arc::new(Dehb::try_new(1, 27).unwrap()))
+        .scheduler(Arc::new(HyperbandPruner::try_new(1, 27, 3).unwrap()))
         .clock(Arc::new(ManualClock::new(0)))
-        .budget(Budget::trials(40))
+        .budget(Budget::new_with_trials(40))
         .create(
             StudyConfig::new("dehb-hyperband")
                 .with_seed(11)

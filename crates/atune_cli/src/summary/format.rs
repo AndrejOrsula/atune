@@ -17,7 +17,7 @@ use crate::common;
 /// than reports.
 ///
 /// A range as wide as `[-f64::MAX, f64::MAX]` is legal —
-/// [`Distribution::float`] requires only that both bounds are finite, and
+/// [`Distribution::try_new_with_float`] requires only that both bounds are finite, and
 /// nothing bounds their difference — so `hi - lo` can overflow to infinity.
 /// `value - lo` then overflows with it and the quotient is `inf / inf`, which is
 /// `NaN`: in the report that reaches the document as `cx="NaN"`, which the

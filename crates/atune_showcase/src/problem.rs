@@ -149,7 +149,7 @@ impl Problem {
 
     /// The custom function of `landscape`.
     #[must_use]
-    pub fn custom(landscape: Landscape) -> Self {
+    pub fn new_with_custom(landscape: Landscape) -> Self {
         Self::Custom(Arc::new(landscape))
     }
 
@@ -514,7 +514,7 @@ mod tests {
     #[test]
     fn the_custom_problem_reports_its_scan() {
         use crate::landscape::Landscape;
-        let problem = Problem::custom(Landscape::default_landscape());
+        let problem = Problem::new_with_custom(Landscape::new());
         assert_eq!(problem.slug(), "custom");
         assert_eq!(
             Problem::from_slug("custom"),

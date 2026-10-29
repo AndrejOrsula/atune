@@ -3,7 +3,9 @@
 
 use std::fmt::Write as _;
 
-use super::{Member, MemberKind, ModuleSurface, TABLE, TypeTable, missing, unclassifiable};
+use super::introspection::{Member, MemberKind, ModuleSurface};
+use super::python_stub::TABLE;
+use super::table::TypeTable;
 use crate::error::Result;
 
 /// Collects the annotation text owned by one live module.
@@ -128,7 +130,9 @@ pub(super) fn render_module(
     let surface = surfaces
         .iter()
         .find(|surface| surface.dotted == dotted)
-        .ok_or_else(|| unclassifiable(format!("no live module surface for `{dotted}`")))?;
+        .ok_or_else(|| {
+            super::python_stub::unclassifiable(format!("no live module surface for `{dotted}`"))
+        })?;
     let is_package = dotted == "atune";
 
     let mut out = String::new();
@@ -174,7 +178,7 @@ pub(super) fn render_module(
             MemberKind::Submodule => submodules.push(member),
             MemberKind::Constant => constants.push(member),
             MemberKind::Property => {
-                return Err(unclassifiable(format!(
+                return Err(super::python_stub::unclassifiable(format!(
                     "`{}.{}` is a module-level property, which this generator has no rule for",
                     surface.dotted, member.name
                 )));
@@ -206,7 +210,7 @@ pub(super) fn render_module(
             let annotation = table
                 .constants
                 .get(&dotted)
-                .ok_or_else(|| missing(&dotted, "constants"))?;
+                .ok_or_else(|| super::table::missing(&dotted, "constants"))?;
             let _ = writeln!(out, "{}: {annotation}", member.name);
         }
         out.push('\n');
@@ -252,7 +256,10 @@ fn class_block(table: &TypeTable, module: &str, member: &Member) -> Result<Strin
         return Ok(enum_block(member, mixin.as_deref(), members));
     }
     let MemberKind::Class { bases, members } = &member.kind else {
-        return Err(unclassifiable(format!("`{}` is not a class", member.name)));
+        return Err(super::python_stub::unclassifiable(format!(
+            "`{}` is not a class",
+            member.name
+        )));
     };
     let mut out = String::new();
     let heading = if bases.is_empty() {
@@ -285,7 +292,7 @@ fn class_block(table: &TypeTable, module: &str, member: &Member) -> Result<Strin
             | MemberKind::Alias { .. }
             | MemberKind::Submodule
             | MemberKind::Constant => {
-                return Err(unclassifiable(format!(
+                return Err(super::python_stub::unclassifiable(format!(
                     "`{dotted}` is a nested class, enum, module or constant, which this generator \
                      has no rule for"
                 )));
@@ -322,9 +329,9 @@ fn property_block(table: &TypeTable, dotted: &str, member: &Member) -> Result<St
     let types = table
         .symbols
         .get(dotted)
-        .ok_or_else(|| missing(dotted, "symbols"))?;
+        .ok_or_else(|| super::table::missing(dotted, "symbols"))?;
     if !types.params.is_empty() {
-        return Err(unclassifiable(format!(
+        return Err(super::python_stub::unclassifiable(format!(
             "{TABLE}: `symbols.\"{dotted}\"` is a property and must have no `params`"
         )));
     }
@@ -353,12 +360,14 @@ pub(super) fn callable_block(
         is_class_method,
     } = &member.kind
     else {
-        return Err(unclassifiable(format!("`{dotted}` is not a callable")));
+        return Err(super::python_stub::unclassifiable(format!(
+            "`{dotted}` is not a callable"
+        )));
     };
     let types = table
         .symbols
         .get(dotted)
-        .ok_or_else(|| missing(dotted, "symbols"))?;
+        .ok_or_else(|| super::table::missing(dotted, "symbols"))?;
 
     let mut rendered: Vec<String> = Vec::with_capacity(params.len() + 1);
     if *is_method {
@@ -371,7 +380,7 @@ pub(super) fn callable_block(
             star_written = true;
         }
         let annotation = types.params.get(&param.name).ok_or_else(|| {
-            unclassifiable(format!(
+            super::python_stub::unclassifiable(format!(
                 "`{dotted}` takes `{}`, which has no annotation.\nhint: add it to {TABLE}:\n\
                  hint:   [symbols.\"{dotted}\"]\n\
                  hint:   params = {{ {} = \"…\" }}",
@@ -385,7 +394,7 @@ pub(super) fn callable_block(
     }
     for name in types.params.keys() {
         if !params.iter().any(|param| &param.name == name) {
-            return Err(unclassifiable(format!(
+            return Err(super::python_stub::unclassifiable(format!(
                 "{TABLE}: `symbols.\"{dotted}\".params` annotates `{name}`, which the binding does \
                  not take"
             )));

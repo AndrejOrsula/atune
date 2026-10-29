@@ -24,7 +24,7 @@ use atune_core::study::{Budget, Study, StudyConfig, StudyEvent};
 use atune_core::telemetry::OperationId;
 use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 /// One captured `atune::remote` event, reduced to its fields.
 #[derive(Debug, Default, Clone)]
@@ -68,11 +68,12 @@ struct CorrelationLifecycle {
 }
 
 impl CorrelationLifecycle {
-    fn record(&self, method: &'static str, operation: OperationId) {
+    fn record(&self, method: &'static str, operation: OperationId) -> Result<()> {
         self.seen
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .map_err(|_| Error::Storage("the correlation test capture mutex is poisoned".into()))?
             .push((method, operation));
+        Ok(())
     }
 }
 
@@ -149,7 +150,7 @@ impl TrialLifecycleStorage for CorrelationLifecycle {
         _request: OutboxAdvanceRequest,
         operation: OperationId,
     ) -> Result<OutboxPhase> {
-        self.record("lifecycle.advance_outbox", operation);
+        self.record("lifecycle.advance_outbox", operation)?;
         Ok(OutboxPhase::Initial)
     }
 
@@ -158,7 +159,7 @@ impl TrialLifecycleStorage for CorrelationLifecycle {
         _request: OutboxEffectCompletion,
         operation: OperationId,
     ) -> Result<()> {
-        self.record("lifecycle.complete_outbox_effect", operation);
+        self.record("lifecycle.complete_outbox_effect", operation)?;
         Ok(())
     }
 
@@ -167,7 +168,7 @@ impl TrialLifecycleStorage for CorrelationLifecycle {
         _effect: OutboxEffectKey,
         operation: OperationId,
     ) -> Result<ReplacementOutcome> {
-        self.record("lifecycle.create_replacement", operation);
+        self.record("lifecycle.create_replacement", operation)?;
         Ok(ReplacementOutcome::Exhausted)
     }
 
@@ -176,7 +177,7 @@ impl TrialLifecycleStorage for CorrelationLifecycle {
         _request: FinalizedStateRequest,
         operation: OperationId,
     ) -> Result<()> {
-        self.record("lifecycle.put_finalized_state", operation);
+        self.record("lifecycle.put_finalized_state", operation)?;
         Ok(())
     }
 }
@@ -286,10 +287,10 @@ impl tracing::Subscriber for Capture {
     fn event(&self, event: &tracing::Event<'_>) {
         let mut captured = Event::default();
         event.record(&mut captured);
-        self.events
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(captured);
+        let Ok(mut events) = self.events.lock() else {
+            return;
+        };
+        events.push(captured);
     }
 
     fn enter(&self, _span: &tracing::span::Id) {}
@@ -318,16 +319,16 @@ fn a_studys_operation_id_reaches_the_storage_server_that_serves_it() {
     let events: Arc<Mutex<Vec<StudyEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let collected = Arc::clone(&events);
 
-    let remote = Arc::new(RemoteStorage::serve_embedded(Arc::new(MemStorage::new())).unwrap());
+    let remote = Arc::new(RemoteStorage::try_new_embedded(Arc::new(MemStorage::new())).unwrap());
     let study = Study::builder()
         .storage(remote)
         .observer(Arc::new(move |event: &StudyEvent| {
             collected
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+                .expect("the study event capture mutex is not poisoned")
                 .push(*event);
         }))
-        .budget(Budget::trials(2))
+        .budget(Budget::new_with_trials(2))
         .create(
             StudyConfig::new("correlated")
                 .with_seed_protocol(SeedProtocol::new().with_tune_seeds(2)),
@@ -350,7 +351,7 @@ fn a_studys_operation_id_reaches_the_storage_server_that_serves_it() {
     // local queue/latency metrics may still use its private namespaced replay
     // identity when the caller supplied NONE; that is not presented as a
     // worker/server correlation.
-    let low_level = RemoteStorage::serve_embedded(Arc::new(MemStorage::new())).unwrap();
+    let low_level = RemoteStorage::try_new_embedded(Arc::new(MemStorage::new())).unwrap();
     let low_study = low_level
         .create_study(StudyConfig::new("renew-correlation"))
         .unwrap();
@@ -388,22 +389,22 @@ fn a_studys_operation_id_reaches_the_storage_server_that_serves_it() {
         ("lifecycle.create_replacement", OperationId::new(70_103)),
         ("lifecycle.put_finalized_state", OperationId::new(70_104)),
     ];
-    low_lifecycle
+    let _ = low_lifecycle
         .advance_outbox_with_operation(
             OutboxAdvanceRequest::new(missing, OutboxPhase::Initial),
             correlated[0].1,
         )
         .expect_err("missing outbox must fail the initial advance");
-    low_lifecycle
+    let _ = low_lifecycle
         .complete_outbox_effect_with_operation(
             OutboxEffectCompletion::new(OutboxEffectKey::new(missing, 0)),
             correlated[1].1,
         )
         .expect_err("missing outbox effect must fail completion");
-    low_lifecycle
+    let _ = low_lifecycle
         .create_replacement_with_operation(OutboxEffectKey::new(missing, 0), correlated[2].1)
         .expect_err("missing outbox effect must fail replacement creation");
-    low_lifecycle
+    let _ = low_lifecycle
         .put_finalized_state_with_operation(
             FinalizedStateRequest::new(
                 missing.trial_id(),
@@ -417,7 +418,7 @@ fn a_studys_operation_id_reaches_the_storage_server_that_serves_it() {
     // Every id the worker's own trial events carried.
     let worker_ids: Vec<u64> = events
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+        .expect("the study event capture mutex is not poisoned")
         .iter()
         .filter_map(|event| match event {
             StudyEvent::TrialStateChanged { operation, .. } => Some(operation.get()),
@@ -434,7 +435,7 @@ fn a_studys_operation_id_reaches_the_storage_server_that_serves_it() {
     let server_ids: Vec<u64> = seen
         .events
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+        .expect("the server event capture mutex is not poisoned")
         .iter()
         .filter(|event| event.get("event") == "lifecycle_received")
         .filter_map(|event| event.get("operation").parse::<u64>().ok())
@@ -445,7 +446,10 @@ fn a_studys_operation_id_reaches_the_storage_server_that_serves_it() {
         "the server logged no correlated lifecycle request; the id never crossed"
     );
 
-    let server_events = seen.events.lock().unwrap_or_else(PoisonError::into_inner);
+    let server_events = seen
+        .events
+        .lock()
+        .expect("the server event capture mutex is not poisoned");
     assert!(
         server_events.iter().any(|event| {
             event.get("method") == "lifecycle.renew" && event.get("operation") == "0"
@@ -490,7 +494,7 @@ fn a_studys_operation_id_reaches_the_storage_server_that_serves_it() {
 fn outbox_and_finalized_state_context_reaches_the_backend() {
     let seen: Arc<Mutex<Vec<(&'static str, OperationId)>>> = Arc::new(Mutex::new(Vec::new()));
     let backend = Arc::new(CorrelationStorage::new(Arc::clone(&seen)));
-    let remote = RemoteStorage::serve_embedded(backend).expect("the test server starts");
+    let remote = RemoteStorage::try_new_embedded(backend).expect("the test server starts");
     let lifecycle = remote
         .trial_lifecycle()
         .expect("the lifecycle capability is negotiated");
@@ -535,7 +539,9 @@ fn outbox_and_finalized_state_context_reaches_the_backend() {
         .expect("the capture backend accepts finalized state");
 
     assert_eq!(
-        *seen.lock().unwrap_or_else(PoisonError::into_inner),
+        *seen
+            .lock()
+            .expect("the operation capture mutex is not poisoned"),
         requests.into_iter().collect::<Vec<_>>(),
         "each nonzero caller operation must arrive at its backend method"
     );

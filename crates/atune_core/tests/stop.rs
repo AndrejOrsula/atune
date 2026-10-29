@@ -6,9 +6,9 @@
 #![expect(clippy::unwrap_used, reason = "tests may panic")]
 
 use atune_core::clock::ManualClock;
-use atune_core::error::Error;
+use atune_core::error::{Error, Result};
 use atune_core::objective::TrialCtx;
-use atune_core::prelude::*;
+use atune_core::space::Scale;
 use atune_core::storage::{MemStorage, Storage};
 use atune_core::study::{Budget, Direction, Study, StudyConfig};
 use atune_core::trial::TrialState;
@@ -18,7 +18,7 @@ fn builder(storage: &Arc<dyn Storage>, trials: u64) -> atune_core::study::StudyB
     Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .storage(Arc::clone(storage))
-        .budget(Budget::trials(trials))
+        .budget(Budget::new_with_trials(trials))
 }
 
 fn states(study: &Study) -> Vec<TrialState> {

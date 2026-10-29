@@ -44,12 +44,13 @@
 //! **`≤ 0` is satisfied, `> 0` is violated** (Optuna's convention, so a study
 //! ported from there keeps its constraint functions). The magnitude matters: it
 //! is what ranks two infeasible solutions against each other
-//! ([`total_violation`]).
+//! ([`compare_violations`](crate::pareto::compare_violations)).
 
 use crate::id::{StudyId, TrialId};
 use crate::storage::Scope;
 use crate::storage::trial_state::TrialStateSpec;
 use serde::{Deserialize, Serialize};
+use std::borrow::Borrow;
 
 /// The `kind` tag of a trial's constraint-value state blob.
 pub const CONSTRAINT_BLOB_KIND: &str = "atune.constraints";
@@ -93,7 +94,10 @@ impl TrialConstraints {
         is_feasible(&self.values)
     }
 
-    /// The total violation ([`total_violation`]).
+    /// The scalar total violation ([`total_violation`]). This may be infinite
+    /// when a finite positive sum overflows; use
+    /// [`compare_violations`](crate::pareto::compare_violations) to
+    /// compare constraint vectors without losing their finite ordering.
     #[must_use]
     pub fn total_violation(&self) -> f64 {
         total_violation(&self.values)
@@ -122,18 +126,27 @@ impl TrialConstraints {
 /// assert!(is_feasible(&[]), "nothing to violate");
 /// ```
 #[must_use]
-pub fn is_feasible(constraints: &[f64]) -> bool {
-    constraints
-        .iter()
-        .all(|value| !value.is_nan() && *value <= 0.0)
+pub fn is_feasible<I>(constraints: I) -> bool
+where
+    I: IntoIterator,
+    I::Item: Borrow<f64>,
+{
+    constraints.into_iter().all(|value| {
+        let value = *value.borrow();
+        !value.is_nan() && value <= 0.0
+    })
 }
 
-/// The total constraint violation: the sum of the **positive** parts.
+/// The scalar total constraint violation: the sum of the **positive** parts.
 ///
-/// This is what ranks two infeasible solutions against each other under
-/// [`constrained_dominates`](crate::pareto::constrained_dominates): the one that
-/// is closer to the feasible region wins, which is what drives an infeasible
-/// population toward feasibility instead of leaving it to drift.
+/// This `f64` can be `+∞` if a finite positive sum overflows, as well as for a
+/// `NaN` or `+∞` input. To rank constraint vectors while preserving the order
+/// between finite sums that overflow, use
+/// [`compare_violations`](crate::pareto::compare_violations).
+///
+/// [`constrained_dominates`](crate::pareto::constrained_dominates) uses the
+/// same positive-sum ordering: the solution closer to the feasible region wins,
+/// which drives an infeasible population toward feasibility.
 ///
 /// Satisfied constraints contribute nothing (they are *not* rewarded — a
 /// solution deep inside the feasible region does not get to out-rank one merely
@@ -149,14 +162,19 @@ pub fn is_feasible(constraints: &[f64]) -> bool {
 /// assert_eq!(total_violation(&[f64::NAN, -1.0]), f64::INFINITY);
 /// ```
 #[must_use]
-pub fn total_violation(constraints: &[f64]) -> f64 {
+pub fn total_violation<I>(constraints: I) -> f64
+where
+    I: IntoIterator,
+    I::Item: Borrow<f64>,
+{
     let mut total = 0.0;
     for value in constraints {
+        let value = *value.borrow();
         if value.is_nan() {
             return f64::INFINITY;
         }
-        if *value > 0.0 {
-            total += *value;
+        if value > 0.0 {
+            total += value;
         }
     }
     total
@@ -245,4 +263,45 @@ pub fn worst_constraints<S: AsRef<[f64]>>(replicates: &[S]) -> Vec<f64> {
         }
     }
     worst
+}
+
+#[cfg(test)]
+mod iterator_input_tests {
+    use super::{is_feasible, total_violation};
+
+    #[test]
+    fn iterator_inputs_match_slice_edge_cases() {
+        let cases: &[&[f64]] = &[
+            &[],
+            &[-f64::INFINITY, -1.0, 0.0],
+            &[2.0, -1.0, 0.5],
+            &[f64::NAN, -1.0],
+            &[f64::INFINITY, -1.0],
+            &[f64::MAX, f64::MAX],
+        ];
+
+        for values in cases {
+            let feasible = is_feasible(*values);
+            let violation = total_violation(*values);
+
+            assert_eq!(is_feasible(values.iter()), feasible);
+            assert_eq!(is_feasible(values.iter().copied()), feasible);
+            assert_eq!(is_feasible(values.to_vec()), feasible);
+            assert_eq!(
+                total_violation(values.iter()).to_bits(),
+                violation.to_bits(),
+                "borrowed iterator for {values:?}"
+            );
+            assert_eq!(
+                total_violation(values.iter().copied()).to_bits(),
+                violation.to_bits(),
+                "lazy iterator for {values:?}"
+            );
+            assert_eq!(
+                total_violation(values.to_vec()).to_bits(),
+                violation.to_bits(),
+                "owned vector for {values:?}"
+            );
+        }
+    }
 }

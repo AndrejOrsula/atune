@@ -95,8 +95,10 @@ composition uses `atune run` or the library rather than silently losing state.
 ### Several workers
 
 The session pointer is one per study file: it is a convenience for one worker at
-a time, not a concurrent worker allocator. Use `atune run --parallel …` or the
-library for concurrent workers. Each child of `atune run` inherits a complete
+a time, not a concurrent worker allocator. Two standalone `ask`s that race to
+start a trial cannot both own it: the later one retires the trial it claimed and
+fails with "rerun to join it", and the rerun joins the first one's trial. Use
+`atune run --parallel …` or the library for concurrent workers. Each child of `atune run` inherits a complete
 fenced handoff (`ATUNE_STUDY`, `ATUNE_TRIAL`, `ATUNE_TRIAL_WORKER`,
 `ATUNE_TRIAL_EPOCH`, and `ATUNE_SAMPLER`), so nested `ask`/`tell` can mutate only
 that exact owner epoch. A numeric `ATUNE_TRIAL` alone is deliberately refused.

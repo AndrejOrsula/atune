@@ -271,11 +271,12 @@ mod tests {
 
     fn ongoing_fixture() -> Vec<StudyData> {
         let study = StudyId::new(7);
-        let schema =
-            SpaceSchema::new([
-                ParamSpec::new("declared", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
-            ])
-            .unwrap();
+        let schema = SpaceSchema::try_new([ParamSpec::try_new(
+            "declared",
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+        )
+        .unwrap()])
+        .unwrap();
         let mut view = StudyView::new(study, vec![Direction::Minimize], Some(schema));
 
         let mut running = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), study, 0);
@@ -293,7 +294,7 @@ mod tests {
         pruned.params.insert("pruned", ParamValue::F64(0.3));
         pruned.distributions.insert(
             "pruned_policy".to_owned(),
-            Distribution::float(0.0, 1.0).unwrap(),
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
         );
         view.upsert(pruned);
 

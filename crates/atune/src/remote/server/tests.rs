@@ -11,6 +11,7 @@ use super::{
     LifecycleRequestEnvelope, LifecycleV1Request, LifecycleV1Response, WireResult, dispatch,
 };
 use crate::remote::RemoteStorage;
+use crate::remote::wire;
 use crate::remote::wire::{
     ClientHello, LifecycleOutboxPhaseRepr, LifecycleResponseEnvelope, LifecycleV1RequestEnvelope,
     OutboxPagesCapability, PageLimit, ServerHello, WIRE_VERSION,
@@ -29,10 +30,10 @@ use atune_core::storage::{
 use atune_core::study::StudyConfig;
 use atune_core::telemetry::{Metric, OperationId};
 use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use std::collections::BTreeMap;
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::panic::{self, AssertUnwindSafe};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -84,7 +85,7 @@ fn handshake_rejects_an_unknown_outbox_page_version() {
     });
 
     let mut peer = TcpStream::connect(address).expect("connect to the handshake server");
-    super::write_frame(
+    wire::write_frame(
         &mut peer,
         &ClientHello {
             atune_wire: WIRE_VERSION,
@@ -92,12 +93,13 @@ fn handshake_rejects_an_unknown_outbox_page_version() {
             outbox_pages: Some(OutboxPagesCapability { version: u32::MAX }),
             atomic_import: None,
             finalization_ownership: None,
+            storage_error_escaping: None,
             role: ClientRole::Writer,
         },
     )
     .expect("the hello writes");
     let mut response = BufReader::new(peer);
-    let bytes = super::read_frame(&mut response, super::MAX_FRAME_BYTES)
+    let bytes = wire::read_frame(&mut response, wire::MAX_FRAME_BYTES)
         .expect("the typed handshake response reads")
         .expect("the server sends a handshake response");
     let hello: ServerHello = serde_json::from_slice(&bytes).expect("the response decodes");
@@ -110,8 +112,83 @@ fn handshake_rejects_an_unknown_outbox_page_version() {
 }
 
 #[test]
+fn old_client_does_not_negotiate_new_storage_error_escaping() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a loopback listener binds");
+    let address = listener.local_addr().expect("the listener has an address");
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("the peer connects");
+        let mut reader = BufReader::new(stream);
+        super::handshake_with_capabilities(&mut reader, true, false, 7)
+            .expect("an old v5 client is accepted")
+    });
+
+    let mut peer = TcpStream::connect(address).expect("connect to the handshake server");
+    wire::write_frame(
+        &mut peer,
+        &ClientHello {
+            atune_wire: WIRE_VERSION,
+            lifecycle: None,
+            outbox_pages: None,
+            atomic_import: None,
+            finalization_ownership: None,
+            storage_error_escaping: None,
+            role: ClientRole::Writer,
+        },
+    )
+    .expect("the old hello writes");
+    let mut response = BufReader::new(peer);
+    let bytes = wire::read_frame(&mut response, wire::MAX_FRAME_BYTES)
+        .expect("the response reads")
+        .expect("the server replies");
+    let hello: ServerHello = serde_json::from_slice(&bytes).expect("the hello decodes");
+    assert!(hello.accepted);
+    assert_eq!(hello.storage_error_escaping, None);
+    let capabilities = server.join().expect("handshake thread joins");
+    assert!(!capabilities.storage_error_escaping_v1);
+}
+
+#[test]
+fn handshake_rejects_an_unknown_storage_error_escaping_version() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a loopback listener binds");
+    let address = listener.local_addr().expect("the listener has the address");
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("the peer connects");
+        let mut reader = BufReader::new(stream);
+        assert!(super::handshake_with_capabilities(&mut reader, true, false, 7).is_none());
+    });
+
+    let mut peer = TcpStream::connect(address).expect("connect to the handshake server");
+    wire::write_frame(
+        &mut peer,
+        &ClientHello {
+            atune_wire: WIRE_VERSION,
+            lifecycle: None,
+            outbox_pages: None,
+            atomic_import: None,
+            finalization_ownership: None,
+            storage_error_escaping: Some(wire::StorageErrorEscapingCapability {
+                version: u32::MAX,
+            }),
+            role: ClientRole::Writer,
+        },
+    )
+    .expect("the hello writes");
+    let mut response = BufReader::new(peer);
+    let bytes = wire::read_frame(&mut response, wire::MAX_FRAME_BYTES)
+        .expect("the typed response reads")
+        .expect("the server replies");
+    let hello: ServerHello = serde_json::from_slice(&bytes).expect("the response decodes");
+    assert!(!hello.accepted);
+    assert!(matches!(
+        hello.error,
+        Some(WireError::Incompatible { param, .. }) if param == "remote.storage_error_escaping"
+    ));
+    server.join().expect("handshake thread joins");
+}
+
+#[test]
 fn remote_full_outbox_list_falls_back_for_an_oversized_page_item() {
-    let remote = RemoteStorage::serve_embedded(Arc::new(MemStorage::new()))
+    let remote = RemoteStorage::try_new_embedded(Arc::new(MemStorage::new()))
         .expect("the embedded remote starts");
     let study = remote
         .create_study(StudyConfig::new("oversized-remote-outbox"))
@@ -151,7 +228,9 @@ fn remote_full_outbox_list_falls_back_for_an_oversized_page_item() {
 }
 
 #[derive(Debug, Default)]
-struct NoLifecycleStorage;
+struct NoLifecycleStorage {
+    create_study_error: Option<String>,
+}
 
 fn unsupported<T>() -> Result<T> {
     Err(Error::Unsupported(
@@ -161,7 +240,10 @@ fn unsupported<T>() -> Result<T> {
 
 impl Storage for NoLifecycleStorage {
     fn create_study(&self, _cfg: StudyConfig) -> Result<StudyId> {
-        unsupported()
+        match &self.create_study_error {
+            Some(message) => Err(Error::Storage(message.clone())),
+            None => unsupported(),
+        }
     }
 
     fn study_config(&self, _study: StudyId) -> Result<StudyConfig> {
@@ -223,9 +305,15 @@ impl Storage for NoLifecycleStorage {
 
 #[test]
 fn newer_categorical_schema_is_incompatible_at_remote_request_decode() {
-    let choices = CatChoices::from_typed([("a", CatChoiceValue::String("a".to_owned()))]).unwrap();
-    let space =
-        SpaceSchema::new([ParamSpec::new("choice", Distribution::cat(choices)).unwrap()]).unwrap();
+    let choices =
+        CatChoices::try_new_with_typed_choices([("a", CatChoiceValue::String("a".to_owned()))])
+            .unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new(
+        "choice",
+        Distribution::new_with_categorical_choices(choices),
+    )
+    .unwrap()])
+    .unwrap();
     let request = Request::CreateStudy {
         cfg: StudyConfig::new("categorical").with_space(space),
     };
@@ -280,15 +368,88 @@ fn lifecycle_dispatch_without_backend_capability_is_typed_unsupported() {
     let request = Request::Lifecycle {
         envelope: LifecycleRequestEnvelope::LifecycleV1(LifecycleV1RequestEnvelope {
             correlation: OperationId::NONE,
-            operation_id: LifecycleOperationId::v1(1, 1),
+            operation_id: LifecycleOperationId::new(1, 1),
             attempt: LifecycleAttempt::Initial,
             request: LifecycleV1Request::Observe { trial: 0 },
         }),
     };
     assert!(matches!(
-        dispatch(&NoLifecycleStorage, true, request),
+        dispatch(&NoLifecycleStorage::default(), true, request),
         WireResult::Err(WireError::Unsupported(_))
     ));
+}
+
+#[test]
+fn negotiated_storage_error_escaping_preserves_literal_backend_messages() {
+    use crate::remote::wire::{
+        BACKPRESSURE_PREFIX, OUTCOME_UNCERTAIN_PREFIX, STORAGE_ERROR_ESCAPING_VERSION,
+    };
+
+    assert_eq!(STORAGE_ERROR_ESCAPING_VERSION, 1);
+    let messages = [
+        format!("{BACKPRESSURE_PREFIX}backend quota namespace exhausted"),
+        format!("{OUTCOME_UNCERTAIN_PREFIX}backend data is still readable"),
+        format!("remote storage literal escape v1: {BACKPRESSURE_PREFIX}nested marker"),
+        "\0atune-internal-storage-literal-v1\0 backend literal marker".to_owned(),
+        "backend storage failed without a reserved prefix".to_owned(),
+    ];
+    for message in messages {
+        let remote = RemoteStorage::try_new_embedded(Arc::new(NoLifecycleStorage {
+            create_study_error: Some(message.clone()),
+        }))
+        .expect("the embedded server negotiates the v5 capability");
+        let result = remote.create_study(StudyConfig::new("literal-storage-error"));
+        assert!(
+            matches!(result, Err(Error::Storage(ref received)) if received == &message),
+            "literal storage text must round-trip exactly: {result:?}"
+        );
+    }
+
+    let remote = RemoteStorage::try_new_embedded(Arc::new(NoLifecycleStorage::default()))
+        .expect("the embedded server negotiates the v5 capability");
+    assert!(matches!(
+        remote.create_study(StudyConfig::new("typed-error")),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
+fn replayed_literal_storage_keeps_its_origin_until_connection_encoding() {
+    use crate::remote::wire::{BACKPRESSURE_PREFIX, LifecycleOperationId};
+
+    let literal = format!("{BACKPRESSURE_PREFIX}cached literal backend error");
+    let operation = LifecycleOperationId::new(77, 9);
+    let response = WireResult::Err(WireError::from_error(&Error::Storage(literal.clone())));
+    let entry = ReplayEntry::new(b"lifecycle request".to_vec(), response);
+    let mut cache = ReplayCache::new_with_limits(1, 4096);
+    cache.record(operation, entry);
+
+    let mut legacy_replay = cache.lookup(&operation).unwrap().response();
+    let WireResult::Err(legacy) = &mut legacy_replay else {
+        panic!("expected the cached backend refusal");
+    };
+    legacy.encode_storage_literal_for_connection(false);
+    assert!(matches!(
+        legacy,
+        WireError::Storage(message) if message == &literal
+    ));
+
+    let mut negotiated_replay = cache.lookup(&operation).unwrap().response();
+    let WireResult::Err(negotiated) = &mut negotiated_replay else {
+        panic!("expected the cached backend refusal");
+    };
+    negotiated.encode_storage_literal_for_connection(true);
+    let encoded = serde_json::to_string(negotiated).unwrap();
+    assert!(encoded.contains("remote storage literal escape v1: "));
+    assert!(encoded.contains(&literal));
+
+    // Encoding one connection's response must leave the replay entry unchanged.
+    let mut second_legacy = cache.lookup(&operation).unwrap().response();
+    let WireResult::Err(error) = &mut second_legacy else {
+        panic!("expected the cached backend refusal");
+    };
+    error.encode_storage_literal_for_connection(false);
+    assert!(matches!(error, WireError::Storage(message) if message == &literal));
 }
 
 /// A loopback server over a real backend, under the policy a test picks.
@@ -309,14 +470,14 @@ fn replay_entry(sequence: u64) -> ReplayEntry {
 /// fields can be tested without depending on a logging implementation.
 #[derive(Debug, Default, Clone)]
 struct RemoteEventCapture {
-    events: Arc<Mutex<Vec<std::collections::BTreeMap<String, String>>>>,
+    events: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
 }
 
 impl RemoteEventCapture {
-    fn events(&self) -> Vec<std::collections::BTreeMap<String, String>> {
+    fn events(&self) -> Vec<BTreeMap<String, String>> {
         self.events
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .expect("the test event capture mutex is not poisoned")
             .clone()
     }
 }
@@ -325,7 +486,7 @@ impl tracing::field::Visit for RemoteEventCapture {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn core::fmt::Debug) {
         self.events
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .expect("the test event capture mutex is not poisoned")
             .last_mut()
             .expect("an event must be installed before fields are visited")
             .insert(field.name().to_owned(), format!("{value:?}"));
@@ -334,7 +495,7 @@ impl tracing::field::Visit for RemoteEventCapture {
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
         self.events
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .expect("the test event capture mutex is not poisoned")
             .last_mut()
             .expect("an event must be installed before fields are visited")
             .insert(field.name().to_owned(), value.to_owned());
@@ -343,7 +504,7 @@ impl tracing::field::Visit for RemoteEventCapture {
     fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
         self.events
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .expect("the test event capture mutex is not poisoned")
             .last_mut()
             .expect("an event must be installed before fields are visited")
             .insert(field.name().to_owned(), value.to_string());
@@ -367,8 +528,8 @@ impl tracing::Subscriber for RemoteEventCapture {
     fn event(&self, event: &tracing::Event<'_>) {
         self.events
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(std::collections::BTreeMap::new());
+            .expect("the test event capture mutex is not poisoned")
+            .push(BTreeMap::new());
         event.record(&mut self.clone());
     }
 

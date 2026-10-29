@@ -41,10 +41,10 @@
     reason = "an integration test compares exact constants"
 )]
 
-use atune::gp::{Gp, HyperFit, erfcx, log_ei, log_h};
+use atune::gp::{Gp, HyperFit};
 use atune::sampler::{GpEi, Random};
 use atune::study::Direction;
-use atune_bench::{Problem, optimize};
+use atune_bench::Problem;
 
 /// The seeds every quality claim is checked over — a wide sweep, so the win-rate
 /// is a real distribution and the asserted threshold sits with headroom below the
@@ -74,13 +74,18 @@ fn erfcx_golden() {
         (100.0, 0.005_641_613_782_989_433),
     ];
     for &(x, want) in cases {
-        close(erfcx(x), want, 1e-10, &format!("erfcx({x})"));
+        close(
+            atune::gp::erfcx(x),
+            want,
+            1e-10,
+            &format!("atune::gp::erfcx({x})"),
+        );
     }
     // Finite where the naive exp(x²)·erfc(x) overflows.
-    assert!((30.0_f64 * 30.0).exp().is_infinite() && erfcx(30.0).is_finite());
+    assert!((30.0_f64 * 30.0).exp().is_infinite() && atune::gp::erfcx(30.0).is_finite());
 }
 
-/// THE logEI GOLDEN: `log_h(u)` across all three branches against a
+/// THE logEI GOLDEN: `atune::gp::log_h(u)` across all three branches against a
 /// 60-dps `mpmath` reference, and the mandate demonstrated — naive `EI`
 /// underflows to exactly 0 at `u ≈ -1000` while logEI stays finite.
 #[test]
@@ -93,7 +98,12 @@ fn logei_golden_and_the_underflow_mandate() {
         (-1000.0, -500_014.734_452_091_16), // deep tail, still finite
     ];
     for &(u, want) in cases {
-        close(log_h(u), want, 1e-9, &format!("log_h({u})"));
+        close(
+            atune::gp::log_h(u),
+            want,
+            1e-9,
+            &format!("atune::gp::log_h({u})"),
+        );
     }
 
     // The mandate: at u ≈ -1000 the naive EI kernel φ(u)+u·Φ(u) underflows to
@@ -102,17 +112,22 @@ fn logei_golden_and_the_underflow_mandate() {
     let phi = (-0.5 * u * u - 0.918_938_533_204_672_7).exp();
     let cdf = 0.5 * libm_erfc(-u / std::f64::consts::SQRT_2);
     assert_eq!(phi + u * cdf, 0.0, "naive EI kernel must underflow to 0");
-    let lei = log_ei(1000.0, 1.0, 0.0, Direction::Minimize); // u = (0-1000)/1
+    let lei = atune::gp::log_ei(1000.0, 1.0, 0.0, Direction::Minimize); // u = (0-1000)/1
     assert!(lei.is_finite());
-    close(lei, -500_014.734_452_091_16, 1e-9, "log_ei(-1000)");
+    close(
+        lei,
+        -500_014.734_452_091_16,
+        1e-9,
+        "atune::gp::log_ei(-1000)",
+    );
 }
 
 /// `erfc` via the same FDLIBM routine the crate uses, for the underflow demo.
 fn libm_erfc(x: f64) -> f64 {
     // libm is a transitive dependency of the `importance`/`gp` features; reach
     // it through the standard identity erfc(x) = 1 - erf(x) is *not* accurate in
-    // the tail, so use the crate's own erfcx to reconstruct erfc(x) = erfcx(x)·e^{-x²}.
-    erfcx(x) * (-x * x).exp()
+    // the tail, so use the crate's own erfcx to reconstruct erfc(x) = atune::gp::erfcx(x)·e^{-x²}.
+    atune::gp::erfcx(x) * (-x * x).exp()
 }
 
 /// THE GP POSTERIOR GOLDEN: a hand-computable 2-point case with fixed
@@ -122,7 +137,8 @@ fn libm_erfc(x: f64) -> f64 {
 #[test]
 fn gp_posterior_golden() {
     let gp =
-        Gp::with_hyperparameters(&[vec![0.0], vec![1.0]], &[-1.0, 1.0], 1.0, 1.0, 1e-6).unwrap();
+        Gp::try_new_with_hyperparameters(&[vec![0.0], vec![1.0]], &[-1.0, 1.0], 1.0, 1.0, 1e-6)
+            .unwrap();
     let cases: &[(f64, f64, f64)] = &[
         (0.25, -0.578_378_436_884_229_25, 0.052_318_013_737_718_58),
         (0.5, 0.0, 0.098_869_284_749_035_94),
@@ -140,8 +156,8 @@ fn gp_posterior_golden() {
 /// large aggregate margin. The win-rate is asserted with headroom; the margin
 /// is printed, not asserted per-seed.
 ///
-/// The problem is [`shifted_sphere`](Problem::shifted_sphere), **not** the
-/// centered [`sphere`](Problem::sphere), and that choice is the whole point. The
+/// The problem is [`shifted_sphere`](Problem::new_with_shifted_sphere), **not** the
+/// centered [`sphere`](Problem::new_with_sphere), and that choice is the whole point. The
 /// centered sphere's optimum `x = 0` sits *exactly* on Sobol warmup node #1
 /// (unit `(0.5, 0.5) → (0, 0)`, value `0`), so `best = 0` is recorded during the
 /// warmup phase for **every** seed, before the GP is ever fit — and a
@@ -166,14 +182,14 @@ fn gp_posterior_golden() {
 #[test]
 fn gp_ei_beats_random_on_an_off_grid_bowl() {
     const BUDGET: usize = 40;
-    let problem = Problem::shifted_sphere(2);
+    let problem = Problem::new_with_shifted_sphere(2);
 
     let mut wins = 0_u32;
     let mut gp_sum = 0.0;
     let mut rand_sum = 0.0;
     let mut gp_reached = 0_u32;
     for seed in SEEDS {
-        let gp = optimize(
+        let gp = atune_bench::optimize(
             &GpEi::new()
                 .with_optuna_search(false)
                 .with_candidates(256)
@@ -184,7 +200,7 @@ fn gp_ei_beats_random_on_an_off_grid_bowl() {
         )
         .unwrap()
         .final_best();
-        let rnd = optimize(&Random::new(), &problem, seed, BUDGET)
+        let rnd = atune_bench::optimize(&Random::new(), &problem, seed, BUDGET)
             .unwrap()
             .final_best();
         if gp < rnd {
@@ -254,13 +270,13 @@ fn gp_ei_beats_random_on_an_off_grid_bowl() {
 fn gp_fit_beats_pure_qmc_on_the_off_grid_bowl() {
     use atune::sampler::Qmc;
     const BUDGET: usize = 40;
-    let problem = Problem::shifted_sphere(2);
+    let problem = Problem::new_with_shifted_sphere(2);
 
     let mut wins = 0_u32;
     let mut fit_sum = 0.0;
     let mut qmc_sum = 0.0;
     for seed in SEEDS {
-        let fit = optimize(
+        let fit = atune_bench::optimize(
             &GpEi::new()
                 .with_optuna_search(false)
                 .with_candidates(256)
@@ -273,7 +289,7 @@ fn gp_fit_beats_pure_qmc_on_the_off_grid_bowl() {
         .final_best();
         // A warmup floor above the budget ⇒ the GP is never fit; the whole run
         // is the space-filling Qmc draw.
-        let pure_qmc = optimize(
+        let pure_qmc = atune_bench::optimize(
             &GpEi::new()
                 .with_optuna_search(false)
                 .with_candidates(256)
@@ -287,9 +303,10 @@ fn gp_fit_beats_pure_qmc_on_the_off_grid_bowl() {
         .final_best();
         // That arm must be exactly the standalone Qmc sequence — proof the fit
         // really is disabled, so any GP-fit advantage is the acquisition's doing.
-        let qmc = optimize(&Qmc::new().with_schema_order(false), &problem, seed, BUDGET)
-            .unwrap()
-            .final_best();
+        let qmc =
+            atune_bench::optimize(&Qmc::new().with_schema_order(false), &problem, seed, BUDGET)
+                .unwrap()
+                .final_best();
         assert_eq!(
             pure_qmc, qmc,
             "warmup above budget must reduce GP-EI to the Qmc draw (seed {seed})"
@@ -336,7 +353,7 @@ fn gp_fit_beats_pure_qmc_on_the_off_grid_bowl() {
 /// `same_seed_and_history_reproduce_the_proposal` unit test.
 #[test]
 fn a_run_is_reproducible() {
-    let problem = Problem::sphere(2);
+    let problem = Problem::new_with_sphere(2);
     for seed in [0, 7, 13] {
         // The heuristic path (fast); the MLE default's reproducibility — including
         // its seeded multi-start — is pinned by
@@ -345,8 +362,8 @@ fn a_run_is_reproducible() {
             .with_optuna_search(false)
             .with_candidates(128)
             .with_hyperparameter_fit(HyperFit::MedianHeuristic);
-        let a = optimize(&sampler, &problem, seed, 40).unwrap();
-        let b = optimize(&sampler, &problem, seed, 40).unwrap();
+        let a = atune_bench::optimize(&sampler, &problem, seed, 40).unwrap();
+        let b = atune_bench::optimize(&sampler, &problem, seed, 40).unwrap();
         assert_eq!(
             a, b,
             "GP-EI single-worker runs must be reproducible (seed {seed})"
@@ -360,10 +377,10 @@ fn a_run_is_reproducible() {
 #[test]
 fn below_warmup_gp_ei_equals_qmc() {
     use atune::sampler::Qmc;
-    let problem = Problem::sphere(3); // floor = max(5, 2*3) = 6
+    let problem = Problem::new_with_sphere(3); // floor = max(5, 2*3) = 6
     // A budget of 5 stays entirely under the warmup floor.
-    let gp = optimize(&GpEi::new().with_optuna_search(false), &problem, 3, 5).unwrap();
-    let qmc = optimize(&Qmc::new().with_schema_order(false), &problem, 3, 5).unwrap();
+    let gp = atune_bench::optimize(&GpEi::new().with_optuna_search(false), &problem, 3, 5).unwrap();
+    let qmc = atune_bench::optimize(&Qmc::new().with_schema_order(false), &problem, 3, 5).unwrap();
     assert_eq!(gp, qmc, "below the warmup floor GP-EI must be the Qmc draw");
 }
 
@@ -374,9 +391,9 @@ fn below_warmup_gp_ei_equals_qmc() {
 ///
 /// # Why this objective, and not a plain bowl
 ///
-/// The problem is [`ill_scaled_ellipsoid`](Problem::ill_scaled_ellipsoid), a
+/// The problem is [`ill_scaled_ellipsoid`](Problem::new_with_ill_scaled_ellipsoid), a
 /// convex bowl whose per-axis curvature spans a factor of `100`. On an
-/// **isotropic** bowl (the [`shifted_sphere`](Problem::shifted_sphere) above) the
+/// **isotropic** bowl (the [`shifted_sphere`](Problem::new_with_shifted_sphere) above) the
 /// median-heuristic lengthscale is already near-optimal, so fitting has nothing
 /// to gain — measured directly, MLE and the heuristic tie there, and forcing a
 /// "win" would be the vacuous-oracle mistake. The **anisotropy** is what
@@ -409,14 +426,14 @@ fn below_warmup_gp_ei_equals_qmc() {
 fn gp_mle_beats_median_heuristic_on_the_anisotropic_bowl() {
     const BUDGET: usize = 22;
     const SWEEP: std::ops::Range<u64> = 0..32;
-    let problem = Problem::ill_scaled_ellipsoid(2);
+    let problem = Problem::new_with_ill_scaled_ellipsoid(2);
 
     let mut wins = 0_u32;
     let mut mle_sum = 0.0;
     let mut heur_sum = 0.0;
     let mut mle_reached = 0_u32;
     for seed in SWEEP {
-        let mle = optimize(
+        let mle = atune_bench::optimize(
             &GpEi::new()
                 .with_optuna_search(false)
                 .with_candidates(96)
@@ -427,7 +444,7 @@ fn gp_mle_beats_median_heuristic_on_the_anisotropic_bowl() {
         )
         .unwrap()
         .final_best();
-        let heur = optimize(
+        let heur = atune_bench::optimize(
             &GpEi::new()
                 .with_optuna_search(false)
                 .with_candidates(96)
@@ -487,10 +504,12 @@ fn gp_mle_beats_median_heuristic_on_the_anisotropic_bowl() {
 /// covers the fit's own randomness that the heuristic path does not have.
 #[test]
 fn gp_mle_default_run_is_reproducible() {
-    let problem = Problem::ill_scaled_ellipsoid(2);
+    let problem = Problem::new_with_ill_scaled_ellipsoid(2);
     for seed in [1_u64, 8] {
-        let a = optimize(&GpEi::new().with_candidates(96), &problem, seed, 20).unwrap();
-        let b = optimize(&GpEi::new().with_candidates(96), &problem, seed, 20).unwrap();
+        let a =
+            atune_bench::optimize(&GpEi::new().with_candidates(96), &problem, seed, 20).unwrap();
+        let b =
+            atune_bench::optimize(&GpEi::new().with_candidates(96), &problem, seed, 20).unwrap();
         assert_eq!(
             a, b,
             "the MLE-default GP-EI run must be reproducible (seed {seed})"
@@ -513,14 +532,14 @@ fn gp_mle_default_run_is_reproducible() {
 #[ignore = "slow: MLE fit over 64×40 trials; the fast sibling carries the CI claim"]
 fn gp_mle_ablation_full_sweep() {
     const BUDGET: usize = 40;
-    let problem = Problem::ill_scaled_ellipsoid(2);
+    let problem = Problem::new_with_ill_scaled_ellipsoid(2);
 
     let mut wins = 0_u32;
     let mut mle_sum = 0.0;
     let mut heur_sum = 0.0;
     let mut mle_reached = 0_u32;
     for seed in SEEDS {
-        let mle = optimize(
+        let mle = atune_bench::optimize(
             &GpEi::new()
                 .with_optuna_search(false)
                 .with_candidates(256)
@@ -531,7 +550,7 @@ fn gp_mle_ablation_full_sweep() {
         )
         .unwrap()
         .final_best();
-        let heur = optimize(
+        let heur = atune_bench::optimize(
             &GpEi::new()
                 .with_optuna_search(false)
                 .with_candidates(256)

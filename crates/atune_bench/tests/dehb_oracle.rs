@@ -57,11 +57,8 @@
     reason = "an integration test compares exact constants"
 )]
 
-use atune_bench::dehb_bench::{
-    DeKnobs, MfReport, MultiFidelity, run_dehb, run_full_fidelity, run_on_ladder,
-};
+use atune_bench::dehb_bench::{DeKnobs, MfReport, MultiFidelity};
 use atune_bench::sampler::SamplerKind;
-use support::{mean, median};
 
 mod support;
 
@@ -123,15 +120,18 @@ fn assert_matched(dehb: &MfReport, baseline: &MfReport) {
 /// `0.2389` vs `3.3079`. The gates below are `0.90` and `4×`.
 #[test]
 fn dehb_beats_random_search_at_a_matched_unit_budget() {
-    let problem = MultiFidelity::bowl().unwrap();
+    let problem = MultiFidelity::try_new_with_bowl().unwrap();
     let mut dehb_bests = Vec::new();
     let mut random_bests = Vec::new();
     let mut wins = 0_usize;
     let mut clear_wins = 0_usize;
 
     for seed in SEEDS {
-        let dehb = run_dehb(&problem, DeKnobs::reference(), BUDGET, seed).unwrap();
-        let random = run_full_fidelity(&problem, SamplerKind::Random, BUDGET, seed).unwrap();
+        let dehb =
+            atune_bench::dehb_bench::run_dehb(&problem, DeKnobs::new(), BUDGET, seed).unwrap();
+        let random =
+            atune_bench::dehb_bench::run_full_fidelity(&problem, SamplerKind::Random, BUDGET, seed)
+                .unwrap();
         assert_matched(&dehb, &random);
 
         // The multi-fidelity shape is structural, so it IS asserted per seed:
@@ -170,12 +170,13 @@ fn dehb_beats_random_search_at_a_matched_unit_budget() {
         "…and clearly, by at least 1.5× on the incumbent",
     );
 
-    let (dehb_mean, random_mean) = (mean(&dehb_bests), mean(&random_bests));
+    let (dehb_mean, random_mean) = (support::mean(&dehb_bests), support::mean(&random_bests));
     assert!(
         dehb_mean * 4.0 <= random_mean,
         "over {n} seeds DEHB's mean incumbent {dehb_mean:.4} must be far below random's {random_mean:.4}"
     );
-    let (dehb_median, random_median) = (median(&dehb_bests), median(&random_bests));
+    let (dehb_median, random_median) =
+        (support::median(&dehb_bests), support::median(&random_bests));
     assert!(
         dehb_median * 5.0 <= random_median,
         "…and the median too: {dehb_median:.4} against {random_median:.4}"
@@ -188,15 +189,18 @@ fn dehb_beats_random_search_at_a_matched_unit_budget() {
 /// by ≥1.5× (means `4.0593` vs `13.4797`).
 #[test]
 fn dehb_beats_random_search_on_a_multimodal_problem() {
-    let problem = MultiFidelity::rugged().unwrap();
+    let problem = MultiFidelity::try_new_with_rugged().unwrap();
     let mut dehb_bests = Vec::new();
     let mut random_bests = Vec::new();
     let mut wins = 0_usize;
     let mut clear_wins = 0_usize;
 
     for seed in SEEDS {
-        let dehb = run_dehb(&problem, DeKnobs::reference(), BUDGET, seed).unwrap();
-        let random = run_full_fidelity(&problem, SamplerKind::Random, BUDGET, seed).unwrap();
+        let dehb =
+            atune_bench::dehb_bench::run_dehb(&problem, DeKnobs::new(), BUDGET, seed).unwrap();
+        let random =
+            atune_bench::dehb_bench::run_full_fidelity(&problem, SamplerKind::Random, BUDGET, seed)
+                .unwrap();
         assert_matched(&dehb, &random);
         wins += usize::from(dehb.incumbent_true < random.incumbent_true);
         clear_wins += usize::from(dehb.incumbent_true * 1.5 <= random.incumbent_true);
@@ -213,16 +217,16 @@ fn dehb_beats_random_search_on_a_multimodal_problem() {
     );
     assert_win_rate(clear_wins, n, 0.80, "…and clearly (≥1.5×) on most of them");
     assert!(
-        mean(&dehb_bests) * 2.5 <= mean(&random_bests),
+        support::mean(&dehb_bests) * 2.5 <= support::mean(&random_bests),
         "multimodal: DEHB mean {:.4} vs random mean {:.4}",
-        mean(&dehb_bests),
-        mean(&random_bests)
+        support::mean(&dehb_bests),
+        support::mean(&random_bests)
     );
     assert!(
-        median(&dehb_bests) * 3.0 <= median(&random_bests),
+        support::median(&dehb_bests) * 3.0 <= support::median(&random_bests),
         "multimodal medians: {:.4} vs {:.4}",
-        median(&dehb_bests),
-        median(&random_bests)
+        support::median(&dehb_bests),
+        support::median(&random_bests)
     );
 }
 
@@ -239,14 +243,17 @@ fn dehb_beats_random_search_on_a_multimodal_problem() {
 /// rather than aborting the test, which is what makes the rate honest.
 #[test]
 fn dehb_matches_random_s_final_quality_for_a_fraction_of_the_units() {
-    let problem = MultiFidelity::bowl().unwrap();
+    let problem = MultiFidelity::try_new_with_bowl().unwrap();
     let mut savings = Vec::new();
     let mut wins = 0_usize;
     let mut reached = 0_usize;
 
     for seed in SEEDS {
-        let dehb = run_dehb(&problem, DeKnobs::reference(), BUDGET, seed).unwrap();
-        let random = run_full_fidelity(&problem, SamplerKind::Random, BUDGET, seed).unwrap();
+        let dehb =
+            atune_bench::dehb_bench::run_dehb(&problem, DeKnobs::new(), BUDGET, seed).unwrap();
+        let random =
+            atune_bench::dehb_bench::run_full_fidelity(&problem, SamplerKind::Random, BUDGET, seed)
+                .unwrap();
         assert_matched(&dehb, &random);
 
         // A seed where DEHB never reaches random's final quality is a *loss*, not
@@ -273,9 +280,9 @@ fn dehb_matches_random_s_final_quality_for_a_fraction_of_the_units() {
         "…and get there for at least 1.8× fewer units on most seeds",
     );
     assert!(
-        median(&savings) >= 3.0,
+        support::median(&savings) >= 3.0,
         "the median unit saving must be substantial, got {:.2}×",
-        median(&savings)
+        support::median(&savings)
     );
 }
 
@@ -287,15 +294,22 @@ fn dehb_matches_random_s_final_quality_for_a_fraction_of_the_units() {
 /// (means `0.5766` vs `4.9361`).
 #[test]
 fn the_wide_ladder_reproduces_the_result() {
-    let problem = MultiFidelity::wide_bowl().unwrap();
+    let problem = MultiFidelity::try_new_with_wide_bowl().unwrap();
     assert_eq!(problem.fidelities().unwrap(), [1, 3, 9, 27]);
 
     let mut wins = 0_usize;
     let mut clear_wins = 0_usize;
     let mut n = 0_usize;
     for seed in WIDE_SEEDS {
-        let dehb = run_dehb(&problem, DeKnobs::reference(), WIDE_BUDGET, seed).unwrap();
-        let random = run_full_fidelity(&problem, SamplerKind::Random, WIDE_BUDGET, seed).unwrap();
+        let dehb =
+            atune_bench::dehb_bench::run_dehb(&problem, DeKnobs::new(), WIDE_BUDGET, seed).unwrap();
+        let random = atune_bench::dehb_bench::run_full_fidelity(
+            &problem,
+            SamplerKind::Random,
+            WIDE_BUDGET,
+            seed,
+        )
+        .unwrap();
         assert_matched(&dehb, &random);
         wins += usize::from(dehb.incumbent_true < random.incumbent_true);
         clear_wins += usize::from(dehb.incumbent_true * 1.5 <= random.incumbent_true);
@@ -319,14 +333,17 @@ fn the_wide_ladder_reproduces_the_result() {
 /// still stated as a rate, because "64/64" is a measurement, not a theorem.
 #[test]
 fn random_configurations_on_the_same_ladder_lose_the_margin() {
-    let problem = MultiFidelity::bowl().unwrap();
+    let problem = MultiFidelity::try_new_with_bowl().unwrap();
     let mut dehb_bests = Vec::new();
     let mut ladder_bests = Vec::new();
     let mut clear_wins = 0_usize;
 
     for seed in SEEDS {
-        let dehb = run_dehb(&problem, DeKnobs::reference(), BUDGET, seed).unwrap();
-        let ladder = run_on_ladder(&problem, SamplerKind::Random, BUDGET, seed).unwrap();
+        let dehb =
+            atune_bench::dehb_bench::run_dehb(&problem, DeKnobs::new(), BUDGET, seed).unwrap();
+        let ladder =
+            atune_bench::dehb_bench::run_on_ladder(&problem, SamplerKind::Random, BUDGET, seed)
+                .unwrap();
         assert_matched(&dehb, &ladder);
         assert_eq!(
             dehb.evaluations(),
@@ -345,10 +362,10 @@ fn random_configurations_on_the_same_ladder_lose_the_margin() {
         "DE-bred configurations must beat random ones on the identical ladder",
     );
     assert!(
-        mean(&dehb_bests) * 4.0 <= mean(&ladder_bests),
+        support::mean(&dehb_bests) * 4.0 <= support::mean(&ladder_bests),
         "DE-bred mean {:.4} vs random-on-ladder mean {:.4}",
-        mean(&dehb_bests),
-        mean(&ladder_bests)
+        support::mean(&dehb_bests),
+        support::mean(&ladder_bests)
     );
 }
 
@@ -374,16 +391,25 @@ fn random_configurations_on_the_same_ladder_lose_the_margin() {
 /// assumed.)
 #[test]
 fn a_crippled_de_loses_the_margin_the_schedule_does_not() {
-    let problem = MultiFidelity::bowl().unwrap();
+    let problem = MultiFidelity::try_new_with_bowl().unwrap();
     let mut dehb_bests = Vec::new();
     let mut crippled_bests = Vec::new();
     let mut dehb_wins = 0_usize;
     let mut crippled_beats_random = 0_usize;
 
     for seed in SEEDS {
-        let dehb = run_dehb(&problem, DeKnobs::reference(), BUDGET, seed).unwrap();
-        let crippled = run_dehb(&problem, DeKnobs::degenerate(), BUDGET, seed).unwrap();
-        let random = run_full_fidelity(&problem, SamplerKind::Random, BUDGET, seed).unwrap();
+        let dehb =
+            atune_bench::dehb_bench::run_dehb(&problem, DeKnobs::new(), BUDGET, seed).unwrap();
+        let crippled = atune_bench::dehb_bench::run_dehb(
+            &problem,
+            DeKnobs::new_with_degenerate(),
+            BUDGET,
+            seed,
+        )
+        .unwrap();
+        let random =
+            atune_bench::dehb_bench::run_full_fidelity(&problem, SamplerKind::Random, BUDGET, seed)
+                .unwrap();
         assert_matched(&dehb, &crippled);
 
         dehb_wins += usize::from(dehb.incumbent_true < crippled.incumbent_true);
@@ -400,10 +426,10 @@ fn a_crippled_de_loses_the_margin_the_schedule_does_not() {
         "the real DE must beat the crippled one on most seeds",
     );
     assert!(
-        mean(&dehb_bests) * 2.0 <= mean(&crippled_bests),
+        support::mean(&dehb_bests) * 2.0 <= support::mean(&crippled_bests),
         "the real DE's mean {:.4} must be well below the crippled one's {:.4}",
-        mean(&dehb_bests),
-        mean(&crippled_bests)
+        support::mean(&dehb_bests),
+        support::mean(&crippled_bests)
     );
     assert_win_rate(
         crippled_beats_random,
@@ -429,13 +455,14 @@ fn a_crippled_de_loses_the_margin_the_schedule_does_not() {
 /// drifting there.
 #[test]
 fn a_full_fidelity_tpe_is_the_stronger_searcher_on_these_cheap_surfaces() {
-    let bowl = MultiFidelity::bowl().unwrap();
+    let bowl = MultiFidelity::try_new_with_bowl().unwrap();
     let mut tpe_wins = 0_usize;
     let mut dehb_bests = Vec::new();
     let mut tpe_bests = Vec::new();
     for seed in SEEDS {
-        let dehb = run_dehb(&bowl, DeKnobs::reference(), BUDGET, seed).unwrap();
-        let tpe = run_full_fidelity(&bowl, SamplerKind::Tpe, BUDGET, seed).unwrap();
+        let dehb = atune_bench::dehb_bench::run_dehb(&bowl, DeKnobs::new(), BUDGET, seed).unwrap();
+        let tpe = atune_bench::dehb_bench::run_full_fidelity(&bowl, SamplerKind::Tpe, BUDGET, seed)
+            .unwrap();
         assert_matched(&dehb, &tpe);
         tpe_wins += usize::from(tpe.incumbent_true < dehb.incumbent_true);
         dehb_bests.push(dehb.incumbent_true);
@@ -449,21 +476,24 @@ fn a_full_fidelity_tpe_is_the_stronger_searcher_on_these_cheap_surfaces() {
         "on the smooth bowl full-fidelity TPE is the stronger searcher",
     );
     assert!(
-        mean(&tpe_bests) < mean(&dehb_bests),
+        support::mean(&tpe_bests) < support::mean(&dehb_bests),
         "…on the mean too: tpe {:.4}, dehb {:.4}",
-        mean(&tpe_bests),
-        mean(&dehb_bests)
+        support::mean(&tpe_bests),
+        support::mean(&dehb_bests)
     );
 
     // On the multimodal surface DEHB stays *competitive* — it takes a real
     // minority of seeds rather than being shut out — but it does not win the
     // contest. The floor is asserted; no ceiling is, so DEHB getting better can
     // never turn this red.
-    let rugged = MultiFidelity::rugged().unwrap();
+    let rugged = MultiFidelity::try_new_with_rugged().unwrap();
     let mut dehb_wins = 0_usize;
     for seed in SEEDS {
-        let dehb = run_dehb(&rugged, DeKnobs::reference(), BUDGET, seed).unwrap();
-        let tpe = run_full_fidelity(&rugged, SamplerKind::Tpe, BUDGET, seed).unwrap();
+        let dehb =
+            atune_bench::dehb_bench::run_dehb(&rugged, DeKnobs::new(), BUDGET, seed).unwrap();
+        let tpe =
+            atune_bench::dehb_bench::run_full_fidelity(&rugged, SamplerKind::Tpe, BUDGET, seed)
+                .unwrap();
         dehb_wins += usize::from(dehb.incumbent_true < tpe.incumbent_true);
     }
     assert_win_rate(
@@ -485,7 +515,7 @@ fn a_full_fidelity_tpe_is_the_stronger_searcher_on_these_cheap_surfaces() {
 ///   the bottom rung cannot simply be read off.
 #[test]
 fn the_fixture_is_multi_fidelity_and_not_rigged() {
-    let problem = MultiFidelity::bowl().unwrap();
+    let problem = MultiFidelity::try_new_with_bowl().unwrap();
     assert_eq!(problem.fidelities().unwrap(), [1, 3, 9]);
     assert_eq!(problem.min_fidelity(), 1);
     assert_eq!(problem.max_fidelity(), 9);
@@ -499,7 +529,7 @@ fn the_fixture_is_multi_fidelity_and_not_rigged() {
     // over a whole run most *evaluations* are cheap, while most *units* still go
     // to the full-budget rung — which is why the trial count and the unit count
     // tell opposite stories, and why only the unit count is a fair axis.
-    let dehb = run_dehb(&problem, DeKnobs::reference(), BUDGET, 0).unwrap();
+    let dehb = atune_bench::dehb_bench::run_dehb(&problem, DeKnobs::new(), BUDGET, 0).unwrap();
     assert_eq!(dehb.units_spent, BUDGET);
     assert!(
         dehb.units_at(9) * 2 > dehb.units_spent,
@@ -535,7 +565,7 @@ fn the_fixture_is_multi_fidelity_and_not_rigged() {
     );
 
     // The multimodal fixture is a different surface, on the same ladder.
-    let rugged = MultiFidelity::rugged().unwrap();
+    let rugged = MultiFidelity::try_new_with_rugged().unwrap();
     assert_eq!(rugged.fidelities().unwrap(), [1, 3, 9]);
     assert_ne!(rugged.name(), problem.name());
 }
@@ -550,12 +580,12 @@ fn the_fixture_is_multi_fidelity_and_not_rigged() {
 /// (`docs/concepts/determinism.md`) — not trial-number-indexed determinism.
 #[test]
 fn the_same_seed_reproduces_the_whole_run() {
-    let problem = MultiFidelity::bowl().unwrap();
-    let a = run_dehb(&problem, DeKnobs::reference(), 360, 4).unwrap();
-    let b = run_dehb(&problem, DeKnobs::reference(), 360, 4).unwrap();
+    let problem = MultiFidelity::try_new_with_bowl().unwrap();
+    let a = atune_bench::dehb_bench::run_dehb(&problem, DeKnobs::new(), 360, 4).unwrap();
+    let b = atune_bench::dehb_bench::run_dehb(&problem, DeKnobs::new(), 360, 4).unwrap();
     assert_eq!(a, b, "same seed must reproduce the whole DEHB run");
 
-    let c = run_dehb(&problem, DeKnobs::reference(), 360, 5).unwrap();
+    let c = atune_bench::dehb_bench::run_dehb(&problem, DeKnobs::new(), 360, 5).unwrap();
     assert_ne!(
         a.curve, c.curve,
         "a different study seed must move the trajectory"

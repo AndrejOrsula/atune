@@ -1,6 +1,6 @@
 //! The scheduler that never intervenes.
 
-use super::{Decision, FanReportMode, Scheduler, ScriptedSchedulerCapability};
+use super::api::{Decision, FanReportMode, Scheduler, ScriptedSchedulerCapability};
 use crate::error::Result;
 use crate::study::StudyView;
 use crate::trial::TrialMeta;
@@ -31,7 +31,7 @@ use crate::trial::TrialMeta;
 ///
 /// let scheduler = NopScheduler::new();
 /// let view = StudyView::new(StudyId::new(0), vec![], None);
-/// let trial = TrialMeta::derive(TrialId::new(1), TrialNumber::new(0), 0);
+/// let trial = TrialMeta::new_with_study_seed(TrialId::new(1), TrialNumber::new(0), 0);
 ///
 /// assert_eq!(
 ///     scheduler.on_report(&view, &trial, 10, &[0.5]).unwrap(),
@@ -87,7 +87,7 @@ mod tests {
     }
 
     fn meta(number: u64) -> TrialMeta {
-        TrialMeta::derive(TrialId::new(number + 1), TrialNumber::new(number), 0)
+        TrialMeta::new_with_study_seed(TrialId::new(number + 1), TrialNumber::new(number), 0)
     }
 
     #[test]

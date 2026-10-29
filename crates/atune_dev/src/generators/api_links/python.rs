@@ -1,9 +1,20 @@
 //! The Python half: the live module's symbols, each pointed at its
 //! `mkdocstrings` anchor or its submodule's section.
 
-use super::{PYTHON_PAGE, SUBMODULE_SECTIONS, unclassifiable};
 use crate::error::Result;
+use crate::generators::pystub::{self, MemberKind};
 use std::collections::BTreeMap;
+
+/// The mkdocs page carrying the Python reference.
+const PYTHON_PAGE: &str = "api/python.md";
+
+/// The three Python submodules that have no `mkdocstrings` anchors of their own,
+/// and the section heading each one's symbols are pointed at instead.
+const SUBMODULE_SECTIONS: [(&str, &str); 3] = [
+    ("atune.samplers", "atunesamplers"),
+    ("atune.schedulers", "atuneschedulers"),
+    ("atune.pb2", "atunepb2"),
+];
 
 /// Every Python symbol, as its dotted path → `page.md#anchor`.
 ///
@@ -31,7 +42,7 @@ use std::collections::BTreeMap;
 /// target resolved to nothing, because a silently dropped alias is the dead link
 /// this pass exists to remove.
 pub(super) fn python_symbols() -> Result<BTreeMap<String, String>> {
-    let surfaces = super::pystub::introspect()?;
+    let surfaces = pystub::introspect()?;
     let sections: BTreeMap<&str, &str> = SUBMODULE_SECTIONS.iter().copied().collect();
 
     let mut symbols = BTreeMap::new();
@@ -53,7 +64,7 @@ pub(super) fn python_symbols() -> Result<BTreeMap<String, String>> {
             // every dotted lookup even though they share the section anchor.
             // Top-level class members each have an anchor of their own.
             if anchor.is_some() {
-                if let super::pystub::MemberKind::Class { members, .. } = &member.kind {
+                if let MemberKind::Class { members, .. } = &member.kind {
                     for nested in members {
                         symbols.insert(format!("{dotted}.{}", nested.name), target.clone());
                     }
@@ -61,7 +72,7 @@ pub(super) fn python_symbols() -> Result<BTreeMap<String, String>> {
                 continue;
             }
             match &member.kind {
-                super::pystub::MemberKind::Class { members, .. } => {
+                MemberKind::Class { members, .. } => {
                     for nested in members {
                         let nested_path = format!("{dotted}.{}", nested.name);
                         // `pystub` synthesizes `__init__` from a `#[new]`
@@ -78,7 +89,7 @@ pub(super) fn python_symbols() -> Result<BTreeMap<String, String>> {
                 }
                 // Recorded, not resolved here: the target may live on a surface
                 // this loop has not reached yet.
-                super::pystub::MemberKind::Alias { target } => {
+                MemberKind::Alias { target } => {
                     aliases.push((dotted, target.clone()));
                 }
                 _ => {}
@@ -89,7 +100,7 @@ pub(super) fn python_symbols() -> Result<BTreeMap<String, String>> {
 
     for (dotted, anchor) in SUBMODULE_SECTIONS {
         if !symbols.values().any(|target| target.ends_with(anchor)) {
-            return Err(unclassifiable(format!(
+            return Err(super::unclassifiable(format!(
                 "no live symbol resolved to `{PYTHON_PAGE}#{anchor}`, so either `{dotted}` has \
                  lost its members or this generator's submodule table names a module that no \
                  longer exists"
@@ -102,7 +113,7 @@ pub(super) fn python_symbols() -> Result<BTreeMap<String, String>> {
 
 /// Repoints every alias at the anchor its canonical target resolved to.
 ///
-/// `pystub`'s [`canonicalize_aliases`](super::pystub) has already decided which of
+/// `pystub`'s [`canonicalize_aliases`](crate::generators::pystub) has already decided which of
 /// several names for one live class is canonical; this only follows that decision
 /// into the map. The target is looked up in the finished map rather than
 /// re-derived, so an alias to a *submodule* symbol lands on the submodule's
@@ -121,7 +132,7 @@ fn resolve_aliases(
 ) -> Result<()> {
     for (dotted, target) in aliases {
         let Some(resolved) = symbols.get(target).cloned() else {
-            return Err(unclassifiable(format!(
+            return Err(super::unclassifiable(format!(
                 "`{dotted}` is a second name for `{target}`, which resolved to no page: \
                  `mkdocstrings` mints one anchor per live object, from the canonical path, so \
                  the alias has nowhere of its own to point and the target must be in the map"
@@ -151,7 +162,7 @@ fn check_submodules_use_their_section(symbols: &BTreeMap<String, String>) -> Res
         };
         let expected = format!("{PYTHON_PAGE}#{anchor}");
         if target != &expected {
-            return Err(unclassifiable(format!(
+            return Err(super::unclassifiable(format!(
                 "`{dotted}` is a `#[pymodule]` submodule symbol and resolves to `{target}`, but a \
                  submodule has no `:::` directive on {PYTHON_PAGE} and therefore no anchor of its \
                  own; it must resolve to `{expected}`, the section that documents it"

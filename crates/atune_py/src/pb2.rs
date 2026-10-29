@@ -5,9 +5,9 @@ use atune_facade::space::Assignment;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
-use crate::convert::{assignment_dict, direction_from_str};
-use crate::errors::{AtuneError, err_to_py};
-use crate::history::{parameter_from_py, space_from_py};
+use crate::convert;
+use crate::errors::{self, AtuneError};
+use crate::history;
 use crate::state_blob;
 
 /// Schedules members sharing one training run, without storage or callbacks.
@@ -31,7 +31,7 @@ impl InRunPopulation {
         clippy::too_many_arguments,
         reason = "the constructor exposes the Rust builder's independent settings"
     )]
-    fn new(
+    fn try_new(
         search_space: &Bound<'_, PyDict>,
         members: usize,
         direction: &str,
@@ -55,9 +55,9 @@ impl InRunPopulation {
                 )));
             }
         };
-        let space = space_from_py(search_space)?;
+        let space = history::space_from_py(search_space)?;
         let mut builder = pb2::InRunPopulation::builder(space.clone(), members)
-            .direction(direction_from_str(direction)?)
+            .direction(convert::direction_from_str(direction)?)
             .explore(explore)
             .quantile(quantile)
             .ready_reports(ready_reports)
@@ -76,13 +76,16 @@ impl InRunPopulation {
                     let spec = space.get(&name).ok_or_else(|| {
                         AtuneError::new_err(format!("initial: unknown parameter {name:?}"))
                     })?;
-                    assignment.insert(name, parameter_from_py(&value, spec.distribution())?);
+                    assignment.insert(
+                        name,
+                        history::parameter_from_py(&value, spec.distribution())?,
+                    );
                 }
                 builder = builder.initial(member.extract()?, assignment);
             }
         }
         Ok(Self {
-            inner: builder.build().map_err(err_to_py)?,
+            inner: builder.build().map_err(errors::err_to_py)?,
         })
     }
 
@@ -100,7 +103,7 @@ impl InRunPopulation {
 
     /// Current parameter dict; an unknown member raises `AtuneError`.
     fn params<'py>(&self, py: Python<'py>, member: usize) -> PyResult<Bound<'py, PyDict>> {
-        assignment_dict(
+        convert::assignment_dict(
             py,
             self.inner
                 .params(member)
@@ -117,7 +120,7 @@ impl InRunPopulation {
             .map(|entry| {
                 let dict = PyDict::new(py);
                 dict.set_item("progress", entry.progress)?;
-                dict.set_item("params", assignment_dict(py, &entry.params)?)?;
+                dict.set_item("params", convert::assignment_dict(py, &entry.params)?)?;
                 Ok(dict)
             })
             .collect()
@@ -139,20 +142,22 @@ impl InRunPopulation {
     ) -> PyResult<()> {
         self.inner
             .report(member, progress, fitness, feasible)
-            .map_err(err_to_py)
+            .map_err(errors::err_to_py)
     }
 
     /// Advance one boundary and return exploits (`recipient`, `donor`, `params`).
     /// Copy learner state before installing the returned recipient parameters.
     fn decide<'py>(&mut self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
-        let exploits = py.detach(|| self.inner.decide()).map_err(err_to_py)?;
+        let exploits = py
+            .detach(|| self.inner.decide())
+            .map_err(errors::err_to_py)?;
         exploits
             .into_iter()
             .map(|exploit| {
                 let dict = PyDict::new(py);
                 dict.set_item("recipient", exploit.recipient)?;
                 dict.set_item("donor", exploit.donor)?;
-                dict.set_item("params", assignment_dict(py, &exploit.params)?)?;
+                dict.set_item("params", convert::assignment_dict(py, &exploit.params)?)?;
                 Ok(dict)
             })
             .collect()
@@ -161,7 +166,11 @@ impl InRunPopulation {
     /// Compact UTF-8 JSON bytes of the Rust `StateBlob`, including kind/version.
     /// Save host learners alongside it, after applying returned exploits.
     fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        state_blob::encode(py, &self.inner.snapshot().map_err(err_to_py)?, "population")
+        state_blob::encode(
+            py,
+            &self.inner.snapshot().map_err(errors::err_to_py)?,
+            "population",
+        )
     }
 
     /// Restore into matching space, seed, member count and builder settings.
@@ -169,7 +178,7 @@ impl InRunPopulation {
     fn restore(&mut self, snapshot: &Bound<'_, PyBytes>) -> PyResult<()> {
         self.inner
             .restore(&state_blob::decode(snapshot, "population")?)
-            .map_err(err_to_py)
+            .map_err(errors::err_to_py)
     }
 }
 
@@ -194,7 +203,7 @@ impl Ipbt {
         clippy::too_many_arguments,
         reason = "the constructor exposes the Rust builder's independent settings"
     )]
-    fn new(
+    fn try_new(
         search_space: &Bound<'_, PyDict>,
         members: usize,
         budget: f64,
@@ -213,21 +222,26 @@ impl Ipbt {
         candidates: usize,
         seed: u64,
     ) -> PyResult<Self> {
-        let inner = pb2::Ipbt::builder(space_from_py(search_space)?, members, budget, initial_step)
-            .direction(direction_from_str(direction)?)
-            .oversample(oversample)
-            .quantile(quantile)
-            .patience(patience)
-            .slow_window(slow_window)
-            .shrink_perturb((shrink, perturb))
-            .random_params_on_restart(random_params_on_restart)
-            .random_weights_on_restart(random_weights_on_restart)
-            .step_multiplier(step_multiplier)
-            .history(history)
-            .candidates(candidates)
-            .seed(seed)
-            .build()
-            .map_err(err_to_py)?;
+        let inner = pb2::Ipbt::builder(
+            history::space_from_py(search_space)?,
+            members,
+            budget,
+            initial_step,
+        )
+        .direction(convert::direction_from_str(direction)?)
+        .oversample(oversample)
+        .quantile(quantile)
+        .patience(patience)
+        .slow_window(slow_window)
+        .shrink_perturb((shrink, perturb))
+        .random_params_on_restart(random_params_on_restart)
+        .random_weights_on_restart(random_weights_on_restart)
+        .step_multiplier(step_multiplier)
+        .history(history)
+        .candidates(candidates)
+        .seed(seed)
+        .build()
+        .map_err(errors::err_to_py)?;
         Ok(Self { inner })
     }
 
@@ -259,7 +273,7 @@ impl Ipbt {
 
     /// Current parameters; an unknown slot raises `AtuneError`.
     fn params<'py>(&self, py: Python<'py>, slot: usize) -> PyResult<Bound<'py, PyDict>> {
-        assignment_dict(
+        convert::assignment_dict(
             py,
             self.inner
                 .params(slot)
@@ -269,7 +283,9 @@ impl Ipbt {
 
     /// Report pre-training fitness when requested; use NaN for an infeasible start.
     fn report_start(&mut self, slot: usize, fitness: f64) -> PyResult<()> {
-        self.inner.report_start(slot, fitness).map_err(err_to_py)
+        self.inner
+            .report_start(slot, fitness)
+            .map_err(errors::err_to_py)
     }
 
     /// Report post-training fitness; non-finite values count as infeasible.
@@ -277,7 +293,7 @@ impl Ipbt {
     fn report(&mut self, slot: usize, fitness: f64, feasible: bool) -> PyResult<()> {
         self.inner
             .report(slot, fitness, feasible)
-            .map_err(err_to_py)
+            .map_err(errors::err_to_py)
     }
 
     /// Advance after all reports; return ordered host action dicts.
@@ -286,7 +302,7 @@ impl Ipbt {
     /// `w = shrink*w + perturb*w_fresh`. Apply all actions before saving state.
     fn decide<'py>(&mut self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
         py.detach(|| self.inner.decide())
-            .map_err(err_to_py)?
+            .map_err(errors::err_to_py)?
             .into_iter()
             .map(|action| {
                 let dict = PyDict::new(py);
@@ -315,6 +331,11 @@ impl Ipbt {
                         dict.set_item("slot", slot)?;
                         dict.set_item("restart", restart)?;
                     }
+                    _ => {
+                        return Err(errors::err_to_py(atune_facade::Error::Unsupported(
+                            format!("unsupported IPBT action: {action:?}"),
+                        )));
+                    }
                 }
                 Ok(dict)
             })
@@ -338,6 +359,11 @@ impl Ipbt {
                         dict.set_item("restart", restart)?;
                         dict.set_item("fitness", fitness)?;
                     }
+                    _ => {
+                        return Err(errors::err_to_py(atune_facade::Error::Unsupported(
+                            format!("unsupported IPBT best checkpoint: {best:?}"),
+                        )));
+                    }
                 }
                 Ok(dict)
             })
@@ -360,7 +386,11 @@ impl Ipbt {
     /// Snapshot before `decide()` or after applying all actions. Save host
     /// learners and archives separately; pending actions are not retained.
     fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        state_blob::encode(py, &self.inner.snapshot().map_err(err_to_py)?, "population")
+        state_blob::encode(
+            py,
+            &self.inner.snapshot().map_err(errors::err_to_py)?,
+            "population",
+        )
     }
 
     /// Restore matching space, seed and settings; invalid/foreign bytes raise
@@ -368,7 +398,7 @@ impl Ipbt {
     fn restore(&mut self, snapshot: &Bound<'_, PyBytes>) -> PyResult<()> {
         self.inner
             .restore(&state_blob::decode(snapshot, "population")?)
-            .map_err(err_to_py)
+            .map_err(errors::err_to_py)
     }
 }
 

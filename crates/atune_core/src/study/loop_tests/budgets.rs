@@ -1,6 +1,22 @@
 //! Budgets: trial, deadline and fidelity limits, and space exhaustion as a normal stop.
 
-use super::*;
+#[cfg(feature = "system")]
+use super::support::{HookedStorage, LeaseHooks};
+use crate::clock::{Clock, ManualClock};
+use crate::error::Result;
+use crate::objective::{Outcome, TrialCtx};
+use crate::sampler::Grid;
+#[cfg(feature = "system")]
+use crate::space::Scale;
+use crate::space::{Distribution, ParamSpec, ParamValue, SpaceSchema};
+use crate::storage::MemStorage;
+#[cfg(feature = "system")]
+use crate::storage::Storage;
+use crate::study::{Budget, Study, StudyConfig};
+use crate::trial::TrialState;
+use std::sync::Arc;
+#[cfg(feature = "system")]
+use std::sync::atomic::Ordering;
 
 // ------------------------------------------------------------------ budgets
 
@@ -12,7 +28,7 @@ fn the_trial_budget_is_exact_under_parallelism() {
     for limit in [1_u64, 7, 10] {
         let study = Study::builder()
             .clock(Arc::new(ManualClock::new(0)))
-            .budget(Budget::trials(limit))
+            .budget(Budget::new_with_trials(limit))
             .parallelism(4)
             .create(StudyConfig::new("budget").with_seed(53))
             .unwrap();
@@ -144,7 +160,7 @@ fn a_no_report_trial_renews_its_lease_independently() {
     let study = Study::builder()
         .storage(Arc::<HookedStorage>::clone(&storage))
         .clock(Arc::<ManualClock>::clone(&clock))
-        .budget(Budget::trials(1))
+        .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new("independent-lease"))
         .unwrap();
     let ctx = study.ask().unwrap().unwrap();
@@ -211,14 +227,18 @@ fn a_failed_lineage_read_fails_only_the_budget_check() {
 /// not a failure.
 #[test]
 fn space_exhaustion_is_a_normal_stop() {
-    let space = SpaceSchema::new([
-        ParamSpec::new("opt", Distribution::cat_labels(["adam", "sgd"]).unwrap()).unwrap(),
-        ParamSpec::new("amp", Distribution::boolean()).unwrap(),
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new(
+            "opt",
+            Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("amp", Distribution::new_with_boolean()).unwrap(),
     ])
     .unwrap();
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .sampler(Arc::new(Grid::new(space.clone()).unwrap()))
+        .sampler(Arc::new(Grid::try_new(space.clone()).unwrap()))
         .create(StudyConfig::new("grid").with_seed(67).with_space(space))
         .unwrap();
 

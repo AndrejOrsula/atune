@@ -2,7 +2,6 @@ use super::client::RemoteStorage;
 use super::server::{EmbeddedServer, ServeConfig};
 use super::wire::{
     AtomicImportV1Request, AtomicImportV1Response, MAX_FRAME_BYTES, Request, RequestEnvelope,
-    read_frame,
 };
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId};
@@ -33,11 +32,11 @@ fn study(name: &str) -> ImportStudy {
 fn trial(study: usize, outcome: ImportOutcome) -> ImportTrial {
     ImportTrial {
         study,
-        params: vec![ParamWrite::from((
-            "x".to_owned(),
-            Distribution::float(-5.0, 5.0).expect("finite float range"),
-            ParamValue::F64(1.25),
-        ))],
+        params: vec![ParamWrite {
+            name: "x".to_owned(),
+            distribution: Distribution::try_new_with_float(-5.0, 5.0).expect("finite float range"),
+            value: ParamValue::F64(1.25),
+        }],
         intermediates: Vec::new(),
         user_attrs: BTreeMap::new(),
         constraints: None,
@@ -139,17 +138,17 @@ impl FrameProxy {
             let mut server_reader = BufReader::new(server.try_clone().expect("clone server"));
             let mut counts = ProxyCounts::default();
 
-            let hello = read_frame(&mut client_reader, MAX_FRAME_BYTES)
+            let hello = super::wire::read_frame(&mut client_reader, MAX_FRAME_BYTES)
                 .expect("client hello frame reads")
                 .expect("client hello exists");
             write_raw_frame(&server, &hello).expect("hello forwards upstream");
-            let response = read_frame(&mut server_reader, MAX_FRAME_BYTES)
+            let response = super::wire::read_frame(&mut server_reader, MAX_FRAME_BYTES)
                 .expect("server hello response reads")
                 .expect("server hello response exists");
             write_raw_frame(&client, &response).expect("hello response forwards downstream");
 
-            while let Some(frame) =
-                read_frame(&mut client_reader, MAX_FRAME_BYTES).expect("client request frame reads")
+            while let Some(frame) = super::wire::read_frame(&mut client_reader, MAX_FRAME_BYTES)
+                .expect("client request frame reads")
             {
                 let request: RequestEnvelope =
                     serde_json::from_slice(&frame).expect("request envelope decodes");
@@ -174,7 +173,7 @@ impl FrameProxy {
                 counts.chunks += usize::from(is_chunk);
                 counts.commits += usize::from(is_commit);
                 write_raw_frame(&server, &frame).expect("request forwards upstream");
-                let response = read_frame(&mut server_reader, MAX_FRAME_BYTES)
+                let response = super::wire::read_frame(&mut server_reader, MAX_FRAME_BYTES)
                     .expect("server response frame reads")
                     .expect("server response exists");
                 if drop_commit_response && is_commit {
@@ -229,7 +228,7 @@ fn remote_batch_publishes_packed_chunks_once_in_source_order() {
     let server =
         EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).expect("loopback server starts");
     let proxy = FrameProxy::spawn(server.addr(), false).expect("frame proxy starts");
-    let remote = RemoteStorage::connect(proxy.addr).expect("remote connects through proxy");
+    let remote = RemoteStorage::try_new(proxy.addr).expect("remote connects through proxy");
     let batch = small_multi_study_batch();
 
     let result = remote
@@ -280,7 +279,7 @@ fn packed_chunks_round_trip_a_budget_spanning_batch_like_a_direct_import() {
     let server =
         EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).expect("loopback server starts");
     let proxy = FrameProxy::spawn(server.addr(), false).expect("frame proxy starts");
-    let remote = RemoteStorage::connect(proxy.addr).expect("remote connects through proxy");
+    let remote = RemoteStorage::try_new(proxy.addr).expect("remote connects through proxy");
     let result = remote
         .atomic_import()
         .expect("capability negotiated")
@@ -341,7 +340,7 @@ fn remote_late_backend_conflict_rolls_back_every_imported_study() {
         .expect("pre-existing metadata is set");
     let server =
         EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).expect("loopback server starts");
-    let remote = RemoteStorage::connect(server.addr()).expect("remote connects");
+    let remote = RemoteStorage::try_new(server.addr()).expect("remote connects");
     let batch = ImportBatch {
         studies: vec![study("must-roll-back")],
         trials: vec![
@@ -382,7 +381,7 @@ fn remote_batch_preflight_rejects_reserved_attrs_without_publication() {
     let backend = Arc::new(MemStorage::new());
     let server =
         EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).expect("loopback server starts");
-    let remote = RemoteStorage::connect(server.addr()).expect("remote connects");
+    let remote = RemoteStorage::try_new(server.addr()).expect("remote connects");
     let mut invalid = study("preflight-rejected");
     invalid
         .user_attrs
@@ -412,7 +411,7 @@ fn disconnect_after_staging_releases_session_without_backend_writes() {
     let config = ServeConfig::new().with_max_import_staging_entries(1);
     let server = EmbeddedServer::spawn_with(Arc::<MemStorage>::clone(&backend), config)
         .expect("loopback server starts with one staging slot");
-    let remote = RemoteStorage::connect(server.addr()).expect("remote connects");
+    let remote = RemoteStorage::try_new(server.addr()).expect("remote connects");
     let AtomicImportV1Response::Session(session) = remote
         .atomic_import_test_call(AtomicImportV1Request::Begin {
             studies: 1,
@@ -431,7 +430,7 @@ fn disconnect_after_staging_releases_session_without_backend_writes() {
         .expect("study chunk is staged");
     drop(remote);
 
-    let next = RemoteStorage::connect(server.addr()).expect("second connection opens");
+    let next = RemoteStorage::try_new(server.addr()).expect("second connection opens");
     let deadline = Instant::now() + Duration::from_secs(2);
     let replacement = loop {
         match next.atomic_import_test_call(AtomicImportV1Request::Begin {
@@ -472,7 +471,7 @@ fn expired_remote_session_fails_at_dispatch_before_any_write() {
         .with_max_import_staging_entries(1);
     let server = EmbeddedServer::spawn_with(Arc::<MemStorage>::clone(&backend), config)
         .expect("loopback server starts with immediate expiry");
-    let remote = RemoteStorage::connect(server.addr()).expect("remote connects");
+    let remote = RemoteStorage::try_new(server.addr()).expect("remote connects");
     let AtomicImportV1Response::Session(session) = remote
         .atomic_import_test_call(AtomicImportV1Request::Begin {
             studies: 1,
@@ -521,8 +520,8 @@ fn wrong_connection_cannot_add_to_another_owners_import_session() {
     let backend = Arc::new(MemStorage::new());
     let server =
         EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).expect("loopback server starts");
-    let owner = RemoteStorage::connect(server.addr()).expect("owner connects");
-    let other = RemoteStorage::connect(server.addr()).expect("other connection opens");
+    let owner = RemoteStorage::try_new(server.addr()).expect("owner connects");
+    let other = RemoteStorage::try_new(server.addr()).expect("other connection opens");
     let AtomicImportV1Response::Session(session) = owner
         .atomic_import_test_call(AtomicImportV1Request::Begin {
             studies: 1,
@@ -577,7 +576,7 @@ fn dropped_commit_ack_is_ambiguous_and_client_does_not_resubmit() {
     let server =
         EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).expect("loopback server starts");
     let proxy = FrameProxy::spawn(server.addr(), true).expect("commit-ack proxy starts");
-    let remote = RemoteStorage::connect(proxy.addr).expect("remote connects through proxy");
+    let remote = RemoteStorage::try_new(proxy.addr).expect("remote connects through proxy");
     let batch = small_multi_study_batch();
 
     let error = remote
@@ -585,13 +584,7 @@ fn dropped_commit_ack_is_ambiguous_and_client_does_not_resubmit() {
         .expect("capability negotiated")
         .import_batch(&batch)
         .expect_err("dropped commit acknowledgement is ambiguous");
-    assert!(
-        matches!(
-            error,
-            Error::Storage(ref message) if message.contains("outcome is unknown")
-        ),
-        "{error:?}"
-    );
+    assert!(matches!(error, Error::OutcomeUncertain(_)), "{error:?}");
     drop(remote);
     let counts = proxy.finish();
 
@@ -635,7 +628,11 @@ impl Storage for UnsupportedImportStorage {
     fn try_transition(&self, _trial: TrialId, _from: TrialState, _to: TrialState) -> Result<bool> {
         unsupported()
     }
-    fn write_params(&self, _trial: TrialId, _batch: &[ParamWrite]) -> Result<()> {
+    fn write_params(
+        &self,
+        _trial: TrialId,
+        _batch: &[(String, Distribution, ParamValue)],
+    ) -> Result<()> {
         unsupported()
     }
     fn report(&self, _trial: TrialId, _step: u64, _values: &[f64]) -> Result<()> {
@@ -669,7 +666,7 @@ fn unsupported_remote_backend_rejects_before_any_mutation() {
     let server = EmbeddedServer::spawn(Arc::new(UnsupportedImportStorage))
         .expect("unsupported-backend server starts");
     let proxy = FrameProxy::spawn(server.addr(), false).expect("request-counting proxy starts");
-    let remote = RemoteStorage::connect(proxy.addr).expect("remote connects");
+    let remote = RemoteStorage::try_new(proxy.addr).expect("remote connects");
 
     assert!(remote.atomic_import().is_none());
     let error = remote

@@ -8,8 +8,8 @@
 )]
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
-use super::niching::{
-    associate, das_dennis, das_dennis_count, default_reference_points, niche_select, normalize,
+use super::super::niching::{
+    self, associate, das_dennis, das_dennis_count, default_reference_points, niche_select,
 };
 use super::{DEFAULT_DIVIDING_PARAMETER, Individual, MAX_REFERENCE_POINTS, Nsga3, Nsga3State};
 use crate::error::Error;
@@ -29,8 +29,12 @@ use std::collections::{BTreeMap, BTreeSet};
 const STUDY: StudyId = StudyId::new(1);
 
 fn unit_space(dim: usize) -> SpaceSchema {
-    SpaceSchema::new((0..dim).map(|k| {
-        ParamSpec::new(format!("x{k:02}"), Distribution::float(0.0, 1.0).unwrap()).unwrap()
+    SpaceSchema::try_new((0..dim).map(|k| {
+        ParamSpec::try_new(
+            format!("x{k:02}"),
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+        )
+        .unwrap()
     }))
     .unwrap()
 }
@@ -40,7 +44,7 @@ fn view(space: &SpaceSchema, directions: Vec<Direction>) -> StudyView {
 }
 
 fn meta(number: u64) -> TrialMeta {
-    TrialMeta::derive(TrialId::new(100 + number), TrialNumber::new(number), 42)
+    TrialMeta::new_with_study_seed(TrialId::new(100 + number), TrialNumber::new(number), 42)
 }
 
 fn completed(number: u64, params: &Assignment, values: Vec<f64>) -> FrozenTrial {
@@ -158,7 +162,7 @@ fn an_oversized_lattice_is_built_with_fewer_divisions() {
 #[test]
 fn normalization_is_the_hand_worked_intercept_rescale() {
     let mut objectives = vec![vec![1.0, 3.0], vec![3.0, 1.0], vec![2.0, 2.0]];
-    normalize(&mut objectives);
+    niching::normalize(&mut objectives);
     let expected = [[0.0, 1.0], [1.0, 0.0], [0.5, 0.5]];
     for (row, want) in objectives.iter().zip(expected) {
         for (got, want) in row.iter().zip(want) {
@@ -170,11 +174,149 @@ fn normalization_is_the_hand_worked_intercept_rescale() {
     // extreme point of both axes and the system is singular — takes the
     // per-axis maximum instead: (2, 4) → (1, 1).
     let mut degenerate = vec![vec![0.0, 0.0], vec![1.0, 2.0], vec![2.0, 4.0]];
-    normalize(&mut degenerate);
+    niching::normalize(&mut degenerate);
     assert_eq!(
         degenerate,
         vec![vec![0.0, 0.0], vec![0.5, 0.5], vec![1.0, 1.0]]
     );
+}
+
+/// Finite source objectives spanning the full f64 range normalize to the
+/// same hand-computed tradeoff coordinates as their unit-scale counterparts.
+#[test]
+fn normalization_keeps_full_finite_range_values_finite() {
+    let max = f64::MAX;
+    assert!(
+        (max - (-max)).is_infinite(),
+        "the input range must overflow subtraction"
+    );
+    let mut objectives = vec![vec![-max, max], vec![0.0, 0.0], vec![max, -max]];
+    niching::normalize(&mut objectives);
+
+    let expected = [[0.0, 1.0], [0.5, 0.5], [1.0, 0.0]];
+    for (row, want) in objectives.iter().zip(expected) {
+        for (got, want) in row.iter().zip(want) {
+            assert!(got.is_finite(), "normalization produced {objectives:?}");
+            assert!(
+                (got - want).abs() <= 8.0 * f64::EPSILON,
+                "expected {want}, got {got}; normalized rows {objectives:?}"
+            );
+        }
+    }
+
+    // A huge axis must not erase an independently scaled but finite axis.
+    let mut cross_axis = vec![
+        vec![-max, 1.0e-200],
+        vec![0.0, 2.0e-200],
+        vec![max, 3.0e-200],
+    ];
+    niching::normalize(&mut cross_axis);
+    assert!(cross_axis.iter().flatten().all(|value| value.is_finite()));
+    assert!(cross_axis[0][1] < cross_axis[1][1] && cross_axis[1][1] < cross_axis[2][1]);
+    for row in &cross_axis {
+        assert!((row[1] - row[0]).abs() < 1.0e-8, "{cross_axis:?}");
+    }
+
+    // Scaling an overflowing axis must not round adjacent finite values on a
+    // normally scaled axis together before per-axis normalization.
+    let low: f64 = 1.0e-308;
+    let middle: f64 = 2.0e-308;
+    let high = f64::from_bits(middle.to_bits() + 1);
+    let mut adjacent_axis = vec![vec![-max, low], vec![0.0, middle], vec![max, high]];
+    niching::normalize(&mut adjacent_axis);
+    let expected_middle = (middle - low) / (high - low);
+    assert!(
+        adjacent_axis[1][1] < adjacent_axis[2][1],
+        "adjacent finite cross-axis values collapsed: {adjacent_axis:?}"
+    );
+    assert!((adjacent_axis[1][1] - expected_middle).abs() <= 8.0 * f64::EPSILON);
+    assert!((adjacent_axis[2][1] - 1.0).abs() <= 8.0 * f64::EPSILON);
+}
+
+#[test]
+fn normalization_keeps_subnormal_axes_finite_when_the_inverse_overflows() {
+    let least = f64::from_bits(1);
+    let mut objectives = vec![
+        vec![0.0, 0.0],
+        vec![0.0, 2.0 * least],
+        vec![0.0, 3.0 * least],
+    ];
+    niching::normalize(&mut objectives);
+
+    assert!(
+        objectives.iter().flatten().all(|value| value.is_finite()),
+        "subnormal normalization produced {objectives:?}"
+    );
+    assert_eq!(
+        objectives,
+        vec![vec![0.0, 0.0], vec![0.0, 2.0 / 3.0], vec![0.0, 1.0]]
+    );
+}
+
+/// Public seeded callbacks preserve the normal-scale survivors when all
+/// finite objective values are uniformly moved near the f64 limit.
+#[test]
+fn public_survival_is_invariant_to_finite_uniform_objective_scaling() {
+    let survivors = |scale: f64| {
+        let space = unit_space(1);
+        let study = view(&space, vec![Minimize, Minimize]);
+        let sampler = Nsga3::try_new_with_population_size(4).unwrap();
+        let objective_values = [-1.0, -0.5, 0.0, 0.5, 1.0, -0.75, 0.25, 0.75];
+        for (number, x) in objective_values.into_iter().enumerate() {
+            let params = sampler
+                .sample_relative(&study, &meta(number as u64), &space)
+                .unwrap();
+            sampler
+                .after_trial(
+                    &study,
+                    &completed(number as u64, &params, vec![x * scale, -x * scale]),
+                )
+                .unwrap();
+        }
+        assert_eq!(sampler.generation(), 2);
+        sampler.elite_values()
+    };
+
+    let normal = survivors(1.0);
+    let extreme = survivors(1.0e308);
+    let extreme_unscaled: Vec<Vec<f64>> = extreme
+        .iter()
+        .map(|row| row.iter().map(|value| value / 1.0e308).collect())
+        .collect();
+    assert_eq!(extreme_unscaled, normal);
+}
+
+/// Public sampler callbacks retain scale invariance when one objective is
+/// maximized and represented by its negated minimization coordinate.
+#[test]
+fn public_survival_is_scale_invariant_with_a_maximized_objective() {
+    let survivors = |scale: f64| {
+        let space = unit_space(1);
+        let study = view(&space, vec![Minimize, Maximize]);
+        let sampler = Nsga3::try_new_with_population_size(4).unwrap();
+        let objective_values = [-1.0, -0.5, 0.0, 0.5, 1.0, -0.75, 0.25, 0.75];
+        for (number, x) in objective_values.into_iter().enumerate() {
+            let params = sampler
+                .sample_relative(&study, &meta(number as u64), &space)
+                .unwrap();
+            sampler
+                .after_trial(
+                    &study,
+                    &completed(number as u64, &params, vec![x * scale, x * scale]),
+                )
+                .unwrap();
+        }
+        assert_eq!(sampler.generation(), 2);
+        sampler.elite_values()
+    };
+
+    let normal = survivors(1.0);
+    let extreme = survivors(1.0e308);
+    let extreme_unscaled: Vec<Vec<f64>> = extreme
+        .iter()
+        .map(|row| row.iter().map(|value| value / 1.0e308).collect())
+        .collect();
+    assert_eq!(extreme_unscaled, normal);
 }
 
 #[test]
@@ -349,11 +491,11 @@ fn construction_validates_its_settings() {
     assert_eq!(Nsga3::new().elite_values(), [] as [Vec<f64>; 0]);
     for bad in [0, 1, MAX_POPULATION_SIZE + 1] {
         assert!(matches!(
-            Nsga3::with_population_size(bad),
+            Nsga3::try_new_with_population_size(bad),
             Err(Error::InvalidSpace(_))
         ));
     }
-    Nsga3::new()
+    let _ = Nsga3::new()
         .with_dividing_parameter(0)
         .expect_err("zero divisions refused");
     assert_eq!(
@@ -372,7 +514,7 @@ fn construction_validates_its_settings() {
         vec![vec![0.0, 0.0]],
         vec![vec![1.0]; MAX_REFERENCE_POINTS + 1],
     ] {
-        Nsga3::new()
+        let _ = Nsga3::new()
             .with_reference_points(bad)
             .expect_err("invalid reference points refused");
     }
@@ -407,16 +549,24 @@ fn reference_points_of_the_wrong_width_are_a_typed_error() {
 
 #[test]
 fn every_sampled_value_is_in_its_support() {
-    let space = SpaceSchema::new([
-        ParamSpec::new("lin", Distribution::float(-2.5, 6.0).unwrap()).unwrap(),
-        ParamSpec::new("log", Distribution::float_log(1e-5, 1e-1).unwrap()).unwrap(),
-        ParamSpec::new("int", Distribution::int(-7, 7).unwrap()).unwrap(),
-        ParamSpec::new("cat", Distribution::cat_labels(["a", "b", "c"]).unwrap()).unwrap(),
-        ParamSpec::new("flag", Distribution::boolean()).unwrap(),
+    let space = SpaceSchema::try_new([
+        ParamSpec::try_new("lin", Distribution::try_new_with_float(-2.5, 6.0).unwrap()).unwrap(),
+        ParamSpec::try_new(
+            "log",
+            Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("int", Distribution::try_new_with_int(-7, 7).unwrap()).unwrap(),
+        ParamSpec::try_new(
+            "cat",
+            Distribution::try_new_with_categorical_labels(["a", "b", "c"]).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::try_new("flag", Distribution::new_with_boolean()).unwrap(),
     ])
     .unwrap();
     let study = view(&space, vec![Minimize, Minimize]);
-    let nsga3 = Nsga3::with_population_size(4).unwrap();
+    let nsga3 = Nsga3::try_new_with_population_size(4).unwrap();
     for number in 0..24_u64 {
         let assignment = nsga3
             .sample_relative(&study, &meta(number), &space)
@@ -439,11 +589,11 @@ fn every_sampled_value_is_in_its_support() {
         .sample_relative(
             &StudyView::new(STUDY, vec![Minimize], None),
             &meta(99),
-            &SpaceSchema::empty(),
+            &SpaceSchema::new(),
         )
         .unwrap();
     assert_eq!(empty.len(), 0, "a spaceless study binds nothing relatively");
-    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     assert_eq!(
         nsga3
             .sample_independent(&study, &meta(3), "z", &dist)
@@ -466,7 +616,7 @@ fn run_dtlz2(
 ) -> (Evaluated, Vec<Assignment>, Nsga3) {
     let space = unit_space(dim);
     let study = view(&space, vec![Minimize, Minimize, Minimize]);
-    let nsga3 = Nsga3::with_population_size(population)
+    let nsga3 = Nsga3::try_new_with_population_size(population)
         .unwrap()
         .with_dividing_parameter(6)
         .unwrap();
@@ -581,7 +731,7 @@ fn a_restored_sampler_continues_identically() {
     let space = unit_space(4);
     let study = view(&space, vec![Minimize, Minimize, Minimize]);
     let evaluate = |assignment: &Assignment| dtlz2(&genome(&space, assignment)).0;
-    let fresh = || Nsga3::with_population_size(6).unwrap();
+    let fresh = || Nsga3::try_new_with_population_size(6).unwrap();
 
     let reference = fresh();
     let mut expected = Vec::new();
@@ -629,14 +779,14 @@ fn a_restored_sampler_continues_identically() {
 
 #[test]
 fn restore_validates_the_blob() {
-    let sampler = Nsga3::with_population_size(4).unwrap();
+    let sampler = Nsga3::try_new_with_population_size(4).unwrap();
     let wrong_kind = StateBlob::new("nsga2", 1, serde_json::json!({}));
     assert!(matches!(
         sampler.restore_state(&wrong_kind),
         Err(Error::Incompatible { ref param, .. }) if param == "sampler state"
     ));
 
-    let other = Nsga3::with_population_size(6).unwrap();
+    let other = Nsga3::try_new_with_population_size(6).unwrap();
     let blob = other.state().unwrap().unwrap();
     let err = sampler.restore_state(&blob).unwrap_err();
     assert!(
@@ -700,7 +850,7 @@ fn the_fitness_cache_reuses_an_unchanged_elite_and_recomputes_a_closed_generatio
         ..Nsga3State::default()
     };
     let space = unit_space(1);
-    let params = super::Params::defaults();
+    let params = super::Params::new();
     let directions = [Minimize, Minimize];
     let cache = FitnessCache::default();
     let mut seed = 0_u64;
@@ -755,7 +905,7 @@ fn a_job_the_view_reports_failed_is_released_at_the_next_ask() {
         view
     };
 
-    let running = Nsga3::with_population_size(4).unwrap();
+    let running = Nsga3::try_new_with_population_size(4).unwrap();
     running.sample_relative(&empty, &meta(0), &space).unwrap();
     running
         .sample_relative(&with_trial_0(TrialState::Running), &meta(1), &space)
@@ -766,7 +916,7 @@ fn a_job_the_view_reports_failed_is_released_at_the_next_ask() {
         "a running trial keeps its job"
     );
 
-    let abandoned = Nsga3::with_population_size(4).unwrap();
+    let abandoned = Nsga3::try_new_with_population_size(4).unwrap();
     abandoned.sample_relative(&empty, &meta(0), &space).unwrap();
     abandoned
         .sample_relative(&with_trial_0(TrialState::Failed), &meta(1), &space)
@@ -785,7 +935,7 @@ fn a_job_the_view_reports_failed_is_released_at_the_next_ask() {
 #[test]
 fn abandoned_reservations_cannot_exhaust_the_pending_job_map() {
     let space = unit_space(2);
-    let sampler = Nsga3::with_population_size(4).unwrap();
+    let sampler = Nsga3::try_new_with_population_size(4).unwrap();
     let cap = u64::try_from(super::MAX_PENDING_JOBS).unwrap();
     let mut failed = view(&space, vec![Minimize, Minimize]);
     {

@@ -23,7 +23,7 @@
 //! | offspring | `x = clamp(m + σ·z)` | `x = clamp(m + σ·B·D·z)` |
 //! | `C`, `p_c`, rank-one, rank-μ, eigendecomposition | **absent** | present |
 //! | RNG | `ChaCha8Rng` seeded `seed_for_name(sampler_seed, "cmaes")` | same |
-//! | normals | [`box_muller`], pairwise | same |
+//! | normals | [`cmaes::box_muller`], pairwise | same |
 //! | mixed spaces | continuous floats driven, the rest [`Random`] | same |
 //!
 //! The RNG tag is deliberately the *same* string, so for a given
@@ -39,7 +39,7 @@
 //! deliberately weakened one as public API would be a maintenance liability and
 //! an invitation to use it. `atune_bench` is `publish = false`, which is exactly
 //! where an ablation belongs (the same reasoning that put
-//! [`DeKnobs::degenerate`](crate::dehb_bench::DeKnobs::degenerate)'s crippled
+//! [`DeKnobs::new_with_degenerate`](crate::dehb_bench::DeKnobs::new_with_degenerate)'s crippled
 //! DEHB behind a bench-only knob).
 //!
 //! # Determinism
@@ -52,10 +52,10 @@
 //! parallelism — and, being a bench fixture, it never persists state at all
 //! ([`state`](Sampler::state) returns `None`).
 
-use atune::cmaes::box_muller;
+use atune::cmaes;
 use atune_core::error::{Error, Result};
 use atune_core::sampler::{Random, Sampler};
-use atune_core::seed::{rng_from_seed, seed_for_name};
+use atune_core::seed;
 use atune_core::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta};
@@ -175,7 +175,7 @@ impl Sampler for IsotropicEs {
     ///
     /// Never.
     fn infer_relative_space(&self, study: &StudyView) -> Result<SpaceSchema> {
-        Ok(study.space().cloned().unwrap_or_else(SpaceSchema::empty))
+        Ok(study.space().cloned().unwrap_or_else(SpaceSchema::new))
     }
 
     /// Draws one offspring `x = clamp(m + σ·z)` — the CMA-ES draw with `B·D`
@@ -201,7 +201,7 @@ impl Sampler for IsotropicEs {
         let point = {
             let mut state = self.lock_state()?;
             state.ensure_initialised(self.sigma0, &driven);
-            let mut rng = rng_from_seed(seed_for_name(trial.sampler_seed, RNG_TAG));
+            let mut rng = seed::rng_from_seed(seed::seed_for_name(trial.sampler_seed, RNG_TAG));
             let x = state.draw_offspring(&mut rng);
             let generation = state.generation;
             state.pending.insert(
@@ -333,7 +333,7 @@ impl EsState {
         let dim = driven.len();
         let n = exact(dim);
         // λ = 4 + ⌊3 ln d⌋, the real sampler's `default_population_size`.
-        let lambda = atune::cmaes::default_population_size(dim);
+        let lambda = cmaes::default_population_size(dim);
         let mu = (lambda / 2).max(1);
 
         let raw: Vec<f64> = (1..=mu)
@@ -378,7 +378,7 @@ impl EsState {
         while out.len() < self.dim {
             let u1 = 1.0 - rng.random::<f64>();
             let u2 = rng.random::<f64>();
-            let (z0, z1) = box_muller(u1, u2);
+            let (z0, z1) = cmaes::box_muller(u1, u2);
             out.push(z0);
             if out.len() < self.dim {
                 out.push(z1);
@@ -493,9 +493,9 @@ mod tests {
     use atune_core::trial::TrialMeta;
 
     fn space() -> SpaceSchema {
-        SpaceSchema::new([
-            ParamSpec::new("x0", Distribution::float(-1.0, 1.0).unwrap()).unwrap(),
-            ParamSpec::new("x1", Distribution::float(-1.0, 1.0).unwrap()).unwrap(),
+        SpaceSchema::try_new([
+            ParamSpec::try_new("x0", Distribution::try_new_with_float(-1.0, 1.0).unwrap()).unwrap(),
+            ParamSpec::try_new("x1", Distribution::try_new_with_float(-1.0, 1.0).unwrap()).unwrap(),
         ])
         .unwrap()
     }
@@ -510,7 +510,7 @@ mod tests {
             Some(schema.clone()),
         );
         for n in 0..32u64 {
-            let meta = TrialMeta::derive(TrialId::new(n + 1), TrialNumber::new(n), 7);
+            let meta = TrialMeta::new_with_study_seed(TrialId::new(n + 1), TrialNumber::new(n), 7);
             let point = es.sample_relative(&view, &meta, &schema).unwrap();
             for spec in &schema {
                 let value = point.get(spec.name()).unwrap();
@@ -527,7 +527,7 @@ mod tests {
             vec![Direction::Minimize],
             Some(schema.clone()),
         );
-        let meta = TrialMeta::derive(TrialId::new(1), TrialNumber::new(0), 11);
+        let meta = TrialMeta::new_with_study_seed(TrialId::new(1), TrialNumber::new(0), 11);
         let a = IsotropicEs::new()
             .sample_relative(&view, &meta, &schema)
             .unwrap();
@@ -539,16 +539,19 @@ mod tests {
 
     #[test]
     fn a_space_with_no_continuous_dimension_is_refused() {
-        let schema =
-            SpaceSchema::new([ParamSpec::new("k", Distribution::int(0, 4).unwrap()).unwrap()])
-                .unwrap();
+        let schema = SpaceSchema::try_new([ParamSpec::try_new(
+            "k",
+            Distribution::try_new_with_int(0, 4).unwrap(),
+        )
+        .unwrap()])
+        .unwrap();
         let view = StudyView::new(
             StudyId::new(0),
             vec![Direction::Minimize],
             Some(schema.clone()),
         );
-        let meta = TrialMeta::derive(TrialId::new(1), TrialNumber::new(0), 3);
-        IsotropicEs::new()
+        let meta = TrialMeta::new_with_study_seed(TrialId::new(1), TrialNumber::new(0), 3);
+        let _ = IsotropicEs::new()
             .sample_relative(&view, &meta, &schema)
             .expect_err("relative sampling rejects this space");
     }

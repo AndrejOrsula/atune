@@ -8,9 +8,10 @@ use std::io::BufRead;
 use atune_core::error::{Error, Result};
 use serde_json::Value;
 
-use super::{
+use super::importer;
+use super::importer::{
     IMPORT_LINE_BYTES_RESOURCE, IMPORT_MODEL_ENTRIES_RESOURCE, IMPORT_OPERATIONS_RESOURCE,
-    IMPORT_SOURCE_BYTES_RESOURCE, ImportOptions, malformed, resource_limit,
+    IMPORT_SOURCE_BYTES_RESOURCE, ImportOptions,
 };
 
 // Quoted sentinels the non-finite sanitizer substitutes for the bare Python
@@ -40,14 +41,14 @@ where
     let mut line_number = 0usize;
     let mut operations = 0usize;
     loop {
-        line_number = line_number
-            .checked_add(1)
-            .ok_or_else(|| resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes))?;
+        line_number = line_number.checked_add(1).ok_or_else(|| {
+            importer::resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes)
+        })?;
         let Some(raw_line) = read_bounded_line(&mut reader, options, &mut source_bytes)? else {
             break;
         };
         let line = String::from_utf8(raw_line).map_err(|error| {
-            malformed(format!(
+            importer::malformed(format!(
                 "journal line {line_number} is not valid UTF-8: {error}"
             ))
         })?;
@@ -55,11 +56,11 @@ where
         if trimmed.is_empty() {
             continue;
         }
-        operations = operations
-            .checked_add(1)
-            .ok_or_else(|| resource_limit(IMPORT_OPERATIONS_RESOURCE, options.operations))?;
+        operations = operations.checked_add(1).ok_or_else(|| {
+            importer::resource_limit(IMPORT_OPERATIONS_RESOURCE, options.operations)
+        })?;
         if operations > options.operations {
-            return Err(resource_limit(
+            return Err(importer::resource_limit(
                 IMPORT_OPERATIONS_RESOURCE,
                 options.operations,
             ));
@@ -67,9 +68,9 @@ where
         let sanitized = sanitize_non_finite_limited(trimmed, options.line_bytes)?;
         preflight_json_entries(sanitized.as_ref(), options.model_entries)?;
         let value = serde_json::from_str::<Value>(&sanitized)
-            .map_err(|err| malformed(format!("journal line {line_number}: {err}")))?;
+            .map_err(|err| importer::malformed(format!("journal line {line_number}: {err}")))?;
         if !value.is_object() {
-            return Err(malformed(format!(
+            return Err(importer::malformed(format!(
                 "journal line {line_number} is not an object"
             )));
         }
@@ -106,9 +107,9 @@ fn read_bounded_line<R: BufRead>(
         if source_remaining == 0 {
             reader.consume(1);
             *source_bytes = options.source_bytes.checked_add(1).ok_or_else(|| {
-                resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
+                importer::resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
             })?;
-            return Err(resource_limit(
+            return Err(importer::resource_limit(
                 IMPORT_SOURCE_BYTES_RESOURCE,
                 options.source_bytes,
             ));
@@ -117,31 +118,33 @@ fn read_bounded_line<R: BufRead>(
         let line_remaining = options.line_bytes - line_len;
         let scan_limit = line_remaining
             .checked_add(1)
-            .ok_or_else(|| resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes))?
+            .ok_or_else(|| {
+                importer::resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes)
+            })?
             .min(source_remaining)
             .min(buffer.len());
         let prefix = &buffer[..scan_limit];
         let newline = prefix.iter().position(|&byte| byte == b'\n');
         let payload_len = newline.unwrap_or(scan_limit);
         if payload_len > line_remaining {
-            let extra = line_remaining
-                .checked_add(1)
-                .ok_or_else(|| resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes))?;
+            let extra = line_remaining.checked_add(1).ok_or_else(|| {
+                importer::resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes)
+            })?;
             if extra > source_remaining {
                 reader.consume(source_remaining);
                 *source_bytes = source_bytes.checked_add(source_remaining).ok_or_else(|| {
-                    resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
+                    importer::resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
                 })?;
-                return Err(resource_limit(
+                return Err(importer::resource_limit(
                     IMPORT_SOURCE_BYTES_RESOURCE,
                     options.source_bytes,
                 ));
             }
             reader.consume(extra);
             *source_bytes = source_bytes.checked_add(extra).ok_or_else(|| {
-                resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
+                importer::resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
             })?;
-            return Err(resource_limit(
+            return Err(importer::resource_limit(
                 IMPORT_LINE_BYTES_RESOURCE,
                 options.line_bytes,
             ));
@@ -154,12 +157,12 @@ fn read_bounded_line<R: BufRead>(
         }
         line.extend_from_slice(&buffer[..payload_len]);
         reader.consume(take);
-        *source_bytes = source_bytes
-            .checked_add(take)
-            .ok_or_else(|| resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes))?;
-        line_len = line_len
-            .checked_add(payload_len)
-            .ok_or_else(|| resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes))?;
+        *source_bytes = source_bytes.checked_add(take).ok_or_else(|| {
+            importer::resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
+        })?;
+        line_len = line_len.checked_add(payload_len).ok_or_else(|| {
+            importer::resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes)
+        })?;
         if newline.is_some() {
             return Ok(Some(line));
         }
@@ -172,7 +175,10 @@ fn read_bounded_line<R: BufRead>(
 /// tree and only then be refused by [`ModelAdmission`](super::model::ModelAdmission).
 pub(super) fn preflight_json_entries(text: &str, limit: usize) -> Result<()> {
     match JsonEntryScanner::new(text.as_bytes(), limit).scan() {
-        Err(JsonScanError::Limit) => Err(resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, limit)),
+        Err(JsonScanError::Limit) => Err(importer::resource_limit(
+            IMPORT_MODEL_ENTRIES_RESOURCE,
+            limit,
+        )),
         // Let serde_json produce the authoritative malformed-source error on
         // the normal decode pass. The scanner only exists for admission.
         Ok(()) | Err(JsonScanError::Malformed) => Ok(()),
@@ -210,8 +216,8 @@ pub(super) enum JsonScanError {
 /// validity remains `serde_json`'s responsibility; this walk only needs to
 /// distinguish a complete value from a malformed one and count entries before
 /// the allocating decode.
-pub(super) struct JsonEntryScanner<'a> {
-    bytes: &'a [u8],
+pub(super) struct JsonEntryScanner<'json_bytes> {
+    bytes: &'json_bytes [u8],
     index: usize,
     limit: usize,
     entries: usize,
@@ -219,8 +225,8 @@ pub(super) struct JsonEntryScanner<'a> {
     root_done: bool,
 }
 
-impl<'a> JsonEntryScanner<'a> {
-    pub(super) fn new(bytes: &'a [u8], limit: usize) -> Self {
+impl<'json_bytes> JsonEntryScanner<'json_bytes> {
+    pub(super) fn new(bytes: &'json_bytes [u8], limit: usize) -> Self {
         Self {
             bytes,
             index: 0,
@@ -536,7 +542,7 @@ pub(super) fn sanitize_non_finite(line: &str) -> Cow<'_, str> {
 pub(super) fn sanitize_non_finite_limited(line: &str, limit: usize) -> Result<Cow<'_, str>> {
     let length = sanitized_non_finite_len(line)?;
     if length > limit {
-        return Err(resource_limit(IMPORT_LINE_BYTES_RESOURCE, limit));
+        return Err(importer::resource_limit(IMPORT_LINE_BYTES_RESOURCE, limit));
     }
     Ok(sanitize_non_finite(line))
 }
@@ -571,7 +577,7 @@ fn sanitized_non_finite_len(line: &str) -> Result<usize> {
             length = length
                 .checked_sub(token_len)
                 .and_then(|length| length.checked_add(sentinel.len()))
-                .ok_or_else(|| resource_limit(IMPORT_LINE_BYTES_RESOURCE, usize::MAX))?;
+                .ok_or_else(|| importer::resource_limit(IMPORT_LINE_BYTES_RESOURCE, usize::MAX))?;
             i += token_len;
         } else {
             i += 1;

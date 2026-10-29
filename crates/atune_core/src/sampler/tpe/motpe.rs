@@ -1,9 +1,9 @@
 //! The MOTPE good/bad split: nondomination ranks over the feasible completed
 //! observations, with HSSP choosing the boundary front's survivors.
 
-use super::Obs;
+use super::model::Obs;
 use crate::error::Result;
-use crate::pareto::{Point, hssp, non_domination_ranks};
+use crate::pareto::Point;
 use crate::study::Direction;
 use std::borrow::Borrow;
 
@@ -32,18 +32,22 @@ pub(super) fn split_multi_objective<T: Borrow<Obs>>(
     let feasible_indices: Vec<usize> = completed_indices
         .iter()
         .copied()
-        .filter(|&index| observations[index].borrow().violation == 0.0)
+        .filter(|&index| {
+            observations[index].borrow().violation == crate::pareto::ViolationRank::ZERO
+        })
         .collect();
     let mut infeasible_indices: Vec<usize> = completed_indices
         .iter()
         .copied()
-        .filter(|&index| observations[index].borrow().violation > 0.0)
+        .filter(|&index| {
+            observations[index].borrow().violation > crate::pareto::ViolationRank::ZERO
+        })
         .collect();
     infeasible_indices.sort_by(|&a, &b| {
         observations[a]
             .borrow()
             .violation
-            .total_cmp(&observations[b].borrow().violation)
+            .cmp(&observations[b].borrow().violation)
             .then(
                 observations[a]
                     .borrow()
@@ -56,13 +60,40 @@ pub(super) fn split_multi_objective<T: Borrow<Obs>>(
     let dims = observations
         .first()
         .map_or(0, |obs| obs.borrow().losses.len());
+    let mut selected = select_feasible(&observations, &feasible_indices, n_feasible_good, dims)?;
+
+    let infeasible_to_take = n_good.saturating_sub(n_feasible_good);
+    for index in infeasible_indices.into_iter().take(infeasible_to_take) {
+        selected[index] = true;
+    }
+
+    let mut good = Vec::with_capacity(n_good);
+    let mut bad = Vec::with_capacity(observations.len().saturating_sub(n_good));
+    for (index, observation) in observations.into_iter().enumerate() {
+        if selected.get(index).copied().unwrap_or(false) {
+            good.push(observation);
+        } else {
+            bad.push(observation);
+        }
+    }
+    Ok((good, bad))
+}
+
+/// Selects feasible observations by nondomination rank, resolving a partial
+/// boundary front with HSSP in the same stable index order.
+fn select_feasible<T: Borrow<Obs>>(
+    observations: &[T],
+    feasible_indices: &[usize],
+    n_feasible_good: usize,
+    dims: usize,
+) -> Result<Vec<bool>> {
     let directions = vec![Direction::Minimize; dims];
     let points: Vec<Point<'_>> = feasible_indices
         .iter()
         .filter_map(|&index| observations.get(index))
-        .map(|obs| Point::unconstrained(&obs.borrow().losses))
+        .map(|obs| Point::new_with_unconstrained(&obs.borrow().losses))
         .collect();
-    let ranks = non_domination_ranks(&points, &directions);
+    let ranks = crate::pareto::non_domination_ranks(&points, &directions);
 
     // Stable index order makes equal rank/front choices independent of how
     // the backing storage delivered completion updates.
@@ -91,9 +122,9 @@ pub(super) fn split_multi_objective<T: Borrow<Obs>>(
             }
             count += take;
         } else {
-            let rows = front_losses(&observations, &feasible_indices, front);
+            let rows = front_losses(observations, feasible_indices, front);
             let reference = motpe_reference(&rows, dims);
-            for index in hssp(&rows, take, &reference, &directions)? {
+            for index in crate::pareto::hssp(&rows, take, &reference, &directions)? {
                 if let Some(&local_index) = front.get(index) {
                     selected[feasible_indices[local_index]] = true;
                 }
@@ -102,22 +133,7 @@ pub(super) fn split_multi_objective<T: Borrow<Obs>>(
         }
         cursor = end;
     }
-
-    let infeasible_to_take = n_good.saturating_sub(n_feasible_good);
-    for index in infeasible_indices.into_iter().take(infeasible_to_take) {
-        selected[index] = true;
-    }
-
-    let mut good = Vec::with_capacity(n_good);
-    let mut bad = Vec::with_capacity(observations.len().saturating_sub(n_good));
-    for (index, observation) in observations.into_iter().enumerate() {
-        if selected.get(index).copied().unwrap_or(false) {
-            good.push(observation);
-        } else {
-            bad.push(observation);
-        }
-    }
-    Ok((good, bad))
+    Ok(selected)
 }
 
 /// Objective rows of a partial front in the same stable selection order.
