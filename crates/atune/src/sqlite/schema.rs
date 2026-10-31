@@ -15,6 +15,10 @@
 //! `user_version`), so creating a database and upgrading one are the same code
 //! path. Adding a version means appending one entry — never editing an existing
 //! one, because an existing entry has already run on somebody's file.
+//!
+//! Version `0` means "fresh" only when the file also holds no tables: a
+//! version-0 file with tables is another program's database and is refused
+//! ([`refuse_foreign`]).
 
 use super::encode;
 use atune_core::error::{Error, Result};
@@ -621,6 +625,56 @@ fn too_new(found: u32) -> Error {
     ))
 }
 
+/// Refuses a database that is at `user_version` 0 but already holds schema
+/// objects — another program's file, not a fresh one.
+///
+/// `user_version` 0 alone does not mean "empty": it is `SQLite`'s default, and
+/// every database atune did not write carries it, an Optuna RDB included. A
+/// file atune created never looks like this, because every rung stamps the
+/// version in the same transaction that creates its tables. So version 0 plus
+/// any object outside `SQLite`'s own `sqlite_*` namespace is foreign data, and
+/// it is refused as [`Error::Incompatible`] before anything is written —
+/// migrating atune's schema in beside the foreign tables would silently turn
+/// the user's file into a hybrid neither program owns.
+///
+/// One statement reads the version and the objects, so both come from the
+/// same snapshot. Read-only: callers run it before the WAL switch, which would
+/// otherwise rewrite the file header of a rollback-journal database.
+pub(super) fn refuse_foreign(conn: &Connection) -> Result<()> {
+    let (version, objects, names): (i64, i64, Option<String>) = conn
+        .query_row(
+            r"SELECT
+                (SELECT user_version FROM pragma_user_version),
+                (SELECT count(*) FROM sqlite_master
+                    WHERE name NOT LIKE 'sqlite\_%' ESCAPE '\'),
+                (SELECT group_concat(name, ', ') FROM (
+                    SELECT name FROM sqlite_master
+                    WHERE type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\'
+                    ORDER BY name LIMIT 5))",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|err| encode::sql("inspecting the database for foreign tables", &err))?;
+    if version != 0 || objects == 0 {
+        return Ok(());
+    }
+    let path = conn
+        .path()
+        .filter(|path| !path.is_empty())
+        .unwrap_or(":memory:");
+    let names = names.map_or_else(String::new, |names| format!(" (tables: {names})"));
+    Err(Error::Incompatible {
+        param: "<sqlite database>".into(),
+        reason: format!(
+            "sqlite {path}: the file carries no atune schema version but already holds \
+             {objects} schema object(s){names}, so it belongs to another program (an Optuna \
+             RDB, for instance); atune refuses it rather than write its tables beside them. \
+             Pass a new `.db` path for an atune study, or move an Optuna study across with \
+             `atune import` from an Optuna journal (docs/howto/optuna-interop.md)"
+        ),
+    })
+}
+
 /// Brings a connection up to [`SCHEMA_VERSION`], creating the schema if the
 /// database is empty.
 ///
@@ -661,46 +715,29 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
             ))
         })?;
 
-    // The read the decision is actually made from: between the read above and
-    // the lock we just took, another handle may have built the whole schema.
-    let found = version_of(&tx)?;
+    climb_ladder(&tx)?;
+    tx.commit()
+        .map_err(|err| Error::Storage(format!("sqlite: committing the schema migration: {err}")))
+}
+
+/// The part of [`migrate`] that runs under the write lock: re-reads the
+/// version, refuses a foreign file, and applies every rung the version does not
+/// already cover. Returning an error drops `tx`, which rolls back.
+fn climb_ladder(tx: &Transaction<'_>) -> Result<()> {
+    // The read the decision is actually made from: between the read in
+    // `migrate` and the lock it took, another handle may have built the whole
+    // schema.
+    let found = version_of(tx)?;
     if found > SCHEMA_VERSION {
         return Err(too_new(found));
     }
+    // Under the write lock too, so the decision that the file is empty is made
+    // from the same read that the ladder acts on.
+    refuse_foreign(tx)?;
 
     let mut applied = false;
-    for (target, statements) in MIGRATIONS {
-        if target <= found {
-            continue;
-        }
-        if target == 6 {
-            normalize_v5_completed_effects(&tx).map_err(|err| {
-                Error::Storage(format!(
-                    "sqlite: migrating the schema to version {target}: {err}"
-                ))
-            })?;
-        }
-        if target == 7 {
-            migrate_user_attrs(&tx).map_err(|err| {
-                Error::Storage(format!(
-                    "sqlite: migrating the schema to version {target}: {err}"
-                ))
-            })?;
-        }
-        // The version bump rides inside the same transaction, so an interrupted
-        // upgrade never leaves a half-built schema claiming to be finished.
-        tx.execute_batch(&format!("{statements}\nPRAGMA user_version = {target};"))
-            .map_err(|err| {
-                Error::Storage(format!(
-                    "sqlite: migrating the schema to version {target}: {err}"
-                ))
-            })?;
-        tx.execute(
-            "INSERT INTO atune_meta(key, value) VALUES ('schema_version', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [target.to_string()],
-        )
-        .map_err(|err| Error::Storage(format!("sqlite: stamping the schema version: {err}")))?;
+    for (target, statements) in MIGRATIONS.into_iter().filter(|&(target, _)| target > found) {
+        apply_rung(tx, target, statements)?;
         applied = true;
     }
 
@@ -714,9 +751,34 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         )
         .map_err(|err| Error::Storage(format!("sqlite: stamping the writer: {err}")))?;
     }
+    Ok(())
+}
 
-    tx.commit()
-        .map_err(|err| Error::Storage(format!("sqlite: committing the schema migration: {err}")))
+/// Runs one rung of [`MIGRATIONS`] inside the migration's transaction: the
+/// rung's data rewrite, its DDL and its version stamp land together or not at
+/// all.
+fn apply_rung(tx: &Transaction<'_>, target: u32, statements: &str) -> Result<()> {
+    let failed = |err: &dyn std::fmt::Display| {
+        Error::Storage(format!(
+            "sqlite: migrating the schema to version {target}: {err}"
+        ))
+    };
+    match target {
+        6 => normalize_v5_completed_effects(tx).map_err(|err| failed(&err))?,
+        7 => migrate_user_attrs(tx).map_err(|err| failed(&err))?,
+        _ => {}
+    }
+    // The version bump rides inside the same transaction, so an interrupted
+    // upgrade never leaves a half-built schema claiming to be finished.
+    tx.execute_batch(&format!("{statements}\nPRAGMA user_version = {target};"))
+        .map_err(|err| failed(&err))?;
+    tx.execute(
+        "INSERT INTO atune_meta(key, value) VALUES ('schema_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [target.to_string()],
+    )
+    .map_err(|err| Error::Storage(format!("sqlite: stamping the schema version: {err}")))?;
+    Ok(())
 }
 
 /// Checks that a connection's schema is exactly the one this build reads,
@@ -730,6 +792,9 @@ pub(super) fn check_readable(conn: &Connection) -> Result<()> {
     if found > SCHEMA_VERSION {
         return Err(too_new(found));
     }
+    // A foreign file is not "an older atune database"; telling the reader to
+    // reopen it writable would steer them into the refusal `migrate` gives.
+    refuse_foreign(conn)?;
     if found < SCHEMA_VERSION {
         return Err(Error::Storage(format!(
             "sqlite: this database is at schema version {found} and must be migrated to \

@@ -20,6 +20,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use atune_core::error::Error;
+#[cfg(feature = "system")]
+use atune_core::storage::{JournalOptions, JournalStorage};
 use atune_core::storage::{MemStorage, Storage};
 
 /// Opens the storage backend named by `spec`.
@@ -135,6 +137,67 @@ pub fn open_storage_read_only(spec: &str) -> crate::Result<Arc<dyn Storage>> {
     }
 }
 
+/// [`open_storage`] for an `.atj` journal, opened with `journal`'s options.
+///
+/// The spec front door's way to set a journal's caps
+/// ([`JournalOptions::max_records`], [`JournalOptions::max_journal_bytes`]) or
+/// any other journal option. Only a spec [`open_storage`] would open as a
+/// journal is accepted, so options meant for a journal are never dropped
+/// unseen on another backend.
+///
+/// # Errors
+///
+/// [`Error::Unsupported`] if `spec` does not select the journal (the message
+/// echoes it); otherwise as [`open_storage`] for that journal.
+#[cfg(feature = "system")]
+pub fn open_storage_with_options(
+    spec: &str,
+    journal: JournalOptions,
+) -> crate::Result<Arc<dyn Storage>> {
+    require_journal_spec(spec)?;
+    Ok(Arc::new(JournalStorage::try_new_with_options(
+        spec, journal,
+    )?))
+}
+
+/// [`open_storage_read_only`] for an `.atj` journal, opened with `journal`'s
+/// options.
+///
+/// A reader needs caps at least as large as the journal's live records and
+/// bytes, so a journal written with raised caps is observed through this.
+///
+/// # Errors
+///
+/// [`Error::Unsupported`] if `spec` does not select the journal (the message
+/// echoes it); otherwise as [`open_storage_read_only`] for that journal.
+#[cfg(feature = "system")]
+pub fn open_storage_read_only_with_options(
+    spec: &str,
+    journal: JournalOptions,
+) -> crate::Result<Arc<dyn Storage>> {
+    require_journal_spec(spec)?;
+    Ok(Arc::new(JournalStorage::try_new_read_only_with_options(
+        spec, journal,
+    )?))
+}
+
+/// Refuses a spec that [`open_storage`]'s dispatch would not route to the
+/// journal, in that dispatch's order.
+#[cfg(feature = "system")]
+fn require_journal_spec(spec: &str) -> crate::Result<()> {
+    let journal = spec != ":memory:"
+        && !spec.starts_with("atune://")
+        && optuna_url(spec).is_none()
+        && file_extension(spec).as_deref() == Some("atj");
+    if journal {
+        Ok(())
+    } else {
+        Err(Error::Unsupported(format!(
+            "journal options apply to an `.atj` journal, and `{spec}` is not one"
+        )))
+    }
+}
+
 /// Returns the path extension normalized for backend dispatch.
 fn file_extension(spec: &str) -> Option<String> {
     Path::new(spec)
@@ -147,17 +210,13 @@ fn file_extension(spec: &str) -> Option<String> {
 /// constructor the CLI's `open_journal` uses so behavior stays consistent.
 #[cfg(feature = "system")]
 fn open_journal(spec: &str) -> crate::Result<Arc<dyn Storage>> {
-    Ok(Arc::new(atune_core::storage::JournalStorage::try_new(
-        spec,
-    )?))
+    Ok(Arc::new(JournalStorage::try_new(spec)?))
 }
 
 /// The `*.atj` read arm, when `system` is available: existing file only.
 #[cfg(feature = "system")]
 fn open_journal_read_only(spec: &str) -> crate::Result<Arc<dyn Storage>> {
-    Ok(Arc::new(
-        atune_core::storage::JournalStorage::try_new_read_only(spec)?,
-    ))
+    Ok(Arc::new(JournalStorage::try_new_read_only(spec)?))
 }
 
 /// The `*.atj` read arm, when `system` is off: a typed error naming the feature.
@@ -259,8 +318,10 @@ fn open_remote(spec: &str) -> crate::Result<Arc<dyn Storage>> {
 /// are recognized, and each is answered with the action rather than with a
 /// restatement of the failure:
 ///
-/// - `sqlite:///x.db` (and the `sqlite+pysqlite://` driver spelling) — the same
-///   file atune opens, wearing a scheme. The message names the plain path.
+/// - `sqlite:///x.db` (and the `sqlite+pysqlite://` driver spelling) — a path
+///   wearing a scheme. The message names the plain path, but only for an atune
+///   study or a new file: the database behind an Optuna URL is usually Optuna's
+///  own, which atune refuses, so it also names the import route.
 /// - `postgresql://…`, `mysql://…` and their relatives — a server atune has no
 ///   backend for and will not grow one. The message names the export route
 ///   instead of leaving the reader to guess there is one.
@@ -289,9 +350,15 @@ fn optuna_url(spec: &str) -> Option<Error> {
                      that `:memory:`"
                 )));
             }
+            // Not simply "pass the path": the file behind an Optuna URL is
+            // usually Optuna's own database, which atune refuses.
             Some(Error::Storage(format!(
                 "storage spec `{spec}` is Optuna's SQLAlchemy URL for a SQLite file and atune \
-                 takes the plain path; drop the scheme and pass `{path}`"
+                 takes a plain path; drop the scheme and pass `{path}` only if that file is an \
+                 atune study (or does not exist yet). A database Optuna wrote is refused, not \
+                 shared: give atune a new `.db` path, or move the study across by exporting it \
+                 from Optuna to a journal and running `atune import` \
+                 (docs/howto/optuna-interop.md)"
             )))
         }
         "postgresql" | "postgres" | "mysql" | "mariadb" | "mssql" | "oracle" | "cockroachdb" => {
@@ -428,6 +495,81 @@ mod tests {
         storage
             .create_study(StudyConfig::new("caps"))
             .expect("usable handle");
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn journal_options_reach_the_writer_and_the_reader() {
+        use super::{open_storage_read_only_with_options, open_storage_with_options};
+        use atune_core::error::Error;
+        use atune_core::storage::JournalOptions;
+
+        let dir = TempDir::new("journal-options");
+        let path = dir.join("study.atj");
+        let spec = path.to_str().expect("utf-8 temp path");
+        let small = JournalOptions::new().max_records(16);
+        let storage = open_storage_with_options(spec, small.clone()).expect("open with options");
+        let id = storage
+            .create_study(StudyConfig::new("capped"))
+            .expect("create a study");
+        let created = (0..40)
+            .map(|_| storage.create_trial(id, None))
+            .take_while(Result::is_ok)
+            .count();
+        assert!(
+            created < 40,
+            "the 16-record cap reached the writer: {created}"
+        );
+        drop(storage);
+        let observed = open_storage_read_only_with_options(spec, small).expect("observe");
+        assert_eq!(observed.study_config(id).unwrap().name(), "capped");
+        let tight = JournalOptions::new().max_records(1);
+        let refused = open_storage_read_only_with_options(spec, tight)
+            .err()
+            .expect("a reader's cap applies too");
+        assert!(
+            matches!(refused, Error::ResourceLimit { .. }),
+            "{refused:?}"
+        );
+        assert_eq!(
+            open_storage(spec)
+                .expect("reopen with the default caps")
+                .create_trial(id, None)
+                .expect("the default cap admits the next trial")
+                .number
+                .get(),
+            u64::try_from(created).expect("a small count")
+        );
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn journal_options_refuse_every_other_spec() {
+        use super::{open_storage_read_only_with_options, open_storage_with_options};
+        use atune_core::error::Error;
+        use atune_core::storage::JournalOptions;
+
+        let dir = TempDir::new("journal-options-elsewhere");
+        let database = dir.join("study.db");
+        let database = database.to_str().expect("utf-8 temp path");
+        let options = JournalOptions::new().max_records(16);
+        for spec in [":memory:", database, "atune://127.0.0.1:9", "study.txt"] {
+            let error = open_storage_with_options(spec, options.clone())
+                .err()
+                .expect("journal options name a journal");
+            assert!(
+                matches!(&error, Error::Unsupported(message) if message.contains(spec)),
+                "{spec}: {error:?}"
+            );
+            let error = open_storage_read_only_with_options(spec, options.clone())
+                .err()
+                .expect("journal options name a journal");
+            assert!(matches!(error, Error::Unsupported(_)), "{spec}: {error:?}");
+        }
+        assert!(
+            storage_directory_entries(dir.path()).is_empty(),
+            "a refused spec opens nothing"
+        );
     }
 
     #[cfg(feature = "system")]
@@ -779,6 +921,13 @@ mod tests {
             assert!(
                 message.contains("drop the scheme"),
                 "must say what to do: {message}"
+            );
+            // the file behind an Optuna URL is usually Optuna's own
+            // database, so the hint must not stop at "pass the path".
+            assert!(
+                message.contains("only if that file is an atune study")
+                    && message.contains("atune import"),
+                "must not steer the user into Optuna's own database: {message}"
             );
         }
     }

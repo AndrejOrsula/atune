@@ -73,11 +73,11 @@ pub use constraint::{
     total_violation, worst_constraints,
 };
 pub use crowding::crowding_distance;
+pub(crate) use dominance::{Standing, constraint_front_indices, quality_cmp};
 pub use dominance::{
     constrained_dominates, dominates, fast_non_dominated_sort, non_domination_ranks,
     pareto_front_indices,
 };
-pub(crate) use dominance::{constraint_front_indices, quality_cmp};
 pub use hssp::hssp;
 pub use hypervolume::{MAX_EXACT_HYPERVOLUME_DIM, hypervolume, nadir_point};
 pub use point::Point;

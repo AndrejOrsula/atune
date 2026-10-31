@@ -278,7 +278,7 @@ fn within_deadline<T: Send + 'static>(
         let _ = done.send(result);
     });
     outcome
-        .recv_timeout(Duration::from_secs(120))
+        .recv_timeout(Duration::from_mins(2))
         .expect("the paged read must end in a typed result, not spin")
 }
 

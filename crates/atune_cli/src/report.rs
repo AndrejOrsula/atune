@@ -32,7 +32,7 @@ fn load_study(query: &StudyQuery) -> CliResult<StudyReader> {
     if !common::is_remote_storage_spec(&query.study) && !query.study.exists() {
         return Err(no_study_yet(query));
     }
-    common::load_study_read_only(&query.study)
+    common::load_study_read_only(&query.study, &query.journal)
 }
 
 /// The "no study yet" usage error for a query whose file is absent or empty.
@@ -52,9 +52,10 @@ pub(crate) fn best(query: &StudyQuery) -> CliResult<()> {
     let reader = load_study(query)?;
     let snapshot = reader.snapshot();
     let (best, pareto_front) = summary::canonical_ranking(reader.config(), snapshot);
+    let any_complete = snapshot.view().completed().next().is_some();
     match query.format {
         OutputFormat::Text => common::write_stdout(&human_output(
-            best_report(reader.config(), best.as_ref(), &pareto_front),
+            best_report(reader.config(), best.as_ref(), &pareto_front, any_complete),
             reader.consistency(),
             reader.pending_finalizations(),
         ))?,
@@ -123,15 +124,24 @@ pub(crate) fn print_run_summary(study: &Study) -> CliResult<()> {
         view.len(),
     ))?;
     let (best, pareto_front) = summary::canonical_ranking(study.config(), &snapshot);
-    common::write_stdout(&best_report(study.config(), best.as_ref(), &pareto_front))?;
+    common::write_stdout(&best_report(
+        study.config(),
+        best.as_ref(),
+        &pareto_front,
+        complete > 0,
+    ))?;
     Ok(())
 }
 
 /// The human-readable best-trial block (a trailing newline, so it prints as-is).
+///
+/// `any_complete` tells "nothing has completed" apart from "every completed
+/// trial scored NaN", which the ranking skips.
 fn best_report(
     config: &StudyConfig,
     best: Option<&FrozenTrial>,
     pareto_front: &[FrozenTrial],
+    any_complete: bool,
 ) -> String {
     let Some(trial) = best else {
         if config.is_multi_objective() {
@@ -141,6 +151,9 @@ fn best_report(
             );
             out.push_str(&pareto_front_text(pareto_front));
             return out;
+        }
+        if any_complete {
+            return "no best trial: no completed trial has a non-NaN objective value\n".to_owned();
         }
         return "no completed trials yet\n".to_owned();
     };

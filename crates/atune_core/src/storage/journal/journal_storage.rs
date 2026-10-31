@@ -26,11 +26,20 @@ use crate::study::StudyConfig;
 use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Mutex, MutexGuard};
 
-/// Process-local suffix source for private whole-import shadow journals.
-static NEXT_IMPORT_SHADOW: AtomicU64 = AtomicU64::new(1);
+#[cfg(test)]
+std::thread_local! {
+    /// Fails this thread's next apply of a published record, as a state
+    /// invariant its planning missed would.
+    static FAIL_NEXT_APPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes this thread's next apply of a published record fail.
+#[cfg(test)]
+pub(super) fn fail_next_apply() {
+    FAIL_NEXT_APPLY.set(true);
+}
 
 /// The state one journal keeps in memory.
 #[derive(Debug)]
@@ -41,6 +50,9 @@ pub(super) struct Inner {
     pub(super) state: JournalState,
     /// The op count the last successful snapshot covered.
     snapshot_ops: u64,
+    /// Whether `state` is behind a record this handle published but could not
+    /// apply, so the next call must re-read the journal first.
+    stale: bool,
 }
 
 /// A resumable study shared between processes without a server.
@@ -169,6 +181,9 @@ pub struct JournalStorage {
     backing_paths: Vec<PathBuf>,
     /// The log path.
     path: PathBuf,
+    /// `path`, or the journal a symlink there names: the lease guards the
+    /// lock, snapshot and import shadows beside it.
+    resolved: PathBuf,
     /// `<path>.lock`.
     lock_path: PathBuf,
     /// `<path>.snapshot`.
@@ -225,6 +240,7 @@ impl JournalStorage {
             options.lock_timeout_millis,
         )?;
         lock.sweep_orphan_sidecars();
+        sweep_orphan_import_shadows(&resolved);
         let inner = Self::replay(&resolved, &snapshot_path, &options, now, &lock)?;
         drop(lock);
 
@@ -233,6 +249,7 @@ impl JournalStorage {
         Ok(Self {
             backing_paths,
             path,
+            resolved,
             lock_path,
             snapshot_path,
             writable: true,
@@ -302,6 +319,7 @@ impl JournalStorage {
         Ok(Self {
             backing_paths,
             path,
+            resolved,
             lock_path,
             snapshot_path,
             writable: false,
@@ -331,7 +349,7 @@ impl JournalStorage {
 
         if let Some(snapshot) =
             snapshot::load_with_limits(snapshot_path, log.header_line(), limits)?
-            && log.resume_at(snapshot.ops, snapshot.byte_offset)?
+            && log.resume_at(snapshot.ops, snapshot.byte_offset, snapshot.chain_hash)?
         {
             snapshot_ops = snapshot.ops;
             state = JournalState::from_repr_with_limits(snapshot.state, limits)?;
@@ -355,6 +373,7 @@ impl JournalStorage {
             log,
             state,
             snapshot_ops,
+            stale: false,
         })
     }
 
@@ -380,7 +399,7 @@ impl JournalStorage {
 
         if let Some(snapshot) =
             snapshot::load_with_limits(snapshot_path, log.header_line(), limits)?
-            && log.resume_at(snapshot.ops, snapshot.byte_offset)?
+            && log.resume_at(snapshot.ops, snapshot.byte_offset, snapshot.chain_hash)?
         {
             snapshot_ops = snapshot.ops;
             state = JournalState::from_repr_with_limits(snapshot.state, limits)?;
@@ -411,6 +430,7 @@ impl JournalStorage {
             log,
             state,
             snapshot_ops,
+            stale: false,
         })
     }
 
@@ -563,10 +583,36 @@ impl JournalStorage {
     }
 
     /// Locks the in-process state, reporting poisoning as a storage fault.
+    ///
+    /// A stale handle, whose memory is behind a record it published, first
+    /// re-reads the journal. While that re-read fails, every call
+    /// returns its error and the handle stays stale.
     fn lock_inner(&self) -> Result<MutexGuard<'_, Inner>> {
-        self.inner
-            .lock()
-            .map_err(|_| Error::Storage(format!("journal {}: lock poisoned", self.path.display())))
+        let mut guard = self.inner.lock().map_err(|_| {
+            Error::Storage(format!("journal {}: lock poisoned", self.path.display()))
+        })?;
+        if guard.stale {
+            *guard = self.reread()?;
+        }
+        Ok(guard)
+    }
+
+    /// Replays the journal into fresh memory as opening it does: under the
+    /// append lock for a writable handle, without it for a read-only one.
+    fn reread(&self) -> Result<Inner> {
+        let resolved = resolve_journal_symlink(&self.path)?;
+        if !self.writable {
+            return Self::replay_read_only(&resolved, &self.snapshot_path, &self.options);
+        }
+        let lock = FileLock::acquire(
+            &self.lock_path,
+            self.options.worker,
+            &self.options.clock,
+            self.options.lock_grace_millis,
+            self.options.lock_timeout_millis,
+        )?;
+        let now = self.options.clock.now_millis();
+        Self::replay(&resolved, &self.snapshot_path, &self.options, now, &lock)
     }
 
     /// Folds in every record that has appeared since the last look.
@@ -595,7 +641,10 @@ impl JournalStorage {
     /// failure before publication therefore leaves file and memory agreeing;
     /// a post-rename refresh/reconciliation failure is different: the
     /// publication committed, but this handle's view is unknown, and the
-    /// returned error requires reopening before retrying the mutation.
+    /// returned error requires reopening before retrying the mutation. A
+    /// published record that memory cannot apply returns
+    /// [`Error::OutcomeUncertain`] and marks the handle stale, so its next
+    /// call re-reads the journal.
     fn mutate<T>(
         &self,
         plan: impl FnOnce(&JournalState, u64) -> Result<(Option<Op>, T)>,
@@ -673,11 +722,28 @@ impl JournalStorage {
                 .log
                 .append_encoded(&line, seq, self.options.durability, lock)?;
         }
-        inner
-            .state
-            .apply(&record.op, record.at_millis, record.worker)?;
+        if let Err(error) = Self::apply_published(inner, &record) {
+            // The record is published, so memory is now behind the file and
+            // the caller cannot tell what its call did.
+            inner.stale = true;
+            return Err(Error::OutcomeUncertain(format!(
+                "journal {}: record {seq} was written but this handle could not apply it ({error}); its next call re-reads the journal",
+                self.path.display()
+            )));
+        }
         self.maybe_snapshot(inner, now);
         Ok(value)
+    }
+
+    /// Applies a record this handle has just published to its memory.
+    fn apply_published(inner: &mut Inner, record: &OpRecord) -> Result<()> {
+        #[cfg(test)]
+        if FAIL_NEXT_APPLY.replace(false) {
+            return Err(Error::Storage("injected apply failure".into()));
+        }
+        inner
+            .state
+            .apply(&record.op, record.at_millis, record.worker)
     }
 
     /// Compacts a caught-up journal with the append lock held, publishing
@@ -745,6 +811,7 @@ impl JournalStorage {
             journal_header: inner.log.header_line().to_owned(),
             ops: inner.log.ops(),
             byte_offset: inner.log.applied(),
+            chain_hash: inner.log.stream_hash()?,
             written_at_millis: now,
             written_by: self.options.worker,
             state: inner.state.to_repr(),
@@ -764,6 +831,18 @@ pub(super) fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+/// The file name of `path`, lossily, and a scan of the directory holding it,
+/// for the open-time sweeps of its sidecars.
+///
+/// Absolute first, so a bare relative name (`study.jsonl`) scans the working
+/// directory rather than the empty path `Path::parent` gives it.
+/// `None` when the path has no name or its directory cannot be read.
+pub(super) fn scan_beside(path: &Path) -> Option<(String, std::fs::ReadDir)> {
+    let path = std::path::absolute(path).ok()?;
+    let entries = std::fs::read_dir(path.parent()?).ok()?;
+    Some((path.file_name()?.to_string_lossy().into_owned(), entries))
 }
 
 /// A symlink names the complete journal at its target, including its data and
@@ -803,9 +882,13 @@ fn journal_backing_paths(path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Creates one private directory and journal file for a whole-import image.
+///
+/// The name takes a lease-style nonce, never a per-process counter: a
+/// lease-broken import still running elsewhere must not find its swept
+/// directory recreated by a successor.
 pub(super) fn create_import_shadow(path: &Path) -> Result<(PathBuf, PathBuf, std::fs::File)> {
     loop {
-        let nonce = NEXT_IMPORT_SHADOW.fetch_add(1, AtomicOrdering::Relaxed);
+        let nonce = super::lock::next_nonce();
         let directory = sibling(path, &format!(".import-{nonce}"));
         match create_private_import_directory(&directory) {
             Ok(()) => {
@@ -863,77 +946,107 @@ pub(super) fn cleanup_import_shadow(directory: &Path, path: &Path) {
     let _ = std::fs::remove_dir(directory);
 }
 
+/// Cleans the `<path>.import-<nonce>/` shadows that killed imports left.
+///
+/// Call it only while holding `path`'s lease, once per open. An import
+/// creates and removes its shadow under that lease, so a shadow present now
+/// belongs to a generation that died or lost the lease, and the lease fence
+/// already refuses that generation's publication. Only real directories with
+/// a decimal nonce are cleaned, through [`cleanup_import_shadow`], which keeps
+/// any unfamiliar entry and then the directory.
+fn sweep_orphan_import_shadows(path: &Path) {
+    let Some((name, entries)) = scan_beside(path) else {
+        return;
+    };
+    let prefix = format!("{name}.import-");
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let is_shadow_name = file_name
+            .to_str()
+            .and_then(|file_name| file_name.strip_prefix(&prefix))
+            .is_some_and(|nonce| !nonce.is_empty() && nonce.bytes().all(|b| b.is_ascii_digit()));
+        if is_shadow_name && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let directory = entry.path();
+            cleanup_import_shadow(&directory, &directory.join("journal.jsonl"));
+        }
+    }
+}
+
+impl JournalStorage {
+    /// Takes the source lease, stages `batch` in a private shadow and
+    /// publishes the shadow's image once. The shadow is removed on every
+    /// outcome once its files are closed.
+    fn import_locked(&self, inner: &mut Inner, batch: &ImportBatch) -> Result<ImportBatchResult> {
+        let lock = FileLock::acquire(
+            &self.lock_path,
+            self.options.worker,
+            &self.options.clock,
+            self.options.lock_grace_millis,
+            self.options.lock_timeout_millis,
+        )?;
+        lock.assert_current()?;
+        Self::catch_up(inner)?;
+        lock.assert_current()?;
+
+        let (shadow_dir, shadow_path, shadow_file) = create_import_shadow(&self.resolved)?;
+        let published = self
+            .apply_in_shadow(&inner.log, &shadow_path, shadow_file, batch)
+            .and_then(|(shadow_log, shadow_state, result)| {
+                let publication = lock.assert_current().and_then(|()| {
+                    inner
+                        .log
+                        .publish_image_from(&shadow_log, &lock, self.options.durability)
+                });
+                drop(shadow_log);
+                publication.map(|()| (shadow_state, result))
+            });
+        cleanup_import_shadow(&shadow_dir, &shadow_path);
+        let (shadow_state, result) = published?;
+
+        inner.state = shadow_state;
+        Ok(result)
+    }
+
+    /// Copies `source`'s committed prefix into the shadow at `shadow_path`,
+    /// applies `batch` there, and returns the shadow's log and state. Every
+    /// shadow handle is closed on return; removing the files is the caller's.
+    fn apply_in_shadow(
+        &self,
+        source: &Log,
+        shadow_path: &Path,
+        mut shadow_file: std::fs::File,
+        batch: &ImportBatch,
+    ) -> Result<(Log, JournalState, ImportBatchResult)> {
+        source.copy_committed_prefix_to(&mut shadow_file)?;
+        drop(shadow_file);
+
+        // The shadow must extend the source's stream to be published as
+        // its suffix, so it never compacts.
+        let shadow_options = self.options.clone().snapshot_every(None).compaction(false);
+        let shadow = Self::try_new_with_options(shadow_path, shadow_options)?;
+        let result = crate::storage::apply_import_batch(&shadow, batch)?;
+        let Ok(shadow_inner) = shadow.inner.into_inner() else {
+            return Err(Error::Storage(
+                "journal import shadow mutex is poisoned".into(),
+            ));
+        };
+        let Inner {
+            log: shadow_log,
+            state: shadow_state,
+            snapshot_ops: _,
+            stale: _,
+        } = shadow_inner;
+        Ok((shadow_log, shadow_state, result))
+    }
+}
+
 /// Applies one import in a shadow journal while the source generation lease is
 /// held, then copies its suffix into one extent and publishes the new head once.
 impl AtomicImportStorage for JournalStorage {
     fn import_batch(&self, batch: &ImportBatch) -> Result<ImportBatchResult> {
         self.ensure_writable()?;
         let mut guard = self.lock_inner()?;
-        let outcome = (|| {
-            let lock = FileLock::acquire(
-                &self.lock_path,
-                self.options.worker,
-                &self.options.clock,
-                self.options.lock_grace_millis,
-                self.options.lock_timeout_millis,
-            )?;
-            lock.assert_current()?;
-            Self::catch_up(&mut guard)?;
-            lock.assert_current()?;
-
-            let (shadow_dir, shadow_path, mut shadow_file) = create_import_shadow(&self.path)?;
-            let staged = guard
-                .log
-                .copy_committed_prefix_to(&mut shadow_file)
-                .map(|_| ());
-            drop(shadow_file);
-            if let Err(error) = staged {
-                cleanup_import_shadow(&shadow_dir, &shadow_path);
-                return Err(error);
-            }
-
-            // The shadow must extend the source's stream to be published as
-            // its suffix, so it never compacts.
-            let shadow_options = self.options.clone().snapshot_every(None).compaction(false);
-            let shadow = match Self::try_new_with_options(&shadow_path, shadow_options) {
-                Ok(shadow) => shadow,
-                Err(error) => {
-                    cleanup_import_shadow(&shadow_dir, &shadow_path);
-                    return Err(error);
-                }
-            };
-            let result = match crate::storage::apply_import_batch(&shadow, batch) {
-                Ok(result) => result,
-                Err(error) => {
-                    drop(shadow);
-                    cleanup_import_shadow(&shadow_dir, &shadow_path);
-                    return Err(error);
-                }
-            };
-            let Ok(shadow_inner) = shadow.inner.into_inner() else {
-                cleanup_import_shadow(&shadow_dir, &shadow_path);
-                return Err(Error::Storage(
-                    "journal import shadow mutex is poisoned".into(),
-                ));
-            };
-            let Inner {
-                log: shadow_log,
-                state: shadow_state,
-                snapshot_ops: _,
-            } = shadow_inner;
-
-            let publication = lock.assert_current().and_then(|()| {
-                guard
-                    .log
-                    .publish_image_from(&shadow_log, &lock, self.options.durability)
-            });
-            drop(shadow_log);
-            cleanup_import_shadow(&shadow_dir, &shadow_path);
-            publication?;
-
-            guard.state = shadow_state;
-            Ok(result)
-        })();
+        let outcome = self.import_locked(&mut guard, batch);
         if matches!(outcome, Err(Error::LeaseLost)) {
             guard.log.seal_data();
         }

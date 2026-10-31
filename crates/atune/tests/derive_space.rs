@@ -161,6 +161,23 @@ fn schema_preserves_whitespace_inside_derived_choice_labels() {
     );
 }
 
+/// a raw-identifier field names its parameter without the `r#` prefix.
+#[derive(Space)]
+struct RawField {
+    #[space(range = 1..=4)]
+    r#type: i64,
+}
+
+#[test]
+fn raw_identifier_field_names_its_parameter_without_the_prefix() {
+    let schema = RawField::schema().unwrap();
+    assert_eq!(schema.names().collect::<Vec<_>>(), ["type"]);
+    let point = RawField { r#type: 3 }.encode();
+    assert_eq!(point.get("type"), Some(&ParamValue::I64(3)));
+    assert!(point.get("r#type").is_none());
+    assert_eq!(RawField::decode(&point).unwrap().r#type, 3);
+}
+
 #[test]
 fn fixed_field_is_excluded_from_schema_but_present_after_decode() {
     let cfg = Ppo::decode(&ppo_point()).unwrap();

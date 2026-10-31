@@ -25,8 +25,8 @@ impl Session {
             return;
         }
         let config = self.controller.config();
-        self.observation = self.controller.snapshot().and_then(|snapshot| {
-            StudyObservation::try_new(
+        self.observation = self.controller.snapshot().map(|snapshot| {
+            let observation = StudyObservation::new(
                 config.problem.name(),
                 format!(
                     "{} · {} · seed {}",
@@ -35,9 +35,8 @@ impl Session {
                     config.seed
                 ),
                 snapshot,
-            )
-            .ok()
-            .map(|observation| (key.0, key.1, observation))
+            );
+            (key.0, key.1, observation)
         });
     }
 

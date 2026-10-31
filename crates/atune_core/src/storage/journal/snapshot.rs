@@ -28,11 +28,13 @@
 //!   writing only ever reads.
 //!
 //! Identity is the journal's header line, verbatim, plus the byte offset and
-//! op count the snapshot covers. A snapshot left behind next to a journal that
-//! was deleted and recreated is therefore recognised as unrelated — unless the
-//! new journal's header is byte-identical to the old one's, which needs the
-//! same worker id and the same millisecond. Deleting a journal means deleting
-//! its snapshot too; that is documented on [`JournalStorage`](super::JournalStorage).
+//! op count the snapshot covers and a hash of the journal's stream up to that
+//! offset. A snapshot left behind next to a journal that was deleted
+//! and recreated is therefore recognised as unrelated. So is one taken from a
+//! copy of the journal that went on to diverge, which keeps the header: its
+//! records up to the offset hash differently. The hash is FNV-1a, which
+//! catches accidents, not forgery. Deleting a journal means deleting its
+//! snapshot too; that is documented on [`JournalStorage`](super::JournalStorage).
 
 use super::admission::{self, JournalLimits};
 use super::state::StateRepr;
@@ -43,13 +45,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The snapshot format version this build writes.
-pub(super) const SNAPSHOT_VERSION: u32 = 4;
+pub(super) const SNAPSHOT_VERSION: u32 = 5;
 
-/// The oldest snapshot schema still understood. Lifecycle metadata and user
-/// attributes were added as optional state fields, so older snapshots remain
-/// usable and simply seed empty lifecycle/outbox/attribute maps before the
-/// journal tail is replayed.
-const MIN_SNAPSHOT_VERSION: u32 = 1;
+/// The oldest snapshot format still used. Formats 1-4 carry no
+/// [`chain_hash`](Snapshot::chain_hash), so nothing ties their state to this
+/// stream; they are ignored, which costs one full replay, and the next
+/// snapshot is written at format 5.
+const MIN_SNAPSHOT_VERSION: u32 = 5;
 
 /// A whole replayed state, as of a known position in the log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +64,11 @@ pub(super) struct Snapshot {
     pub ops: u64,
     /// The byte offset just past the last folded record.
     pub byte_offset: u64,
+    /// FNV-1a 64 over the journal's virtual stream up to `byte_offset`: its
+    /// header line, then every committed record byte before the offset.
+    /// Replay resumes from the snapshot only when the journal hashes
+    /// the same.
+    pub chain_hash: u64,
     /// When the snapshot was written, on the writer's clock.
     pub written_at_millis: u64,
     /// Which worker wrote it.
@@ -208,15 +215,42 @@ fn is_resource_limit(error: &Error) -> bool {
 /// The temporary file a snapshot is staged in.
 ///
 /// Same directory (so the rename stays within one filesystem) and named after
-/// the writer and the position, so two workers snapshotting at once stage into
-/// different files and neither sees the other's partial write. The name is
-/// predictable, so [`store_with_limits`] creates it exclusively.
+/// the writer, the position and a nonce drawn for this write. Snapshots run
+/// without the append lock and handles share the default worker, so the
+/// nonce is what keeps two handles snapshotting one position at once, in one
+/// process or several, from unlinking each other's staging file. A
+/// name can still be planted, so [`store_with_limits`] creates it
+/// exclusively.
 fn temp_path(path: &Path, snapshot: &Snapshot) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(format!(
-        ".tmp.{}.{}",
+        ".tmp.{}.{}.{}",
         snapshot.written_by.get(),
-        snapshot.ops
+        snapshot.ops,
+        staging_nonce()
     ));
     PathBuf::from(name)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The nonce this thread's next snapshot write stages under, so a test
+    /// can plant an entry at that name.
+    static NEXT_STAGING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes this thread's next snapshot write stage under `nonce`.
+#[cfg(test)]
+pub(super) fn stage_next_snapshot_under(nonce: u64) {
+    NEXT_STAGING.set(Some(nonce));
+}
+
+/// The nonce one snapshot write stages under: the lease's random-seeded
+/// source, unique across handles and processes.
+fn staging_nonce() -> u64 {
+    #[cfg(test)]
+    if let Some(nonce) = NEXT_STAGING.take() {
+        return nonce;
+    }
+    super::lock::next_nonce()
 }

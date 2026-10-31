@@ -38,10 +38,11 @@ backend and scikit-learn for the default importance evaluator. The
 The pinned adapter gate serializes all three figures.
 
 Trials retain their order, numbers, per-trial distributions, directions,
-values, user attributes and constraints. Categorical choices use string
-labels, matching the file converters: an imported numeric choice such as `32`
-becomes the label `"32"`, and an export writes labels as strings. Boolean
-distributions keep `False` and `True`. Paused trials map to `RUNNING`;
+values, user attributes and constraints. Categorical choices keep their
+`bool`, `int`, `float` or `str` type, matching the file converters: a choice
+`32` stays the integer `32`. A choice set with two values Python counts as
+equal (`1` and `True`, say) uses its string labels instead, because Optuna
+could not tell those apart. Boolean distributions keep `False` and `True`. Paused trials map to `RUNNING`;
 multi-objective intermediate reports retain objective zero. The copy has fresh timestamps and omits worker, retry,
 checkpoint, lineage and per-seed payloads. NaN objectives map to `FAIL` with
 `atune:original_state` and `atune:objective_not_finite` attributes.
@@ -91,8 +92,9 @@ Other system attrs are skipped and counted.
 
 `atune import <journal> --storage <spec>` reads an Optuna journal and reconstructs
 the study through atune's storage seam: distributions parsed by parameter name,
-categoricals resolved by label, non-finite values decoded from Optuna's string
-tokens. It reports what it did as counts, which is how you find out that something
+categorical choices kept as their JSON type and labelled as Python's `str()`
+labels them (`32`, `True`, `1e-05`, the labels `suggest_categorical` records),
+non-finite values decoded from Optuna's string tokens. It reports what it did as counts, which is how you find out that something
 was skipped rather than discovering it later.
 
 The importer also reads **rustuna 0.1.1** journals. Its `user_attr_str` values

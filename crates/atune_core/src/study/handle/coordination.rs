@@ -168,9 +168,10 @@ impl Study {
         self.finalization.request_rescan_if_active()
     }
 
-    /// Whether an ordinary sampler or scheduler callback is in flight.
-    pub(super) fn seam_calls_in_flight(&self) -> Result<bool> {
-        self.finalization.has_seam_calls()
+    /// Whether an ordinary sampler or scheduler callback is in flight; if so,
+    /// this handle's next finalization rescans for the caller's outbox.
+    pub(super) fn defer_while_seam_calls(&self) -> Result<bool> {
+        self.finalization.defer_while_seam_calls()
     }
 
     /// Recovers a claim whose commit may have succeeded before its response

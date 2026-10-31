@@ -29,7 +29,7 @@ pub(crate) fn ask(args: &AskArgs) -> CliResult<()> {
     let parsed = dsl::parse_growing(&args.spec)?;
     let dist = parsed.distribution;
     let open = parsed.open;
-    let storage = common::open_journal(&path)?;
+    let storage = common::open_journal(&path, &args.journal)?;
     let pending = pending_session::resolve_session_identity(&path)?;
     let sampler_kind = pending
         .as_ref()

@@ -47,9 +47,11 @@ limits.
   bookkeeping while Python objective calls serialize on the GIL. Outside
   `optimize`, the study reads and the user-attribute accessors also release
   the GIL around storage, so other Python threads keep running while one of
-  them waits on disk. Selected `Trial` operations also detach during core
-  context work; other trial accessors, `ask`, `tell`, and history import still
-  hold the GIL. Free-threaded CPython builds are not shipped.
+  them waits on disk. `create_study` and `load_study` release it while they
+  open storage, since a journal open can wait for another writer's lock; the
+  recovery a load then performs keeps it. Selected `Trial` operations also
+  detach during core context work; other trial accessors, `ask`, `tell`, and
+  history import still hold the GIL. Free-threaded CPython builds are not shipped.
 - **Run-loop behavior**: `n_trials=None` runs until something else stops the
   study; `timeout` means start no new trial after the deadline, while any
   in-flight trial finishes. `max_resource=` (keyword-only) stops starting

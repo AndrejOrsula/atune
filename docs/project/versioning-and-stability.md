@@ -30,9 +30,10 @@ The guarantees are narrower than a general API stability promise:
   conformance suite is what an out-of-tree backend is held to. See
   [Extending](../extending/sampler.md).
 - **The on-disk journal has a version field and a compatibility rule.** This
-  build writes format version 6; a reader refuses a journal whose header names a
-  *higher* version rather than guessing at it, and still opens a lower one
-  (a writable open migrates it once). The
+  build creates format version 7; a reader refuses a journal whose header names a
+  *higher* version rather than guessing at it, and still opens a lower one (a
+  writable open migrates a v1–v5 journal to v7 once, and an existing v6 journal
+  keeps its v6 header until its first compaction makes it v7). The
   format is documented field by field on the
   [journal reference](../reference/journal-format.md) and pinned by a committed
   golden file.
@@ -52,15 +53,19 @@ The guarantees are narrower than a general API stability promise:
 | `atune` on PyPI | The Python package | Mirrors the facade's shape rather than its exact API |
 | Cargo features | Part of the public API | Adding one is additive; removing or renaming one is breaking. The [feature reference](../reference/features.md) is generated from the manifests |
 | The journal file | The on-disk study | Versioned, with the compatibility rule above |
+| The SQLite schema | The `sqlite` backend's tables | Versioned (schema 7); a newer schema is refused, an older one migrates |
+| The remote wire | `atune serve` and its clients | Versioned (wire 5, newline-delimited JSON, 64 MiB frames); a frame change bumps the version |
 
 ## The facade subset Oniro builds on
 
 Oniro, the sibling reinforcement-learning framework, tunes through a small part
-of the Rust facade. That part is covered by the **Oniro facade contract, version 1**: the
+of the Rust facade. That part is covered by the **Oniro facade contract, version 2**: the
 paths below keep resolving under the named features, and the calls a downstream
-crate makes with them keep compiling, for as long as version 1 is supported.
+crate makes with them keep compiling, for as long as version 2 is supported.
+Version 2 of the Oniro facade contract recorded the breaking constructor migration; version 1 is kept
+as a historical fixture.
 
-The checked-in list `crates/atune/tests/fixtures/oniro-facade-v1.txt` names
+The checked-in list `crates/atune/tests/fixtures/oniro-facade-v2.txt` names
 every pinned path, one per line with the feature it needs. It covers the study
 builder and handle, the objective and reporting context, the multi-seed
 protocol, search spaces and the DSL parsers, the TPE, Random, and DEHB samplers
@@ -69,13 +74,13 @@ under `sqlite`, and the opaque `StateBlob`), the subprocess executor and its
 constants (`system`), the ask entry and trial attributes, and the PB2 scheduler
 with the in-run population (`pb2`).
 
-Within version 1 the contract only grows: a new pinned item, other than a
+Within a version the contract only grows: a new pinned item, other than a
 variant of one of the exhaustive enums below, or a signature that accepts more
 than it did, is an ordinary change. Removing, renaming or
 moving a pinned item, or changing it so that a call that compiled before no
-longer does, is a breaking change to the contract. Version 1 is preserved as a
-historical fixture; it does not require the old API to keep resolving after a
-version 2 break.
+longer does, is a breaking change to the contract and ships as a new version
+beside the old one. Version 1 is preserved as a historical fixture; it does not
+require the old API to keep resolving after the version 2 break.
 
 Version 2 of the Oniro facade contract records the breaking API migration. It also removes the
 first-party `atune::prelude` and `atune_core::prelude` modules; use explicit
@@ -181,8 +186,8 @@ The contract is narrower than it may look:
 - The pinned enums without `#[non_exhaustive]` (`Direction`, `TrialState`,
   `Distribution`, `ParamValue`, `Aggregate`, `Pairing`, `RestartMode`,
   `StudyLoadOutcome` and `pb2::Explore`) gain no variant and no
-  `#[non_exhaustive]` within version 1 of the Oniro facade contract, since Oniro may match them exhaustively.
-  A variant arrives only with version 2 of the Oniro facade contract.
+  `#[non_exhaustive]` within a version of the Oniro facade contract, since Oniro may match them
+  exhaustively. A variant arrives only with a new version of the Oniro facade contract.
 - The numbers a study produces are not pinned across versions: determinism stays
   a within-version promise, and the journal keeps its own format version.
 - The environment-variable names the executor sets (`ATUNE_PARAM_<name>`,

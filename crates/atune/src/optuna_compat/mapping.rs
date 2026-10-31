@@ -14,7 +14,9 @@
 //! about what was declared: a re-imported study is a closed one, which is
 //! also the honest shape — a policy is write-once at first declaration, and
 //! an import is a new study, not a resumed one.
-use atune_core::space::{Distribution, ParamValue};
+use std::collections::HashSet;
+
+use atune_core::space::{CatChoiceValue, CatChoices, Distribution, ParamValue};
 use atune_core::study::Direction;
 use atune_core::trial::TrialState;
 
@@ -83,7 +85,7 @@ pub(crate) const fn state_code(state: TrialState) -> i64 {
 /// |---|---|
 /// | `Float { low, high, log, step }` | `FloatDistribution(low, high, log, step)` |
 /// | `Int { low, high, log, step }` | `IntDistribution(low, high, log, step)` |
-/// | `Cat { choices }` | `CategoricalDistribution(choices)` — **by label** |
+/// | `Cat { choices }` | `CategoricalDistribution(choices)`, each choice its typed payload ([`optuna_choices`]) |
 /// | `Bool` | `CategoricalDistribution([false, true])` |
 pub(crate) fn distribution_json(dist: &Distribution) -> String {
     named_distribution(dist).to_line()
@@ -122,15 +124,7 @@ fn named_distribution(dist: &Distribution) -> Json {
         ),
         Distribution::Cat { choices } => (
             "CategoricalDistribution",
-            vec![(
-                "choices".into(),
-                Json::Array(
-                    choices
-                        .iter()
-                        .map(|label| Json::Str(label.clone()))
-                        .collect(),
-                ),
-            )],
+            vec![("choices".into(), Json::Array(optuna_choices(choices)))],
         ),
         Distribution::Bool => (
             "CategoricalDistribution",
@@ -146,6 +140,62 @@ fn named_distribution(dist: &Distribution) -> Json {
         ("name".into(), Json::Str(name.into())),
         ("attributes".into(), Json::Object(attributes)),
     ])
+}
+
+/// A categorical's choices as Optuna holds them: each choice's typed payload,
+/// so `[32, 64]` stays a list of integers.
+///
+/// Optuna maps a value back to its index with `choices.index(value)`, which
+/// compares with Python's `==`. A set with two payloads Python counts as equal
+/// (`1`, `True` and `1.0`; `0.0` and `-0.0`; or one payload under two labels,
+/// which only a Rust space can build) would resolve both to the first, so it
+/// exports its labels instead.
+fn optuna_choices(choices: &CatChoices) -> Vec<Json> {
+    let mut seen = HashSet::new();
+    if !choices
+        .values()
+        .iter()
+        .all(|value| seen.insert(python_key(value)))
+    {
+        return choices
+            .iter()
+            .map(|label| Json::Str(label.clone()))
+            .collect();
+    }
+    choices
+        .values()
+        .iter()
+        .map(|value| match value {
+            CatChoiceValue::Bool(value) => Json::Bool(*value),
+            CatChoiceValue::I64(value) => Json::Int(*value),
+            CatChoiceValue::F64(value) => Json::Float(*value),
+            CatChoiceValue::String(value) => Json::Str(value.clone()),
+        })
+        .collect()
+}
+
+/// A payload's Python equality class. `bool`, `int` and an integral `float`
+/// compare by numeric value, so each keys as the exact decimal integer it
+/// equals; an integral float formats exactly at `{:.0}`.
+#[derive(PartialEq, Eq, Hash)]
+enum PythonKey<'a> {
+    Integer(String),
+    Float(u64),
+    Text(&'a str),
+}
+
+fn python_key(value: &CatChoiceValue) -> PythonKey<'_> {
+    match value {
+        CatChoiceValue::Bool(value) => PythonKey::Integer(u8::from(*value).to_string()),
+        CatChoiceValue::I64(value) => PythonKey::Integer(value.to_string()),
+        // `-0.0 == 0` holds in Python, and `{:.0}` would print `-0`.
+        CatChoiceValue::F64(value) if *value == 0.0 => PythonKey::Integer("0".to_owned()),
+        CatChoiceValue::F64(value) if value.fract() == 0.0 => {
+            PythonKey::Integer(format!("{value:.0}"))
+        }
+        CatChoiceValue::F64(value) => PythonKey::Float(value.to_bits()),
+        CatChoiceValue::String(value) => PythonKey::Text(value),
+    }
 }
 
 /// Optuna's internal (float) representation of a param value under `dist`.
@@ -237,6 +287,56 @@ mod tests {
             boolean["attributes"]["choices"],
             serde_json::json!([false, true])
         );
+    }
+
+    /// each choice exports as its typed payload, unless two
+    /// payloads are equal in Python, where Optuna's index lookup would confuse
+    /// them; such a set keeps its labels.
+    #[test]
+    fn categorical_choices_export_as_their_scalars() {
+        use atune_core::space::CatChoiceValue;
+        let choices = |typed: Vec<(&str, CatChoiceValue)>| {
+            let dist = Distribution::new_with_categorical_choices(
+                CatChoices::try_new_with_typed_choices(typed).unwrap(),
+            );
+            let json: serde_json::Value = serde_json::from_str(&distribution_json(&dist)).unwrap();
+            json["attributes"]["choices"].clone()
+        };
+        assert_eq!(
+            choices(vec![
+                ("32", CatChoiceValue::I64(32)),
+                ("True", CatChoiceValue::Bool(true)),
+                ("0.5", CatChoiceValue::F64(0.5)),
+                ("100.0", CatChoiceValue::F64(100.0)),
+                ("64", CatChoiceValue::String("64".to_owned())),
+            ]),
+            serde_json::json!([32, true, 0.5, 100.0, "64"])
+        );
+        assert!(
+            choices(vec![("x", CatChoiceValue::F64(100.0))])[0].is_f64(),
+            "an integral float stays a float"
+        );
+        for colliding in [
+            vec![
+                ("one", CatChoiceValue::I64(1)),
+                ("yes", CatChoiceValue::Bool(true)),
+            ],
+            vec![
+                ("int", CatChoiceValue::I64(2)),
+                ("float", CatChoiceValue::F64(2.0)),
+            ],
+            vec![
+                ("zero", CatChoiceValue::F64(0.0)),
+                ("negative zero", CatChoiceValue::F64(-0.0)),
+            ],
+            vec![
+                ("off", CatChoiceValue::Bool(false)),
+                ("disabled", CatChoiceValue::Bool(false)),
+            ],
+        ] {
+            let labels: Vec<_> = colliding.iter().map(|(label, _)| *label).collect();
+            assert_eq!(choices(colliding), serde_json::json!(labels));
+        }
     }
 
     #[test]

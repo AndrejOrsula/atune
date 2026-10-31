@@ -1,9 +1,11 @@
 //! Python factory functions for creating and reopening studies.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use atune_facade::atune_core::study::{StudyCreateOutcome, StudyLoadOutcome, StudyLocator};
 use atune_facade::seed_protocol::{Aggregate, Pairing, SeedProtocol};
+use atune_facade::storage::{JournalOptions, Storage};
 use atune_facade::study::StudyConfig;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
@@ -29,7 +31,11 @@ use crate::study::{HandleSettings, Study};
 /// `Random`); `scheduler` an opaque handle from `atune.schedulers` (default:
 /// prune nothing). `storage` is a spec string opened through the facade's
 /// `open_storage` (`":memory:"` by default, a `*.atj` journal or a `*.db`
-/// `SQLite` file otherwise). `seed` is the root of every derived seed and is the
+/// `SQLite` file otherwise). `journal_max_records` and `journal_max_bytes` set
+/// a `*.atj` journal's caps between compactions (positive integers; `None` keeps
+/// the defaults, 1,048,576 records and 128 MiB), raise for any other spec, and
+/// are not recorded, so a reopen of a journal grown past the defaults passes
+/// them again. `seed` is the root of every derived seed and is the
 /// whole reproducibility story (see
 /// [Determinism](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
 ///
@@ -99,6 +105,8 @@ use crate::study::{HandleSettings, Study};
     fan_sync_steps=None,
     target_value=None,
     resource_unit=None,
+    journal_max_records=None,
+    journal_max_bytes=None,
 ))]
 #[expect(
     clippy::too_many_arguments,
@@ -125,6 +133,8 @@ pub(crate) fn create_study(
     fan_sync_steps: Option<Vec<u64>>,
     target_value: Option<f64>,
     resource_unit: Option<&str>,
+    journal_max_records: Option<NonZeroUsize>,
+    journal_max_bytes: Option<NonZeroUsize>,
 ) -> PyResult<Study> {
     let resource_unit = resource_unit.map(resource_unit_from_py).transpose()?;
     let settings = HandleSettings {
@@ -146,7 +156,7 @@ pub(crate) fn create_study(
     settings.validate(n_seeds, directions.len())?;
     let explicit_space = search_space.map(history::space_from_py).transpose()?;
     let spec = storage.unwrap_or(":memory:");
-    let backend = atune_facade::open_storage(spec).map_err(errors::err_to_py)?;
+    let backend = open_backend(spec, journal_max_records, journal_max_bytes)?;
     let sampler_handle = sampler.map(Bound::borrow);
     let sampler = sampler_or_default(sampler);
     let scheduler = scheduler_or_default(scheduler);
@@ -283,8 +293,9 @@ fn resource_unit_from_py(unit: &str) -> PyResult<atune_facade::study::ResourceUn
 /// `direction`, `metric_names`, `seed` and the multi-seed arguments are part of
 /// the stored configuration; a `load_study(direction=...)` could only either be
 /// ignored or contradict the study on disk, and both are worse than not offering
-/// it. `fan_sync_steps=` and `target_value=` are accepted as [`create_study`]
-/// accepts them, because the study does not record them. `sampler=` and
+/// it. `fan_sync_steps=`, `target_value=`, `journal_max_records=` and
+/// `journal_max_bytes=` are accepted as [`create_study`] accepts them, because
+/// the study does not record them. `sampler=` and
 /// `scheduler=` *are* accepted, and default exactly as
 /// [`create_study`]'s do (uniform `Random`, prune nothing), because a sampler is
 /// a live object rather than something the study records — its persisted
@@ -313,6 +324,8 @@ fn resource_unit_from_py(unit: &str) -> PyResult<atune_facade::study::ResourceUn
     pruner=None,
     fan_sync_steps=None,
     target_value=None,
+    journal_max_records=None,
+    journal_max_bytes=None,
 ))]
 #[expect(
     clippy::too_many_arguments,
@@ -327,10 +340,12 @@ pub(crate) fn load_study(
     pruner: Option<PyRef<'_, Scheduler>>,
     fan_sync_steps: Option<Vec<u64>>,
     target_value: Option<f64>,
+    journal_max_records: Option<NonZeroUsize>,
+    journal_max_bytes: Option<NonZeroUsize>,
 ) -> PyResult<Study> {
     let name = one_spelling("name", name, "study_name", study_name)?;
     let scheduler = one_spelling("scheduler", scheduler, "pruner", pruner)?;
-    let backend = atune_facade::open_storage(storage).map_err(errors::err_to_py)?;
+    let backend = open_backend(storage, journal_max_records, journal_max_bytes)?;
     let locator = StudyLocator::new(backend.as_ref());
     let existing = resolve_load(locator, storage, name)?;
     if let Some(handle) = &sampler {
@@ -352,6 +367,40 @@ pub(crate) fn load_study(
     )
 }
 
+/// Opens `spec` through the facade with the journal caps [`create_study`] and
+/// [`load_study`] take: neither keeps the defaults, and either needs a
+/// `*.atj` spec.
+///
+/// The open runs with the GIL released: a journal open waits for the
+/// append lease, up to the lock timeout, and other Python threads keep running
+/// meanwhile. Only the spec string and Rust options cross into the closure,
+/// and the facade's open runs no Python. Recovery stays attached: it happens
+/// in the later `load`, which `Study::detached` explains.
+fn open_backend(
+    spec: &str,
+    max_records: Option<NonZeroUsize>,
+    max_bytes: Option<NonZeroUsize>,
+) -> PyResult<Arc<dyn Storage>> {
+    let options = (max_records.is_some() || max_bytes.is_some()).then(|| {
+        let mut options = JournalOptions::new();
+        if let Some(records) = max_records {
+            options = options.max_records(records.get());
+        }
+        if let Some(bytes) = max_bytes {
+            options = options.max_journal_bytes(bytes.get());
+        }
+        options
+    });
+    // The callers hold the GIL; `attach` only hands back its token.
+    Python::attach(|py| {
+        py.detach(|| match options {
+            None => atune_facade::open_storage(spec),
+            Some(options) => atune_facade::open_storage_with_options(spec, options),
+        })
+    })
+    .map_err(errors::err_to_py)
+}
+
 /// Builds a [`Study`] handle over the already-resolved study `id` in `backend`.
 ///
 /// The one reopen path, shared by [`load_study`] and
@@ -369,7 +418,7 @@ pub(crate) fn load_study(
 /// backend's message if the study cannot be read or loaded.
 fn load_resolved(
     spec: &str,
-    backend: Arc<dyn atune_facade::storage::Storage>,
+    backend: Arc<dyn Storage>,
     id: atune_facade::id::StudyId,
     expected: Option<&str>,
     sampler: Arc<dyn atune_facade::sampler::Sampler>,
@@ -489,7 +538,7 @@ fn no_study(spec: &str) -> PyErr {
 
 /// The atomic identity operation shared with the Python create entry point.
 pub(crate) fn create_if_empty(
-    backend: &dyn atune_facade::storage::Storage,
+    backend: &dyn Storage,
     config: StudyConfig,
 ) -> atune_facade::Result<StudyCreateOutcome> {
     StudyLocator::new(backend).create_if_empty(config)

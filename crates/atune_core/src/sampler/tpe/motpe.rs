@@ -155,6 +155,11 @@ fn front_losses<T: Borrow<Obs>>(
 
 /// Optuna 5's reference point for a loss front: ten percent worse than its
 /// componentwise worst value, with the original `EPS` handling at zero.
+///
+/// Losses are finite (`observe.rs` skips non-finite values), but a worst value
+/// above `f64::MAX / 1.1` would scale to `inf`, which HSSP refuses, so
+/// the scaled value is clamped to `f64::MAX`; every value whose margin does not
+/// overflow keeps its exact earlier reference.
 pub(super) fn motpe_reference(rows: &[Vec<f64>], dims: usize) -> Vec<f64> {
     let mut worst = vec![f64::NEG_INFINITY; dims];
     for row in rows {
@@ -168,7 +173,7 @@ pub(super) fn motpe_reference(rows: &[Vec<f64>], dims: usize) -> Vec<f64> {
             if value == 0.0 {
                 1e-12
             } else {
-                (1.1 * value).max(0.9 * value)
+                (1.1 * value).max(0.9 * value).min(f64::MAX)
             }
         })
         .collect()

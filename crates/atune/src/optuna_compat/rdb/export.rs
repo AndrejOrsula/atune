@@ -81,7 +81,7 @@ mod tests {
 
     use atune_core::UserAttrs;
     use atune_core::clock::ManualClock;
-    use atune_core::space::{Distribution, ParamValue, Scale};
+    use atune_core::space::{CatChoiceValue, Distribution, ParamValue, Scale};
     use atune_core::storage::MemStorage;
     use atune_core::study::{Direction, Study, StudyConfig};
     use atune_core::trial::FrozenTrial;
@@ -140,6 +140,15 @@ mod tests {
         let _ = ctx.suggest_f64("lr", 1e-5..=1e-1, Scale::Log).unwrap();
         let _ = ctx.suggest_int("units", 1..=512, Scale::Linear).unwrap();
         let _ = ctx.suggest_cat("opt", &["adam", "sgd"]).unwrap();
+        // Typed choices export as their scalars.
+        let width = Distribution::new_with_categorical_choices(
+            atune_core::space::CatChoices::try_new_with_typed_choices([
+                ("32", CatChoiceValue::I64(32)),
+                ("0.5", CatChoiceValue::F64(0.5)),
+            ])
+            .unwrap(),
+        );
+        let _ = ctx.suggest("width", &width).unwrap();
         let _ = ctx.suggest_bool("norm").unwrap();
         ctx.report(10, &[0.8]).unwrap();
         ctx.report(20, &[0.5]).unwrap();
@@ -158,7 +167,8 @@ mod tests {
     }
 
     /// A trial's params as their Optuna *external* representation — categorical by
-    /// label, bool as a JSON boolean, numerics as numbers (what Optuna reads back).
+    /// typed payload, bool as a JSON boolean, numerics as numbers (what Optuna
+    /// reads back).
     fn external_params(trial: &FrozenTrial) -> Value {
         let mut map = serde_json::Map::new();
         for (name, value) in &trial.params {
@@ -167,9 +177,12 @@ mod tests {
                 ParamValue::I64(v) => serde_json::json!(v),
                 ParamValue::Bool(b) => serde_json::json!(b),
                 ParamValue::Cat(index) => match trial.distributions.get(name) {
-                    Some(Distribution::Cat { choices }) => {
-                        serde_json::json!(choices.label(*index).unwrap())
-                    }
+                    Some(Distribution::Cat { choices }) => match choices.value(*index).unwrap() {
+                        CatChoiceValue::Bool(value) => serde_json::json!(value),
+                        CatChoiceValue::I64(value) => serde_json::json!(value),
+                        CatChoiceValue::F64(value) => serde_json::json!(value),
+                        CatChoiceValue::String(value) => serde_json::json!(value),
+                    },
                     _ => panic!("categorical param without a Cat distribution"),
                 },
             };
@@ -706,7 +719,7 @@ print(json.dumps({
         assert_eq!(dump["spot_state"], "COMPLETE");
         assert_eq!(dump["spot_value"], 0.42);
         // Every param round-trips through the RDB by external repr (categorical by
-        // label, bool as a Python bool, numerics as numbers).
+        // typed payload, bool as a Python bool, numerics as numbers).
         assert_eq!(dump["spot_params"], expected_params);
     }
 

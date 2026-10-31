@@ -128,6 +128,26 @@ fn normal_p_values_match_scipy() {
     );
 }
 
+/// `W⁺` exactly at its null mean has zero deviation, so the continuity
+/// correction is zero (scipy's `0.5·sign(0) = 0`) and `p = 1`. Rust's
+/// `0.0.signum()` is `1.0`, which once shifted `z` to `−0.5/σ` and gave
+/// `p < 1`. Expected values from scipy 1.15.3 as in [`check`].
+#[test]
+fn w_plus_at_its_mean_gives_p_one_like_scipy() {
+    // Tied (normal path): W⁺ = W⁻ = 5 = 4·5/4.
+    check(&[1.0, 1.0, -1.0, -1.0], stats::Method::Normal, 5.0, 1.0);
+    // Untied n = 27 (past the exact cutoff): W⁺ = W⁻ = 189 = 27·28/4.
+    check(
+        &[
+            -0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7,
+            1.8, 1.9, -2.0, -2.1, -2.2, -2.3, -2.4, -2.5, -2.6, -2.7,
+        ],
+        stats::Method::Normal,
+        189.0,
+        1.0,
+    );
+}
+
 /// `±0.037·k` for `k = 1..=n`, negative when `k` is a multiple of 3 — the
 /// generator of the `exact25` / `approx26` scipy cases.
 fn ladder(n: usize) -> Vec<f64> {

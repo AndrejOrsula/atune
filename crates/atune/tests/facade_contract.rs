@@ -670,7 +670,7 @@ printf '{"value": %s, "checkpoint": "%s/t%s-s%s", "step": 3}\n' \
         .env("CHILD_RUN_ROOT", "runs")
         .deadline_env("CHILD_DEADLINE_MS")
         .working_dir(temp.path())
-        .timeout(Duration::from_secs(60));
+        .timeout(Duration::from_mins(1));
 
     let storage = JournalStorage::try_new(temp.path().join("subprocess.atj")).unwrap();
     let study = Study::builder()

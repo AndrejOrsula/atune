@@ -150,7 +150,10 @@ impl SqliteStorage {
     ///
     /// [`Error::Storage`] if the file cannot be opened, if its schema version
     /// is **newer** than this build understands (it is refused, never guessed
-    /// at), or if migrating it forward fails.
+    /// at), or if migrating it forward fails. [`Error::Incompatible`] if the
+    /// file carries no atune schema version but already holds tables — another
+    /// program's database, such as an Optuna RDB — which is refused with
+    /// nothing written.
     pub fn try_new(path: impl AsRef<Path>) -> Result<Self> {
         Self::try_new_with_options(path, SqliteOptions::new())
     }
@@ -201,7 +204,8 @@ impl SqliteStorage {
     /// its schema version is not the one this build reads: a **newer** version
     /// is refused (as [`try_new`](SqliteStorage::try_new) refuses it) and an **older**
     /// one is reported as needing a migration this handle may not perform —
-    /// reopen it writable.
+    /// reopen it writable. [`Error::Incompatible`] for another program's
+    /// database, as [`try_new`](SqliteStorage::try_new) refuses it.
     ///
     /// [`JournalStorage::try_new_read_only`]: atune_core::storage::JournalStorage::try_new_read_only
     pub fn try_new_read_only(path: impl AsRef<Path>) -> Result<Self> {
@@ -371,6 +375,9 @@ impl SqliteStorage {
         // failure this backend actually meets. Neither pragma takes a lock.
         conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")
             .map_err(|err| encode::sql("applying the connection pragmas", &err))?;
+        // Before the WAL switch, which rewrites the header of a rollback-journal
+        // file: a foreign database must be refused with nothing written.
+        schema::refuse_foreign(&conn)?;
         connection::select_wal(&conn, path.as_deref(), options.busy_timeout())?;
         schema::migrate(&mut conn)?;
         Ok(Self {

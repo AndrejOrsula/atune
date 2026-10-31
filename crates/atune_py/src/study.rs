@@ -21,9 +21,9 @@
 //! `n_trials=None` there is no trial bound at all, and the run ends on
 //! `timeout=`, on [`Study::stop`] or when an exhaustive sampler runs out.
 //!
-//! Both stop conditions the loop cannot see for itself — the wall-clock
-//! `timeout` and a cooperative `stop()` — are carried by [`RunClock`] against
-//! core's own `Budget::deadline_millis`, checked at the top of `ask`; the
+//! Both stop conditions are core's own, checked at the top of `ask`: the
+//! wall-clock `timeout` is `Budget::deadline_millis`, and a cooperative
+//! `stop()` is the loaded handle's `StopHandle`; the
 //! `callbacks` are carried by [`CallbackScheduler`] on the scheduler seam's
 //! trial-end hook. The loaded handle shares the wrapper's core template queue,
 //! so enqueue calls made before or during a run are consumed in one FIFO stream.
@@ -68,7 +68,7 @@ use crate::enums;
 use crate::errors::{self, AtuneError};
 use crate::frozen::FrozenTrial;
 use crate::objective;
-use crate::objective::{CallbackScheduler, ErrSlot, PyObjective, RunClock};
+use crate::objective::{CallbackScheduler, ErrSlot, PyObjective};
 use crate::ownership;
 use crate::ownership::{ActiveRunGuard, ActiveRunSlot, ParkedTrial, Term};
 use crate::report::{LineageNode, ReevalReport, ResourceLedger};
@@ -405,6 +405,82 @@ impl Study {
         }
     }
 
+    /// The scheduler one `optimize` run uses: this study's own, or it wrapped
+    /// in a [`CallbackScheduler`] that runs the validated `callbacks` and
+    /// records their first exception in `errors`.
+    ///
+    /// # Errors
+    ///
+    /// [`AtuneError`] for a callback that is not callable, or for callbacks
+    /// under `workers > 1`.
+    fn run_scheduler(
+        &self,
+        owner: &Bound<'_, Self>,
+        callbacks: Option<&Bound<'_, PyAny>>,
+        workers: usize,
+        errors: &Arc<ErrSlot>,
+    ) -> PyResult<Arc<dyn Scheduler>> {
+        let callbacks = objective::validated_callbacks(callbacks)?;
+        if callbacks.is_empty() {
+            return Ok(Arc::clone(&self.scheduler));
+        }
+        if workers > 1 {
+            return Err(AtuneError::new_err(format!(
+                "callbacks= needs n_jobs=1, and n_jobs={workers} was requested: a callback runs on \
+                 the worker thread that finished the trial, and the Study handle it is handed is \
+                 not thread-safe — reading `study` (or calling `study.stop()`) from another thread \
+                 cannot work, so it is refused here instead of failing inside your callback"
+            )));
+        }
+        Ok(Arc::new(CallbackScheduler::new(
+            Arc::clone(&self.scheduler),
+            owner.clone().unbind(),
+            callbacks,
+            Arc::clone(errors),
+        )))
+    }
+
+    /// The budget of one `optimize` call: `n_trials` and `max_resource` count
+    /// from what the study already holds, and `timeout` is a wall-clock
+    /// deadline. A cooperative `stop()` is not part of it; it reaches the run
+    /// through the core handle's own stop.
+    ///
+    /// # Errors
+    ///
+    /// [`AtuneError`] for a non-positive `timeout` or `max_resource`, or the
+    /// core error of the storage reads.
+    fn run_budget(
+        &self,
+        py: Python<'_>,
+        n_trials: Option<usize>,
+        timeout: Option<f64>,
+        max_resource: Option<u64>,
+    ) -> PyResult<atune_facade::Budget> {
+        // With no `timeout` the deadline is `u64::MAX`, which no real clock
+        // reaches.
+        let deadline = objective::deadline_millis(timeout)?;
+        let mut budget = atune_facade::Budget::new().with_deadline_millis(deadline);
+        if let Some(n_trials) = n_trials {
+            let base = self.detached(py, atune_facade::Study::trial_count)?;
+            budget.max_trials =
+                Some(u64::try_from(base.saturating_add(n_trials)).unwrap_or(u64::MAX));
+        }
+        if let Some(max_resource) = max_resource {
+            if max_resource == 0 {
+                return Err(AtuneError::new_err(
+                    "max_resource= must be a positive amount of the study's resource unit",
+                ));
+            }
+            // Per call, like `n_trials`: what this run may add on top of what
+            // the fidelity budget has already charged.
+            let spent = self
+                .detached(py, atune_facade::Study::resource_ledger)?
+                .total;
+            budget.max_fidelity_units = Some(spent.saturating_add(max_resource));
+        }
+        Ok(budget)
+    }
+
     /// Runs one core study operation with the GIL released.
     ///
     /// The storage round trips of the user-attribute accessors and the study
@@ -673,54 +749,14 @@ impl Study {
         // recovery or retain callbacks. Re-entry therefore fails before the
         // outer run's stop flag is touched.
         let run: ActiveRunGuard = me.active_run.acquire()?;
-        let stop = run.stop_flag();
-        stop.store(false, std::sync::atomic::Ordering::SeqCst);
         // Validate every argument before a single trial runs, so a bad `catch`
         // element or a non-callable callback costs no evaluations.
         let catch = objective::validated_catch(catch)?;
-        let callbacks = objective::validated_callbacks(callbacks)?;
-        if !callbacks.is_empty() && workers > 1 {
-            return Err(AtuneError::new_err(format!(
-                "callbacks= needs n_jobs=1, and n_jobs={workers} was requested: a callback runs on \
-                 the worker thread that finished the trial, and the Study handle it is handed is \
-                 not thread-safe — reading `study` (or calling `study.stop()`) from another thread \
-                 cannot work, so it is refused here instead of failing inside your callback"
-            )));
-        }
-        let deadline = objective::deadline_millis(timeout)?;
-        // `deadline_millis` is always set, because it is also how `stop()`
-        // reaches core's loop (see `RunClock`); with no `timeout` it is
-        // `u64::MAX`, which no real clock reaches.
-        let mut budget = atune_facade::Budget::new().with_deadline_millis(deadline);
-        if let Some(n_trials) = n_trials {
-            let base = me.detached(py, atune_facade::Study::trial_count)?;
-            budget.max_trials =
-                Some(u64::try_from(base.saturating_add(n_trials)).unwrap_or(u64::MAX));
-        }
-        if let Some(max_resource) = max_resource {
-            if max_resource == 0 {
-                return Err(AtuneError::new_err(
-                    "max_resource= must be a positive amount of the study's resource unit",
-                ));
-            }
-            // Per call, like `n_trials`: what this run may add on top of what
-            // the fidelity budget has already charged.
-            let spent = me.detached(py, atune_facade::Study::resource_ledger)?.total;
-            budget.max_fidelity_units = Some(spent.saturating_add(max_resource));
-        }
         // One slot for the whole run: an objective's exception and a callback's
         // land in the same place, so "the first one wins" is true across both.
         let errors = Arc::new(ErrSlot::default());
-        let scheduler: Arc<dyn Scheduler> = if callbacks.is_empty() {
-            Arc::clone(&me.scheduler)
-        } else {
-            Arc::new(CallbackScheduler::new(
-                Arc::clone(&me.scheduler),
-                slf.clone().unbind(),
-                callbacks,
-                Arc::clone(&errors),
-            ))
-        };
+        let scheduler = me.run_scheduler(slf, callbacks, workers, &errors)?;
+        let budget = me.run_budget(py, n_trials, timeout, max_resource)?;
         // Resume the same study with a bounded, parallel handle. `load` restores
         // the persisted sampler/scheduler state, so a stateful seam (DEHB/CMA-ES/
         // PBT) continues rather than restarts; the seams are the *same* `Arc`s
@@ -732,13 +768,14 @@ impl Study {
             .storage(Arc::clone(&me.storage))
             .sampler(Arc::clone(&me.sampler))
             .scheduler(scheduler)
-            .clock(Arc::new(RunClock::new(deadline, Arc::clone(&stop))))
             .budget(budget)
             .parallelism(workers)
             .share_queue_from(&me.inner)
             .share_finalization_runtime_from(&me.inner)
             .load(me.inner.id())
             .map_err(errors::err_to_py)?;
+        // From here `study.stop()` reaches this handle's next `ask`.
+        let stop = run.bind_stop(handle.stop_handle()).clone();
         // Released before the run: an objective or a callback that calls back
         // into this `Study` takes its own borrow, and holding one across the run
         // would make a future `&mut self` binding fail there instead of here.
@@ -749,7 +786,7 @@ impl Study {
             Arc::clone(&errors),
             catch,
             objective_study,
-            Some(Arc::clone(&stop)),
+            Some(stop),
         );
         // Release the outer GIL so core's worker threads can attach;
         // `PyObjective::evaluate` re-takes it per objective call.
@@ -759,8 +796,7 @@ impl Study {
         if let Some(error) = errors.read(py) {
             return Err(error);
         }
-        result.map_err(errors::err_to_py)?;
-        Ok(())
+        result.map_err(errors::err_to_py)
     }
 
     /// Asks the run in flight to stop: the trial in flight finishes, no new

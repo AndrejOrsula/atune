@@ -958,7 +958,9 @@ impl Ipbt {
             || !(0.15..=1.0).contains(&state.tr_length)
             || state.successes >= 3
             || state.tr_failures >= 10
-            || state.spans.len() != state.restart as usize + 1
+            // `spans.len() == restart + 1`, written so a crafted
+            // `restart = u32::MAX` cannot overflow a 32-bit `usize`.
+            || state.spans.len().checked_sub(1).map(u32::try_from) != Some(Ok(state.restart))
             || state.round == u64::MAX
             || state.next_trial == u64::MAX
             || u64::from(state.restart) > state.round

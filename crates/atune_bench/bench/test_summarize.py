@@ -5,10 +5,13 @@ import hashlib
 import importlib.util
 import json
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("summarize", HERE / "summarize.py")
@@ -424,6 +427,78 @@ class AggregateTests(unittest.TestCase):
         self.assertLess(
             aggregate["arm-a"]["mean_rank"], aggregate["arm-b"]["mean_rank"]
         )
+
+
+class EmptyResultTests(unittest.TestCase):
+    """a run with no studies must not overwrite the committed artifacts."""
+
+    def run_main(self, root, result_text, out):
+        result = root / "result.json"
+        result.write_text(result_text)
+        return subprocess.run(
+            [
+                sys.executable,
+                str(HERE / "summarize.py"),
+                "--result",
+                str(result),
+                "--out",
+                str(out),
+                "--repo-root",
+                str(root),
+            ],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_distil_studies_refuses_an_empty_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = Path(directory) / "result.json"
+            result.write_text("[\n]\n")
+            with self.assertRaises(SystemExit) as raised:
+                SUMMARIZE.distil_studies(result, Path(directory) / "out")
+            self.assertIn("no studies", str(raised.exception))
+
+    def test_distil_studies_passes_a_run_with_studies_through(self):
+        summary = {"solvers": ["atune-tpe"], "cells": {}}
+        with mock.patch.object(SUMMARIZE, "distil", return_value=summary):
+            self.assertIs(
+                SUMMARIZE.distil_studies(Path("result.json"), Path("out")), summary
+            )
+
+    def test_empty_result_exits_nonzero_before_writing_outputs(self):
+        # An empty file, and kurobako's empty array form.
+        for result_text in ("", "[\n]\n"):
+            with self.subTest(
+                result_text=result_text
+            ), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                fresh_out = root / "fresh"
+                completed = self.run_main(root, result_text, fresh_out)
+
+                self.assertNotEqual(completed.returncode, 0, completed.stdout)
+                self.assertIn("no studies", completed.stderr)
+                self.assertFalse(fresh_out.exists())
+
+                # An existing artifact directory is left byte-for-byte alone.
+                committed = root / "committed"
+                committed.mkdir()
+                (committed / "summary.json").write_text("committed summary")
+                (committed / "benchmark.html").write_text("committed page")
+                completed = self.run_main(root, result_text, committed)
+
+                self.assertNotEqual(completed.returncode, 0, completed.stdout)
+                self.assertEqual(
+                    sorted(path.name for path in committed.iterdir()),
+                    ["benchmark.html", "summary.json"],
+                )
+                self.assertEqual(
+                    (committed / "summary.json").read_text(), "committed summary"
+                )
+                self.assertEqual(
+                    (committed / "benchmark.html").read_text(), "committed page"
+                )
 
 
 class BenchmarkWorkflowContractTests(unittest.TestCase):

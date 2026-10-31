@@ -1019,6 +1019,106 @@ fn a_v3_database_migrates_to_the_outbox_schema_without_losing_records() {
     assert_eq!(reopened.get_trial(trial).unwrap().id, trial);
 }
 
+/// Everything an atune open could have written into a foreign file: its user
+/// tables, its `user_version`, its journal mode, and its raw bytes.
+fn foreign_file_fingerprint(path: &Path) -> (Vec<String>, i64, String, Vec<u8>) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .unwrap();
+    let tables = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let version = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    let mode = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    drop(statement);
+    drop(conn);
+    (tables, version, mode, std::fs::read(path).unwrap())
+}
+
+/// a `user_version` 0 file that already holds tables is some other
+/// program's database — an Optuna RDB is the case users actually hit, through
+/// `atune import j.log --storage example.db`. It used to be taken for an empty
+/// file and get atune's whole schema migrated in beside the foreign tables.
+/// Every writable front door must refuse it as `Incompatible` and write nothing.
+#[test]
+fn a_foreign_database_at_user_version_zero_is_refused_untouched() {
+    let dir = TempDir::new("foreign");
+    let path = dir.join("example.db");
+    {
+        // The shape of an Optuna RDB: its own tables, `user_version` left at 0,
+        // the default rollback journal.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE studies (study_id INTEGER NOT NULL PRIMARY KEY, \
+                 study_name VARCHAR(512) NOT NULL UNIQUE);
+             CREATE TABLE version_info (version_info_id INTEGER NOT NULL PRIMARY KEY, \
+                 schema_version INTEGER, library_version VARCHAR(256));
+             INSERT INTO studies VALUES (1, 'optuna-study');",
+        )
+        .unwrap();
+    }
+    let before = foreign_file_fingerprint(&path);
+    assert_eq!(before.1, 0, "the fixture must be at user_version 0");
+    assert_eq!(SqliteStorage::schema_version(&path).unwrap(), Some(0));
+
+    let spec = path.to_str().unwrap();
+    let attempts: [(&str, Error); 3] = [
+        (
+            "SqliteStorage::try_new",
+            SqliteStorage::try_new(&path).unwrap_err(),
+        ),
+        (
+            "SqliteStorage::try_new_read_only",
+            SqliteStorage::try_new_read_only(&path).unwrap_err(),
+        ),
+        ("open_storage", atune::open_storage(spec).err().unwrap()),
+    ];
+    for (entry, err) in attempts {
+        assert!(
+            matches!(err, Error::Incompatible { .. }),
+            "{entry} must refuse a foreign database as Incompatible, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("example.db"),
+            "{entry}'s refusal must name the file: {err}"
+        );
+        assert_eq!(
+            foreign_file_fingerprint(&path),
+            before,
+            "{entry} wrote into a foreign database it refused"
+        );
+    }
+}
+
+/// Another case: an existing file with no tables at all (zero bytes,
+/// or a database nobody has created anything in) is still a fresh study file.
+#[test]
+fn an_existing_empty_database_file_still_initializes() {
+    let dir = TempDir::new("empty-existing");
+    let zero_bytes = dir.join("zero.db");
+    std::fs::write(&zero_bytes, b"").unwrap();
+    let blank = dir.join("blank.db");
+    rusqlite::Connection::open(&blank)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 0; VACUUM;")
+        .unwrap();
+    for path in [zero_bytes, blank] {
+        let storage = SqliteStorage::try_new(&path).unwrap();
+        storage.create_study(StudyConfig::new("fresh")).unwrap();
+        assert_eq!(
+            SqliteStorage::schema_version(&path).unwrap(),
+            Some(atune::storage::SCHEMA_VERSION)
+        );
+    }
+}
+
 /// Stamps a `user_version` on a database without going through the backend —
 /// the cheapest way to forge a file some future `atune` wrote.
 fn bump_user_version(path: &Path, version: u32) {
@@ -1483,12 +1583,21 @@ fn a_read_only_handle_refuses_a_file_it_would_have_to_migrate() {
 #[test]
 fn an_unconvertible_read_only_file_fails_at_once_and_says_why() {
     let dir = TempDir::new("readonly-rollback");
-    let path = dir.join("foreign.db");
+    let path = dir.join("rollback.db");
     {
-        // A plain rollback-journal database, the shape a non-atune tool leaves.
-        let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute_batch("PRAGMA journal_mode = DELETE; CREATE TABLE t(a);")
+        // An atune study left in rollback-journal mode (a `sqlite3` session's
+        // `PRAGMA journal_mode = DELETE`, say). It used to be a version-0 file
+        // with a stray table, which now refuses as foreign before the WAL
+        // switch is ever attempted; this test is about the switch.
+        SqliteStorage::try_new(&path)
+            .unwrap()
+            .create_study(StudyConfig::new("rollback"))
             .unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
     }
     let previous = set_mode(&path, 0o444);
 
@@ -1499,7 +1608,10 @@ fn an_unconvertible_read_only_file_fails_at_once_and_says_why() {
         SqliteOptions::new().busy_timeout_millis(30_000),
     );
     let elapsed = start.elapsed();
+    // The door the message names really does work on this file.
+    let read_only = SqliteStorage::try_new_read_only(&path).map(|_| ());
     set_mode(&path, previous);
+    read_only.expect("the read-only door the refusal names must open the file");
 
     let err = outcome.expect_err("a read-only rollback database cannot be opened for writing");
     assert!(

@@ -70,7 +70,7 @@
 //! |---|---|
 //! | `Float { log, step }` | `FloatDistribution` (`log`/`step` preserved) |
 //! | `Int { log, step }` | `IntDistribution` (`log`/`step` preserved) |
-//! | `Cat` | `CategoricalDistribution`, **by label** (atune choices are labels) |
+//! | `Cat` | `CategoricalDistribution` of the typed payloads; labels when two payloads are equal in Python |
 //! | `Bool` | `CategoricalDistribution([false, true])` |
 //!
 //! **Trial states** — `Waiting→WAITING`, `Running→RUNNING`, `Complete→COMPLETE`,

@@ -1246,7 +1246,7 @@ def MaxTrialsCallback(n_trials: int, states: Sequence[str | TrialState] | None =
     for an opaque callable rather than Optuna's callback class.
     """
 
-def create_study(direction: str | Sequence[str] | None = None, *, directions: str | Sequence[str] | None = None, search_space: dict[str, dict[str, Any]] | None = None, sampler: samplers.Sampler | None = None, scheduler: schedulers.Scheduler | None = None, pruner: schedulers.Scheduler | None = None, storage: str | None = None, seed: int = 0, name: str | None = None, study_name: str | None = None, metric_names: Sequence[str] | None = None, load_if_exists: bool = False, n_seeds: int = 1, n_test_seeds: int = 0, aggregate: str = "mean", pairing: str = "paired", risk_lambda: float = 1.0, fan_sync_steps: Sequence[int] | None = None, target_value: float | None = None, resource_unit: str | None = None) -> Study:
+def create_study(direction: str | Sequence[str] | None = None, *, directions: str | Sequence[str] | None = None, search_space: dict[str, dict[str, Any]] | None = None, sampler: samplers.Sampler | None = None, scheduler: schedulers.Scheduler | None = None, pruner: schedulers.Scheduler | None = None, storage: str | None = None, seed: int = 0, name: str | None = None, study_name: str | None = None, metric_names: Sequence[str] | None = None, load_if_exists: bool = False, n_seeds: int = 1, n_test_seeds: int = 0, aggregate: str = "mean", pairing: str = "paired", risk_lambda: float = 1.0, fan_sync_steps: Sequence[int] | None = None, target_value: float | None = None, resource_unit: str | None = None, journal_max_records: int | None = None, journal_max_bytes: int | None = None) -> Study:
     """Creates a study.
 
     `direction` is `"minimize"` (default) or `"maximize"`, **or a list of them**
@@ -1260,7 +1260,11 @@ def create_study(direction: str | Sequence[str] | None = None, *, directions: st
     `Random`); `scheduler` an opaque handle from `atune.schedulers` (default:
     prune nothing). `storage` is a spec string opened through the facade's
     `open_storage` (`":memory:"` by default, a `*.atj` journal or a `*.db`
-    `SQLite` file otherwise). `seed` is the root of every derived seed and is the
+    `SQLite` file otherwise). `journal_max_records` and `journal_max_bytes` set
+    a `*.atj` journal's caps between compactions (positive integers; `None` keeps
+    the defaults, 1,048,576 records and 128 MiB), raise for any other spec, and
+    are not recorded, so a reopen of a journal grown past the defaults passes
+    them again. `seed` is the root of every derived seed and is the
     whole reproducibility story (see
     [Determinism](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
 
@@ -1323,7 +1327,7 @@ def create_trial(*, state: str | TrialState = "complete", value: float | None = 
     destination numbers and timestamps. The returned object stays immutable.
     """
 
-def load_study(storage: str, *, name: str | None = None, study_name: str | None = None, sampler: samplers.Sampler | None = None, scheduler: schedulers.Scheduler | None = None, pruner: schedulers.Scheduler | None = None, fan_sync_steps: Sequence[int] | None = None, target_value: float | None = None) -> Study:
+def load_study(storage: str, *, name: str | None = None, study_name: str | None = None, sampler: samplers.Sampler | None = None, scheduler: schedulers.Scheduler | None = None, pruner: schedulers.Scheduler | None = None, fan_sync_steps: Sequence[int] | None = None, target_value: float | None = None, journal_max_records: int | None = None, journal_max_bytes: int | None = None) -> Study:
     """Loads the one study `storage` holds.
 
     The reopen half of the one-study-per-storage-spec model: `storage` is a spec
@@ -1342,8 +1346,9 @@ def load_study(storage: str, *, name: str | None = None, study_name: str | None 
     `direction`, `metric_names`, `seed` and the multi-seed arguments are part of
     the stored configuration; a `load_study(direction=...)` could only either be
     ignored or contradict the study on disk, and both are worse than not offering
-    it. `fan_sync_steps=` and `target_value=` are accepted as `create_study`
-    accepts them, because the study does not record them. `sampler=` and
+    it. `fan_sync_steps=`, `target_value=`, `journal_max_records=` and
+    `journal_max_bytes=` are accepted as `create_study` accepts them, because
+    the study does not record them. `sampler=` and
     `scheduler=` *are* accepted, and default exactly as
     `create_study`'s do (uniform `Random`, prune nothing), because a sampler is
     a live object rather than something the study records — its persisted

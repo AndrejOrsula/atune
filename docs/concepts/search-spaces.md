@@ -153,8 +153,9 @@ range would, and may *grow* while the study runs — whenever the best trials
 crowd one of its edges, that bound steps outward (doubling the span on a
 linear scale, the ratio on a logarithmic one), until a brake says stop: an
 explicit `limit`, an expansion cap, a run of failures in the newly added
-region (which rolls the growth back), the zero line for a range that must
-keep its sign, or the edge of what the type can represent.
+region (which rolls the growth back), the zero line for a linear range,
+float or integer, seeded on one side of it, or the edge of what the type can
+represent.
 
 The declaration rides any of the existing spellings — `uniform(0, 10,
 open=up, limit=..=200)` in the DSL, the same keywords in a `#[space(...)]`

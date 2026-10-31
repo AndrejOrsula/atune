@@ -1,5 +1,6 @@
 use super::{Error, Objective, Outcome, Result, Study, StudyEvent, TrialCtx};
 use crate::telemetry::OperationId;
+use crate::trial::TrialState;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Maximum consecutive lost ask races tolerated by one optimize worker.
@@ -274,15 +275,7 @@ impl Study {
                 Ok(Some(ctx)) => {
                     lost = 0;
                     refused = 0;
-                    match self.run_trial(objective, ctx) {
-                        // The fenced terminal write decides whether this
-                        // worker still owns its trial. A lost lease cannot
-                        // commit that trial, but it does not make a shared
-                        // backend fault or a reason for sibling workers to
-                        // stop spending the remaining budget.
-                        Ok(()) | Err(Error::LeaseLost) => {}
-                        Err(error) => return Err(error),
-                    }
+                    self.run_asked(objective, ctx)?;
                 }
                 // The budget is spent, or an exhaustive sampler has handed out
                 // every point. Both are how a study ends, not how it fails.
@@ -305,6 +298,27 @@ impl Study {
                 }
                 Err(err) => return Err(err),
             }
+        }
+    }
+
+    /// Runs one asked trial; an error it returns ends this worker.
+    ///
+    /// The fenced terminal write decides whether this worker still owns its
+    /// trial. A lost lease cannot commit that trial, but it is not a shared
+    /// backend fault or a reason for sibling workers to stop spending the
+    /// remaining budget. Backpressure after the trial left `Running` means its
+    /// result is durable and only the finalization drain was deferred, to the
+    /// claim's active owner or to the recovery that ends the round.
+    fn run_asked(&self, objective: &dyn Objective, ctx: TrialCtx<'_>) -> Result<()> {
+        let trial = ctx.meta().id;
+        match self.run_trial(objective, ctx) {
+            Ok(()) | Err(Error::LeaseLost) => Ok(()),
+            Err(Error::Backpressure(_))
+                if self.lifecycle()?.observe(trial)?.state() != TrialState::Running =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
         }
     }
 

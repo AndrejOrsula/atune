@@ -19,7 +19,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{OnceLock, Weak};
 
 /// Diagnostic bound for a hung gate, never a pass condition.
-const DIAGNOSTIC: std::time::Duration = std::time::Duration::from_secs(120);
+const DIAGNOSTIC: std::time::Duration = std::time::Duration::from_mins(2);
 
 /// The scheduler side of a two-way rendezvous: a held call announces itself,
 /// then waits for the test to release it.
@@ -443,19 +443,18 @@ impl tracing::Subscriber for StudyEvents {
     fn exit(&self, _span: &tracing::span::Id) {}
 }
 
-/// A report whose scheduler call meets backpressure — the finalizer is
-/// held inside a terminal callback past the bounded wait — continues the
-/// trial without the decision, and says so with a warning instead of
-/// dropping the prune silently.
+/// a report from another thread while the finalizer is held inside a
+/// terminal callback waits the callback out and then applies its decision.
+/// Before, the wait gave up after a bound and the prune was dropped.
 #[test]
-fn a_report_dropped_under_callback_backpressure_is_warned() {
+fn a_report_overlapping_a_callback_waits_and_keeps_its_decision() {
     let storage = Arc::new(MemStorage::new());
     let (gate, handle) = gate();
     let scheduler = Arc::new(GateScheduler {
         hold_end: Some(0),
         ..GateScheduler::new(gate, Decision::Prune)
     });
-    let study = gated_study(&storage, &scheduler, "dropped-report-warning");
+    let study = gated_study(&storage, &scheduler, "report-waits-for-callback");
     let study = &study;
     let finishing = study.ask().unwrap().unwrap();
     let mut reporting = study.ask().unwrap().unwrap();
@@ -466,12 +465,108 @@ fn a_report_dropped_under_callback_backpressure_is_warned() {
         let finisher = scope.spawn(move || study.tell(finishing, 0.0.into()));
         // The finalizer is now inside `on_trial_end`, a user callback.
         handle.wait_entered();
+        // Held past the 100 ms test bound removed, so the report below
+        // overlaps the callback; the delay is never a pass condition.
+        let releaser = scope.spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            handle.release();
+        });
         let reported = tracing::subscriber::with_default(capture, || reporting.report(0, &[1.0]));
-        handle.release();
+        releaser.join().unwrap();
         finisher.join().unwrap().unwrap();
-        reported.expect("a dropped decision does not fail the report");
+        let error = reported.expect_err("the waiting report gets its prune");
+        assert!(error.is_pruned(), "got {error:?}");
     });
 
+    assert!(reporting.is_pruned(), "the prune was applied");
+    let dropped = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|name| *name == "scheduler_report_dropped")
+        .count();
+    assert_eq!(dropped, 0, "no decision was dropped");
+    study.tell_pruned(reporting).unwrap();
+    assert_eq!(drained_outboxes(&*storage), 2);
+}
+
+/// The study and the live context of
+/// [`a_report_from_inside_a_callback_is_dropped_and_warned`]: its scheduler
+/// is `'static`, so the context it reports on borrows a `'static` study.
+static IN_CALLBACK_STUDY: OnceLock<(Arc<MemStorage>, Study)> = OnceLock::new();
+
+thread_local! {
+    static IN_CALLBACK: std::cell::RefCell<Option<TrialCtx<'static>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A scheduler that prunes every report it sees and, inside its terminal
+/// callback, reports on the context parked in [`IN_CALLBACK`].
+#[derive(Debug, Default)]
+struct ReportInCallback {
+    /// Whether the callback's report returned `Ok`, once it ran.
+    reported: Mutex<Option<bool>>,
+}
+
+impl Scheduler for ReportInCallback {
+    fn on_report(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _step: u64,
+        _values: &[f64],
+    ) -> Result<Decision> {
+        Ok(Decision::Prune)
+    }
+
+    fn on_trial_end(&self, _study: &StudyView, _trial: &FrozenTrial) -> Result<Vec<Command>> {
+        IN_CALLBACK.with_borrow_mut(|parked| {
+            if let Some(ctx) = parked.as_mut() {
+                let reported = ctx.report(0, &[1.0]).is_ok();
+                *self
+                    .reported
+                    .lock()
+                    .expect("report-in-callback mutex poisoned") = Some(reported);
+            }
+        });
+        Ok(Vec::new())
+    }
+}
+
+/// A report from inside a user callback, on the finalizing thread,
+/// meets backpressure because waiting there would wait on itself. The
+/// trial continues without the decision, and says so with a warning instead
+/// of dropping the prune silently.
+#[test]
+fn a_report_from_inside_a_callback_is_dropped_and_warned() {
+    let scheduler = Arc::new(ReportInCallback::default());
+    let (storage, study) = IN_CALLBACK_STUDY.get_or_init(|| {
+        let storage = Arc::new(MemStorage::new());
+        let study = Study::builder()
+            .storage(Arc::clone(&storage) as Arc<dyn Storage>)
+            .clock(Arc::new(ManualClock::new(0)))
+            .scheduler(Arc::clone(&scheduler) as Arc<dyn Scheduler>)
+            .parallelism(2)
+            .create(StudyConfig::new("report-in-callback"))
+            .unwrap();
+        (storage, study)
+    });
+    let finishing = study.ask().unwrap().unwrap();
+    let reporting = study.ask().unwrap().unwrap();
+    IN_CALLBACK.with_borrow_mut(|parked| *parked = Some(reporting));
+    let capture = StudyEvents::default();
+    let seen = Arc::clone(&capture.seen);
+
+    tracing::subscriber::with_default(capture, || study.tell(finishing, 0.0.into())).unwrap();
+
+    let reporting = IN_CALLBACK
+        .with_borrow_mut(Option::take)
+        .expect("the parked context");
+    assert_eq!(
+        *scheduler.reported.lock().unwrap(),
+        Some(true),
+        "a dropped decision does not fail the report"
+    );
     assert!(!reporting.is_pruned(), "the dropped prune was not applied");
     let dropped = seen
         .lock()
@@ -481,7 +576,7 @@ fn a_report_dropped_under_callback_backpressure_is_warned() {
         .count();
     assert_eq!(dropped, 1, "the dropped decision is warned about once");
     study.tell(reporting, 1.0.into()).unwrap();
-    assert_eq!(drained_outboxes(&*storage), 2);
+    assert_eq!(drained_outboxes(&**storage), 2);
 }
 
 /// What an observer's reentrant `ask` saw.

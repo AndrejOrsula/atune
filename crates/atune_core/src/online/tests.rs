@@ -759,7 +759,7 @@ fn snapshot_refuses_a_non_finite_return_naming_its_pointer() {
 }
 
 /// The `PbtLite` engine round-trips as well: a tuner restored mid-period
-/// continues bit-identically.
+/// continues bit-identically (one round-trip test per state-bearing type).
 #[test]
 fn pbt_lite_snapshot_restore_round_trips_and_continues_identically() {
     let build = || {

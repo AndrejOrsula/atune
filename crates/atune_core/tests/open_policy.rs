@@ -173,12 +173,18 @@ fn two_workers_registering_different_parameters_lose_neither() {
         .unwrap();
     let id = study.id();
 
+    // Both handles load before either worker runs: a writable load recovers
+    // finalization and returns typed backpressure while another handle's
+    // terminal call holds the claim.
+    let workers = ["lr", "width"].map(|name| {
+        let worker = Study::builder()
+            .storage(Arc::clone(&storage))
+            .load(id)
+            .unwrap();
+        (name, worker)
+    });
     std::thread::scope(|scope| {
-        for name in ["lr", "width"] {
-            let worker = Study::builder()
-                .storage(Arc::clone(&storage))
-                .load(id)
-                .unwrap();
+        for (name, worker) in workers {
             scope.spawn(move || {
                 let mut ctx = worker.ask().unwrap().unwrap();
                 match name {

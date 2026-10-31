@@ -32,7 +32,7 @@ pub(crate) fn recipe(args: &RecipeArgs) -> CliResult<()> {
             args.study.display()
         )));
     }
-    let reader = common::load_study_read_only(&args.study)?;
+    let reader = common::load_study_read_only(&args.study, &args.journal)?;
     let snapshot = reader.snapshot();
     let leaf = snapshot
         .view()

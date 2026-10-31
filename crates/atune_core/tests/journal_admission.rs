@@ -552,6 +552,46 @@ fn a_base_too_large_for_one_record_leaves_the_cap_refusal() {
 }
 
 #[test]
+fn every_compacted_journal_reopens_under_the_options_that_wrote_it() {
+    let dir = TempDir::new("compaction-reopens");
+    let path = dir.join("study.jsonl");
+    let capped = options().max_records(RENEWAL_CAP);
+    let storage =
+        JournalStorage::try_new_with_options(&path, capped.clone()).expect("open journal");
+    let study = storage
+        .create_study(StudyConfig::new("compaction-reopens"))
+        .expect("create study");
+    // Renewals add records but no state, so their base fits and compacts.
+    let token = claimed(&storage, study, WorkerId::new(5));
+    let lifecycle = storage.trial_lifecycle().expect("journal lifecycle");
+    for at in 1..=200 {
+        lifecycle
+            .renew(RenewRequest::new(token, 1_000 + at))
+            .expect("renewals compact");
+    }
+    assert!(header(&path).get("compaction").is_some());
+    // The record cap also bounds a base's collection entries, which every
+    // trial adds to, so the base soon stops fitting it.
+    let created = (0..200)
+        .map(|_| storage.create_trial(study, None))
+        .take_while(Result::is_ok)
+        .count();
+    assert!(
+        created < 200,
+        "a base past the cap refuses a trial: {created}"
+    );
+    drop(storage);
+
+    let reopened = JournalStorage::try_new_read_only_with_options(&path, capped).expect("reopen");
+    let (trials, _) = reopened.sync(study, Cursor::BEGIN).expect("whole study");
+    assert_eq!(
+        trials.len(),
+        created + 1,
+        "the claimed trial and the created"
+    );
+}
+
+#[test]
 fn a_reader_follows_a_compaction_it_did_not_see() {
     let dir = TempDir::new("compaction-reader");
     let path = dir.join("study.jsonl");

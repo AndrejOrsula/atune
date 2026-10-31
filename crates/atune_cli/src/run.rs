@@ -55,7 +55,7 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
         (Some(parsed.schema), Some(parsed.policy))
     };
 
-    let storage = common::open_journal(&args.study)?;
+    let storage = common::open_journal(&args.study, &args.journal)?;
     let existing_id = common::locate_study(storage.as_ref())?;
     let resuming = existing_id.is_some();
 
@@ -421,7 +421,9 @@ fn build_template(command: &[String]) -> CliResult<CommandTemplate> {
 ///
 /// # Errors
 ///
-/// [`CliError::Usage`] for a non-positive, non-finite, or overflowing value.
+/// [`CliError::Usage`] for a non-positive, non-finite, or overflowing value,
+/// and for one that rounds to a zero duration, which the executor would read
+/// as no bound.
 fn validate_timeout(timeout: Option<f64>) -> CliResult<Option<Duration>> {
     let Some(seconds) = timeout else {
         return Ok(None);
@@ -431,9 +433,14 @@ fn validate_timeout(timeout: Option<f64>) -> CliResult<Option<Duration>> {
             "--timeout must be a positive number of seconds, got {seconds}"
         )));
     }
-    Duration::try_from_secs_f64(seconds)
-        .map(Some)
-        .map_err(|_| CliError::usage(format!("--timeout {seconds} is out of range")))
+    let duration = Duration::try_from_secs_f64(seconds)
+        .map_err(|_| CliError::usage(format!("--timeout {seconds} is out of range")))?;
+    if duration.is_zero() {
+        return Err(CliError::usage(format!(
+            "--timeout {seconds} rounds to a zero duration; omit --timeout for no bound"
+        )));
+    }
+    Ok(Some(duration))
 }
 
 /// Validates a `--prune-exit-code`.

@@ -534,7 +534,9 @@ fn every_growth_shape_preserves_its_seed_support() {
         Distribution::try_new_with_stepped_float(1.0, 2.0, 0.25).unwrap(),
         Distribution::try_new_with_log_float(1.0, 2.0).unwrap(),
         Distribution::try_new_with_int(1, 2).unwrap(),
-        Distribution::try_new_with_stepped_int(1, 7, 3).unwrap(),
+        // Low enough above zero that one whole step fits before the sign
+        // barrier; `(1, 7, 3)` brakes there without moving.
+        Distribution::try_new_with_stepped_int(4, 10, 3).unwrap(),
         // A log int's low must stay a positive integer after dividing by the
         // ratio, so its seed starts where one whole decade fits below.
         Distribution::try_new_with_log_int(10, 100).unwrap(),
@@ -562,6 +564,131 @@ fn stepped_sign_barrier_without_a_new_point_brakes_without_growth() {
         propose(&seed, Side::Low, 2.0),
         Proposal::Brake(GrowthReason::SignBarrier)
     );
+}
+
+/// an integer side keeps its sign as a float side does. A next
+/// bound at or past zero lands on the last grid point short of it and freezes.
+#[test]
+fn an_integer_side_stops_at_the_sign_barrier() {
+    let int = |low, high| Distribution::try_new_with_int(low, high).unwrap();
+    let stepped =
+        |low, high, step| Distribution::try_new_with_stepped_int(low, high, step).unwrap();
+    // Crossing (3 - 7 = -4) and landing exactly on zero (5 - 5 = 0).
+    assert_eq!(
+        propose(&int(3, 10), Side::Low, 2.0),
+        Proposal::AtSignBarrier(int(0, 10))
+    );
+    assert_eq!(
+        propose(&int(5, 10), Side::Low, 2.0),
+        Proposal::AtSignBarrier(int(0, 10))
+    );
+    assert_eq!(
+        propose(&int(-10, -3), Side::High, 2.0),
+        Proposal::AtSignBarrier(int(-10, 0))
+    );
+    // A stepped side keeps its grid: the last point at or short of zero.
+    assert_eq!(
+        propose(&stepped(4, 10, 3), Side::Low, 2.0),
+        Proposal::AtSignBarrier(stepped(1, 10, 3))
+    );
+    assert_eq!(
+        propose(&stepped(-10, -4, 3), Side::High, 2.0),
+        Proposal::AtSignBarrier(stepped(-10, -1, 3))
+    );
+    // No grid point left before zero: freeze without moving.
+    assert_eq!(
+        propose(&stepped(1, 7, 3), Side::Low, 2.0),
+        Proposal::Brake(GrowthReason::SignBarrier)
+    );
+    // A seed that already touches zero grows across it.
+    assert!(matches!(
+        propose(&int(0, 10), Side::Low, 2.0),
+        Proposal::Grow(..)
+    ));
+}
+
+/// a move that crosses zero stops at the sign barrier even when
+/// its next bound would also overflow the type; before, the overflow braked
+/// first with `NotRepresentable`.
+#[test]
+fn an_overflowing_move_across_zero_stops_at_the_sign_barrier() {
+    let int = |low, high| Distribution::try_new_with_int(low, high).unwrap();
+    let float = |low, high| Distribution::try_new_with_float(low, high).unwrap();
+    assert_eq!(
+        propose(&int(1, i64::MAX), Side::Low, 3.0),
+        Proposal::AtSignBarrier(int(0, i64::MAX))
+    );
+    assert_eq!(
+        propose(&int(i64::MIN, -1), Side::High, 3.0),
+        Proposal::AtSignBarrier(int(i64::MIN, 0))
+    );
+    assert_eq!(
+        propose(&float(1.0, f64::MAX), Side::Low, 3.0),
+        Proposal::AtSignBarrier(float(0.0, f64::MAX))
+    );
+    assert_eq!(
+        propose(&float(-f64::MAX, -1.0), Side::High, 3.0),
+        Proposal::AtSignBarrier(float(-f64::MAX, 0.0))
+    );
+    // A side that does not cross zero still brakes on the overflow.
+    assert_eq!(
+        propose(&int(-1, i64::MAX), Side::High, 3.0),
+        Proposal::Brake(GrowthReason::NotRepresentable)
+    );
+}
+
+/// a float side whose next bound lands exactly on zero freezes there
+/// instead of moving to zero unfrozen and crossing on its next step.
+#[test]
+fn a_float_side_landing_on_zero_freezes_there() {
+    let float = |low, high| Distribution::try_new_with_float(low, high).unwrap();
+    assert_eq!(
+        propose(&float(2.0, 4.0), Side::Low, 2.0),
+        Proposal::AtSignBarrier(float(0.0, 4.0))
+    );
+    assert_eq!(
+        propose(&float(-4.0, -2.0), Side::High, 2.0),
+        Proposal::AtSignBarrier(float(-4.0, 0.0))
+    );
+}
+
+/// a declared limit short of zero binds before the sign barrier, so the
+/// barrier move lands on the limit and freezes there.
+#[test]
+fn a_limit_short_of_zero_binds_before_the_sign_barrier() {
+    let cases = [
+        (
+            Open::new_with_linear(1.0..=4.0).down().limit(0.5..),
+            ParamValue::F64(1.01),
+            ParamValue::F64(3.0),
+            Distribution::try_new_with_float(0.5, 4.0).unwrap(),
+        ),
+        (
+            Open::new(Distribution::try_new_with_int(3, 30).unwrap())
+                .down()
+                .limit(1.0..),
+            ParamValue::I64(3),
+            ParamValue::I64(20),
+            Distribution::try_new_with_int(1, 30).unwrap(),
+        ),
+    ];
+    for (open, pressed, rest, expected) in cases {
+        let policy = SpacePolicy::new().insert("x", open).unwrap();
+        let mut view = view(vec![Direction::Minimize]);
+        for number in 0..16_u32 {
+            let value = if number < 4 { pressed } else { rest };
+            view.upsert(done(number.into(), number.into(), "x", value));
+        }
+        let mut replay = GrowthReplay::new(&policy, view.directions());
+        replay.advance(&view);
+        assert_eq!(replay.live("x"), Some(&expected), "{pressed:?}");
+        assert_eq!(
+            replay.decisions().last().map(|decision| decision.reason),
+            Some(GrowthReason::LimitReached),
+            "{pressed:?}: {:?}",
+            replay.decisions()
+        );
+    }
 }
 
 #[test]
@@ -733,7 +860,7 @@ mod expansion_property {
                         None => live = grown,
                     },
                     Proposal::AtSignBarrier(barred) => {
-                        live = barred;
+                        live = clamp_to_limit(&barred, side, limit).unwrap_or(barred);
                         *frozen = true;
                     }
                     Proposal::Brake(_) => *frozen = true,
@@ -793,4 +920,290 @@ fn a_replay_with_every_side_frozen_builds_no_top_set() {
 
     assert_eq!(TOP_SETS.with(std::cell::Cell::get), 0);
     assert_eq!(replay.decisions(), decided.as_slice());
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The candidate comparisons this thread's growth replays made, read by
+    /// the bounded-work regression test.
+    pub(in crate::space::growth) static QUALITY_CMPS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// A cold replay of a long study whose open side can decide after every
+/// completed trial ranks each candidate into a bounded top set once, instead
+/// of re-sorting the whole constraint front per trial: comparisons stay
+/// linear in the trials, at most `ceil(log2(64 + 1)) = 7` per candidate, for
+/// an unconstrained study and for one whose infeasible prefix gives way to a
+/// feasible front.
+#[test]
+fn a_cold_replay_ranks_each_candidate_in_bounded_work() {
+    const TRIALS: u32 = 2_000;
+    let unconstrained = |_: u32| Vec::new();
+    let constrained = |number: u32| match number {
+        0..50 => vec![f64::from(100 - number)],
+        _ if number.is_multiple_of(3) => vec![1.0],
+        _ => vec![-1.0],
+    };
+    let shapes: [&dyn Fn(u32) -> Vec<f64>; 2] = [&unconstrained, &constrained];
+    for constraints in shapes {
+        let policy = SpacePolicy::new()
+            .insert("x", Open::new_with_linear(0.0..=100.0).up())
+            .unwrap();
+        let mut view = view(vec![Direction::Minimize]);
+        for number in 0..TRIALS {
+            // A scrambled objective over an interior optimum: nothing crowds
+            // the bound, so the side stays open and every decision point
+            // builds a top set.
+            let objective = f64::from((number * 7_919) % 2_003);
+            let x = 20.0 + f64::from(number % 61);
+            let mut trial = done(number.into(), objective, "x", ParamValue::F64(x));
+            trial.constraints = constraints(number);
+            view.upsert(trial);
+        }
+
+        TOP_SETS.with(|built| built.set(0));
+        QUALITY_CMPS.with(|compared| compared.set(0));
+        let mut replay = GrowthReplay::new(&policy, view.directions());
+        replay.advance(&view);
+
+        assert!(replay.decisions().is_empty(), "{:?}", replay.decisions());
+        let trials = usize::try_from(TRIALS).unwrap();
+        assert_eq!(
+            TOP_SETS.with(std::cell::Cell::get),
+            trials - 15,
+            "a top set at every decision point after the 16-trial warmup"
+        );
+        let compared = QUALITY_CMPS.with(std::cell::Cell::get);
+        // At least one comparison per member joining a non-empty head.
+        assert!(
+            (trials / 2..=7 * trials).contains(&compared),
+            "{compared} comparisons for {trials} candidates"
+        );
+    }
+}
+
+/// The incremental top set is the one the replay sorted from scratch before
+/// every finish (`top_set_oracle`), for either direction, with
+/// finishes out of number order (gap fills that reset the replay), failed,
+/// pruned and unfinished trials, `NaN` and infinite objectives, and
+/// undeclared, satisfied, violated, overflowing, `NaN`, infinite and ragged
+/// constraint vectors.
+mod top_set_property {
+    use super::super::{Candidate, GrowthReplay};
+    use super::{STUDY, complete};
+    use crate::pareto::{Point, pareto_front_indices, quality_cmp};
+    use crate::space::ParamValue;
+    use crate::space::growth::measurement::top_set_size;
+    use crate::space::growth::{Open, SpacePolicy};
+    use crate::study::{Direction, StudyView};
+    use crate::trial::TrialState;
+    use proptest::prelude::*;
+
+    /// Constraint values reaching every branch of the constraint layer.
+    const CONSTRAINTS: [f64; 10] = [
+        -1.0,
+        -0.0,
+        0.5,
+        1.0,
+        2.0,
+        1e308,
+        f64::MAX,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+
+    /// Constraint values six times in seven satisfied.
+    const FEASIBLE_MOSTLY: [f64; 7] = [
+        -1.0,
+        -0.0,
+        f64::NEG_INFINITY,
+        -1.0,
+        -0.0,
+        f64::NEG_INFINITY,
+        0.5,
+    ];
+
+    /// Cases of the long-study property, each a few hundred replays.
+    const LARGE_CASES: u32 = 32;
+
+    /// At most this many trials in a ragged study. Across declared widths
+    /// [`quality_cmp`] is no total order, and the from-scratch sort both
+    /// sides use panics on that once the front outgrows the standard
+    /// library's 20-element insertion sort: a defect of the replay before
+    /// the incremental implementation, recorded rather than fixed here.
+    const RAGGED_TRIALS: usize = 20;
+
+    /// Objectives with ties, signed zeros, infinities and `NaN`.
+    const OBJECTIVES: [f64; 8] = [
+        -1.0,
+        -0.0,
+        0.0,
+        1.0,
+        2.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+
+    /// The pre- top set: front `0` of the pairwise constrained sort under
+    /// a neutral objective (equal to the replay's linear selection,
+    /// `the_linear_selection_is_the_pairwise_front`), stably sorted through
+    /// the canonical quality order and cut to the top-set size.
+    fn top_set_oracle(candidates: &[Candidate], direction: Direction) -> Vec<usize> {
+        let neutral = [0.0];
+        let points: Vec<Point<'_>> = candidates
+            .iter()
+            .map(|candidate| Point::new(&neutral, &candidate.constraints))
+            .collect();
+        let mut order = pareto_front_indices(&points, &[Direction::Minimize]);
+        order.sort_by(|&a, &b| {
+            let (a, b) = (&candidates[a], &candidates[b]);
+            quality_cmp(
+                Point::new(core::slice::from_ref(&a.value), &a.constraints),
+                a.number,
+                Point::new(core::slice::from_ref(&b.value), &b.constraints),
+                b.number,
+                &[direction],
+            )
+        });
+        order.truncate(top_set_size(order.len()));
+        order
+    }
+
+    /// One generated trial: its state, objective, constraint row and value.
+    #[derive(Debug, Clone)]
+    struct Trial {
+        state: TrialState,
+        objective: f64,
+        constraints: Vec<f64>,
+        x: f64,
+    }
+
+    /// A study's trials, in number order, and the order they finish in:
+    /// number order, or shuffled so most finishes fill a gap and reset.
+    fn studies(
+        trials: core::ops::Range<usize>,
+        constraints: &[f64],
+    ) -> impl Strategy<Value = (Vec<Trial>, Vec<usize>)> {
+        let state = prop::sample::select(vec![
+            TrialState::Complete,
+            TrialState::Complete,
+            TrialState::Complete,
+            TrialState::Complete,
+            TrialState::Failed,
+            TrialState::Pruned,
+            TrialState::Running,
+        ]);
+        let row = prop::collection::vec(prop::sample::select(constraints.to_vec()), 2);
+        // One declared width per study, declared by a study-wide share of its
+        // rows (none, half, nearly all), or (`ragged`) each row its own width.
+        (
+            any::<bool>(),
+            1_usize..=2,
+            prop::sample::select(vec![0.0, 0.5, 0.95]),
+        )
+            .prop_flat_map(move |(ragged, width, share)| {
+                let trial = (
+                    state.clone(),
+                    prop::sample::select(OBJECTIVES.to_vec()),
+                    row.clone(),
+                    prop::bool::weighted(share),
+                    0_usize..=2,
+                    prop::sample::select(vec![0.0, 50.0, 99.5]),
+                );
+                prop::collection::vec(trial, trials.clone()).prop_map(move |rows| {
+                    let limit = if ragged { RAGGED_TRIALS } else { usize::MAX };
+                    rows.into_iter()
+                        .take(limit)
+                        .map(|(state, objective, mut constraints, declared, own, x)| {
+                            let len = match (ragged, declared) {
+                                (true, _) => own,
+                                (false, true) => width,
+                                (false, false) => 0,
+                            };
+                            constraints.truncate(len);
+                            Trial {
+                                state,
+                                objective,
+                                constraints,
+                                x,
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .prop_flat_map(|trials| {
+                let in_order = (0..trials.len()).collect::<Vec<_>>();
+                let order = prop_oneof![Just(in_order.clone()), Just(in_order).prop_shuffle()];
+                (Just(trials), order)
+            })
+    }
+
+    /// Finishes `trials` in `finishes` order, comparing the replay's top set
+    /// with the oracle after every `every`-th finish and the last.
+    fn check(
+        trials: &[Trial],
+        finishes: &[usize],
+        maximize: bool,
+        every: usize,
+    ) -> Result<(), TestCaseError> {
+        let direction = if maximize {
+            Direction::Maximize
+        } else {
+            Direction::Minimize
+        };
+        let policy = SpacePolicy::new()
+            .insert("x", Open::new_with_linear(0.0..=100.0))
+            .unwrap();
+        let mut view = StudyView::new(STUDY, vec![direction], None);
+        let mut replay = GrowthReplay::new(&policy, view.directions());
+        for (step, &index) in finishes.iter().enumerate() {
+            let generated = &trials[index];
+            let mut trial = complete(u64::try_from(index).unwrap(), vec![generated.objective]);
+            trial.state = generated.state;
+            trial.constraints.clone_from(&generated.constraints);
+            trial.params.insert("x", ParamValue::F64(generated.x));
+            view.upsert(trial);
+            replay.advance(&view);
+            if step % every == 0 || step + 1 == finishes.len() {
+                prop_assert_eq!(
+                    replay.top_set(direction),
+                    top_set_oracle(&replay.candidates, direction)
+                );
+            }
+        }
+        // A `NaN` constraint never equals itself, so compare the float-free
+        // parts: the front and the decisions.
+        let mut cold = GrowthReplay::new(&policy, view.directions());
+        cold.advance(&view);
+        prop_assert_eq!(&replay.front, &cold.front);
+        prop_assert_eq!(replay.decisions(), cold.decisions());
+        Ok(())
+    }
+
+    proptest! {
+        #[test]
+        fn the_incremental_top_set_is_the_sorted_front(
+            (trials, finishes) in studies(0..48, &CONSTRAINTS),
+            maximize in any::<bool>(),
+        ) {
+            check(&trials, &finishes, maximize, 1)?;
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(LARGE_CASES))]
+
+        /// Mostly feasible studies long enough that a group outgrows the
+        /// 64-member head it keeps.
+        #[test]
+        fn the_incremental_top_set_is_the_sorted_front_past_the_head(
+            (trials, finishes) in studies(128..256, &FEASIBLE_MOSTLY),
+            maximize in any::<bool>(),
+        ) {
+            check(&trials, &finishes, maximize, 8)?;
+        }
+    }
 }

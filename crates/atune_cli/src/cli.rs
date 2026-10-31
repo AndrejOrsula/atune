@@ -10,7 +10,9 @@
 //! (budget diagnostics), and `serve` (expose a study over TCP so remote workers
 //! can share it through `RemoteStorage`).
 
+use atune::storage::JournalOptions;
 use clap::{Parser, Subcommand, ValueEnum};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 /// `atune` — tune any program through its flags, its environment, or a scripted
@@ -69,7 +71,7 @@ pub struct RunArgs {
     pub trials: u64,
 
     /// How many child processes to run at once.
-    #[arg(long, default_value_t = 1, value_name = "K")]
+    #[arg(long, default_value_t = 1, value_name = "K", value_parser = positive_usize())]
     pub parallel: usize,
 
     /// A parameter to tune, written `name=<dsl-spec>` (repeatable).
@@ -114,7 +116,7 @@ pub struct RunArgs {
     /// *disagrees* with the stored protocol is a usage error (the study would
     /// otherwise mix aggregate and raw objectives). Start a new study to change
     /// the protocol.
-    #[arg(long, value_name = "K")]
+    #[arg(long, value_name = "K", value_parser = clap::value_parser!(u32).range(1..))]
     pub seeds: Option<u32>,
 
     /// After tuning, re-evaluate the top configurations on this many disjoint
@@ -153,6 +155,9 @@ pub struct RunArgs {
 
     /// Kill and fail a child that runs longer than this many seconds.
     ///
+    /// Without it a child runs as long as it takes: there is no default
+    /// deadline, so a child that hangs holds its slot until it is killed.
+    ///
     /// On Unix, timeout cleanup kills the child's process group and bounds pipe
     /// draining. On other platforms, it kills only the direct child; a surviving
     /// descendant holding stdout or stderr open can keep the run waiting
@@ -182,6 +187,10 @@ pub struct RunArgs {
     /// OS/container sandbox with least privilege; atune does not enforce this.
     #[arg(last = true, required = true, value_name = "PROGRAM [ARG]...")]
     pub command: Vec<String>,
+
+    /// The journal caps to open a `*.atj` study with.
+    #[command(flatten)]
+    pub journal: JournalArgs,
 }
 
 /// `atune ask` — sample one parameter for the current (or a fresh) trial.
@@ -215,6 +224,10 @@ pub struct AskArgs {
     /// A name for the study — only used when the study is first created.
     #[arg(long = "study-name", value_name = "NAME")]
     pub study_name: Option<String>,
+
+    /// The journal caps to open a `*.atj` study with.
+    #[command(flatten)]
+    pub journal: JournalArgs,
 }
 
 /// `atune tell` — complete the current trial with its objective value(s).
@@ -231,6 +244,10 @@ pub struct TellArgs {
     /// The objective value(s) — one per study direction.
     #[arg(required = true, num_args = 1.., value_name = "VALUE")]
     pub values: Vec<f64>,
+
+    /// The journal caps to open a `*.atj` study with.
+    #[command(flatten)]
+    pub journal: JournalArgs,
 }
 
 /// `atune export --optuna` — write a study as an Optuna journal file.
@@ -277,6 +294,10 @@ pub struct ExportArgs {
     /// permissions, an encrypted volume, and protected backups.
     #[arg(long, value_name = "PATH")]
     pub optuna_rdb: Option<PathBuf>,
+
+    /// The journal caps to open a `*.atj` study with.
+    #[command(flatten)]
+    pub journal: JournalArgs,
 }
 
 /// `atune recipe` — export one trial's population-training recipe.
@@ -307,6 +328,10 @@ pub struct RecipeArgs {
     /// permissions when they are sensitive.
     #[arg(long, value_name = "PATH")]
     pub out: Option<PathBuf>,
+
+    /// The journal caps to open a `*.atj` study with.
+    #[command(flatten)]
+    pub journal: JournalArgs,
 }
 
 /// `atune import` — read an Optuna journal file into an atune storage.
@@ -332,6 +357,10 @@ pub struct ImportArgs {
     /// volume, and protected backups (encrypted when transferred).
     #[arg(long, value_name = "SPEC")]
     pub storage: String,
+
+    /// The journal caps to open a `*.atj` study with.
+    #[command(flatten)]
+    pub journal: JournalArgs,
 }
 
 /// `atune top` — a live terminal view of a study, read from its journal.
@@ -358,6 +387,10 @@ pub struct TopArgs {
     /// How often to re-read the study, in milliseconds (floored at 100).
     #[arg(long, default_value_t = 1000, value_name = "MS")]
     pub interval: u64,
+
+    /// The journal caps to open a `*.atj` study with.
+    #[command(flatten)]
+    pub journal: JournalArgs,
 }
 
 /// `atune report` — write a study as a self-contained static HTML report.
@@ -389,6 +422,10 @@ pub struct ReportArgs {
     /// permissions, an encrypted volume, and protected backups.
     #[arg(long, value_name = "PATH")]
     pub out: Option<PathBuf>,
+
+    /// The journal caps to open a `*.atj` study with.
+    #[command(flatten)]
+    pub journal: JournalArgs,
 }
 
 /// `atune importance` — rank a study's parameters by hyperparameter importance.
@@ -424,6 +461,10 @@ pub struct ImportanceArgs {
     /// normalized importances.
     #[arg(long)]
     pub raw: bool,
+
+    /// The journal caps to open a `*.atj` study with.
+    #[command(flatten)]
+    pub journal: JournalArgs,
 }
 
 /// `atune serve` — expose a study over TCP for remote workers.
@@ -466,8 +507,17 @@ pub struct ServeArgs {
     /// make the process hold. A worker that arrives when the limit is already
     /// reached is refused immediately with an error naming the limit, rather
     /// than queued or left waiting, and may retry once another disconnects.
-    #[arg(long, value_name = "N", default_value_t = atune::remote::DEFAULT_MAX_CONNECTIONS)]
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = atune::remote::DEFAULT_MAX_CONNECTIONS,
+        value_parser = positive_usize()
+    )]
     pub max_connections: usize,
+
+    /// The journal caps to open a `*.atj` study with.
+    #[command(flatten)]
+    pub journal: JournalArgs,
 }
 
 /// `atune doctor` — read a study and report findings that likely cost you
@@ -519,6 +569,48 @@ pub struct DoctorArgs {
     /// silently skipped rather than guessed.
     #[arg(long)]
     pub sampler: Option<SamplerChoiceKind>,
+
+    /// The journal caps to open a `*.atj` study with.
+    #[command(flatten)]
+    pub journal: JournalArgs,
+}
+
+/// The journal caps every subcommand that opens a study takes.
+///
+/// They bound a `*.atj` journal since its last compaction: a writer compacts
+/// before a record would pass one, and a reader refuses a journal past one.
+/// The journal does not record them, so every command that opens a journal
+/// grown past the defaults needs the same values.
+#[derive(Debug, Clone, Copy, Default, clap::Args)]
+pub struct JournalArgs {
+    /// The most records a `*.atj` journal holds between compactions, which also
+    /// bounds the collection entries of the state it compacts to [default:
+    /// 1048576].
+    #[arg(long, value_name = "N")]
+    pub journal_max_records: Option<NonZeroUsize>,
+
+    /// The most bytes a `*.atj` journal holds between compactions [default:
+    /// 134217728, 128 MiB].
+    #[arg(long, value_name = "BYTES")]
+    pub journal_max_bytes: Option<NonZeroUsize>,
+}
+
+impl JournalArgs {
+    /// The journal options these flags set, or `None` when neither is given.
+    #[must_use]
+    pub fn options(&self) -> Option<JournalOptions> {
+        if self.journal_max_records.is_none() && self.journal_max_bytes.is_none() {
+            return None;
+        }
+        let mut options = JournalOptions::new();
+        if let Some(records) = self.journal_max_records {
+            options = options.max_records(records.get());
+        }
+        if let Some(bytes) = self.journal_max_bytes {
+            options = options.max_journal_bytes(bytes.get());
+        }
+        Some(options)
+    }
 }
 
 /// `atune best` / `atune trials` — read a study back.
@@ -541,6 +633,10 @@ pub struct StudyQuery {
     /// How to render the output.
     #[arg(long, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
+
+    /// The journal caps to open a `*.atj` study with.
+    #[command(flatten)]
+    pub journal: JournalArgs,
 }
 
 /// Which sampler a subcommand uses.
@@ -662,4 +758,12 @@ impl core::fmt::Display for OutputFormat {
             Self::Json => "json",
         })
     }
+}
+
+/// Parses a count that must be at least one, so `0` is a usage error naming the
+/// flag rather than a run with no workers or a limit silently raised to one
+/// instead. clap's `value_parser!(usize)` has no `range`, hence the explicit
+/// ranged parser.
+fn positive_usize() -> clap::builder::RangedU64ValueParser<usize> {
+    clap::builder::RangedU64ValueParser::new().range(1..)
 }

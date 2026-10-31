@@ -109,7 +109,8 @@
 //! [`ENV_CHECKPOINT`].
 //!
 //! A [`timeout`](Subprocess::timeout) kills a child that overruns its deadline
-//! and records the trial `Failed`.
+//! and records the trial `Failed`. There is no default deadline, and a zero
+//! timeout is none.
 //!
 //! # Trust and security model
 //!

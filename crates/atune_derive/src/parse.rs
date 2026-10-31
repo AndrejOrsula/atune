@@ -1,5 +1,6 @@
 use proc_macro2::{Delimiter, TokenStream as TokenStream2, TokenTree};
 use quote::quote;
+use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
 use syn::token::Comma;
 use syn::{
@@ -211,7 +212,8 @@ impl FieldPlan {
                 },
             ));
         }
-        let name = ident.to_string();
+        // `r#type` names parameter `type`.
+        let name = ident.unraw().to_string();
         Ok(Self {
             ident,
             name,

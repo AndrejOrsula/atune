@@ -268,3 +268,48 @@ fn final_errors_and_clap_diagnostics_have_no_raw_escape() {
     assert_no_raw_escape(&invalid.stdout, "clap stdout");
     assert_no_raw_escape(&invalid.stderr, "clap stderr");
 }
+
+/// Unicode bidirectional controls reorder how a terminal displays the text
+/// around them, so a parameter name holding one could make `best` show a
+/// different name or value than the study holds. Each is escaped like
+/// any other control.
+#[test]
+fn best_escapes_bidirectional_controls_in_plain_fields() {
+    const BIDI: &str = "\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}\u{200e}\u{200f}\u{61c}x";
+    const ESCAPED_BIDI: &str = r"\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}\u{200e}\u{200f}\u{61c}x";
+
+    let dir = TempDir::new().expect("tempdir");
+    let study = dir.path().join("bidi.atj");
+    let ask = atune()
+        .args(["ask", "--study"])
+        .arg(&study)
+        .args([BIDI, "uniform(0,1)"])
+        .output()
+        .expect("run ask");
+    assert!(ask.status.success(), "ask failed: {:?}", ask.stderr);
+    let tell = atune()
+        .args(["tell", "--study"])
+        .arg(&study)
+        .arg("1")
+        .output()
+        .expect("run tell");
+    assert!(tell.status.success(), "tell failed: {:?}", tell.stderr);
+
+    let best = atune()
+        .args(["best", "--study"])
+        .arg(&study)
+        .output()
+        .expect("run best");
+    assert!(best.status.success(), "best failed: {:?}", best.stderr);
+    let text = String::from_utf8(best.stdout).expect("best is utf8");
+    assert!(
+        text.contains(&format!("  {ESCAPED_BIDI} = ")),
+        "best text: {text:?}"
+    );
+    assert!(
+        !text
+            .chars()
+            .any(|character| character != 'x' && BIDI.contains(character)),
+        "best text holds a raw bidi control: {text:?}"
+    );
+}

@@ -126,7 +126,7 @@ fn signals_handled_during_a_trial_do_not_fail_it() {
         ("no-deadline", run_trial("no-deadline", None)),
         (
             "deadline",
-            run_trial("deadline", Some(Duration::from_secs(600))),
+            run_trial("deadline", Some(Duration::from_mins(10))),
         ),
     ];
     stop.store(true, Ordering::SeqCst);

@@ -169,9 +169,18 @@ impl Subprocess {
     }
 
     /// Kills a child that has not finished within `timeout` and fails the trial.
+    ///
+    /// Without a timeout, or with a zero one, a child runs as long as it takes
+    /// a zero timeout is no bound, as it is for the spacedeck
+    /// executor. A child that hangs then holds its worker slot while its lease
+    /// keeps renewing, so set a timeout whenever a trial can hang.
     #[must_use]
     pub const fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
+        self.timeout = if timeout.is_zero() {
+            None
+        } else {
+            Some(timeout)
+        };
         self
     }
 
@@ -1083,7 +1092,7 @@ mod tests {
         // Bounded: a parent that failed before releasing this owner
         // must not leave it waiting forever; the parent kills the group
         // first in the normal case.
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + Duration::from_mins(1);
         while !dir.join("owner-release").exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }

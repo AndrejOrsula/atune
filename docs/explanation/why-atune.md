@@ -39,7 +39,7 @@ and *n*, so the thread count changes only the wall clock. [Determinism](../conce
 contract exactly, including where it stops holding.
 
 What makes it more than a promise is how it is checked. The library's own tests
-assert the same parameter sequence across 1, 4 and 8 threads; on top of that, a
+assert the same parameter sequence on 1 and 4 threads; on top of that, a
 **cross-language parity gate** runs the Rust and Python versions of seven
 examples and requires their results to be equal *to the bit* — same trial
 number, same parameters, same objective value compared as raw `f64` bits. A
@@ -52,9 +52,11 @@ Three ways to declare a space, one engine underneath:
 
 - **`#[derive(Space)]`** on a plain configuration struct — ranges, log scales,
   steps and choices as attributes, checked at compile time.
-- **A TOML overlay** — a `[space]` table added to a program's existing
-  configuration file, so a TOML-configured program becomes tunable with no code
-  change at all. The grammar is on the [space DSL reference](../reference/space-dsl.md).
+- **A space DSL** — `name = "uniform(0, 1)"`-style strings parsed by
+  `parse_schema`, so a program can keep its space beside its own configuration
+  (for example a `[space]` table it reads from TOML) and hand the pairs to
+  atune; atune itself loads no file. The grammar is on the
+  [space DSL reference](../reference/space-dsl.md).
 - **Define-by-run** — `trial.suggest_f64("lr", …)` inside the objective, for
   spaces whose shape depends on earlier draws.
 

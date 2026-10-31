@@ -20,7 +20,7 @@ use super::session;
 /// differs; [`CliError::Atune`] for lifecycle, callback, or storage failures.
 pub(crate) fn tell(args: &TellArgs) -> CliResult<()> {
     let path = common::resolve_study_path(args.study.clone())?;
-    let storage = common::open_journal(&path)?;
+    let storage = common::open_journal(&path, &args.journal)?;
     let pending = pending_session::resolve_session_identity(&path)?.ok_or_else(|| {
         CliError::usage(
             "no current trial: run `atune ask` first or inherit its complete owner handoff",

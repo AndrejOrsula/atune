@@ -122,9 +122,7 @@ def test_distribution_states_attributes_and_isolation() -> None:
         "RUNNING",
     ]
     for source, trial in zip(before, copied.trials, strict=True):
-        expected = source.params
-        expected["cat"] = str(expected["cat"])
-        assert trial.params == expected
+        assert trial.params == source.params
         assert trial.values == source.values
         assert trial.intermediate_values == source.intermediate_values
         expected_attrs = source.user_attrs
@@ -140,9 +138,7 @@ def test_distribution_states_attributes_and_isolation() -> None:
             "int": optuna.distributions.IntDistribution(-3, 3),
             "log_int": optuna.distributions.IntDistribution(1, 32, log=True),
             "step_int": optuna.distributions.IntDistribution(0, 10, step=2),
-            "cat": optuna.distributions.CategoricalDistribution(
-                ["01", "2", "False", "3.5"]
-            ),
+            "cat": optuna.distributions.CategoricalDistribution(["01", 2, False, 3.5]),
             "bool": optuna.distributions.CategoricalDistribution([False, True]),
         }
     copied.set_user_attr("nested", {"changed": True})
@@ -246,6 +242,21 @@ def test_real_paused_trial() -> None:
     assert copied.trials[0].state.name == "RUNNING"
     assert copied.trials[0].intermediate_values == {1: 0.5}
     assert study.trials == before
+
+
+def test_python_equal_payloads_keep_their_labels() -> None:
+    # `1 == True` in Python, so Optuna's `choices.index` could not tell these
+    # apart; the adapter keeps the labels, as the file converters do.
+    study = atune.create_study(direction="minimize", seed=7)
+
+    def objective(trial: atune.Trial) -> float:
+        trial.suggest_categorical("x", [1, True])
+        return 0.0
+
+    study.optimize(objective, n_trials=1)
+    copied = to_optuna_study(study).trials[0]
+    assert copied.distributions["x"].choices == ("1", "True")
+    assert copied.params["x"] in ("1", "True")
 
 
 def test_rust_custom_labels_override_typed_payloads() -> None:

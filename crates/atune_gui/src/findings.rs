@@ -17,7 +17,6 @@
 //! engine's `Inert` rule runs PED-ANOVA, which has no business inside an
 //! immediate-mode redraw.
 
-use atune_core::study::StudySnapshot;
 use atune_core::study::StudyView;
 
 /// Renders the diagnosis of `view` as display lines — one finding per
@@ -30,7 +29,8 @@ pub(crate) fn finding_lines(view: &StudyView) -> Vec<String> {
 /// Renders findings from one canonical hydrated observer snapshot. The policy,
 /// constraints, and trial population therefore come from the same observation
 /// as the GUI's best, history, Pareto, and importance views.
-pub(crate) fn finding_lines_snapshot(snapshot: &StudySnapshot) -> Vec<String> {
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn finding_lines_snapshot(snapshot: &atune_core::study::StudySnapshot) -> Vec<String> {
     finding_lines_for(&atune::diagnose::Diagnosis::compute_snapshot(
         snapshot, None,
     ))

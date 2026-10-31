@@ -4,7 +4,7 @@ use std::io::BufRead;
 use atune_core::UserAttrs;
 use atune_core::error::{Error, Result};
 use atune_core::seed_protocol::{Aggregate, Pairing, SeedProtocol};
-use atune_core::space::{Distribution, ParamValue, Scale};
+use atune_core::space::{CatChoiceValue, CatChoices, Distribution, ParamValue, Scale};
 use atune_core::storage::{
     ImportBatch, ImportBatchResult, ImportOutcome as BatchOutcome, ImportStudy, ImportTrial,
     ImportTrialOutcome, ParamWrite, Storage,
@@ -18,9 +18,10 @@ use super::model;
 use super::model::{ModelAdmission, PendingModel, PendingParam, PendingStudy, PendingTrial};
 
 // Optuna `TrialState` integers.
-const STATE_COMPLETE: i64 = 1;
-const STATE_PRUNED: i64 = 2;
-const STATE_FAIL: i64 = 3;
+pub(super) const STATE_RUNNING: i64 = 0;
+pub(super) const STATE_COMPLETE: i64 = 1;
+pub(super) const STATE_PRUNED: i64 = 2;
+pub(super) const STATE_FAIL: i64 = 3;
 
 /// The default maximum number of source bytes admitted by an Optuna import.
 pub const DEFAULT_IMPORT_MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
@@ -817,14 +818,7 @@ fn trial_metadata(
 /// Builds a `(Distribution, ParamValue)` for one recorded param. Every field
 /// is validated before a destination reservation is requested.
 fn build_param(param: &PendingParam) -> Result<(Distribution, ParamValue)> {
-    let distribution = param
-        .distribution
-        .as_ref()
-        .ok_or_else(|| malformed(format!("param `{}` has no distribution", param.name)))?;
-    let internal = param
-        .internal
-        .ok_or_else(|| malformed(format!("param `{}` has no internal value", param.name)))?;
-    map_distribution(distribution, internal, &param.name)
+    map_distribution(&param.distribution, param.internal, &param.name)
 }
 
 /// A distribution's `log` flag: absent means linear, and anything but a
@@ -907,13 +901,14 @@ pub(super) fn map_distribution(
                 let value = checked_index(internal, choices.len(), param_name)?;
                 Ok((Distribution::Bool, ParamValue::Bool(value != 0)))
             } else {
-                let labels = choices
+                let typed = choices
                     .iter()
-                    .map(scalar_label)
-                    .collect::<core::result::Result<Vec<String>, String>>()
+                    .map(typed_choice)
+                    .collect::<core::result::Result<Vec<_>, String>>()
                     .map_err(|reason| incompatible(param_name, reason))?;
-                let dist =
-                    Distribution::try_new_with_categorical_labels(labels).map_err(|error| {
+                let dist = CatChoices::try_new_with_typed_choices(typed)
+                    .map(Distribution::new_with_categorical_choices)
+                    .map_err(|error| {
                         incompatible(
                             param_name,
                             format!("categorical choices cannot be represented: {error}"),
@@ -943,17 +938,86 @@ fn is_boolean_choices(choices: &[Value]) -> bool {
     matches!(choices, [Value::Bool(false), Value::Bool(true)])
 }
 
-/// A categorical choice as an atune label. atune categoricals are by label,
-/// so a JSON scalar maps to its text; an array/object is incompatible.
-fn scalar_label(choice: &Value) -> core::result::Result<String, String> {
+/// A categorical choice as atune's typed payload, labelled as Python's `str()`
+/// labels it: the label `suggest_categorical` records for the same choice, so
+/// imported trials share a schema with the trials a Python study adds.
+/// JSON `null` has no payload and stays the string choice `None`; an
+/// integer outside `i64`, an array or an object is incompatible.
+fn typed_choice(choice: &Value) -> core::result::Result<(String, CatChoiceValue), String> {
     match choice {
-        Value::String(s) => Ok(s.clone()),
-        Value::Bool(b) => Ok(b.to_string()),
-        Value::Number(n) => Ok(n.to_string()),
-        Value::Null => Ok("None".to_owned()),
-        Value::Array(_) | Value::Object(_) => {
-            Err("categorical choice is not a scalar (atune categoricals are by label)".to_owned())
+        Value::String(text) => Ok((text.clone(), CatChoiceValue::String(text.clone()))),
+        Value::Bool(flag) => {
+            let label = if *flag { "True" } else { "False" };
+            Ok((label.to_owned(), CatChoiceValue::Bool(*flag)))
         }
+        Value::Number(number) => {
+            if let Some(integer) = number.as_i64() {
+                Ok((integer.to_string(), CatChoiceValue::I64(integer)))
+            } else if number.is_f64()
+                && let Some(float) = number.as_f64()
+            {
+                Ok((python_float_str(float), CatChoiceValue::F64(float)))
+            } else {
+                Err(format!(
+                    "categorical integer choice {number} is outside i64"
+                ))
+            }
+        }
+        Value::Null => Ok(("None".to_owned(), CatChoiceValue::String("None".to_owned()))),
+        Value::Array(_) | Value::Object(_) => Err("categorical choice is not a scalar".to_owned()),
+    }
+}
+
+/// Python's `str()` of a finite float: the shortest digits that read back
+/// exactly, the nearer candidate on an exact tie, positional from `1e-04` up to
+/// `1e16` with at least one fractional digit, else scientific with a signed
+/// exponent of at least two digits (`1e-05`, `1e+16`).
+pub(super) fn python_float_str(value: f64) -> String {
+    let magnitude = value.abs();
+    // `{:e}` gives the shortest digits that round-trip, but breaks an exact tie
+    // between two of them upward; the correctly rounded string of the same
+    // length breaks it to even, as Python does, whenever it round-trips too.
+    let shortest = format!("{magnitude:e}");
+    let length = shortest.split('e').next().map_or(1, |mantissa| {
+        mantissa.bytes().filter(u8::is_ascii_digit).count()
+    });
+    let nearest = format!("{magnitude:.*e}", length.saturating_sub(1));
+    let formatted = if nearest.parse::<f64>() == Ok(magnitude) {
+        nearest
+    } else {
+        shortest
+    };
+    let (mantissa, exponent) = formatted.split_once('e').unwrap_or((&formatted, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let sign = if value.is_sign_negative() { "-" } else { "" };
+    if !(-5 < exponent && exponent < 16) {
+        let (lead, rest) = digits.split_at(1);
+        let fraction = if rest.is_empty() {
+            String::new()
+        } else {
+            format!(".{rest}")
+        };
+        let exponent_sign = if exponent < 0 { '-' } else { '+' };
+        return format!(
+            "{sign}{lead}{fraction}e{exponent_sign}{:02}",
+            exponent.unsigned_abs()
+        );
+    }
+    // The decimal point sits `exponent + 1` digits into `digits`, which is in
+    // `-3..=16` here.
+    let point = exponent + 1;
+    if point <= 0 {
+        let zeros = "0".repeat(usize::try_from(-point).unwrap_or(0));
+        return format!("{sign}0.{zeros}{digits}");
+    }
+    let point = usize::try_from(point).unwrap_or(0);
+    if digits.len() <= point {
+        let zeros = "0".repeat(point - digits.len());
+        format!("{sign}{digits}{zeros}.0")
+    } else {
+        let (whole, fraction) = digits.split_at(point);
+        format!("{sign}{whole}.{fraction}")
     }
 }
 

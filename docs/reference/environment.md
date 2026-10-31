@@ -30,7 +30,7 @@ hand-written and is never touched.
 
 <!-- Begin auto-generated environment -->
 
-atune publishes **17** environment variables. The other 67 the code touches are test-harness switches — golden-blessing flags and multi-process test fixtures — and are deliberately absent: `crates/atune_dev/env_public.toml` classifies every one of them, and a variable in neither list fails the build rather than guessing.
+atune publishes **18** environment variables. The other 68 the code touches are test-harness switches — golden-blessing flags and multi-process test fixtures — and are deliberately absent: `crates/atune_dev/env_public.toml` classifies every one of them, and a variable in neither list fails the build rather than guessing.
 
 Most of these are the **handshake**: the values atune sets on a trial's child process, for the program being tuned to read. A script that reads them needs no atune library at all.
 
@@ -148,12 +148,20 @@ Names the `spacedeck` executable `crate::exec::SpacedeckExecutor` invokes, when 
 
 Set by atune in `crates/atune_cli/src/run.rs`; read by atune in `crates/atune_cli/src/common.rs`.
 
-The study to act on when a command is given no `--study`. `atune run` sets it on every trial's child process, so a scripted worker that calls `atune tell` or `atune best` inherits the right journal without being passed a path. No constant declares it: it is the CLI's own default, resolved in `crates/atune_cli/src/common.rs`.
+The study `atune ask` and `atune tell` act on when given no `--study`. `atune run` sets it on every trial's child process, so a scripted worker that calls `atune ask` or `atune tell` inherits the right journal without being passed a path. The read commands (`atune best`, `atune trials`, …) do not consult it and always need `--study`. No constant declares it: it is the CLI's own default, resolved in `crates/atune_cli/src/common.rs`.
 
 ### `ATUNE_SAMPLER`
 
 Declared as `ENV_SAMPLER` in `crates/atune_cli/src/common.rs`; set by atune in `crates/atune_cli/src/run.rs`.
 
 Sampler identity inherited by a scripted child of `atune run`.
+
+### `RUST_LOG`
+
+Declared as `ENV_LOG_FILTER` in `crates/atune_cli/src/lib.rs`.
+
+The diagnostics filter of the `atune` binary, in `tracing-subscriber`'s `EnvFilter` directive syntax (for example `RUST_LOG=atune=debug`).
+
+Unset or unparsable, the CLI emits no diagnostics. Set, it writes structured diagnostics to stderr only, so stdout protocols — the value `atune ask` prints, `--format json` — stay unchanged.
 
 <!-- End auto-generated environment -->

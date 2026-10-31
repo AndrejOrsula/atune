@@ -173,6 +173,124 @@ struct Candidate {
     open_values: BTreeMap<String, ParamValue>,
 }
 
+/// [`pareto::quality_cmp`] between candidates `a` and `b`: `Less` means `a`
+/// ranks first in the top set.
+fn quality(
+    candidates: &[Candidate],
+    a: usize,
+    b: usize,
+    direction: Direction,
+) -> core::cmp::Ordering {
+    #[cfg(test)]
+    tests::QUALITY_CMPS.with(|compared| compared.set(compared.get() + 1));
+    let point = |index: usize| {
+        let candidate = &candidates[index];
+        Point::new(
+            core::slice::from_ref(&candidate.value),
+            &candidate.constraints,
+        )
+    };
+    pareto::quality_cmp(
+        point(a),
+        candidates[a].number,
+        point(b),
+        candidates[b].number,
+        core::slice::from_ref(&direction),
+    )
+}
+
+/// The candidates' constraint front, maintained as each candidate arrives so
+/// a decision point reads its top set instead of re-sorting every candidate
+///
+/// Membership is [`pareto::constraint_front_indices`]'s: per declared width,
+/// its feasible candidates once any is feasible, else those at its least
+/// violation rank; the undeclared candidates only while none declared
+/// constraints. A group gains members until a better standing replaces it
+/// whole and never loses one alone, so it keeps only its best
+/// [`MAX_TOP_SET`](measurement::MAX_TOP_SET) members: no top set reaches past
+/// them.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Front {
+    /// Each declared width's group.
+    declared: BTreeMap<usize, Group>,
+    /// The candidates that declared no constraints.
+    undeclared: Group,
+}
+
+impl Front {
+    /// Admits candidate `index` into its width's group, if it reaches it.
+    fn admit(&mut self, candidates: &[Candidate], index: usize, direction: Direction) {
+        let (width, rank) = match pareto::Standing::new(&candidates[index].constraints) {
+            pareto::Standing::Undeclared => {
+                self.undeclared.admit(candidates, index, direction);
+                return;
+            }
+            pareto::Standing::Feasible(width) => (width, None),
+            pareto::Standing::Infeasible(width, rank) => (width, Some(rank)),
+        };
+        let group = self
+            .declared
+            .entry(width)
+            .or_insert_with(|| Group::new(rank.clone()));
+        match rank.cmp(&group.rank) {
+            core::cmp::Ordering::Less => *group = Group::new(rank),
+            core::cmp::Ordering::Equal => {}
+            core::cmp::Ordering::Greater => return,
+        }
+        group.admit(candidates, index, direction);
+    }
+
+    /// The top set in quality order, or `None` when two declared widths share
+    /// the front: [`pareto::quality_cmp`] orders across widths by trial number
+    /// alone, which with each width's own order is no total order to read a
+    /// head by, so that (ragged, never hydrated) case sorts from scratch.
+    fn top_set(&self) -> Option<Vec<usize>> {
+        let group = match self.declared.len() {
+            0 => &self.undeclared,
+            1 => self.declared.values().next()?,
+            _ => return None,
+        };
+        let size = measurement::top_set_size(group.members);
+        Some(group.head.iter().take(size).copied().collect())
+    }
+}
+
+/// The candidates of one standing on the constraint front.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Group {
+    /// The members' shared violation rank, `None` when they are feasible —
+    /// which `Option`'s order ranks first, as the front does.
+    rank: Option<pareto::ViolationRank>,
+    /// How many candidates the group holds.
+    members: usize,
+    /// Its best members in quality order, at most
+    /// [`MAX_TOP_SET`](measurement::MAX_TOP_SET).
+    head: Vec<usize>,
+}
+
+impl Group {
+    const fn new(rank: Option<pareto::ViolationRank>) -> Self {
+        Self {
+            rank,
+            members: 0,
+            head: Vec::new(),
+        }
+    }
+
+    /// Admits candidate `index`, the latest, where a stable sort would place
+    /// it: behind every member that ranks no lower.
+    fn admit(&mut self, candidates: &[Candidate], index: usize, direction: Direction) {
+        self.members += 1;
+        let position = self
+            .head
+            .partition_point(|&member| quality(candidates, member, index, direction).is_le());
+        if position < measurement::MAX_TOP_SET {
+            self.head.truncate(measurement::MAX_TOP_SET - 1);
+            self.head.insert(position, index);
+        }
+    }
+}
+
 /// The growth rule replayed from the seed.
 ///
 /// Derived by replay, never stored, and advanced incrementally per two cache
@@ -187,10 +305,11 @@ pub struct GrowthReplay {
     /// policy, so the replay refuses to guess and stays inert.
     direction: Option<Direction>,
     params: BTreeMap<String, ParamState>,
-    /// Candidate values in consumed-trial order. Each decision derives the
-    /// canonical constraint front, then sorts that front through
-    /// [`pareto::quality_cmp`].
+    /// Candidate values in consumed-trial order.
     candidates: Vec<Candidate>,
+    /// The candidates' canonical constraint front, its groups' heads ranked
+    /// through [`pareto::quality_cmp`].
+    front: Front,
     /// Distinct parameter names seen in finished trials so far — the
     /// prefix-local `dim_k`.
     seen_names: BTreeSet<String>,
@@ -236,6 +355,7 @@ impl GrowthReplay {
             direction,
             params,
             candidates: Vec::new(),
+            front: Front::default(),
             seen_names: BTreeSet::new(),
             completed: 0,
             watermark: None,
@@ -340,6 +460,7 @@ impl GrowthReplay {
                 })
                 .collect(),
             candidates: Vec::new(),
+            front: Front::default(),
             seen_names: BTreeSet::new(),
             completed: 0,
             watermark: None,
@@ -408,6 +529,8 @@ impl GrowthReplay {
                     constraints: trial.constraints.clone(),
                     open_values,
                 });
+                let index = self.candidates.len() - 1;
+                self.front.admit(&self.candidates, index, direction);
             }
             self.evaluate(view);
         }
@@ -436,28 +559,7 @@ impl GrowthReplay {
         // The top set: best quartile of candidates, floor 4, cap 64.
         #[cfg(test)]
         tests::TOP_SETS.with(|built| built.set(built.get() + 1));
-        let constraints: Vec<&[f64]> = self
-            .candidates
-            .iter()
-            .map(|candidate| candidate.constraints.as_slice())
-            .collect();
-        let mut order = pareto::constraint_front_indices(&constraints);
-        order.sort_by(|&a, &b| {
-            pareto::quality_cmp(
-                Point::new(
-                    core::slice::from_ref(&self.candidates[a].value),
-                    &self.candidates[a].constraints,
-                ),
-                self.candidates[a].number,
-                Point::new(
-                    core::slice::from_ref(&self.candidates[b].value),
-                    &self.candidates[b].constraints,
-                ),
-                self.candidates[b].number,
-                core::slice::from_ref(&direction),
-            )
-        });
-        order.truncate(measurement::top_set_size(order.len()));
+        let order = self.top_set(direction);
         if order.is_empty() {
             return;
         }
@@ -469,6 +571,30 @@ impl GrowthReplay {
                 self.evaluate_side(&name, side, &order, best, view);
             }
         }
+    }
+
+    /// The top set, best first: candidate indices of the constraint front's
+    /// best quartile, floor 4, cap 64.
+    fn top_set(&self, direction: Direction) -> Vec<usize> {
+        self.front
+            .top_set()
+            .unwrap_or_else(|| self.top_set_from_scratch(direction))
+    }
+
+    /// The top set sorted from every candidate: the canonical constraint
+    /// front through a stable [`pareto::quality_cmp`] sort, cut to the
+    /// top-set size. Only a front of several declared widths needs it
+    /// ([`Front::top_set`]).
+    fn top_set_from_scratch(&self, direction: Direction) -> Vec<usize> {
+        let constraints: Vec<&[f64]> = self
+            .candidates
+            .iter()
+            .map(|candidate| candidate.constraints.as_slice())
+            .collect();
+        let mut order = pareto::constraint_front_indices(&constraints);
+        order.sort_by(|&a, &b| quality(&self.candidates, a, b, direction));
+        order.truncate(measurement::top_set_size(order.len()));
+        order
     }
 
     /// The per-side guards, then the brakes, then the move.
@@ -619,77 +745,68 @@ impl GrowthReplay {
             );
             return;
         }
-        match proposal::propose(&param.live, side, param.open.factor_value()) {
-            proposal::Proposal::Grow(live, inner_edge) => {
-                // Brake 1: a proposal past the limit lands ON the limit (a
-                // limit is attainable) — on a stepped side, on the last grid
-                // point inside it — and freezes.
-                let limit = match side {
-                    Side::Low => param.open.limit_low(),
-                    Side::High => param.open.limit_high(),
-                };
-                let (live, capped) = match proposal::clamp_to_limit(&live, side, limit) {
-                    Some(clamped) => (clamped, true),
-                    None => (live, false),
-                };
-                if capped && live == param.live {
-                    // The last grid point inside the limit is the current
-                    // bound: nothing moved, so freeze without counting an
-                    // expansion or recording an empty band.
-                    Self::freeze(
-                        &mut self.decisions,
-                        param,
-                        name,
-                        side,
-                        completed,
-                        GrowthReason::LimitReached,
-                    );
+        let (live, inner_edge, barred) =
+            match proposal::propose(&param.live, side, param.open.factor_value()) {
+                proposal::Proposal::Grow(live, inner_edge) => (live, inner_edge, false),
+                proposal::Proposal::AtSignBarrier(live) => {
+                    let inner_edge = proposal::raw_bound(&param.live, side);
+                    (live, inner_edge, true)
+                }
+                proposal::Proposal::Brake(reason) => {
+                    Self::freeze(&mut self.decisions, param, name, side, completed, reason);
                     return;
                 }
-                let outer_edge = proposal::raw_bound(&live, side);
-                param.live = live.clone();
-                let state = param.side_mut(side);
-                state.expansions += 1;
-                state.last_moved_at = Some(completed);
-                state.band = Some((inner_edge, outer_edge));
-                state.configs.clear();
-                if capped {
-                    state.frozen = Some(GrowthReason::LimitReached);
-                }
-                self.decisions.push(GrowthDecision {
-                    completed,
-                    name: name.to_owned(),
-                    side,
-                    reason: if capped {
-                        GrowthReason::LimitReached
-                    } else {
-                        GrowthReason::Crowding
-                    },
-                    live,
-                });
-            }
-            proposal::Proposal::AtSignBarrier(live) => {
-                let outer_edge = proposal::raw_bound(&live, side);
-                let inner_edge = proposal::raw_bound(&param.live, side);
-                param.live = live.clone();
-                let state = param.side_mut(side);
-                state.expansions += 1;
-                state.last_moved_at = Some(completed);
-                state.band = Some((inner_edge, outer_edge));
-                state.configs.clear();
-                state.frozen = Some(GrowthReason::SignBarrier);
-                self.decisions.push(GrowthDecision {
-                    completed,
-                    name: name.to_owned(),
-                    side,
-                    reason: GrowthReason::SignBarrier,
-                    live,
-                });
-            }
-            proposal::Proposal::Brake(reason) => {
-                Self::freeze(&mut self.decisions, param, name, side, completed, reason);
-            }
+            };
+        // Brake 1: a proposal past the limit lands ON the limit (a limit is
+        // attainable) — on a stepped side, on the last grid point inside it —
+        // and freezes. A limit short of zero binds before the sign barrier
+        // does.
+        let limit = match side {
+            Side::Low => param.open.limit_low(),
+            Side::High => param.open.limit_high(),
+        };
+        let (live, capped) = match proposal::clamp_to_limit(&live, side, limit) {
+            Some(clamped) => (clamped, true),
+            None => (live, false),
+        };
+        if capped && live == param.live {
+            // The last grid point inside the limit is the current bound:
+            // nothing moved, so freeze without counting an expansion or
+            // recording an empty band.
+            Self::freeze(
+                &mut self.decisions,
+                param,
+                name,
+                side,
+                completed,
+                GrowthReason::LimitReached,
+            );
+            return;
         }
+        let reason = if capped {
+            GrowthReason::LimitReached
+        } else if barred {
+            GrowthReason::SignBarrier
+        } else {
+            GrowthReason::Crowding
+        };
+        let outer_edge = proposal::raw_bound(&live, side);
+        param.live = live.clone();
+        let state = param.side_mut(side);
+        state.expansions += 1;
+        state.last_moved_at = Some(completed);
+        state.band = Some((inner_edge, outer_edge));
+        state.configs.clear();
+        if capped || barred {
+            state.frozen = Some(reason);
+        }
+        self.decisions.push(GrowthDecision {
+            completed,
+            name: name.to_owned(),
+            side,
+            reason,
+            live,
+        });
     }
 
     fn freeze(

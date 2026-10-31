@@ -84,7 +84,7 @@ structural costs, not throughput guarantees:
 | Backend | Reach | What it buys | What it costs |
 |---|---|---|---|
 | In memory | Threads in one process | Nothing to configure, nothing left behind, and it is the reference the others are calibrated against | The study dies with the process |
-| Journal file | Processes on a shared filesystem | Resume is replay; no daemon; immutable JSONL records; crash tolerance by construction; designed for NFS with a mount-specific live test | Reading replays the log; broad summaries still materialize history, and there are no indexed queries; an untested NFS export is not certified |
+| Journal file | Processes on a shared filesystem | Resume is replay; no daemon; immutable checksummed extents, compacted online at the caps; crash tolerance by construction; designed for NFS with a mount-specific live test | Reading replays the log; broad summaries still materialize history, and there are no indexed queries; an untested NFS export is not certified |
 | SQLite | Many workers on **one host** | Indexed targeted queries and real SQL for tooling | Broad summaries still materialize required history; it does not work over NFS, and the bundled engine costs a C compile |
 | Remote | Many machines, no shared filesystem | Wraps *any* other backend and serves it over TCP | A round trip per operation, and **no authentication and no encryption** — it binds to localhost unless you say otherwise |
 
@@ -92,7 +92,14 @@ The journal writes one immutable extent plus a bounded head per append,
 independent of history length. Unpublished tails never replay. When the next
 record would pass the record or byte cap, a writer compacts the journal online
 into one `base` record and deletes the superseded data files, so long trials
-keep renewing their leases (format v7). Writable v1–v5 journals migrate once,
+keep renewing their leases (format v7). A live state too large for the caps
+(more collection entries than the record cap, or more than half the byte cap)
+cannot compact, and the write fails with that cap's `ResourceLimit`. The caps
+are `JournalOptions` in Rust, `--journal-max-records` and `--journal-max-bytes`
+on every `atune` subcommand that opens a study, and `journal_max_records=` and
+`journal_max_bytes=` on `create_study` and `load_study`. A journal does not
+record them, so every opener of a journal grown past the defaults passes the
+same values; they apply only to a `*.atj` spec. Writable v1–v5 journals migrate once,
 and a v6 journal becomes v7 at its first compaction; stop all older handles
 before upgrading. Keep the `<journal>.d/` data directory
 with the canonical head when copying or deleting a study.

@@ -84,9 +84,10 @@ those four scalars is refused at `suggest_categorical` time where Optuna accepts
 object and warns.
 
 **The one wrong case, stated plainly.** A categorical recorded as *labels only* —
-by `atune import` from an Optuna study or by the CLI's `choice(a, b, c)` space
-DSL — reads back as `str`, because the source type was never written
-down and cannot be recovered.
+by the CLI's `choice(a, b, c)` space DSL, or by an `atune import` from an
+earlier release — reads back as `str`, because the source type was never
+written down and cannot be recovered. `atune import` now keeps each choice's
+type.
 
 {{ code_block("migrate", section="categorical", languages=["python"]) }}
 
@@ -119,7 +120,9 @@ meaning rather than in spelling:
 `study.db`. `postgresql://…` and `mysql://…` name a server atune has no backend
 for. Both are refused with a message naming what to do instead — for the RDB case
 that is [Optuna interop](optuna-interop.md), which moves the study rather than
-serving it.
+serving it. The same holds for a SQLite file Optuna wrote: atune does not read
+Optuna's database, and opening one as atune storage is refused without writing
+to it, so give atune a new path and import the study from an Optuna journal.
 
 {{ code_block("migrate", section="storage", languages=["python"]) }}
 

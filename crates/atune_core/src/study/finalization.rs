@@ -145,6 +145,10 @@ struct State {
     callback_threads: Vec<thread::ThreadId>,
     /// A terminal call arrived while the active drainer was running.
     rescan_requested: bool,
+    /// A state-free terminal committed while an ordinary seam call was in
+    /// flight and no drainer was active. The next finalization on this handle
+    /// rescans for its outbox before it releases.
+    deferred_outbox: bool,
 }
 
 impl State {
@@ -164,6 +168,13 @@ impl State {
     /// finalizer itself, or the finalizer is inside user callback code.
     fn seam_wait_must_yield(&self, current: thread::ThreadId) -> bool {
         self.finalization_thread == Some(current) || self.finalizer_in_callback()
+    }
+
+    /// Whether a seam call from `current` that met backpressure must return
+    /// it rather than wait for the finalizer: `current` is the finalizer, or
+    /// is running a finalization callback, so it would wait on itself.
+    fn seam_call_must_not_wait(&self, current: thread::ThreadId) -> bool {
+        self.finalization_thread == Some(current) || self.callback_threads.contains(&current)
     }
 }
 
@@ -191,6 +202,7 @@ impl FinalizationRuntime {
                 finalization_generation: 0,
                 callback_threads: Vec::new(),
                 rescan_requested: false,
+                deferred_outbox: false,
             }),
             changed: Condvar::new(),
             poisoned: AtomicBool::new(false),
@@ -273,27 +285,20 @@ impl FinalizationRuntime {
         }
     }
 
-    /// Blocks until the active finalizer leaves user callback code, releases,
-    /// or `deadline` passes, whichever comes first.
+    /// Blocks until the active finalizer leaves user callback code or
+    /// releases, however long that takes.
     ///
     /// For a seam call that met backpressure while the finalizer ran a
     /// callback: the caller retries admission afterwards instead of spinning.
-    #[cfg(feature = "system")]
-    pub(crate) fn wait_while_finalizer_in_callback(&self, deadline: Instant) -> Result<()> {
+    pub(crate) fn wait_while_finalizer_in_callback(&self) -> Result<()> {
         let mut state = self.lock()?;
-        while state.finalization && state.finalizer_in_callback() {
+        // `finalizer_in_callback` implies `finalization`: both fields are
+        // set and cleared together.
+        while state.finalizer_in_callback() {
             self.check_healthy()?;
-            let Some(remaining) = deadline
-                .checked_duration_since(Instant::now())
-                .filter(|remaining| !remaining.is_zero())
-            else {
-                return Ok(());
-            };
-            state = self
-                .changed
-                .wait_timeout(state, remaining)
-                .map_err(|_| Error::Storage("study finalization coordinator lock poisoned".into()))?
-                .0;
+            state = self.changed.wait(state).map_err(|_| {
+                Error::Storage("study finalization coordinator lock poisoned".into())
+            })?;
         }
         Ok(())
     }
@@ -323,7 +328,7 @@ impl FinalizationRuntime {
             .ok_or_else(|| Error::Storage("study finalization generation overflowed".into()))?;
         state.finalization = true;
         state.finalization_thread = Some(thread::current().id());
-        state.rescan_requested = false;
+        state.rescan_requested = std::mem::take(&mut state.deferred_outbox);
         state.finalization_generation = generation;
         Ok(Finalization {
             runtime: self,
@@ -351,33 +356,21 @@ impl FinalizationRuntime {
         Ok(active)
     }
 
-    /// Whether an ordinary sampler or scheduler callback is in flight.
-    pub(crate) fn has_seam_calls(&self) -> Result<bool> {
-        Ok(self.lock()?.seam_calls != 0)
+    /// Whether an ordinary sampler or scheduler callback is in flight. If one
+    /// is, the caller's state-free outbox is left to this handle's next
+    /// finalization, which rescans for it before it releases.
+    pub(crate) fn defer_while_seam_calls(&self) -> Result<bool> {
+        let mut state = self.lock()?;
+        let in_flight = state.seam_calls != 0;
+        state.deferred_outbox |= in_flight;
+        Ok(in_flight)
     }
 
-    /// Whether the active finalizer is executing user callback code.
-    ///
-    /// A live context may have completed `Study::ask` before finalization
-    /// started, then reach a seam while the finalizer's callback is running.
-    /// Such a call must report typed backpressure instead of waiting forever:
-    /// the callback may be synchronously joining that worker.
-    #[cfg(feature = "system")]
-    pub(crate) fn finalizer_in_callback(&self) -> Result<bool> {
-        Ok(self.lock()?.finalizer_in_callback())
-    }
-
-    /// Whether the current thread is executing a finalization callback.
-    #[cfg(feature = "system")]
-    pub(crate) fn callback_active_on_current_thread(&self) -> Result<bool> {
-        let current = thread::current().id();
-        Ok(self.lock()?.callback_threads.contains(&current))
-    }
-
-    /// Whether the current thread owns the active finalization pipeline.
-    #[cfg(feature = "system")]
-    pub(crate) fn finalization_active_on_current_thread(&self) -> Result<bool> {
-        Ok(self.lock()?.finalization_thread == Some(thread::current().id()))
+    /// Whether a seam call on the current thread that met backpressure must
+    /// return it rather than wait: this thread owns the active finalization
+    /// pipeline or is executing a finalization callback.
+    pub(crate) fn seam_call_must_not_wait(&self) -> Result<bool> {
+        Ok(self.lock()?.seam_call_must_not_wait(thread::current().id()))
     }
 
     /// Poisons this local seam runtime after an unrecoverable absent-baseline
@@ -395,9 +388,10 @@ impl FinalizationRuntime {
 
     /// Marks the interval in which a finalizer invokes user callback code.
     ///
-    /// Ordinary same-handle workers may wait during internal finalization
-    /// bookkeeping, but a thread spawned by a callback must receive typed
-    /// backpressure immediately: the callback may be joining that thread.
+    /// A live seam call on another thread waits the interval out, but
+    /// a new [`Study::ask`](crate::study::Study::ask) gets typed backpressure
+    /// during it: the asking thread may have been spawned by the callback,
+    /// which may be joining it.
     fn enter_callback(&self) -> Result<Callback<'_>> {
         let mut state = self.lock()?;
         let thread = thread::current().id();
@@ -415,8 +409,9 @@ impl FinalizationRuntime {
     ///
     /// Observer delivery is synchronous with lifecycle operations and can
     /// itself call back into a live context. Keeping the marker active makes
-    /// that reentry use the same bounded seam policy as sampler/scheduler
-    /// callbacks. A poisoned coordinator does not suppress observer delivery;
+    /// that reentry use the same seam policy as sampler/scheduler callbacks:
+    /// backpressure on the callback's own thread, a wait on any other.
+    /// A poisoned coordinator does not suppress observer delivery;
     /// it only means the marker cannot be installed.
     pub(crate) fn with_user_callback<T>(&self, callback: impl FnOnce() -> T) -> T {
         let _marker = self.enter_callback().ok();
@@ -1190,6 +1185,25 @@ mod tests {
             finalizer_in_user_code.seam_wait_must_yield(worker),
             "a finalizer in user code may be joining the waiting worker"
         );
+    }
+
+    /// A seam call that met backpressure returns it, instead of waiting,
+    /// only from the finalizer's own thread or from a thread inside a
+    /// finalization callback: both would wait on themselves.
+    #[test]
+    fn only_the_finalizer_and_callback_threads_refuse_to_wait() {
+        let spawned_id = || thread::spawn(|| thread::current().id()).join().unwrap();
+        let (finalizer, observer, worker) = (spawned_id(), spawned_id(), spawned_id());
+        let state = State {
+            finalization: true,
+            finalization_thread: Some(finalizer),
+            callback_threads: vec![observer],
+            ..State::default()
+        };
+        assert!(state.seam_call_must_not_wait(finalizer));
+        assert!(state.seam_call_must_not_wait(observer));
+        assert!(!state.seam_call_must_not_wait(worker));
+        assert!(!State::default().seam_call_must_not_wait(worker));
     }
 
     #[test]

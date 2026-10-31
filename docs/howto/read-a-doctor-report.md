@@ -57,6 +57,9 @@ $ atune doctor --study demo.atj --sampler tpe
   x's upper bound (uniform(0, 100)) is crowded: 100% of the top 6 trial(s) sit in the outer band, including the best trial
   Fix:  widen x's upper bound and re-run — the suggested range roughly doubles the span on that side
   Try:  x=uniform(0, 200)
+
+Not checked:
+  - Inert: needs at least 32 completed trials (24 so far)
 ```
 
 Every one of the top six trials, including the best one, recorded a value in

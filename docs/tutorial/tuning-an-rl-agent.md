@@ -17,9 +17,11 @@ honestly.
     environment that matters here, making it a compact stand-in for this
     tutorial.
 
-    This repository ships no runnable RL example, so rather than print a listing
-    you cannot execute, this page teaches the protocol on something you can, and
-    then says what changes when the objective is a real training run.
+    The repository's RL examples (`examples/python/sb3_callback.py` and
+    `cleanrl_loop.py`, described in [Training callbacks](../howto/training-callbacks.md))
+    need Gymnasium, PyTorch and their training libraries, so this page teaches
+    the protocol on something that runs with atune alone, and then says what
+    changes when the objective is a real training run.
 
 ## Why one seed is not enough
 

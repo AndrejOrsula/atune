@@ -111,12 +111,16 @@ def test_a_python_floor_reaches_the_command_and_its_header(
     assert custom in committed
 
 
-def test_inputs_without_a_floor_keep_the_plain_command(
+def test_inputs_without_a_listed_floor_resolve_from_ci_python(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # without an explicit floor, uv takes it from the interpreter it
+    # discovers, which on a host with uv-managed Pythons is the newest of them
+    # rather than the CPython 3.10 on PATH, so every universal lock names CI's
+    # floor itself.
     input_path, lock_path = locks.LOCK_SPECS[0]
     assert input_path not in locks.PYTHON_FLOORS
-    committed = lock_path.read_text(encoding="utf-8")
+    committed = (locks.ROOT / lock_path).read_text(encoding="utf-8")
     captured: list[str] = []
 
     def fake_compile(command: list[str], **_: object) -> SimpleNamespace:
@@ -125,8 +129,21 @@ def test_inputs_without_a_floor_keep_the_plain_command(
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(locks.subprocess, "run", fake_compile)
+    monkeypatch.chdir(locks.ROOT)
     assert locks.check_freshness(input_path, lock_path) == []
-    assert "--python-version" not in captured
+    floor = captured.index("--python-version")
+    assert captured[floor + 1] == "3.10"
+    assert floor < captured.index(input_path.as_posix())
+    custom = captured[captured.index("--custom-compile-command") + 1]
+    assert "--python-version 3.10 " in custom
+    assert custom in committed
+
+
+def test_every_universal_lock_header_names_its_floor() -> None:
+    for input_path, lock_path in locks.LOCK_SPECS:
+        header = (locks.ROOT / lock_path).read_text(encoding="utf-8").splitlines()[1]
+        floor = locks.PYTHON_FLOORS.get(input_path, locks.DEFAULT_PYTHON_FLOOR)
+        assert f" --python-version {floor} " in header, lock_path
 
 
 def test_cpu_callback_lock_keeps_platform_interpreter_and_index(

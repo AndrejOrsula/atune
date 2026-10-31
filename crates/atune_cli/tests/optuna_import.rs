@@ -37,7 +37,7 @@ use std::sync::Arc;
 use atune::id::{StudyId, TrialId};
 use atune::optuna_compat;
 use atune::seed_protocol::{Aggregate, SeedProtocol};
-use atune::space::{CatChoices, Distribution, ParamValue, Scale};
+use atune::space::{CatChoiceValue, CatChoices, Distribution, ParamValue, Scale};
 use atune::storage::{MemStorage, Storage};
 use atune::study::{Direction, ResourceUnit, Study, StudyConfig};
 use atune::trial::{FrozenTrial, TrialState};
@@ -428,6 +428,44 @@ fn categorical_choice_set_survives_the_round_trip() {
     }
 }
 
+#[test]
+fn typed_categorical_choices_survive_the_round_trip() {
+    // typed choices export as their scalars and import with the same
+    // payloads under Python's `str()` labels, which are what a Python study
+    // records for them.
+    let typed = CatChoices::try_new_with_typed_choices([
+        ("32", CatChoiceValue::I64(32)),
+        ("1e-05", CatChoiceValue::F64(1e-5)),
+        ("False", CatChoiceValue::Bool(false)),
+        ("64", CatChoiceValue::String("64".to_owned())),
+    ])
+    .unwrap();
+    let src: Arc<dyn Storage> = Arc::new(MemStorage::new());
+    let study = Study::builder()
+        .storage(src)
+        .create(StudyConfig::new("typed"))
+        .unwrap();
+    let mut ctx = study.ask().unwrap().unwrap();
+    let _ = ctx
+        .suggest(
+            "width",
+            &Distribution::new_with_categorical_choices(typed.clone()),
+        )
+        .unwrap();
+    study.tell(ctx, 1.0.into()).unwrap();
+
+    let mut buf = Vec::new();
+    optuna_compat::export_study(&study, &mut buf).unwrap();
+    let dst: Arc<dyn Storage> = Arc::new(MemStorage::new());
+    optuna_compat::import_journal(Cursor::new(&buf), dst.as_ref()).unwrap();
+
+    let trial = dst.get_trial(TrialId::new(0)).unwrap();
+    match trial.distributions.get("width") {
+        Some(Distribution::Cat { choices }) => assert_eq!(*choices, typed),
+        other => panic!("expected a categorical, got {other:?}"),
+    }
+}
+
 // ------------------------------------------------------------------- CLI import
 
 #[test]
@@ -540,6 +578,147 @@ study.optimize(objective, n_trials=6)
     assert!(t0.single_objective_value().is_some());
     // The reported intermediate survived.
     assert_eq!(t0.intermediates.first().map(|(s, _)| *s), Some(0));
+}
+
+/// Writes a journal (path `argv[1]`) holding operations Optuna 5.0.0 appends
+/// but its own replay rejects, then prints Optuna's read-back of it as JSON.
+const REJECTED_OPERATIONS_SCRIPT: &str = r#"
+import json, sys
+import optuna
+from optuna.distributions import FloatDistribution, IntDistribution
+from optuna.exceptions import UpdateFinishedTrialError
+from optuna.storages.journal import JournalFileBackend
+from optuna.trial import TrialState
+optuna.logging.set_verbosity(optuna.logging.CRITICAL)
+path = sys.argv[1]
+def open_storage():
+    return optuna.storages.JournalStorage(JournalFileBackend(path))
+storage = open_storage()
+def objective(t):
+    return t.suggest_float("x", 0.0, 1.0)
+a = optuna.create_study(study_name="a", storage=storage)
+a.optimize(objective, n_trials=2)
+optuna.create_study(study_name="a", storage=storage, load_if_exists=True)
+gone = optuna.create_study(study_name="gone", storage=storage)
+optuna.delete_study(study_name="gone", storage=storage)
+try:
+    storage.create_new_trial(gone._study_id)
+except KeyError:
+    pass
+b = optuna.create_study(study_name="b", direction="maximize", storage=storage)
+b.optimize(objective, n_trials=3)
+t = b.ask()
+storage.set_trial_state_values(t._trial_id, TrialState.FAIL)
+for late in (
+    lambda: storage.set_trial_state_values(t._trial_id, TrialState.COMPLETE, [1.0]),
+    lambda: storage.set_trial_intermediate_value(t._trial_id, 1, 0.5),
+    lambda: storage.set_trial_user_attr(t._trial_id, "late", 1),
+    lambda: storage.set_trial_param(t._trial_id, "z", 0.5, FloatDistribution(0.0, 1.0)),
+):
+    try:
+        late()
+    except UpdateFinishedTrialError:
+        pass
+t = b.ask()
+try:
+    storage.set_trial_param(t._trial_id, "x", 3, IntDistribution(0, 10))
+except ValueError:
+    pass
+b.tell(t, 0.5)
+reader = open_storage()
+print(json.dumps([
+    {
+        "name": s.study_name,
+        "maximize": [d == optuna.study.StudyDirection.MAXIMIZE for d in s.directions],
+        "trials": [
+            {
+                "state": tr.state.name,
+                "values": tr.values,
+                "params": sorted(tr.params),
+                "steps": sorted(tr.intermediate_values),
+                "user_attrs": sorted(tr.user_attrs),
+            }
+            for tr in reader.get_all_trials(s._study_id)
+        ],
+    }
+    for s in reader.get_all_studies()
+]))
+"#;
+
+/// A journal holding the operations Optuna 5.0.0 appends but its
+/// own replay rejects — a `load_if_exists` resume, a trial of a deleted study,
+/// updates after a finish, an incompatible parameter — imports as Optuna itself
+/// reads it back.
+#[test]
+#[ignore = "requires Optuna 5.0.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
+fn optuna_5_0_rejected_operations_import_as_optuna_replays_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("replay.journal");
+    let output = Command::new(interop_support::pinned_python())
+        .arg("-c")
+        .arg(REJECTED_OPERATIONS_SCRIPT)
+        .arg(&journal)
+        .output()
+        .expect("run python3");
+    assert!(
+        output.status.success(),
+        "python failed to write the journal: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let optuna_view: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+
+    let text = std::fs::read_to_string(&journal).unwrap();
+    let storage = MemStorage::new();
+    optuna_compat::import_journal(Cursor::new(text.into_bytes()), &storage).unwrap();
+    let atune_view = imported_view(&storage);
+
+    let names: Vec<_> = atune_view.iter().map(|study| &study["name"]).collect();
+    assert_eq!(names, ["a", "b"]);
+    assert_eq!(serde_json::Value::Array(atune_view), optuna_view);
+}
+
+/// The imported studies in the shape `REJECTED_OPERATIONS_SCRIPT` prints.
+fn imported_view(storage: &MemStorage) -> Vec<serde_json::Value> {
+    let mut atune_view = Vec::new();
+    for study in 0..storage.study_count().unwrap() {
+        let config = storage
+            .study_config(StudyId::new(u64::try_from(study).unwrap()))
+            .unwrap();
+        atune_view.push(serde_json::json!({
+            "name": config.name(),
+            "maximize": config
+                .directions()
+                .iter()
+                .map(|direction| *direction == Direction::Maximize)
+                .collect::<Vec<_>>(),
+            "trials": [],
+        }));
+    }
+    for id in 0..storage.trial_count().unwrap() {
+        let trial = storage
+            .get_trial(TrialId::new(u64::try_from(id).unwrap()))
+            .unwrap();
+        let state = match trial.state {
+            TrialState::Complete => "COMPLETE",
+            TrialState::Pruned => "PRUNED",
+            TrialState::Failed => "FAIL",
+            TrialState::Waiting => "WAITING",
+            // An unfinished Optuna trial imports paused.
+            TrialState::Running | TrialState::Paused => "RUNNING",
+        };
+        let study = usize::try_from(trial.study.get()).unwrap();
+        atune_view[study]["trials"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "state": state,
+                "values": trial.values,
+                "params": trial.params.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(),
+                "steps": trial.intermediates.iter().map(|(step, _)| *step).collect::<Vec<_>>(),
+                "user_attrs": trial.user_attrs.keys().cloned().collect::<Vec<_>>(),
+            }));
+    }
+    atune_view
 }
 
 /// Pins source bytes before importing them.

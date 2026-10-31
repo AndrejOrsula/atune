@@ -1,15 +1,16 @@
 //! The per-wrapper slot that serializes Python study mutations.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use atune_facade::study::StopHandle;
 use pyo3::prelude::*;
 
 use crate::errors::AtuneError;
 
 /// The per-wrapper slot for one active mutation run.
 ///
-/// The slot owns only a run-local stop flag. It never retains the Python
+/// The slot owns only a run-local stop handle. It never retains the Python
 /// wrapper, objective, callback or core handle, so a callback scheduler cannot
 /// form a cycle back to its owner.
 #[derive(Debug, Default)]
@@ -20,7 +21,25 @@ pub(crate) struct ActiveRunSlot {
 /// State owned by one [`ActiveRunGuard`].
 #[derive(Debug)]
 struct ActiveRunState {
-    stop: Arc<AtomicBool>,
+    /// Whether `stop()` was requested during this run, including before the
+    /// core handle existed.
+    requested: AtomicBool,
+    /// The core handle's own cooperative stop, bound once the run has built
+    /// that handle; empty for a mutation with no core run (`reevaluate`).
+    stop: OnceLock<StopHandle>,
+}
+
+impl ActiveRunState {
+    /// Applies a requested stop to the bound handle. Both [`ActiveRunSlot::stop`]
+    /// and [`ActiveRunGuard::bind_stop`] call it after their own write, so
+    /// whichever runs second sees the other's and the request is never lost.
+    fn apply_stop(&self) {
+        if self.requested.load(Ordering::SeqCst)
+            && let Some(stop) = self.stop.get()
+        {
+            stop.stop();
+        }
+    }
 }
 
 /// RAII ownership of one active mutation run.
@@ -49,7 +68,8 @@ impl ActiveRunSlot {
             return Err(active_run_error());
         }
         let state = Arc::new(ActiveRunState {
-            stop: Arc::new(AtomicBool::new(false)),
+            requested: AtomicBool::new(false),
+            stop: OnceLock::new(),
         });
         *active = Some(Arc::clone(&state));
         Ok(ActiveRunGuard {
@@ -78,16 +98,22 @@ impl ActiveRunSlot {
             .lock()
             .map_err(|_| super::poisoned_ownership_state())?;
         if let Some(state) = active.as_ref() {
-            state.stop.store(true, Ordering::SeqCst);
+            state.requested.store(true, Ordering::SeqCst);
+            state.apply_stop();
         }
         Ok(())
     }
 }
 
 impl ActiveRunGuard {
-    /// Clones the run-local stop flag for the core clock.
-    pub(crate) fn stop_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.state.stop)
+    /// Binds the core handle's stop, so [`ActiveRunSlot::stop`] reaches that
+    /// handle's next `ask` (stopping through the clock corrupted lease
+    /// heartbeats). A stop requested earlier in the run applies at once. A run
+    /// binds once; the first binding is kept.
+    pub(crate) fn bind_stop(&self, stop: StopHandle) -> &StopHandle {
+        let bound = self.state.stop.get_or_init(|| stop);
+        self.state.apply_stop();
+        bound
     }
 }
 

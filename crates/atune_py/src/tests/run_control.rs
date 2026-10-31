@@ -318,6 +318,108 @@ last_has_value = study.trials[-1].value is not None
     });
 }
 
+/// A lease renewal after `Study.stop()` stores a real wall-clock
+/// heartbeat, not the run's deadline (`u64::MAX` without a timeout): the
+/// objective that stops the run keeps going for longer than one renewal
+/// interval (1 s), so at least one renewal follows the stop. The journal is
+/// read back from the journal file itself.
+#[test]
+fn stop_keeps_lease_heartbeats_on_the_wall_clock() {
+    use atune_facade::clock::{Clock, SystemClock};
+    use atune_facade::storage::{JournalStorage, StudyCatalog};
+
+    crate::init_python();
+    let (path, tmp): (String, Py<PyAny>) = Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"stop_heartbeat",
+            cr#"
+import os, tempfile, time
+import atune
+tmp = tempfile.TemporaryDirectory()
+path = os.path.join(tmp.name, "stopped.atj")
+study = atune.create_study(storage=path, direction="minimize", seed=0)
+def objective(trial):
+    study.stop()
+    time.sleep(2.5)  # spans at least one 1 s lease renewal
+    return trial.suggest_float("x", 0.0, 1.0)
+study.optimize(objective, n_trials=5)
+"#,
+        );
+        (
+            module.getattr("path").unwrap().extract().unwrap(),
+            module.getattr("tmp").unwrap().unbind(),
+        )
+    });
+    let finished = SystemClock::new().now_millis();
+    let storage = Arc::new(JournalStorage::try_new(&path).unwrap());
+    let summaries = storage.list_studies().unwrap();
+    let study = atune_facade::Study::builder()
+        .storage(storage)
+        .load(summaries[0].id)
+        .unwrap();
+    let view = study.view().unwrap();
+    let trials: Vec<_> = view.all().collect();
+    assert_eq!(trials.len(), 1, "stop() ends the run after one trial");
+    let heartbeat = trials[0]
+        .heartbeat_millis
+        .expect("a renewed trial records a heartbeat");
+    assert!(
+        heartbeat >= trials[0].created_at_millis && heartbeat <= finished,
+        "heartbeat {heartbeat} must be a wall-clock time between the trial's creation ({}) and \
+         the end of the run ({finished})",
+        trials[0].created_at_millis
+    );
+    drop(study);
+    Python::attach(|py| tmp.call_method0(py, "cleanup").unwrap());
+}
+
+/// A `stop()` raised while `optimize` is still setting up, here from the
+/// `callbacks=` iterable's `__iter__`, ends the run before its first trial,
+/// as it did when the stop travelled through the run clock.
+#[test]
+fn stop_during_optimize_setup_runs_no_trial() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"stop_during_setup",
+            cr#"
+import atune
+study = atune.create_study(direction="minimize", seed=0)
+calls = {"objective": 0, "callback": 0}
+def callback(study, trial):
+    calls["callback"] += 1
+class StoppingCallbacks:
+    def __iter__(self):
+        study.stop()
+        return iter([callback])
+def objective(trial):
+    calls["objective"] += 1
+    return trial.suggest_float("x", 0.0, 1.0)
+study.optimize(objective, n_trials=5, callbacks=StoppingCallbacks())
+stopped = (len(study.trials), calls["objective"], calls["callback"])
+# The request belonged to that run: the next one starts unstopped.
+study.optimize(objective, n_trials=2)
+"#,
+        );
+        let stopped: (usize, usize, usize) = module.getattr("stopped").unwrap().extract().unwrap();
+        assert_eq!(
+            stopped,
+            (0, 0, 0),
+            "a stop() during setup must start no trial, objective or callback"
+        );
+        let after = module
+            .getattr("study")
+            .unwrap()
+            .getattr("trials")
+            .unwrap()
+            .len()
+            .unwrap();
+        assert_eq!(after, 2, "the next optimize must not inherit the stop");
+    });
+}
+
 /// 46. `Study.stop()` from inside a **callback** ends the run, with
 ///     `n_trials=None` — the two features that only compose if the callback runs
 ///     before the next `ask`.

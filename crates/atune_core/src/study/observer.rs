@@ -145,10 +145,13 @@ pub enum StudyEvent {
 /// `panic = "abort"`, a panic aborts the process.
 ///
 /// Events can be delivered from inside the study's finalization, so an
-/// observer must not block on a [`Study::optimize`](crate::study::Study::optimize)
-/// of the same study (for example by joining the thread running it): that
-/// loop's `ask` is refused with backpressure until delivery returns, and it
-/// retries rather than fails, so neither ever finishes.
+/// observer must not wait on the study's workers: not on a
+/// [`Study::optimize`](crate::study::Study::optimize) of the same study (for
+/// example by joining the thread running it), whose `ask` is refused with
+/// backpressure until delivery returns and retries rather than fails, and not
+/// on a thread using one of the study's live
+/// [`TrialCtx`](crate::objective::TrialCtx) values, whose suggest and report
+/// calls wait until delivery returns. Either way neither ever finishes.
 pub trait StudyObserver: Send + Sync {
     /// Handles one committed lifecycle event.
     fn on_event(&self, event: &StudyEvent);

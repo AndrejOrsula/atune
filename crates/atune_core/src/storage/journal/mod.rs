@@ -164,9 +164,9 @@ pub use log::Durability;
 pub use options::JournalOptions;
 
 pub use journal_storage::JournalStorage;
-use journal_storage::sibling;
 #[cfg(all(test, unix))]
 use journal_storage::{cleanup_import_shadow, create_import_shadow};
+use journal_storage::{scan_beside, sibling};
 #[cfg(test)]
 use options::{DEFAULT_LOCK_GRACE_MILLIS, DEFAULT_LOCK_TIMEOUT_MILLIS};
 

@@ -2,7 +2,7 @@
 //! into: studies, trials and parameters as recorded, with the admission
 //! accounting that bounds their growth before destination reconstruction.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use atune_core::error::Result;
 use atune_core::study::Direction;
@@ -12,6 +12,7 @@ use super::super::mapping::{OP_CREATE_STUDY, OP_CREATE_TRIAL, OP_SET_STUDY_USER_
 use super::importer;
 use super::importer::{
     IMPORT_MODEL_BYTES_RESOURCE, IMPORT_MODEL_ENTRIES_RESOURCE, ImportOptions, ImportReport,
+    STATE_COMPLETE, STATE_FAIL, STATE_PRUNED, STATE_RUNNING,
 };
 use super::input;
 
@@ -70,10 +71,24 @@ impl PendingTrial {
 }
 
 /// The source model folded incrementally while the journal is decoded.
+///
+/// It replays the journal as Optuna 5.0.0's `JournalStorageReplayResult`
+/// (`optuna/storages/journal/_storage.py`) does: Optuna appends an
+/// operation before replaying it, so a journal it wrote holds operations its
+/// own replay rejects, and every rejection rule is mirrored here. `studies` and
+/// `trials` are indexed by Optuna's study and trial ids, so an operation Optuna
+/// rejects must not take an index.
 #[derive(Debug)]
 pub(super) struct PendingModel {
     pub(super) studies: Vec<PendingStudy>,
     pub(super) trials: Vec<PendingTrial>,
+    /// The names of the studies not deleted. Their bytes are admitted once,
+    /// with the study.
+    live_study_names: BTreeSet<String>,
+    /// Per (study, parameter name), the lowest trial index holding the
+    /// parameter: the trial whose distribution `_apply_set_trial_param` checks
+    /// a new one against. One key per admitted parameter name at most.
+    param_holders: BTreeMap<(usize, String), usize>,
     admission: ModelAdmission,
 }
 
@@ -82,6 +97,8 @@ impl PendingModel {
         Self {
             studies: Vec::new(),
             trials: Vec::new(),
+            live_study_names: BTreeSet::new(),
+            param_holders: BTreeMap::new(),
             admission: ModelAdmission {
                 max_entries: options.model_entries,
                 entries: 0,
@@ -286,156 +303,442 @@ fn json_string_len(value: &str) -> Result<usize> {
 #[derive(Debug)]
 pub(super) struct PendingParam {
     pub(super) name: String,
-    pub(super) distribution: Option<Value>,
-    pub(super) internal: Option<f64>,
+    pub(super) distribution: Value,
+    pub(super) internal: f64,
 }
 
-/// Folds one decoded operation into the pending study/trial model.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the parser performs one ordered pass over dependent Optuna journal records"
-)]
+/// Folds one decoded operation into the pending study/trial model, dispatching
+/// on the op code as Optuna's `JournalStorageReplayResult.apply_logs` does.
 pub(super) fn build_model_op(
     op: &Value,
     model: &mut PendingModel,
     report: &mut ImportReport,
 ) -> Result<()> {
     match op.get("op_code").and_then(Value::as_i64) {
-        Some(OP_CREATE_STUDY) => {
-            let name = op
-                .get("study_name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| importer::malformed("CREATE_STUDY has no string study_name"))?
-                .to_owned();
-            let directions = parse_directions(op.get("directions"), &mut model.admission)?;
-            model.admission.admit_entries(1)?;
-            model.admission.admit_bytes(name.len())?;
-            model.studies.push(PendingStudy {
-                name,
-                directions,
-                user_attrs: Vec::new(),
-                deleted: false,
-            });
-        }
-        Some(OP_DELETE_STUDY) => {
-            let index = study_index(op)
-                .ok_or_else(|| importer::malformed("DELETE_STUDY has no valid study_id"))?;
-            let study = model.studies.get_mut(index).ok_or_else(|| {
-                importer::malformed("DELETE_STUDY references an unknown study_id")
-            })?;
-            study.deleted = true;
-            report.incompatible(&format!("study {index}"), "deleted study is not imported");
-        }
-        Some(OP_SET_STUDY_USER_ATTR) => {
-            let index = study_index(op)
-                .ok_or_else(|| importer::malformed("SET_STUDY_USER_ATTR has no valid study_id"))?;
-            let study = model.studies.get_mut(index).ok_or_else(|| {
-                importer::malformed("SET_STUDY_USER_ATTR references an unknown study_id")
-            })?;
-            let attrs = attr_map(op, "user_attr", "user_attr_str")?;
-            for (key, value) in attrs {
-                model.admission.admit_entries(1)?;
-                model.admission.admit_bytes(key.len())?;
-                model.admission.admit_json(value)?;
-                study.user_attrs.push((key.clone(), value.clone()));
-            }
-        }
-        Some(OP_SET_STUDY_SYSTEM_ATTR) => {
-            let index = study_index(op).ok_or_else(|| {
-                importer::malformed("SET_STUDY_SYSTEM_ATTR has no valid study_id")
-            })?;
-            if model.studies.get(index).is_none() {
-                return Err(importer::malformed(
-                    "SET_STUDY_SYSTEM_ATTR references an unknown study_id",
-                ));
-            }
-            attr_map(op, "system_attr", "system_attr_str")?;
-            report.incompatible(
-                "study system attr",
-                "Optuna sampler state has no atune representation",
-            );
-        }
-        Some(OP_CREATE_TRIAL) => {
-            let study = study_index(op)
-                .ok_or_else(|| importer::malformed("CREATE_TRIAL has no valid study_id"))?;
-            model.admission.admit_entries(1)?;
-            let mut trial = PendingTrial::new(study);
-            if is_template_form(op) {
-                populate_template(&mut trial, op, report, &mut model.admission)?;
-            }
-            model.trials.push(trial);
-        }
-        Some(OP_SET_TRIAL_PARAM) => {
-            let trial_id = trial_index(op).ok_or_else(|| {
-                importer::malformed("SET_TRIAL_PARAM references an unknown trial_id")
-            })?;
-            let param = param_from_op(op, &mut model.admission)?;
-            model.admission.admit_entries(1)?;
-            let trial = model.trials.get_mut(trial_id).ok_or_else(|| {
-                importer::malformed("SET_TRIAL_PARAM references an unknown trial_id")
-            })?;
-            trial.params.push(param);
-        }
-        Some(OP_SET_TRIAL_STATE_VALUES) => {
-            let trial_id = trial_index(op).ok_or_else(|| {
-                importer::malformed("SET_TRIAL_STATE_VALUES references an unknown trial_id")
-            })?;
-            let state = op.get("state").and_then(Value::as_i64).ok_or_else(|| {
-                importer::malformed("SET_TRIAL_STATE_VALUES has no integer state")
-            })?;
-            let objective =
-                importer::parse_optional_values(op.get("values"), &mut model.admission)?;
-            let trial = model.trials.get_mut(trial_id).ok_or_else(|| {
-                importer::malformed("SET_TRIAL_STATE_VALUES references an unknown trial_id")
-            })?;
-            trial.state = Some(state);
-            trial.objective = objective;
-        }
+        Some(OP_CREATE_STUDY) => apply_create_study(op, model),
+        Some(OP_DELETE_STUDY) => apply_delete_study(op, model, report),
+        Some(OP_SET_STUDY_USER_ATTR) => apply_set_study_user_attr(op, model),
+        Some(OP_SET_STUDY_SYSTEM_ATTR) => apply_set_study_system_attr(op, model, report),
+        Some(OP_CREATE_TRIAL) => apply_create_trial(op, model, report),
+        Some(OP_SET_TRIAL_PARAM) => apply_set_trial_param(op, model, report),
+        Some(OP_SET_TRIAL_STATE_VALUES) => apply_set_trial_state_values(op, model, report),
         Some(OP_SET_TRIAL_INTERMEDIATE_VALUE) => {
-            apply_intermediate_op(op, &mut model.trials, &mut model.admission)?;
+            apply_set_trial_intermediate_value(op, model, report)
         }
-        Some(OP_SET_TRIAL_USER_ATTR) => {
-            let trial_id = trial_index(op).ok_or_else(|| {
-                importer::malformed("SET_TRIAL_USER_ATTR references an unknown trial_id")
-            })?;
-            let trial = model.trials.get_mut(trial_id).ok_or_else(|| {
-                importer::malformed("SET_TRIAL_USER_ATTR references an unknown trial_id")
-            })?;
-            let attrs = attr_map(op, "user_attr", "user_attr_str")?;
-            for (key, value) in attrs {
-                model.admission.admit_entries(1)?;
-                model.admission.admit_bytes(key.len())?;
-                model.admission.admit_json(value)?;
-                trial.user_attrs.push((key.clone(), value.clone()));
-            }
+        Some(OP_SET_TRIAL_USER_ATTR) => apply_set_trial_user_attr(op, model, report),
+        Some(OP_SET_TRIAL_SYSTEM_ATTR) => apply_set_trial_system_attr(op, model, report),
+        Some(OP_DISCARD_TRIALS) => apply_discard_trials(op, model, report),
+        Some(other) => {
+            report.incompatible(
+                &format!("op code {other}"),
+                "Optuna operation is not represented by atune",
+            );
+            Ok(())
         }
-        Some(OP_SET_TRIAL_SYSTEM_ATTR) => {
-            let trial_id = trial_index(op).ok_or_else(|| {
-                importer::malformed("SET_TRIAL_SYSTEM_ATTR references an unknown trial_id")
-            })?;
-            let trial = model.trials.get_mut(trial_id).ok_or_else(|| {
-                importer::malformed("SET_TRIAL_SYSTEM_ATTR references an unknown trial_id")
-            })?;
-            let attrs = attr_map(op, "system_attr", "system_attr_str")?;
-            retain_system_attrs(
-                trial,
-                attrs,
-                op.get("system_attr_str").is_some(),
-                report,
-                &mut model.admission,
-            )?;
-        }
-        Some(OP_DISCARD_TRIALS) => {
-            validate_discard_trials(op, model.trials.len())?;
-            report.note("DISCARD_TRIALS (op 10) skipped; trials kept, matching Optuna 5 and rustuna default replay");
-        }
-        Some(other) => report.incompatible(
-            &format!("op code {other}"),
-            "Optuna operation is not represented by atune",
-        ),
-        None => return Err(importer::malformed("operation has no integer op_code")),
+        None => Err(importer::malformed("operation has no integer op_code")),
+    }
+}
+
+/// `CREATE_STUDY` (op 0).
+fn apply_create_study(op: &Value, model: &mut PendingModel) -> Result<()> {
+    let name = op
+        .get("study_name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| importer::malformed("CREATE_STUDY has no string study_name"))?
+        .to_owned();
+    let directions = parse_directions(op.get("directions"), &mut model.admission)?;
+    // `_apply_create_study`: a name a live study holds is a
+    // `create_study(load_if_exists=True)` resume or a lost creation race, and
+    // takes no study id.
+    if model.live_study_names.contains(&name) {
+        return Ok(());
+    }
+    model.admission.admit_entries(1)?;
+    model.admission.admit_bytes(name.len())?;
+    model.live_study_names.insert(name.clone());
+    model.studies.push(PendingStudy {
+        name,
+        directions,
+        user_attrs: Vec::new(),
+        deleted: false,
+    });
+    Ok(())
+}
+
+/// `DELETE_STUDY` (op 1).
+fn apply_delete_study(
+    op: &Value,
+    model: &mut PendingModel,
+    report: &mut ImportReport,
+) -> Result<()> {
+    let index =
+        study_index(op).ok_or_else(|| importer::malformed("DELETE_STUDY has no valid study_id"))?;
+    let study = model
+        .studies
+        .get_mut(index)
+        .ok_or_else(|| importer::malformed("DELETE_STUDY references an unknown study_id"))?;
+    if !study.deleted {
+        model.live_study_names.remove(&study.name);
+    }
+    study.deleted = true;
+    report.incompatible(&format!("study {index}"), "deleted study is not imported");
+    Ok(())
+}
+
+/// `SET_STUDY_USER_ATTR` (op 2).
+fn apply_set_study_user_attr(op: &Value, model: &mut PendingModel) -> Result<()> {
+    let index = study_index(op)
+        .ok_or_else(|| importer::malformed("SET_STUDY_USER_ATTR has no valid study_id"))?;
+    let study = model
+        .studies
+        .get_mut(index)
+        .ok_or_else(|| importer::malformed("SET_STUDY_USER_ATTR references an unknown study_id"))?;
+    let attrs = attr_map(op, "user_attr", "user_attr_str")?;
+    retain_user_attrs(&mut study.user_attrs, attrs, &mut model.admission)
+}
+
+/// `SET_STUDY_SYSTEM_ATTR` (op 3): validated, then skipped.
+fn apply_set_study_system_attr(
+    op: &Value,
+    model: &PendingModel,
+    report: &mut ImportReport,
+) -> Result<()> {
+    let index = study_index(op)
+        .ok_or_else(|| importer::malformed("SET_STUDY_SYSTEM_ATTR has no valid study_id"))?;
+    if model.studies.get(index).is_none() {
+        return Err(importer::malformed(
+            "SET_STUDY_SYSTEM_ATTR references an unknown study_id",
+        ));
+    }
+    attr_map(op, "system_attr", "system_attr_str")?;
+    report.incompatible(
+        "study system attr",
+        "Optuna sampler state has no atune representation",
+    );
+    Ok(())
+}
+
+/// `CREATE_TRIAL` (op 4), in either form.
+fn apply_create_trial(
+    op: &Value,
+    model: &mut PendingModel,
+    report: &mut ImportReport,
+) -> Result<()> {
+    let study =
+        study_index(op).ok_or_else(|| importer::malformed("CREATE_TRIAL has no valid study_id"))?;
+    // `_apply_create_trial`: a trial of a deleted study takes no trial id, so
+    // later trial ids stay Optuna's.
+    if model.studies.get(study).is_some_and(|study| study.deleted) {
+        report.note("CREATE_TRIAL for a deleted study skipped, as Optuna 5 replays it");
+        return Ok(());
+    }
+    model.admission.admit_entries(1)?;
+    let mut trial = PendingTrial::new(study);
+    if is_template_form(op) {
+        populate_template(&mut trial, op, report, &mut model.admission)?;
+    }
+    let trial_id = model.trials.len();
+    for param in &trial.params {
+        hold_param(&mut model.param_holders, study, &param.name, trial_id);
+    }
+    model.trials.push(trial);
+    Ok(())
+}
+
+/// `SET_TRIAL_PARAM` (op 5).
+fn apply_set_trial_param(
+    op: &Value,
+    model: &mut PendingModel,
+    report: &mut ImportReport,
+) -> Result<()> {
+    let Some(trial_id) = updatable_trial(op, &model.trials, "SET_TRIAL_PARAM", report)? else {
+        return Ok(());
+    };
+    let param = param_from_op(op, &mut model.admission)?;
+    let study = model.trials[trial_id].study;
+    if !param_is_compatible(model, study, &param) {
+        report.note(
+            "SET_TRIAL_PARAM incompatible with the study's distribution skipped, \
+             as Optuna 5 replays it",
+        );
+        return Ok(());
+    }
+    model.admission.admit_entries(1)?;
+    hold_param(&mut model.param_holders, study, &param.name, trial_id);
+    model.trials[trial_id].params.push(param);
+    Ok(())
+}
+
+/// `SET_TRIAL_STATE_VALUES` (op 6).
+fn apply_set_trial_state_values(
+    op: &Value,
+    model: &mut PendingModel,
+    report: &mut ImportReport,
+) -> Result<()> {
+    let Some(trial_id) = updatable_trial(op, &model.trials, "SET_TRIAL_STATE_VALUES", report)?
+    else {
+        return Ok(());
+    };
+    let state = op
+        .get("state")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| importer::malformed("SET_TRIAL_STATE_VALUES has no integer state"))?;
+    // `_apply_set_trial_state_values`: RUNNING on a running trial is the pop of
+    // a trial another worker already runs, rejected whole. A trial
+    // created without a state is running.
+    let running = model.trials[trial_id]
+        .state
+        .is_none_or(|current| current == STATE_RUNNING);
+    if state == STATE_RUNNING && running {
+        report.note("SET_TRIAL_STATE_VALUES re-RUNNING skipped, as Optuna 5 replays it");
+        return Ok(());
+    }
+    let objective = importer::parse_optional_values(op.get("values"), &mut model.admission)?;
+    let trial = &mut model.trials[trial_id];
+    trial.state = Some(state);
+    // Optuna assigns `values` only when the operation carries some.
+    if objective.is_some() {
+        trial.objective = objective;
     }
     Ok(())
+}
+
+/// `SET_TRIAL_INTERMEDIATE_VALUE` (op 7).
+fn apply_set_trial_intermediate_value(
+    op: &Value,
+    model: &mut PendingModel,
+    report: &mut ImportReport,
+) -> Result<()> {
+    if updatable_trial(op, &model.trials, "SET_TRIAL_INTERMEDIATE_VALUE", report)?.is_some() {
+        apply_intermediate_op(op, &mut model.trials, &mut model.admission)?;
+    }
+    Ok(())
+}
+
+/// `SET_TRIAL_USER_ATTR` (op 8).
+fn apply_set_trial_user_attr(
+    op: &Value,
+    model: &mut PendingModel,
+    report: &mut ImportReport,
+) -> Result<()> {
+    let Some(trial_id) = updatable_trial(op, &model.trials, "SET_TRIAL_USER_ATTR", report)? else {
+        return Ok(());
+    };
+    let attrs = attr_map(op, "user_attr", "user_attr_str")?;
+    retain_user_attrs(
+        &mut model.trials[trial_id].user_attrs,
+        attrs,
+        &mut model.admission,
+    )
+}
+
+/// `SET_TRIAL_SYSTEM_ATTR` (op 9): constraints kept, other keys skipped.
+fn apply_set_trial_system_attr(
+    op: &Value,
+    model: &mut PendingModel,
+    report: &mut ImportReport,
+) -> Result<()> {
+    let Some(trial_id) = updatable_trial(op, &model.trials, "SET_TRIAL_SYSTEM_ATTR", report)?
+    else {
+        return Ok(());
+    };
+    let attrs = attr_map(op, "system_attr", "system_attr_str")?;
+    retain_system_attrs(
+        &mut model.trials[trial_id],
+        attrs,
+        op.get("system_attr_str").is_some(),
+        report,
+        &mut model.admission,
+    )
+}
+
+/// `DISCARD_TRIALS` (op 10, rustuna only): validated, then skipped.
+fn apply_discard_trials(op: &Value, model: &PendingModel, report: &mut ImportReport) -> Result<()> {
+    validate_discard_trials(op, model.trials.len())?;
+    report.note(
+        "DISCARD_TRIALS (op 10) skipped; trials kept, matching Optuna 5 and rustuna default replay",
+    );
+    Ok(())
+}
+
+/// Admits and appends one user-attr map, in source order.
+fn retain_user_attrs(
+    retained: &mut Vec<(String, Value)>,
+    attrs: &serde_json::Map<String, Value>,
+    admission: &mut ModelAdmission,
+) -> Result<()> {
+    for (key, value) in attrs {
+        admission.admit_entries(1)?;
+        admission.admit_bytes(key.len())?;
+        admission.admit_json(value)?;
+        retained.push((key.clone(), value.clone()));
+    }
+    Ok(())
+}
+
+/// Optuna's `_trial_exists_and_updatable`: the index of the trial an update
+/// names, or `None` once that trial finished, when Optuna's replay ignores the
+/// update. An unknown trial id stays malformed source data.
+fn updatable_trial(
+    op: &Value,
+    trials: &[PendingTrial],
+    op_name: &str,
+    report: &mut ImportReport,
+) -> Result<Option<usize>> {
+    let trial_id = trial_index(op)
+        .filter(|&trial_id| trial_id < trials.len())
+        .ok_or_else(|| importer::malformed(format!("{op_name} references an unknown trial_id")))?;
+    if matches!(
+        trials[trial_id].state,
+        Some(STATE_COMPLETE | STATE_PRUNED | STATE_FAIL)
+    ) {
+        report.note(format!(
+            "{op_name} after the trial finished skipped, as Optuna 5 replays it"
+        ));
+        return Ok(None);
+    }
+    Ok(Some(trial_id))
+}
+
+/// Records `trial_id` as holding `name` in `study` if no earlier trial does.
+fn hold_param(
+    holders: &mut BTreeMap<(usize, String), usize>,
+    study: usize,
+    name: &str,
+    trial_id: usize,
+) {
+    holders
+        .entry((study, name.to_owned()))
+        .and_modify(|holder| *holder = (*holder).min(trial_id))
+        .or_insert(trial_id);
+}
+
+/// `_apply_set_trial_param`: a parameter is set only if its distribution is
+/// compatible (`check_distribution_compatibility`) with the one recorded by the
+/// study's earliest trial that holds the parameter.
+fn param_is_compatible(model: &PendingModel, study: usize, param: &PendingParam) -> bool {
+    let Some(&holder) = model.param_holders.get(&(study, param.name.clone())) else {
+        return true;
+    };
+    // The holder records the name by construction; its last write wins, as
+    // Optuna's params dict keeps it.
+    model.trials[holder]
+        .params
+        .iter()
+        .rev()
+        .find(|recorded| recorded.name == param.name)
+        .is_none_or(|recorded| {
+            distributions_compatible(&recorded.distribution, &param.distribution)
+        })
+}
+
+/// Optuna 5.0.0's `check_distribution_compatibility` over two distribution
+/// documents: the same class, the same `log` for a float or int, and equal
+/// choices for a categorical. A field this cannot read counts as compatible,
+/// so the malformed document still fails its own validation.
+fn distributions_compatible(old: &Value, new: &Value) -> bool {
+    let (Some(name), Some(new_name)) = (
+        old.get("name").and_then(Value::as_str),
+        new.get("name").and_then(Value::as_str),
+    ) else {
+        return true;
+    };
+    if name != new_name {
+        return false;
+    }
+    match name {
+        "FloatDistribution" | "IntDistribution" => {
+            equal_where_readable(log_flag(old), log_flag(new), |old, new| old == new)
+        }
+        "CategoricalDistribution" => {
+            equal_where_readable(choices(old), choices(new), choices_equal)
+        }
+        _ => true,
+    }
+}
+
+/// `equal` over two readable fields; an unreadable one counts as equal.
+fn equal_where_readable<T>(
+    old: Option<T>,
+    new: Option<T>,
+    equal: impl FnOnce(T, T) -> bool,
+) -> bool {
+    match (old, new) {
+        (Some(old), Some(new)) => equal(old, new),
+        _ => true,
+    }
+}
+
+/// `CategoricalDistribution.__eq__` over the choices.
+fn choices_equal(old: &[Value], new: &[Value]) -> bool {
+    old.len() == new.len() && old.iter().zip(new).all(|(old, new)| python_equal(old, new))
+}
+
+/// A float or int distribution document's `log`: absent is the constructor
+/// default `False`; `None` if unreadable.
+fn log_flag(document: &Value) -> Option<bool> {
+    match document.get("attributes")?.get("log") {
+        None => Some(false),
+        Some(Value::Bool(log)) => Some(*log),
+        Some(_) => None,
+    }
+}
+
+/// A categorical distribution document's choices, if readable.
+fn choices(document: &Value) -> Option<&[Value]> {
+    document
+        .get("attributes")?
+        .get("choices")?
+        .as_array()
+        .map(Vec::as_slice)
+}
+
+/// Python `==` between two JSON scalar choices, as `_categorical_choice_equal`
+/// applies it: `True == 1 == 1.0`, an integer equals a float only exactly, and
+/// the sanitized non-finite markers (NaN equal to NaN there) compare as strings.
+fn python_equal(left: &Value, right: &Value) -> bool {
+    match (python_number(left), python_number(right)) {
+        (Some(left), Some(right)) => numbers_equal(left, right),
+        (None, None) => left == right,
+        _ => false,
+    }
+}
+
+/// A bool or number choice as Python's numeric tower sees it: its integer
+/// value, if integral in JSON, and its float value.
+fn python_number(value: &Value) -> Option<(Option<i128>, f64)> {
+    match value {
+        Value::Bool(flag) => Some((Some(i128::from(*flag)), f64::from(u8::from(*flag)))),
+        Value::Number(number) => Some((
+            number
+                .as_i64()
+                .map(i128::from)
+                .or_else(|| number.as_u64().map(i128::from)),
+            number.as_f64()?,
+        )),
+        _ => None,
+    }
+}
+
+/// Python `==` between two [`python_number`]s.
+///
+/// Python's `int == float` is exact. A JSON number is finite, and the integer
+/// is an `i64` or `u64`: a whole float outside that range saturates the cast
+/// to an `i128` bound no such integer reaches.
+#[expect(
+    clippy::float_cmp,
+    clippy::cast_possible_truncation,
+    reason = "Python's `==` between two floats is exact, and so is choice equality; \
+              a saturating cast of a whole float is exact inside the integer's range"
+)]
+fn numbers_equal(left: (Option<i128>, f64), right: (Option<i128>, f64)) -> bool {
+    match (left, right) {
+        ((Some(left), _), (Some(right), _)) => left == right,
+        ((Some(integer), _), (None, float)) | ((None, float), (Some(integer), _)) => {
+            float.fract() == 0.0 && float as i128 == integer
+        }
+        ((None, left), (None, right)) => left == right,
+    }
 }
 
 /// Selects rustuna string attrs in preference to its JSON dummy map.
@@ -542,6 +845,26 @@ fn param_from_op(op: &Value, admission: &mut ModelAdmission) -> Result<PendingPa
         .and_then(Value::as_str)
         .ok_or_else(|| importer::malformed("SET_TRIAL_PARAM has no string param_name"))?;
     validate_param_name(name)?;
+    let distribution = op_distribution(op, name, admission)?;
+    let internal = op
+        .get("param_value_internal")
+        .and_then(importer::tolerant_f64)
+        .ok_or_else(|| {
+            importer::malformed(format!("param `{name}` has no numeric internal value"))
+        })?;
+    admission.admit_bytes(name.len())?;
+    if let Some(internal) = op.get("param_value_internal") {
+        admission.admit_json(internal)?;
+    }
+    Ok(PendingParam {
+        name: name.to_owned(),
+        distribution,
+        internal,
+    })
+}
+
+/// Parses and admits a `SET_TRIAL_PARAM` op's stringified distribution.
+fn op_distribution(op: &Value, name: &str, admission: &mut ModelAdmission) -> Result<Value> {
     let distribution_text = op
         .get("distribution")
         .and_then(Value::as_str)
@@ -559,21 +882,7 @@ fn param_from_op(op: &Value, admission: &mut ModelAdmission) -> Result<PendingPa
         ))
     })?;
     admission.admit_json(&distribution)?;
-    let internal = op
-        .get("param_value_internal")
-        .and_then(importer::tolerant_f64)
-        .ok_or_else(|| {
-            importer::malformed(format!("param `{name}` has no numeric internal value"))
-        })?;
-    admission.admit_bytes(name.len())?;
-    if let Some(internal) = op.get("param_value_internal") {
-        admission.admit_json(internal)?;
-    }
-    Ok(PendingParam {
-        name: name.to_owned(),
-        distribution: Some(distribution),
-        internal: Some(internal),
-    })
+    Ok(distribution)
 }
 
 /// Applies a `SET_TRIAL_INTERMEDIATE_VALUE` op and rejects malformed fields.
@@ -679,12 +988,12 @@ fn populate_template(
         admission.admit_json(internal)?;
         trial.params.push(PendingParam {
             name: name.clone(),
-            distribution: Some(distribution),
-            internal: Some(importer::tolerant_f64(internal).ok_or_else(|| {
+            distribution,
+            internal: importer::tolerant_f64(internal).ok_or_else(|| {
                 importer::malformed(format!(
                     "template param `{name}` has no numeric internal value"
                 ))
-            })?),
+            })?,
         });
     }
     if distributions.keys().any(|name| !params.contains_key(name)) {

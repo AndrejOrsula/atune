@@ -326,11 +326,14 @@ pub trait Scheduler: Send + Sync {
     /// to wake a paused trial (by returning
     /// [`Command::ResumeTrial`]). The default does nothing.
     ///
-    /// This runs inside the study's finalization. It must not block on a
+    /// This runs inside the study's finalization, so it must not wait on the
+    /// study's workers: not on a
     /// [`Study::optimize`](crate::study::Study::optimize) of the same study
-    /// (for example by joining the thread running it): that loop's `ask` is
-    /// refused with backpressure until this returns, and it retries rather
-    /// than fails, so neither ever finishes.
+    /// (for example by joining the thread running it), whose `ask` is refused
+    /// with backpressure until this returns and retries rather than fails,
+    /// and not on a thread using one of the study's live
+    /// [`TrialCtx`](crate::objective::TrialCtx) values, whose suggest and
+    /// report calls wait until this returns. Either way neither ever finishes.
     ///
     /// # What is visible for a fanned trial
     ///

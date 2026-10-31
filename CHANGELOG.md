@@ -38,7 +38,7 @@ full.
 - **Reinforcement-learning protocol**: rung-synchronous multi-seed fans,
   held-out re-evaluation, and an in-loop online tuner.
 - **Storage**: in-memory, a native journal, SQLite, and `atune serve` for
-  remote workers, with Optuna 5.0.0 journal and RDB import and export.
+  remote workers, with Optuna 5.0.0 journal import and export and RDB export.
 - **Tools**: the `atune` CLI (`run`, `ask`/`tell`, `top`, `report`, `doctor`,
   `importance`, `recipe`, `serve`, and more), PED-ANOVA importance, a study
   viewer, a live browser demo, and a spacedeck executor.
@@ -66,7 +66,7 @@ full.
   is Unreleased and does not bump workspace crate versions. Infallible static
   factories also use `new` or descriptive `new_with_*` names, including
   `Budget::new_with_trials` and `Qmc::new_with_halton`.
-- The native journal is format v6: an append writes one immutable
+- The native journal moved to format v6, then v7 (next entry): an append writes one immutable
   extent to the writer's own data file under `<journal>.d/` plus a bounded
   head, instead of rewriting the whole file, so append cost no longer grows
   with history. A writable open migrates a v1–v5 journal once; stop every
@@ -78,7 +78,16 @@ full.
   trials no longer exhaust those caps. `JournalStorage::compact` compacts on
   demand; `JournalOptions::compaction(false)` turns the automatic one off.
   New journals are v7, a v6 journal stays v6 until its first compaction, and
-  a build that predates v7 refuses a v7 journal.
+  a build that predates v7 refuses a v7 journal. A state that would not load
+  under the writer's own caps does not compact, and the write fails with the
+  cap's `ResourceLimit`.
+- The journal caps are options of every opener: `--journal-max-records`
+  and `--journal-max-bytes` on each `atune` subcommand that opens a study,
+  `journal_max_records=` and `journal_max_bytes=` on `atune.create_study` and
+  `atune.load_study`, and `atune::open_storage_with_options` and
+  `open_storage_read_only_with_options` in Rust. A journal does not record its
+  caps, so every opener of a journal grown past the defaults passes the same
+  values; a cap given for a spec other than a `*.atj` journal is refused.
 - Sampler defaults: `Tpe::new()` is multivariate, with discrete
   kernels, log-space scoring, the linear good-set split, Optuna's bandwidths,
   and sharpening on (it stands aside once an open range grows);

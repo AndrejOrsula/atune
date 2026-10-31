@@ -14,7 +14,7 @@ use std::io::BufReader;
 use atune::optuna_compat;
 
 use crate::cli::ImportArgs;
-use crate::common::{CliError, CliResult};
+use crate::common::{self, CliError, CliResult};
 
 /// Runs `atune import`.
 ///
@@ -37,7 +37,7 @@ pub(crate) fn import(args: &ImportArgs) -> CliResult<()> {
         )));
     }
 
-    let storage = atune::open_storage(&args.storage)?;
+    let storage = common::open_storage(&args.storage, &args.journal)?;
     let reader = BufReader::new(File::open(&args.input)?);
     let report = optuna_compat::import_journal(reader, storage.as_ref())?;
 
@@ -47,8 +47,8 @@ pub(crate) fn import(args: &ImportArgs) -> CliResult<()> {
         if report.studies == 1 { "y" } else { "ies" },
         report.trials,
         if report.trials == 1 { "" } else { "s" },
-        crate::common::escape_plain_text(&args.input.display().to_string()),
-        crate::common::escape_plain_text(&args.storage),
+        common::escape_plain_text(&args.input.display().to_string()),
+        common::escape_plain_text(&args.storage),
     );
 
     let skipped = report.skipped_total();
@@ -59,7 +59,7 @@ pub(crate) fn import(args: &ImportArgs) -> CliResult<()> {
             if skipped == 1 { "y" } else { "ies" }
         );
         for note in report.skipped_notes() {
-            let _ = writeln!(output, "  - {}", crate::common::escape_plain_text(&note));
+            let _ = writeln!(output, "  - {}", common::escape_plain_text(&note));
         }
     }
 
@@ -69,5 +69,5 @@ pub(crate) fn import(args: &ImportArgs) -> CliResult<()> {
         "note: imported trials carry import-time timestamps (Optuna's datetimes are not \
          settable through the storage seam), and Optuna RUNNING/paused trials import unfinished."
     );
-    crate::common::write_stdout(&output)
+    common::write_stdout(&output)
 }

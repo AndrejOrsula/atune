@@ -9,8 +9,9 @@ are one study.
 
 ## Give the study a file
 
-An in-memory study dies with the process. A journal-backed one does not: it is an
-append-only file that records every operation, so a later handle re-reads it,
+An in-memory study dies with the process. A journal-backed one does not: it
+records every operation since its last compaction (a compaction folds the
+history into one base record), so a later handle re-reads it,
 continues the trial numbering, restores whatever state the sampler and scheduler
 persisted, and carries on.
 

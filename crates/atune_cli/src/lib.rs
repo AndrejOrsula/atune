@@ -83,12 +83,20 @@ pub fn run() {
     }
 }
 
-/// Installs stderr-only structured diagnostics when `RUST_LOG` opts in.
+/// The diagnostics filter of the `atune` binary, in `tracing-subscriber`'s
+/// `EnvFilter` directive syntax (for example `RUST_LOG=atune=debug`).
+///
+/// Unset or unparsable, the CLI emits no diagnostics. Set, it writes structured
+/// diagnostics to stderr only, so stdout protocols — the value `atune ask`
+/// prints, `--format json` — stay unchanged.
+const ENV_LOG_FILTER: &str = "RUST_LOG";
+
+/// Installs stderr-only structured diagnostics when [`ENV_LOG_FILTER`] opts in.
 ///
 /// The default filter is `off`, preserving every existing CLI stdout/stderr
 /// protocol. A host that already installed a global subscriber keeps it.
 fn init_tracing() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+    let filter = tracing_subscriber::EnvFilter::try_from_env(ENV_LOG_FILTER)
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("off"));
     drop(
         tracing_subscriber::fmt()

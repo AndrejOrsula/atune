@@ -49,16 +49,19 @@ pub(super) fn propose(live: &Distribution, side: Side, factor: f64) -> Proposal 
                 Side::Low => low - delta,
                 Side::High => high + delta,
             };
-            if !delta.is_finite() || !proposed.is_finite() {
+            // Sign barrier: a seed on one side of zero clamps at zero, and a
+            // move that lands exactly on zero freezes there too.
+            // Stepped supports keep their grid, so the clamp snaps to the last
+            // whole step above zero instead of exactly zero. It is checked
+            // before clause 2, so a move that crosses zero by overflowing to
+            // an infinity still stops at the barrier.
+            let crosses_zero = match side {
+                Side::Low => low > 0.0 && proposed <= 0.0,
+                Side::High => high < 0.0 && proposed >= 0.0,
+            };
+            if !crosses_zero && (!delta.is_finite() || !proposed.is_finite()) {
                 return Proposal::Brake(GrowthReason::NotRepresentable);
             }
-            // Sign barrier: a seed on one side of zero clamps at zero. Stepped
-            // supports keep their grid, so the clamp snaps to the last
-            // whole step above zero instead of exactly zero.
-            let crosses_zero = match side {
-                Side::Low => low > 0.0 && proposed < 0.0,
-                Side::High => high < 0.0 && proposed > 0.0,
-            };
             if crosses_zero {
                 let clamped = match (side, step) {
                     (Side::Low, None) => Distribution::Float {
@@ -204,12 +207,49 @@ pub(super) fn propose(live: &Distribution, side: Side, factor: f64) -> Proposal 
             let Some(delta) = steps.checked_mul(grid) else {
                 return Proposal::Brake(GrowthReason::NotRepresentable);
             };
-            let proposed = match side {
-                Side::Low => i128::from(low).checked_sub(delta),
-                Side::High => i128::from(high).checked_add(delta),
+            // An `i128` overflow saturates: it is far outside `i64` either way.
+            let wide = match side {
+                Side::Low => i128::from(low).checked_sub(delta).unwrap_or(i128::MIN),
+                Side::High => i128::from(high).checked_add(delta).unwrap_or(i128::MAX),
             };
+            // Sign barrier, as for floats: a move that would reach
+            // or cross zero lands on the last grid point at or short of it,
+            // judged on the wide bound so a move that also leaves `i64` still
+            // stops at the barrier.
+            let reaches_zero = match side {
+                Side::Low => low > 0 && wide <= 0,
+                Side::High => high < 0 && wide >= 0,
+            };
+            if reaches_zero {
+                // The bound and the whole steps between it and zero, in
+                // `i128` so `-high` cannot overflow.
+                let (bound, toward_zero) = match side {
+                    Side::Low => (i128::from(low), -grid),
+                    Side::High => (i128::from(high), grid),
+                };
+                let steps = bound.abs().div_euclid(grid);
+                if steps < 1 {
+                    // No grid point lies between the bound and zero: freeze
+                    // without counting an expansion.
+                    return Proposal::Brake(GrowthReason::SignBarrier);
+                }
+                // Between the bound and zero, so it narrows back to `i64`.
+                let Ok(clamped) = i64::try_from(bound + steps * toward_zero) else {
+                    return Proposal::Brake(GrowthReason::NotRepresentable);
+                };
+                let (new_low, new_high) = match side {
+                    Side::Low => (clamped, high),
+                    Side::High => (low, clamped),
+                };
+                return Proposal::AtSignBarrier(Distribution::Int {
+                    low: new_low,
+                    high: new_high,
+                    log: false,
+                    step,
+                });
+            }
             // Clause 3: outside `i64` is the brake, not a panic or a wrap.
-            let Some(proposed) = proposed.and_then(|wide| i64::try_from(wide).ok()) else {
+            let Ok(proposed) = i64::try_from(wide) else {
                 return Proposal::Brake(GrowthReason::NotRepresentable);
             };
             let (new_low, new_high, inner) = match side {

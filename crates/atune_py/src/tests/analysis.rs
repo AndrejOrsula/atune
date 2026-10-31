@@ -404,6 +404,8 @@ fn constrained_python_analysis_uses_the_snapshot_population() {
             None,
             None,
             None,
+            None,
+            None,
         )
         .unwrap();
         let study = Bound::new(py, loaded).unwrap();

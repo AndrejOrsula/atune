@@ -26,7 +26,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use atune::optuna_compat;
-use atune::space::{Distribution, ParamValue, Scale};
+use atune::space::{CatChoiceValue, CatChoices, Distribution, ParamValue, Scale};
 use atune::storage::JournalStorage;
 use atune::study::{Direction, Study, StudyConfig, StudyReader};
 use atune::trial::{FrozenTrial, TrialState};
@@ -36,11 +36,21 @@ const STUDY_ID: atune::id::StudyId = atune::id::StudyId::new(0);
 const SINGLE_NAME: &str = "rich-single";
 const MULTI_NAME: &str = "rich-multi";
 
-/// Suggests the four distribution kinds on a fresh context.
+/// Suggests the four distribution kinds on a fresh context, the categorical
+/// both as labels and as typed scalars.
 fn suggest_all(ctx: &mut atune::TrialCtx<'_>) {
     let _ = ctx.suggest_f64("lr", 1e-5..=1e-1, Scale::Log).unwrap();
     let _ = ctx.suggest_int("units", 1..=512, Scale::Linear).unwrap();
     let _ = ctx.suggest_cat("opt", &["adam", "sgd"]).unwrap();
+    let width = Distribution::new_with_categorical_choices(
+        CatChoices::try_new_with_typed_choices([
+            ("32", CatChoiceValue::I64(32)),
+            ("0.5", CatChoiceValue::F64(0.5)),
+            ("True", CatChoiceValue::Bool(true)),
+        ])
+        .unwrap(),
+    );
+    let _ = ctx.suggest("width", &width).unwrap();
     let _ = ctx.suggest_bool("norm").unwrap();
 }
 
@@ -274,7 +284,8 @@ print(json.dumps({
 }
 
 /// atune's own view of a trial's params, rendered the way the export does:
-/// categorical by label, bool as a JSON boolean, numerics as numbers.
+/// categorical by its typed payload, bool as a JSON boolean, numerics as
+/// numbers.
 fn atune_params(trial: &FrozenTrial) -> BTreeMap<String, Value> {
     trial
         .params
@@ -285,9 +296,12 @@ fn atune_params(trial: &FrozenTrial) -> BTreeMap<String, Value> {
                 ParamValue::I64(v) => serde_json::json!(v),
                 ParamValue::Bool(b) => serde_json::json!(b),
                 ParamValue::Cat(index) => match trial.distributions.get(name) {
-                    Some(Distribution::Cat { choices }) => {
-                        serde_json::json!(choices.label(*index).unwrap())
-                    }
+                    Some(Distribution::Cat { choices }) => match choices.value(*index).unwrap() {
+                        CatChoiceValue::Bool(value) => serde_json::json!(value),
+                        CatChoiceValue::I64(value) => serde_json::json!(value),
+                        CatChoiceValue::F64(value) => serde_json::json!(value),
+                        CatChoiceValue::String(value) => serde_json::json!(value),
+                    },
                     _ => panic!("categorical param without a Cat distribution"),
                 },
             };

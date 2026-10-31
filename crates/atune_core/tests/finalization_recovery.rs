@@ -11,7 +11,7 @@ use atune_core::storage::{
     JournalStorage, LeaseObservation, OutboxPhase, ReservationOutcome, ReserveAndCreateRequest,
     Scope, StateBlob, Storage, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
 };
-use atune_core::study::{Study, StudyConfig, StudyView};
+use atune_core::study::{Budget, Study, StudyConfig, StudyView};
 use atune_core::trial::{
     FrozenTrial, TrialDelta, TrialMeta, TrialRecord, TrialState, TrialTemplate,
 };
@@ -566,6 +566,67 @@ fn writable_load_maps_heartbeat_cas_race_to_backpressure() -> Result<()> {
         "writable load must report active-owner backpressure, got {load_error:?}"
     );
     lifecycle.release_finalization(owner)?;
+    Ok(())
+}
+
+/// while another process's finalization owner keeps renewing its claim,
+/// a committed `tell` hands its outbox to recovery, and that recovery reports
+/// the renewal as backpressure. The trial's result is already durable, so
+/// `optimize` keeps spending its budget, and the deferred outboxes drain once
+/// the owner releases.
+#[test]
+fn optimize_outlives_recovery_backpressure_after_a_committed_tell() -> Result<()> {
+    let directory = support::TempDir::new("finalization-optimize-backpressure");
+    let path = directory.join("study.atj").to_string_lossy().into_owned();
+    let base = Arc::new(open_journal(&path, 30)?);
+    let study = Study::builder()
+        .storage(Arc::clone(&base) as Arc<dyn Storage>)
+        .worker(WorkerId::new(30))
+        .budget(Budget::new_with_trials(3))
+        .create(StudyConfig::new("optimize-backpressure"))?;
+    let lifecycle = base
+        .trial_lifecycle()
+        .ok_or(Error::Unsupported("lifecycle".into()))?;
+    let owner = lifecycle.acquire_finalization(FinalizationAcquireRequest::new(study.id()))?;
+    let release = AtomicBool::new(false);
+    let evaluated = AtomicU64::new(0);
+
+    let optimized = std::thread::scope(|scope| {
+        let holder = scope.spawn(|| -> Result<()> {
+            while !release.load(Ordering::SeqCst) {
+                lifecycle.renew_finalization(owner)?;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            lifecycle.release_finalization(owner)
+        });
+        let optimized = study.optimize(|_ctx| {
+            // The second evaluation proves the worker outlived the first
+            // tell's recovery backpressure; the owner may now release.
+            if evaluated.fetch_add(1, Ordering::SeqCst) == 1 {
+                release.store(true, Ordering::SeqCst);
+            }
+            Ok(0.0.into())
+        });
+        release.store(true, Ordering::SeqCst);
+        holder
+            .join()
+            .map_err(|_| Error::Storage("claim holder panicked".into()))??;
+        Ok::<_, Error>(optimized)
+    })?;
+
+    assert!(
+        optimized.is_ok(),
+        "a committed trial's recovery backpressure must not end optimize, got {optimized:?}"
+    );
+    assert_eq!(evaluated.load(Ordering::SeqCst), 3);
+    assert_eq!(study.view()?.completed().count(), 3);
+    assert!(
+        lifecycle
+            .list_outbox()?
+            .iter()
+            .all(|record| record.phase == OutboxPhase::Done),
+        "the deferred outboxes drain once the owner releases"
+    );
     Ok(())
 }
 

@@ -405,15 +405,7 @@ pub fn pareto_front_indices(points: &[Point<'_>], directions: &[Direction]) -> V
 pub(crate) fn constraint_front_indices(constraints: &[&[f64]]) -> Vec<usize> {
     let standings: Vec<Standing> = constraints
         .iter()
-        .map(|values| match Point::new(&[], values).constraints {
-            None => Standing::Undeclared,
-            Some(declared) if constraint::is_feasible(declared) => {
-                Standing::Feasible(declared.len())
-            }
-            Some(declared) => {
-                Standing::Infeasible(declared.len(), ViolationRank::from_constraints(declared))
-            }
-        })
+        .map(|values| Standing::new(values))
         .collect();
 
     // Each declared width's best standing: `None` once a member is feasible,
@@ -455,11 +447,25 @@ pub(crate) fn constraint_front_indices(constraints: &[&[f64]]) -> Vec<usize> {
 }
 
 /// A candidate's standing in the constraint layer of [`constrained_dominates`].
-enum Standing {
+pub(crate) enum Standing {
     /// No constraint vector declared.
     Undeclared,
     /// A declared vector of this width with every value satisfied.
     Feasible(usize),
     /// A declared vector of this width with this violation rank.
     Infeasible(usize, ViolationRank),
+}
+
+impl Standing {
+    /// The standing of one constraint vector; an empty one declared nothing
+    /// ([`Point::new`]).
+    pub(crate) fn new(constraints: &[f64]) -> Self {
+        match Point::new(&[], constraints).constraints {
+            None => Self::Undeclared,
+            Some(declared) if constraint::is_feasible(declared) => Self::Feasible(declared.len()),
+            Some(declared) => {
+                Self::Infeasible(declared.len(), ViolationRank::from_constraints(declared))
+            }
+        }
+    }
 }

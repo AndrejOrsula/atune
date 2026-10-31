@@ -1659,3 +1659,103 @@ print(json.dumps({
     assert result["params"] == ["x"]
     assert result["intermediate_values"] == {"1": 0.5}
     assert result["user_attrs"] == {"probe": 1}
+
+
+def test_installed_wheel_storage_open_lets_other_threads_run(tmp_path: Path) -> None:
+    # The factory side of the probes above: `create_study` and
+    # `load_study` open a `*.atj` journal under its lease, so each one polls
+    # a planted legacy lock and can return only if it let the heartbeat
+    # thread run. A factory that keeps the GIL stops every thread of the
+    # process; a separate process then removes the lock after 5 s, the call
+    # returns with no heartbeat tick inside it, and the assertion names it.
+    result = _run_installed(
+        r"""
+import faulthandler
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import atune
+
+TICKS = 20
+UNLOCK_LATER = (
+    "import pathlib, sys, time; time.sleep(5); "
+    "pathlib.Path(sys.argv[1]).unlink(missing_ok=True)"
+)
+
+faulthandler.dump_traceback_later(60, exit=True)
+journal = Path("study.atj").resolve()
+fresh = Path("fresh.atj").resolve()
+atune.create_study(direction="minimize", storage=str(journal), seed=0)
+ticks_in_call = {}
+
+
+def through_the_lock(name, path, call):
+    lock = Path(str(path) + ".lock")
+    os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    outside = subprocess.Popen(
+        [sys.executable, "-I", "-c", UNLOCK_LATER, str(lock)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    state = {"ticks": 0, "ticks_in_call": 0, "returned": False}
+    armed = threading.Event()
+
+    def heartbeat():
+        armed.wait()
+        while state["ticks"] < TICKS:
+            state["ticks"] += 1
+            if not state["returned"]:
+                state["ticks_in_call"] += 1
+            time.sleep(0.001)
+        lock.unlink(missing_ok=True)
+
+    sys.setswitchinterval(60.0)
+    thread = threading.Thread(target=heartbeat)
+    thread.start()
+    armed.set()
+    study = call()
+    state["returned"] = True
+    thread.join()
+    sys.setswitchinterval(0.005)
+    outside.kill()
+    outside.wait()
+    ticks_in_call[name] = state["ticks_in_call"]
+    return study
+
+
+created = through_the_lock(
+    "create_study",
+    fresh,
+    lambda: atune.create_study(direction="maximize", storage=str(fresh), seed=1),
+)
+loaded = through_the_lock("load_study", journal, lambda: atune.load_study(str(journal)))
+reopened = through_the_lock(
+    "create_study_load_if_exists",
+    journal,
+    lambda: atune.create_study(storage=str(journal), load_if_exists=True),
+)
+faulthandler.cancel_dump_traceback_later()
+print(json.dumps({
+    "ticks_in_call": ticks_in_call,
+    "directions": [
+        created.direction,
+        loaded.direction,
+        reopened.direction,
+    ],
+}))
+""",
+        tmp_path,
+        timeout_seconds=120,
+    )
+    assert result["ticks_in_call"] == {
+        "create_study": 20,
+        "load_study": 20,
+        "create_study_load_if_exists": 20,
+    }
+    assert result["directions"] == ["maximize", "minimize", "minimize"]

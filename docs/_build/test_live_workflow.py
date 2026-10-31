@@ -480,7 +480,8 @@ def test_rust_dependency_inventory_uses_a_pinned_tool() -> None:
         if step.get("name") == "install the pinned cargo-machete"
     )
     assert install == (
-        "cargo install cargo-machete --version ${{ env.CARGO_MACHETE }} --locked"
+        "bash .github/release/install_pinned_tool.sh "
+        '"$RUNNER_TEMP/atune-ci-tools" cargo-machete "$CARGO_MACHETE"'
     )
     run = next(
         step["run"]
@@ -493,7 +494,8 @@ def test_rust_dependency_inventory_uses_a_pinned_tool() -> None:
 def test_secret_scan_is_pinned_redacted_and_covers_full_history() -> None:
     parsed = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     assert parsed["env"]["GITLEAKS_VERSION"] == "8.30.1"
-    assert re.fullmatch(r"[0-9a-f]{64}", parsed["env"]["GITLEAKS_LINUX_X64_SHA256"])
+    for pin in ("GITLEAKS_LINUX_X64_SHA256", "GITLEAKS_LINUX_ARM64_SHA256"):
+        assert re.fullmatch(r"[0-9a-f]{64}", parsed["env"][pin])
     job = parsed["jobs"]["secret_scan"]
     checkout = next(
         step
@@ -506,8 +508,13 @@ def test_secret_scan_is_pinned_redacted_and_covers_full_history() -> None:
         for step in job["steps"]
         if step.get("name") == "install checksum-pinned gitleaks"
     )
-    assert "GITLEAKS_LINUX_X64_SHA256" in install
-    assert 'test "$actual_sha256"' in install
+    for required in (
+        'X64) platform=linux_x64; expected_sha256="$GITLEAKS_LINUX_X64_SHA256"',
+        'ARM64) platform=linux_arm64; expected_sha256="$GITLEAKS_LINUX_ARM64_SHA256"',
+        'test "$actual_sha256" = "$expected_sha256"',
+        "GITLEAKS_ARCHIVE_SHA256=",
+    ):
+        assert required in install
     scan = next(
         step["run"]
         for step in job["steps"]
@@ -762,7 +769,9 @@ def test_docs_jobs_create_distinct_venvs_without_replacing_runner_temp_files(
     )
     python_version = parsed["env"]["PYTHON_VERSION"]
     assert python_version == REFERENCE_PYTHON
-    test_python = sys.executable
+    # setup-python's install prefix, where both steps find the interpreter
+    # the test interpreter's base install stands in for it.
+    python_location = sys.base_prefix
     test_python_version = sys.version.split()[0]
 
     # The deploy step installs dependencies after creating the environment.
@@ -772,13 +781,9 @@ def test_docs_jobs_create_distinct_venvs_without_replacing_runner_temp_files(
     install_line = next(
         index for index, line in enumerate(deploy_lines) if "uv pip install" in line
     )
-    setup_scripts = [
-        build.replace("${{ env.PYTHON_VERSION }}", "$ATUNE_TEST_PYTHON"),
-        "\n".join(deploy_lines[:install_line]).replace(
-            "${{ env.PYTHON_VERSION }}", "$ATUNE_TEST_PYTHON"
-        ),
-    ]
+    setup_scripts = [build, "\n".join(deploy_lines[:install_line])]
     for script in (build, deploy):
+        assert 'uv venv --python "$pythonLocation/bin/python3"' in script
         assert 'export VIRTUAL_ENV="$docs_venv"' in script
         assert 'echo "$docs_venv/bin" >> "$GITHUB_PATH"' in script
     assert deploy.count("uv pip install") == 2
@@ -808,7 +813,7 @@ def test_docs_jobs_create_distinct_venvs_without_replacing_runner_temp_files(
             RUNNER_TEMP=str(runner_temp),
             GITHUB_ENV=str(github_env),
             GITHUB_PATH=str(github_path),
-            ATUNE_TEST_PYTHON=test_python,
+            pythonLocation=python_location,
             UV_PYTHON_DOWNLOADS="never",
         )
         result = subprocess.run(
@@ -1046,7 +1051,8 @@ def test_coverage_is_report_only_on_every_push() -> None:
         if step.get("name") == "install cargo-llvm-cov"
     ]
     assert install == (
-        "cargo install cargo-llvm-cov --version ${{ env.CARGO_LLVM_COV }} --locked"
+        "bash .github/release/install_pinned_tool.sh "
+        '"$RUNNER_TEMP/atune-ci-tools" cargo-llvm-cov "$CARGO_LLVM_COV"'
     )
     [report] = [
         step
@@ -1111,3 +1117,53 @@ def test_the_coverage_step_reports_its_totals_and_exits_zero(
         assert "| Functions | 10 | 1 | 90.00% |" in text
     else:
         assert "No totals" in text and "| Lines |" not in text
+
+
+def test_the_coverage_step_ignores_the_runners_cargo_configuration(
+    tmp_path: Path,
+) -> None:
+    # A self-hosted runner that shares an account's Cargo home hands
+    # `cargo llvm-cov` that account's rustflags and compiler wrapper, and
+    # binaries linked by mold write no profile data, so coverage read near
+    # zero. The step runs in the contributing guide's command environment.
+    [report] = [
+        step
+        for step in _coverage_job()["steps"]
+        if step.get("name") == "workspace coverage (report only)"
+    ]
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    seen = tmp_path / "environment.txt"
+    cargo = stub / "cargo"
+    cargo.write_text(f"#!/bin/sh\nenv > '{seen}'\n", encoding="utf-8")
+    cargo.chmod(0o755)
+    environment = {
+        key: value for key, value in os.environ.items() if key != "LD_PRELOAD"
+    }
+    completed = subprocess.run(
+        ["/bin/bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", report["run"]],
+        env={
+            **environment,
+            "PATH": f"{stub}:{environment['PATH']}",
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
+            "RUSTFLAGS": "-Clink-arg=-fuse-ld=mold -Ctarget-cpu=native",
+            "RUSTC_WRAPPER": "sccache",
+            "CARGO_BUILD_RUSTC_WRAPPER": "sccache",
+        },
+        text=True,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    variables = dict(
+        line.split("=", 1)
+        for line in seen.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    # Set but empty: an empty `RUSTFLAGS` replaces every rustflags entry in
+    # Cargo's configuration, and an empty wrapper replaces `rustc-wrapper`.
+    assert variables.get("RUSTFLAGS") == ""
+    assert variables.get("CARGO_BUILD_RUSTC_WRAPPER") == ""
+    assert "RUSTC_WRAPPER" not in variables

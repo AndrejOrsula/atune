@@ -1361,6 +1361,20 @@ def build_meta(summary, args) -> dict:
     }
 
 
+def distil_studies(result_path: Path, out: Path) -> dict:
+    """`distil`, refusing a run with no studies before anything is written.
+
+    An empty run would otherwise render empty artifacts over the committed ones
+    in `out`.
+    """
+    summary = distil(result_path)
+    if not summary["solvers"]:
+        raise SystemExit(
+            f"error: no studies in {result_path}; nothing written to {out}"
+        )
+    return summary
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--result", type=Path, help="raw kurobako run output")
@@ -1459,7 +1473,7 @@ def main() -> None:
 
     written = ["benchmark.html"]
     if args.result:
-        summary = distil(args.result)
+        summary = distil_studies(args.result, args.out)
         source_git_dirty = _UNSET
         if args.source_git_dirty is not None:
             source_git_dirty = {

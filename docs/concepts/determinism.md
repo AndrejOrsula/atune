@@ -101,11 +101,13 @@ upper bound *grows while it runs* — the growth trajectory is inside the compar
 block, so the two languages must widen at the same trials to the same bounds —
 and `resume` compares a study *reopened from a file* in both languages, so the
 reopen path is upstream of every compared field.
-Two examples are unpaired, and the manifest records *why* for each:
-`custom_sampler` is Rust by nature — a Python object cannot implement the
-sampler trait, so there is nothing to compare against and never will be — and
-`migrate.py` exercises the Python-only Optuna source mapping, so it has no Rust
-twin either.
+Five examples are unpaired, and the manifest (`examples/parity.toml`) records
+*why* for each: `custom_sampler` is Rust by nature — a Python object cannot
+implement the sampler trait, so there is nothing to compare against and never
+will be; `migrate.py` exercises the Python-only Optuna source mapping, so it
+has no Rust twin either; and `lightning_callback.py`, `sb3_callback.py` and
+`cleanrl_loop.py` show a Python training library's own loop reporting to
+atune, a statement with no Rust arm to agree with.
 
 ### Two preconditions, both found by running the gate
 

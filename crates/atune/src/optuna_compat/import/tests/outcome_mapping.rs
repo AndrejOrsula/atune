@@ -6,8 +6,13 @@ fn system_constraint_list_and_named_keys_merge_in_numeric_then_lexical_order() {
         "constraints:a": -5.0, "constraints:z": -6.0,
         "sampler": {"foreign": true}
     }));
+    // The trial runs while the op-9 update lands: Optuna's replay ignores an
+    // update of a finished trial, so it completes afterwards.
+    let mut first: JsonValue = serde_json::from_str(&first).unwrap();
+    first["state"] = serde_json::json!(0);
+    first["value"] = JsonValue::Null;
     let text = format!(
-        "{{\"op_code\":0,\"study_name\":\"keys\",\"directions\":[1]}}\n{first}{{\"op_code\":9,\"trial_id\":0,\"system_attr\":{{\"constraints:2\":-7.0}}}}\n"
+        "{{\"op_code\":0,\"study_name\":\"keys\",\"directions\":[1]}}\n{first}\n{{\"op_code\":9,\"trial_id\":0,\"system_attr\":{{\"constraints:2\":-7.0}}}}\n{{\"op_code\":6,\"trial_id\":0,\"state\":1,\"values\":[1.0]}}\n"
     );
     let storage = Arc::new(MemStorage::new());
     let report = import_journal(Cursor::new(text), storage.as_ref()).unwrap();
@@ -538,6 +543,80 @@ fn maps_int_bool_and_float_distributions() {
         trial.distributions.get("norm"),
         Some(Distribution::Bool)
     ));
+}
+
+/// an imported categorical keeps each choice's scalar type, under
+/// the label Python's `str()` gives it, which is what `suggest_categorical`
+/// records for the same choices.
+#[test]
+fn imports_categorical_choices_with_their_types() {
+    use atune_core::space::{CatChoiceValue, CatChoices};
+    let text = concat!(
+        r#"{"op_code":0,"study_name":"typed","directions":[1]}"#,
+        "\n",
+        r#"{"op_code":4,"study_id":0,"state":1,"value":0.5,"values":null,"distributions":{"units":"{\"name\": \"CategoricalDistribution\", \"attributes\": {\"choices\": [16, 32, true, 0.5, 1e-05, 100.0, \"64\", null]}}"},"params":{"units":1},"user_attrs":{},"system_attrs":{},"intermediate_values":{}}"#,
+        "\n",
+    );
+    let (storage, report) = import(text);
+    assert_eq!(report.committed, 1);
+    let trial = storage.get_trial(TrialId::new(0)).unwrap();
+    assert_eq!(trial.params.get("units"), Some(&ParamValue::Cat(1)));
+    let expected = CatChoices::try_new_with_typed_choices([
+        ("16", CatChoiceValue::I64(16)),
+        ("32", CatChoiceValue::I64(32)),
+        ("True", CatChoiceValue::Bool(true)),
+        ("0.5", CatChoiceValue::F64(0.5)),
+        ("1e-05", CatChoiceValue::F64(1e-5)),
+        ("100.0", CatChoiceValue::F64(100.0)),
+        ("64", CatChoiceValue::String("64".to_owned())),
+        ("None", CatChoiceValue::String("None".to_owned())),
+    ])
+    .unwrap();
+    match trial.distributions.get("units") {
+        Some(Distribution::Cat { choices }) => assert_eq!(*choices, expected),
+        other => panic!("expected a categorical, got {other:?}"),
+    }
+}
+
+/// imported float choices are labelled as Python's `str()` writes them
+/// (`CPython` 3.10 output), ties to even included.
+#[test]
+fn float_choice_labels_match_python_str() {
+    for (value, python) in [
+        (0.1, "0.1"),
+        (0.5, "0.5"),
+        (1e-5, "1e-05"),
+        (1e-4, "0.0001"),
+        (2.5e-7, "2.5e-07"),
+        (100.0, "100.0"),
+        (1e15, "1000000000000000.0"),
+        (1e16, "1e+16"),
+        (1.5e16, "1.5e+16"),
+        (123_456_789_012_345.6, "123456789012345.6"),
+        (1_059_438_285_926_254.2, "1059438285926254.2"),
+        (5e-324, "5e-324"),
+        (f64::MAX, "1.7976931348623157e+308"),
+        (-3.25, "-3.25"),
+        (0.0, "0.0"),
+        (-0.0, "-0.0"),
+    ] {
+        assert_eq!(super::importer::python_float_str(value), python, "{value:e}");
+    }
+}
+
+/// an integer choice outside `i64` has no atune payload, so its trial is
+/// refused rather than imported under a float or a string.
+#[test]
+fn an_integer_choice_outside_i64_is_incompatible() {
+    let text = concat!(
+        r#"{"op_code":0,"study_name":"wide","directions":[1]}"#,
+        "\n",
+        r#"{"op_code":4,"study_id":0,"state":1,"value":0.5,"values":null,"distributions":{"n":"{\"name\": \"CategoricalDistribution\", \"attributes\": {\"choices\": [1, 18446744073709551615]}}"},"params":{"n":0},"user_attrs":{},"system_attrs":{},"intermediate_values":{}}"#,
+        "\n",
+    );
+    let (_storage, report) = import(text);
+    assert_eq!(report.committed, 0);
+    assert_eq!(report.incompatible, 1);
 }
 
 #[test]

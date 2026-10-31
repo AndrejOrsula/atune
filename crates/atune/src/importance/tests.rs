@@ -1169,6 +1169,66 @@ fn a_float_range_wider_than_f64_max_still_resolves_importance() {
     );
 }
 
+/// a stepped range of at least 2^64 cells (`round((high - low) / step)`
+/// saturates to `usize::MAX`) must score exactly like the same very wide range
+/// without a step, both capped at the 50-point grid. Before the fix the cell
+/// count plus one overflowed: a debug build panicked, and a release build
+/// built an empty grid and scored the deciding parameter `-0.0`.
+#[test]
+fn a_stepped_range_of_two_pow_64_cells_scores_like_any_wide_range() {
+    let cases = [
+        (
+            Distribution::try_new_with_int(i64::MIN, i64::MAX).unwrap(),
+            Distribution::try_new_with_float(i64::MIN as f64, i64::MAX as f64).unwrap(),
+        ),
+        (
+            Distribution::try_new_with_stepped_float(0.0, 1e20, 1.0).unwrap(),
+            Distribution::try_new_with_float(0.0, 1e20).unwrap(),
+        ),
+    ];
+    let noise = Distribution::try_new_with_float(0.0, 1.0).unwrap();
+    for (stepped, unstepped) in cases {
+        // Twenty trials whose objective is a monotone function of `wide` only;
+        // the same values feed both the stepped and the unstepped study.
+        let score = |dist: &Distribution, as_float: bool| {
+            let dists: BTreeMap<String, Distribution> = [
+                ("wide".to_owned(), dist.clone()),
+                ("noise".to_owned(), noise.clone()),
+            ]
+            .into_iter()
+            .collect();
+            let trials: Vec<FrozenTrial> = (0..20_u64)
+                .map(|n| {
+                    let unit = f64::from(u32::try_from(n).unwrap()) / 19.0;
+                    let w = stepped.from_unit(unit).unwrap();
+                    let raw = match w {
+                        ParamValue::I64(v) => v as f64,
+                        ParamValue::F64(v) => v,
+                        ref other => panic!("numeric distribution produced {other:?}"),
+                    };
+                    let mut params = Assignment::new();
+                    params.insert("wide", if as_float { ParamValue::F64(raw) } else { w });
+                    params.insert("noise", ParamValue::F64(((n * 7) % 20) as f64 / 19.0));
+                    complete(n, params, dists.clone(), unit)
+                })
+                .collect();
+            param_importances(&view_of(trials), 0).unwrap()
+        };
+        let stepped_scores = score(&stepped, false);
+        let unstepped_scores = score(&unstepped, true);
+        let wide = get(&stepped_scores, "wide");
+        assert!(
+            wide > 0.0 && wide > get(&stepped_scores, "noise"),
+            "{stepped:?}: the deciding parameter must score above the noise one, got {stepped_scores:?}"
+        );
+        assert_eq!(
+            wide,
+            get(&unstepped_scores, "wide"),
+            "{stepped:?}: must score like the unstepped range {unstepped:?}"
+        );
+    }
+}
+
 // ----------------------------------------- 4. live-Optuna cross-check
 
 /// The strongest proof of faithfulness: on a freshly generated mixed-kind study,

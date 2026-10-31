@@ -61,7 +61,7 @@ use crate::summary;
 /// returns); [`CliError::Io`](crate::common::CliError::Io) if the report
 /// cannot be flushed to stdout before the findings exit.
 pub(crate) fn doctor(args: &DoctorArgs) -> CliResult<()> {
-    let study = common::load_study_read_only(&args.study)?;
+    let study = common::load_study_read_only(&args.study, &args.journal)?;
     let snapshot = study.snapshot();
     let sampler = args.sampler.map(sampler_choice);
     let diagnosis = Diagnosis::compute_snapshot(snapshot, sampler);

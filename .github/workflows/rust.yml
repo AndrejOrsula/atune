@@ -73,11 +73,12 @@ env:
   CARGO_LLVM_COV: "0.9.1"
   GITLEAKS_VERSION: "8.30.1"
   GITLEAKS_LINUX_X64_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+  GITLEAKS_LINUX_ARM64_SHA256: "e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080"
 
 jobs:
   rust_1_98:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux]
     timeout-minutes: 60
     env:
       EXPECTED_TOOLCHAIN: "1.98.0"
@@ -142,6 +143,9 @@ jobs:
     # a GitHub-hosted runner even when a self-hosted one carries that label, so
     # naming `self-hosted` is what routes here. No job here needs the
     # docker-build label.
+    # X64, not ARM64: the parity goldens are Linux x86_64 libm
+    # results (see the parity step), and the TPE and CMA-ES trace-digest tests
+    # compile only for Linux x86_64, so an ARM64 run would skip them.
     runs-on: [self-hosted, Linux, X64]
     # A bound, because the default is GitHub's six hours: a hung job holds a
     # runner and reports nothing until then. Generous against the observed cost,
@@ -637,7 +641,10 @@ jobs:
     # a GitHub-hosted runner even when a self-hosted one carries that label, so
     # naming `self-hosted` is what routes here. No job here needs the
     # docker-build label.
-    runs-on: [self-hosted, Linux, X64]
+    # `[self-hosted, Linux]` takes whichever runner is idle: X64 or ARM64
+    # (a fresh container per job). A job whose output depends on
+    # the CPU, such as `release_gate`'s parity goldens, names `X64`.
+    runs-on: [self-hosted, Linux]
     # A bound, because the default is GitHub's six hours: a hung job holds a
     # runner and reports nothing until then. Generous against the observed cost,
     # so it fires on a hang rather than on a slow runner.
@@ -701,7 +708,7 @@ jobs:
   gui:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # The self-hosted runners; see the `wasm` job.
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux]
     # A bound against a hung job. The showcase's every-combination test is the
     # slow step.
     timeout-minutes: 60
@@ -792,7 +799,7 @@ jobs:
   coverage:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # The self-hosted runners; see the `wasm` job.
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux]
     # A failed setup step or a timeout is reported on the job and leaves the
     # run's conclusion alone.
     continue-on-error: true
@@ -852,8 +859,13 @@ jobs:
           --only-binary=:all:
           -r .github/release/python-runtime-requirements.txt
 
+      # The upstream release binary for this runner's architecture,
+      # checksum-pinned in the helper; `cargo llvm-cov` finds it on
+      # GITHUB_PATH ahead of any older copy in the account's Cargo home.
       - name: install cargo-llvm-cov
-        run: cargo install cargo-llvm-cov --version ${{ env.CARGO_LLVM_COV }} --locked
+        run: >-
+          bash .github/release/install_pinned_tool.sh
+          "$RUNNER_TEMP/atune-ci-tools" cargo-llvm-cov "$CARGO_LLVM_COV"
 
       # Exits 0 whatever happens: the totals, or the reason there are none,
       # are the step's whole output.
@@ -862,6 +874,12 @@ jobs:
         run: |
           # `shell: bash` starts with `-e`; this step reports rather than stops.
           set +e -uo pipefail
+          # The contributing guide's command environment. A runner that
+          # shares an account's Cargo home would hand `cargo llvm-cov` that
+          # account's rustflags and compiler wrapper, and binaries linked by
+          # mold write no profile data.
+          export RUSTFLAGS='' CARGO_BUILD_RUSTC_WRAPPER=''
+          unset RUSTC_WRAPPER
           log="${RUNNER_TEMP}/coverage.log"
           cargo llvm-cov --locked --workspace --all-features --summary-only --no-fail-fast 2>&1 | tee "${log}"
           status="${PIPESTATUS[0]}"
@@ -897,7 +915,7 @@ jobs:
     # a GitHub-hosted runner even when a self-hosted one carries that label, so
     # naming `self-hosted` is what routes here. No job here needs the
     # docker-build label.
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux]
     timeout-minutes: 90
 
     steps:
@@ -1055,11 +1073,12 @@ jobs:
     # a GitHub-hosted runner even when a self-hosted one carries that label, so
     # naming `self-hosted` is what routes here. No job here needs the
     # docker-build label.
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux]
     # A bound, because the default is GitHub's six hours: a hung job holds a
     # runner and reports nothing until then. Generous against the observed cost,
     # so it fires on a hang rather than on a slow runner. Larger than the other
-    # bounds because this job now builds its own pinned tool.
+    # bounds because this job installs its pinned audit tools and fetches
+    # their advisory databases.
     timeout-minutes: 30
 
     steps:
@@ -1108,8 +1127,14 @@ jobs:
       # verdicts about the identical tree — and the local one was the honest
       # one. With the version written down, an advisory result is reproducible
       # and upgrading it is a reviewable change rather than a silent Tuesday.
+      # The three tools of this job are upstream release binaries, one
+      # checksum-pinned archive per runner architecture
+      # (`.github/release/install_pinned_tool.sh`), installed into a job-owned
+      # directory on GITHUB_PATH rather than built from source on every run.
       - name: install the pinned cargo-deny
-        run: cargo install cargo-deny --version ${{ env.CARGO_DENY }} --locked
+        run: >-
+          bash .github/release/install_pinned_tool.sh
+          "$RUNNER_TEMP/atune-ci-tools" cargo-deny "$CARGO_DENY"
 
       - name: cargo deny
         # `--locked` keeps cargo-deny from resolving or changing the committed
@@ -1121,7 +1146,9 @@ jobs:
       # yanked, vulnerable `tokio` behind an emscripten-only edge passed it
       # one ignore is the reviewed `paste` advisory `deny.toml` explains.
       - name: install the pinned cargo-audit
-        run: cargo install cargo-audit --version ${{ env.CARGO_AUDIT }} --locked
+        run: >-
+          bash .github/release/install_pinned_tool.sh
+          "$RUNNER_TEMP/atune-ci-tools" cargo-audit "$CARGO_AUDIT"
 
       - name: cargo audit (whole lockfile)
         run: cargo audit --deny warnings --ignore RUSTSEC-2024-0436
@@ -1178,7 +1205,9 @@ jobs:
       # before changing any edge. Pinning the tool makes a future report change
       # reviewable instead of inheriting whatever release is current that day.
       - name: install the pinned cargo-machete
-        run: cargo install cargo-machete --version ${{ env.CARGO_MACHETE }} --locked
+        run: >-
+          bash .github/release/install_pinned_tool.sh
+          "$RUNNER_TEMP/atune-ci-tools" cargo-machete "$CARGO_MACHETE"
 
       - name: no unexplained unused dependency
         run: cargo machete
@@ -1190,7 +1219,7 @@ jobs:
     # a GitHub-hosted runner even when a self-hosted one carries that label, so
     # naming `self-hosted` is what routes here. No job here needs the
     # docker-build label.
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux]
     timeout-minutes: 15
 
     steps:
@@ -1202,14 +1231,22 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
+          # One pinned archive per runner architecture: X64 or ARM64.
+          # The evidence step records the digest checked here.
+          case "$RUNNER_ARCH" in
+            X64) platform=linux_x64; expected_sha256="$GITLEAKS_LINUX_X64_SHA256" ;;
+            ARM64) platform=linux_arm64; expected_sha256="$GITLEAKS_LINUX_ARM64_SHA256" ;;
+            *) echo "no pinned gitleaks archive for runner architecture $RUNNER_ARCH" >&2; exit 1 ;;
+          esac
           install_root="$RUNNER_TEMP/gitleaks"
           archive="$install_root/gitleaks.tar.gz"
           mkdir -p "$install_root"
           curl --fail --location --silent --show-error --retry 3 \
-            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_${platform}.tar.gz" \
             -o "$archive"
           actual_sha256="$(sha256sum "$archive" | cut -d ' ' -f 1)"
-          test "$actual_sha256" = "$GITLEAKS_LINUX_X64_SHA256"
+          test "$actual_sha256" = "$expected_sha256"
+          printf 'GITLEAKS_ARCHIVE_SHA256=%s\n' "$actual_sha256" >> "$GITHUB_ENV"
           tar -xzf "$archive" -C "$install_root"
           "$install_root/gitleaks" version > "$RUNNER_TEMP/gitleaks-version.txt"
 
@@ -1260,7 +1297,7 @@ jobs:
               "tool": "gitleaks",
               "requested_version": os.environ["GITLEAKS_VERSION"],
               "reported_version": version,
-              "binary_archive_sha256": os.environ["GITLEAKS_LINUX_X64_SHA256"],
+              "binary_archive_sha256": os.environ["GITLEAKS_ARCHIVE_SHA256"],
               "history_scope": "git rev-list --all",
               "commit_count": len(commit_lines),
               "commit_set_sha256": hashlib.sha256(commits.read_bytes()).hexdigest(),

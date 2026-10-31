@@ -1113,7 +1113,7 @@ impl Drop for RenewerExit {
 #[cfg(feature = "system")]
 impl LeaseHooks {
     /// Diagnostic bound for a hung test, never a pass condition.
-    const DIAGNOSTIC: std::time::Duration = std::time::Duration::from_secs(120);
+    const DIAGNOSTIC: std::time::Duration = std::time::Duration::from_mins(2);
 
     pub(super) fn update(&self, change: impl FnOnce(&mut LeaseProgress)) {
         let mut progress = self.progress.lock().expect("lease progress mutex poisoned");

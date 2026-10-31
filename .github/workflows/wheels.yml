@@ -284,7 +284,7 @@ jobs:
   # -------------------------------------------------------------------------
   sdist:
     name: sdist
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux]
     # A bound, because the default is GitHub's six hours: a hung job holds a
     # runner and reports nothing until then. Generous against the observed cost,
     # so it fires on a hang rather than on a slow runner.

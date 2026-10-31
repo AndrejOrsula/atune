@@ -300,6 +300,56 @@ fn best_reads_the_best_trial_back_from_the_journal() {
     assert!(best["value"].as_f64().unwrap() < 0.05);
 }
 
+/// A study whose only complete trial scored NaN has no best trial, and the
+/// summary says why instead of contradicting its own "1 complete".
+#[cfg(unix)]
+#[test]
+fn a_nan_only_study_reports_no_best_without_denying_its_completed_trial() {
+    let dir = TempDir::new().unwrap();
+    for (name, program, counts, no_best) in [
+        (
+            "nan.atj",
+            ["/usr/bin/printf", "nan"],
+            "1 complete, 0 pruned, 0 failed",
+            "no best trial: no completed trial has a non-NaN objective value\n",
+        ),
+        (
+            "failed.atj",
+            ["/usr/bin/false", "--x={x}"],
+            "0 complete, 0 pruned, 1 failed",
+            "no completed trials yet\n",
+        ),
+    ] {
+        let study = journal(&dir, name);
+        let run = atune()
+            .args([
+                "run",
+                "--study",
+                &study,
+                "--trials",
+                "1",
+                "--sampler",
+                "random",
+                "--param",
+                "x=uniform(0,1)",
+                "--",
+            ])
+            .args(program)
+            .output()
+            .expect("run atune run");
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success(), "{stdout}");
+        assert!(stdout.contains(counts), "{stdout}");
+        assert!(stdout.ends_with(no_best), "{stdout}");
+
+        atune()
+            .args(["best", "--study", &study])
+            .assert()
+            .success()
+            .stdout(no_best);
+    }
+}
+
 /// `ask` then `tell` complete one scripted round, and `best` reads it back.
 #[test]
 fn ask_then_tell_do_one_scripted_round() {
@@ -737,6 +787,39 @@ fn a_timeout_kills_a_slow_child_and_fails_the_trial() {
     let trials = trials_json(&study);
     assert_eq!(trials[0]["state"], "failed");
     assert!(trials[0]["error"].as_str().unwrap().contains("timeout"));
+}
+
+/// A `--timeout` that is not positive, or so small that it rounds to a zero
+/// duration, is a usage error: the executor reads a zero timeout as no bound
+/// so accepting one would run the child unbounded.
+#[test]
+fn a_timeout_that_rounds_to_zero_is_a_usage_error() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "zero-timeout.atj");
+    let program = child();
+    for (timeout, message) in [
+        ("0", "must be a positive number"),
+        ("1e-12", "rounds to a zero duration"),
+    ] {
+        atune()
+            .args([
+                "run",
+                "--study",
+                &study,
+                "--trials",
+                "1",
+                "--timeout",
+                timeout,
+                "--param",
+                "x=uniform(0,1)",
+                "--",
+                &program,
+                "--x={x}",
+            ])
+            .assert()
+            .code(2)
+            .stderr(predicates::str::contains(message));
+    }
 }
 
 /// The same study resumes across two `run` invocations: the first two trials are
@@ -1473,4 +1556,168 @@ fn a_closed_pipe_ends_each_printing_command_quietly() {
         .expect("run atune tell");
     assert!(told.status.success(), "{:?}", told.status);
     assert_eq!(trials_json(&study)[1]["state"], "complete");
+}
+
+/// The journal caps reach a `*.atj` study's writer and its readers:
+/// `run` stops at its record cap, a reader refuses a journal past its own
+/// caps, and the defaults still open what a capped run wrote.
+#[test]
+fn journal_caps_reach_the_writer_and_every_reader() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "capped.atj");
+
+    let capped = atune()
+        .args([
+            "run",
+            "--study",
+            &study,
+            "--trials",
+            "12",
+            "--seed",
+            "1",
+            "--param",
+            "x=uniform(0,1)",
+            "--journal-max-records",
+            "16",
+            "--",
+            &child(),
+            "--x={x}",
+        ])
+        .output()
+        .expect("run atune run");
+    let stderr = String::from_utf8_lossy(&capped.stderr);
+    assert!(!capped.status.success(), "the capped run stops: {stderr}");
+    assert!(stderr.contains("journal records"), "{stderr}");
+    let written = trials_json(&study).len();
+    assert!(
+        (1..12).contains(&written),
+        "the cap stopped the run after {written} trial(s)"
+    );
+
+    for (flag, cap, resource) in [
+        ("--journal-max-records", "2", "journal records"),
+        ("--journal-max-bytes", "64", "journal bytes"),
+    ] {
+        let refused = atune()
+            .args(["trials", "--study", &study, flag, cap])
+            .output()
+            .expect("run atune trials");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(1), "{flag} {cap}: {stderr}");
+        assert!(stderr.contains(resource), "{flag} {cap}: {stderr}");
+    }
+
+    let raised = atune()
+        .args([
+            "trials",
+            "--study",
+            &study,
+            "--format",
+            "json",
+            "--journal-max-records",
+            "4096",
+        ])
+        .output()
+        .expect("run atune trials");
+    assert!(raised.status.success(), "{raised:?}");
+    let trials: Vec<Value> = serde_json::from_slice(&raised.stdout).expect("trials json parses");
+    assert_eq!(trials.len(), written);
+}
+
+/// A journal cap on a spec that is not a `*.atj` journal is a usage mistake
+/// (exit 2) that names the spec, reported before anything is opened.
+#[test]
+fn journal_caps_refuse_every_other_spec() {
+    let dir = TempDir::new().unwrap();
+    let sqlite = journal(&dir, "study.db");
+    std::fs::write(&sqlite, b"").expect("create the file");
+    let optuna = journal(&dir, "optuna.log");
+    std::fs::write(&optuna, b"").expect("create the Optuna journal");
+    let remote = "atune://127.0.0.1:9";
+
+    for args in [
+        vec!["trials", "--study", &sqlite, "--journal-max-records", "4"],
+        vec!["best", "--study", remote, "--journal-max-bytes", "4096"],
+        vec![
+            "import",
+            &optuna,
+            "--storage",
+            &sqlite,
+            "--journal-max-records",
+            "4",
+        ],
+        vec![
+            "serve",
+            "--storage",
+            ":memory:",
+            "--journal-max-records",
+            "4",
+        ],
+    ] {
+        let refused = atune().args(&args).output().expect("run atune");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("is not one"), "{args:?}: {stderr}");
+    }
+    assert_eq!(
+        std::fs::read(&sqlite).expect("the file stays").len(),
+        0,
+        "nothing opened the SQLite file"
+    );
+}
+
+/// A zero worker count, seed fan, or connection limit is a usage mistake
+/// (exit 2) that names the flag, refused by the parser before a study file is
+/// written or a socket is bound.
+#[test]
+fn zero_counts_are_refused_at_parse_time() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "study.atj");
+    let child = child();
+    let run = |flag: &'static str| {
+        vec![
+            "run",
+            "--study",
+            &study,
+            "--trials",
+            "1",
+            flag,
+            "0",
+            "--param",
+            "x=uniform(0,1)",
+            "--",
+            &child,
+            "--x={x}",
+        ]
+    };
+    for (args, flag) in [
+        (run("--parallel"), "--parallel"),
+        (run("--seeds"), "--seeds"),
+        (
+            vec![
+                "serve",
+                "--storage",
+                ":memory:",
+                "--bind",
+                "127.0.0.1:0",
+                "--max-connections",
+                "0",
+            ],
+            "--max-connections",
+        ),
+    ] {
+        let refused = atune()
+            .args(&args)
+            .timeout(std::time::Duration::from_secs(20))
+            .output()
+            .expect("run atune");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(2), "{flag} 0: {stderr}");
+        assert!(
+            stderr.contains(&format!("invalid value '0' for '{flag}")),
+            "{flag} 0: {stderr}"
+        );
+        assert!(refused.stdout.is_empty(), "{flag} 0 printed to stdout");
+    }
+    assert!(!Path::new(&study).exists(), "no study file was written");
 }

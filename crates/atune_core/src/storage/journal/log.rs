@@ -22,6 +22,19 @@ fn as_u64(count: usize) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
 }
 
+/// The bytes of an extent's payload past the virtual-stream position `from`;
+/// all of them when the extent starts there or later.
+fn payload_after<'payload>(
+    extent: &extent::Extent,
+    payload: &'payload [u8],
+    from: u64,
+) -> Result<&'payload [u8]> {
+    usize::try_from(from.saturating_sub(extent.start))
+        .ok()
+        .and_then(|skip| payload.get(skip..))
+        .ok_or_else(|| extent::corrupt("hashed position past its extent"))
+}
+
 #[cfg(test)]
 std::thread_local! {
     /// Runs once between a catch-up's refresh and its walk, so a test can
@@ -34,6 +47,21 @@ std::thread_local! {
 #[cfg(test)]
 pub(super) fn after_next_refresh(hook: impl FnOnce() + 'static) {
     AFTER_REFRESH.set(Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Fails this thread's next post-compaction directory sync. No
+    /// real filesystem fault fails that sync alone: the same directory is
+    /// opened and synced before the rename, when its first data file is
+    /// introduced.
+    static FAIL_COMPACTION_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Fails the directory sync of this thread's next compaction.
+#[cfg(test)]
+pub(super) fn fail_next_compaction_dir_sync() {
+    FAIL_COMPACTION_DIR_SYNC.set(true);
 }
 
 /// Wraps an I/O failure opening or inspecting the journal at `path`, before a
@@ -54,7 +82,8 @@ pub enum Durability {
     #[default]
     Record,
     /// Leave metadata durability after head publication to the operating system.
-    /// Extent data, first-file directory entries, and staged heads remain synced.
+    /// Extent data, first-file directory entries, and staged heads remain synced,
+    /// and a compaction still syncs its head before deleting superseded data.
     Os,
 }
 
@@ -95,6 +124,11 @@ pub(super) struct Log {
     /// still the same. Keeping the decoded extents avoids reading the chain a
     /// second time during the initial replay.
     validated_chain: Option<ValidatedChain>,
+    /// The [`stream hash`](Self::stream_hash) at a record boundary, as
+    /// `(position, hash)`, so the next one extends it instead of rereading
+    /// the journal. Dropped when a compaction or a migration replaces
+    /// the stream under the handle.
+    stream_hash: Option<(u64, u64)>,
     data: Option<DataWriter>,
 }
 
@@ -194,6 +228,7 @@ impl Log {
             tip: None,
             tip_totals: (0, 0),
             validated_chain: None,
+            stream_hash: None,
             data: None,
         };
         if len == 0 {
@@ -262,6 +297,7 @@ impl Log {
             tip: None,
             tip_totals: (0, 0),
             validated_chain: None,
+            stream_hash: None,
             data: None,
         };
         log.read_header()?;
@@ -466,12 +502,28 @@ impl Log {
             }
             _ => (self.chain(self.tip.as_ref())?, false),
         };
+        // The walk has the new payloads in hand, so it extends a stream hash
+        // that ends at the cursor for free.
+        let start = self.applied;
+        let mut hash = match self.stream_hash {
+            Some((position, hash)) if position == start => Some(hash),
+            None if start == as_u64(self.header_line.len()) => Some(extent::fnv1a(
+                extent::FNV_BASIS,
+                self.header_line.as_bytes(),
+            )),
+            _ => None,
+        };
         let mut count = 0;
         for (extent, payload) in chain {
             // `resume_v6` already decoded every record of a cached chain, so
             // an extent wholly behind the cursor needs no second decode.
             if validated && extent.start + extent.payload_len <= self.applied {
                 continue;
+            }
+            if extent.start + extent.payload_len > start
+                && let Some(hash) = &mut hash
+            {
+                *hash = extent::fnv1a(*hash, payload_after(&extent, &payload, start)?);
             }
             for (end, record) in self.extent_records(&extent, &payload)? {
                 if end <= self.applied {
@@ -497,35 +549,51 @@ impl Log {
         self.tip = head.tip.clone();
         self.tip_totals = (head.ops, head.bytes);
         self.partial = 0;
+        if let Some(hash) = hash {
+            self.stream_hash = Some((self.applied, hash));
+        }
         Ok(count)
     }
 
-    fn resume_v6(&mut self, ops: u64, offset: u64) -> Result<bool> {
+    /// Validates a position against the whole chain: it must be a record
+    /// boundary after exactly `ops` records. A snapshot's position must also
+    /// hash to its `chain_hash`, or the snapshot describes some other
+    /// stream that shares this one's header; a migrated reader's own cursor
+    /// has no hash to check.
+    fn resume_v6(&mut self, ops: u64, offset: u64, chain_hash: Option<u64>) -> Result<bool> {
         if offset < self.applied {
             return Ok(false);
         }
         let chain = self.chain(None)?;
-        let mut valid = ops == 0 && offset == as_u64(self.header_line.len());
+        let mut hash = extent::fnv1a(extent::FNV_BASIS, self.header_line.as_bytes());
+        let mut found = (ops == 0 && offset == as_u64(self.header_line.len())).then_some(hash);
         for (extent, payload) in &chain {
             self.extent_records(extent, payload)?;
-            if offset < extent.start || offset > extent.start + extent.payload_len {
+            if extent.start >= offset {
+                continue;
+            }
+            if extent.start + extent.payload_len < offset {
+                hash = extent::fnv1a(hash, payload);
                 continue;
             }
             let mut position = extent.start;
             let mut sequence = extent.first - 1;
             for line in payload.split_inclusive(|byte| *byte == b'\n') {
                 position += as_u64(line.len());
+                hash = extent::fnv1a(hash, line);
                 if !line.iter().all(u8::is_ascii_whitespace) {
                     sequence += 1;
                 }
                 if position == offset && sequence == ops {
-                    valid = true;
+                    found = Some(hash);
                 }
             }
         }
+        let valid = found.is_some_and(|hash| chain_hash.is_none_or(|expected| expected == hash));
         if valid {
             self.applied = offset;
             self.ops = ops;
+            self.stream_hash = found.map(|hash| (offset, hash));
             // A snapshot may end inside a multi-record import extent. The
             // next catch-up validates the chain and skips this virtual prefix.
             self.tip = None;
@@ -609,13 +677,76 @@ impl Log {
         self.applied
     }
 
+    /// FNV-1a 64 over the virtual stream up to [`applied`](Self::applied):
+    /// the header line, then every committed record byte before the cursor.
+    /// A snapshot taken now records it, and resumes only on a stream that
+    /// hashes the same.
+    ///
+    /// The hash extends the last one this handle knew, reading only the
+    /// extents committed after it, so a snapshot costs the bytes written
+    /// since the previous one rather than the whole journal.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] for a legacy stream (writable opens migrate it, so
+    /// none is snapshotted), a cursor a failed catch-up left past its tip, or
+    /// an extent that cannot be read or does not continue the chain.
+    pub(super) fn stream_hash(&mut self) -> Result<u64> {
+        let (from, mut hash) = match self.stream_hash {
+            Some((position, hash)) if position <= self.applied => (position, hash),
+            _ => (
+                as_u64(self.header_line.len()),
+                extent::fnv1a(extent::FNV_BASIS, self.header_line.as_bytes()),
+            ),
+        };
+        if from == self.applied {
+            self.stream_hash = Some((from, hash));
+            return Ok(hash);
+        }
+        if self.head.is_none() {
+            return Err(extent::corrupt("a legacy stream has no snapshot hash"));
+        }
+        if (self.ops, self.applied) != self.tip_totals {
+            return Err(extent::corrupt("the cursor is not at its applied tip"));
+        }
+        let mut pointer = self.tip.clone();
+        let mut end = self.applied;
+        let mut extents = Vec::new();
+        while end > from {
+            let tip = pointer
+                .as_ref()
+                .ok_or_else(|| extent::corrupt("hashed prefix is not reachable"))?;
+            let (extent, payload) = extent::read(&self.path, tip, self.limits)?;
+            if extent.payload_len == 0 || extent.start.checked_add(extent.payload_len) != Some(end)
+            {
+                return Err(extent::corrupt("extent chain totals disagree"));
+            }
+            end = extent.start;
+            pointer.clone_from(&extent.previous);
+            extents.push((extent, payload));
+        }
+        for (extent, payload) in extents.iter().rev() {
+            hash = extent::fnv1a(hash, payload_after(extent, payload, from)?);
+        }
+        self.stream_hash = Some((self.applied, hash));
+        Ok(hash)
+    }
+
     /// Adopts a snapshot's position, so replay can start from its tail.
     ///
-    /// The caller has already checked that the snapshot describes *this*
-    /// journal. The position is accepted only after the authoritative prefix
-    /// has confirmed both its framing and op sequence, because a newline
-    /// boundary alone does not establish the snapshot's op count.
-    pub(super) fn resume_at(&mut self, ops: u64, byte_offset: u64) -> Result<bool> {
+    /// The caller has already checked that the snapshot names *this*
+    /// journal's header. The position is accepted only after the
+    /// authoritative prefix has confirmed its framing and op sequence,
+    /// because a newline boundary alone does not establish the snapshot's op
+    /// count, and only if that prefix hashes to `chain_hash`: a copy of the
+    /// journal that diverged keeps the header, so the header alone does not
+    /// establish that the snapshot's state came from this stream.
+    pub(super) fn resume_at(
+        &mut self,
+        ops: u64,
+        byte_offset: u64,
+        chain_hash: u64,
+    ) -> Result<bool> {
         self.limits.check_u64_records(ops)?;
         self.limits.check_u64_journal_bytes(byte_offset)?;
         let generation = self.generation;
@@ -625,7 +756,7 @@ impl Log {
             return Ok(false);
         }
         if self.head.is_some() {
-            return match self.resume_v6(ops, byte_offset) {
+            return match self.resume_v6(ops, byte_offset, Some(chain_hash)) {
                 // A compaction may have collected the extents being validated.
                 Err(error) => {
                     if self.refresh().is_err() || self.generation == generation {
@@ -642,28 +773,31 @@ impl Log {
         if byte_offset > len || byte_offset < self.applied {
             return Ok(false);
         }
-        let Some(authoritative_ops) = self.authoritative_ops_at(byte_offset)? else {
+        let Some((authoritative_ops, hash)) = self.authoritative_ops_at(byte_offset)? else {
             return Ok(false);
         };
-        if authoritative_ops != ops {
+        if authoritative_ops != ops || hash != chain_hash {
             return Ok(false);
         }
         self.applied = byte_offset;
         self.ops = ops;
+        self.stream_hash = Some((byte_offset, hash));
         Ok(true)
     }
 
-    /// Counts and validates the authoritative op prefix ending at `offset`.
+    /// Counts and validates the authoritative op prefix ending at `offset`,
+    /// and hashes the stream up to it.
     ///
     /// This deliberately does not apply records to state: a valid snapshot
     /// still skips that expensive work and replays only its tail. It does read
     /// the prefix to establish that the metadata pair is real, rather than
     /// trusting a stale op count merely because the offset follows a newline.
     /// Blank lines are valid framing and do not advance the op count.
-    fn authoritative_ops_at(&self, offset: u64) -> Result<Option<u64>> {
+    fn authoritative_ops_at(&self, offset: u64) -> Result<Option<(u64, u64)>> {
         let mut reader = self.reader_from(self.applied)?;
         let mut applied = self.applied;
         let mut ops = 0_u64;
+        let mut hash = extent::fnv1a(extent::FNV_BASIS, self.header_line.as_bytes());
 
         while applied < offset {
             let (bytes, complete) = admission::read_line_limited(
@@ -686,6 +820,7 @@ impl Log {
             if next > offset || !bytes.ends_with(b"\n") {
                 return Ok(None);
             }
+            hash = extent::fnv1a(hash, &bytes);
             if bytes.iter().all(u8::is_ascii_whitespace) {
                 applied = next;
                 continue;
@@ -710,7 +845,7 @@ impl Log {
             applied = next;
         }
 
-        Ok((applied == offset).then_some(ops))
+        Ok((applied == offset).then_some((ops, hash)))
     }
 
     pub(super) fn seal_data(&mut self) {
@@ -1070,7 +1205,8 @@ impl Log {
     ///
     /// # Errors
     ///
-    /// [`Error::ResourceLimit`] when the base exceeds a per-record cap.
+    /// [`Error::ResourceLimit`] when the base exceeds a per-record cap, or
+    /// holds more collection entries than the record cap admits.
     pub(super) fn compaction_image(
         &self,
         state: &JournalState,
@@ -1097,12 +1233,18 @@ impl Log {
         let header_line =
             String::from_utf8(record::encode_limited(&Line::Header(header), self.limits)?)
                 .map_err(extent::corrupt)?;
+        let base = state.to_repr();
+        // A reader rebuilds its state from the base under its own caps, the
+        // record cap bounding the base's collection entries. Build it the same
+        // way here, so a base no reader with these options could load is
+        // never written.
+        JournalState::from_repr_with_limits(base.clone(), self.limits)?;
         let payload = self.encode(&OpRecord {
             seq: 1,
             worker,
             at_millis: now_millis,
             op: Op::Base {
-                state: Box::new(state.to_repr()),
+                state: Box::new(base),
             },
         })?;
         Ok(CompactionImage {
@@ -1116,9 +1258,10 @@ impl Log {
     ///
     /// The base goes into a new data file; the head names only that extent,
     /// so the record and byte totals restart there. Once that head is
-    /// published, the data files listed before the new one existed are
-    /// deleted: nothing the new head reaches is among them, and a reader still
-    /// walking them re-reads the head.
+    /// published and its directory synced, the data files listed before the
+    /// new one existed are deleted: nothing the new head reaches is among
+    /// them, and a reader still walking them re-reads the head. If the sync
+    /// fails they stay, unreachable, for the next compaction.
     ///
     /// `then`, a record planned against the image's state, follows the base
     /// as record 2 in the same publication: a lease publishes once, so a
@@ -1148,7 +1291,7 @@ impl Log {
             })?);
         }
         let last = 1 + u64::from(then.is_some());
-        let mut superseded = self.data_files()?;
+        let superseded = self.data_files()?;
         // The base starts a data file of its own, created after the listing.
         self.data = None;
         let result = (|| {
@@ -1162,6 +1305,22 @@ impl Log {
             self.data = None;
         }
         result?;
+        self.remove_superseded(superseded);
+        Ok(())
+    }
+
+    /// Deletes the data files a just-published compaction superseded, once
+    /// its head's directory is synced.
+    ///
+    /// The deletions need the new head's name on disk first, under either
+    /// durability: a power loss that kept them but not the rename would leave
+    /// the old head naming files that are gone. The rename has
+    /// committed, so a failed sync is not the caller's error (`durable_dir`); it
+    /// only keeps the superseded files for the next compaction.
+    fn remove_superseded(&self, mut superseded: Vec<OsString>) {
+        if self.sync_compacted_head().is_err() {
+            return;
+        }
         if let Some(tip) = &self.tip {
             superseded.retain(|name| name.to_str() != Some(tip.file.as_str()));
         }
@@ -1171,7 +1330,18 @@ impl Log {
             // compaction lists it again.
             let _ = std::fs::remove_file(directory.join(name));
         }
-        Ok(())
+    }
+
+    /// Syncs the directory holding the head a compaction just renamed into
+    /// place, before it deletes what that head superseded.
+    fn sync_compacted_head(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if FAIL_COMPACTION_DIR_SYNC.replace(false) {
+            return Err(std::io::Error::other(
+                "injected compaction directory sync failure",
+            ));
+        }
+        durable_dir::sync_containing_dir(&self.path)
     }
 
     /// The data files in the journal's data directory now.
@@ -1509,6 +1679,7 @@ impl Log {
         self.tip = None;
         self.tip_totals = (0, self.applied);
         self.validated_chain = None;
+        self.stream_hash = None;
         self.data = None;
     }
 
@@ -1528,7 +1699,8 @@ impl Log {
         self.partial = 0;
         self.tip = None;
         self.validated_chain = None;
-        if self.resume_v6(ops, offset)? {
+        self.stream_hash = None;
+        if self.resume_v6(ops, offset, None)? {
             Ok(())
         } else {
             Err(extent::corrupt(

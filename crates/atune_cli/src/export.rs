@@ -42,7 +42,7 @@ pub(crate) fn export(args: &ExportArgs) -> CliResult<()> {
     if !common::is_remote_storage_spec(&args.study) && !args.study.exists() {
         return Err(no_study(args));
     }
-    let reader = common::load_study_read_only(&args.study)?;
+    let reader = common::load_study_read_only(&args.study, &args.journal)?;
 
     // Resolve the complete output set before either artifact is published.
     let journal_path = args

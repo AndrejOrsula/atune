@@ -26,8 +26,9 @@ def to_optuna_study(study: Study) -> optuna.Study:
     instant. Reading a live study does not lock its writers.
 
     Matches the journal/RDB converters: paused trials become RUNNING,
-    categorical choices and parameters become their stored string labels,
-    boolean distributions stay boolean categoricals, constraints use the
+    categorical choices and parameters keep their bool, int, float or str
+    type (a choice set with two values Python counts as equal uses its stored
+    string labels instead), boolean distributions stay boolean categoricals, constraints use the
     ``constraints`` system attribute, and multi-objective intermediate reports
     retain objective zero. Per-trial ranges, trial numbers, objective values,
     directions and JSON user attributes are preserved. A NaN objective becomes
@@ -107,9 +108,14 @@ def to_optuna_study(study: Study) -> optuna.Study:
                     step=description["step"],
                 )
             elif kind == "categorical":
-                choices, selected = categorical_labels[name]
+                choices = description["choices"]
+                # Typed payloads, as the converters write them, unless
+                # two compare equal in Python (`1`, `True`, `1.0`), where
+                # Optuna's `choices.index` would confuse them: then labels.
+                if len(set(choices)) != len(choices):
+                    choices, selected = categorical_labels[name]
+                    params[name] = selected
                 distribution = target.distributions.CategoricalDistribution(choices)
-                params[name] = selected
             elif kind == "bool":
                 distribution = target.distributions.CategoricalDistribution(
                     [False, True]

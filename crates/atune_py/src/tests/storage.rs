@@ -510,3 +510,81 @@ fn binding_catalog_create_is_atomic_across_threads() {
         "the other catalog caller observes Occupied: {results:?}"
     );
 }
+
+/// `create_study` and `load_study` take a `*.atj` journal's caps: the
+/// writer stops at its record cap, a reopen under caps the journal is past
+/// raises, raised caps reopen it, and a cap on any other spec raises before
+/// anything is opened.
+#[test]
+fn journal_caps_reach_create_and_load_study() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"journal_caps",
+            cr#"
+import os
+import tempfile
+import atune
+
+def objective(trial):
+    return trial.suggest_float("x", 0.0, 1.0)
+
+def message(call):
+    try:
+        call()
+        return "accepted"
+    except atune.AtuneError as error:
+        return str(error)
+
+tmp = tempfile.TemporaryDirectory()
+path = os.path.join(tmp.name, "capped.atj")
+
+study = atune.create_study(storage=path, journal_max_records=16)
+capped = message(lambda: study.optimize(objective, n_trials=12))
+del study
+
+written = len(atune.load_study(path).trials)
+small_records = message(lambda: atune.load_study(path, journal_max_records=2))
+small_bytes = message(lambda: atune.load_study(path, journal_max_bytes=64))
+raised = len(atune.load_study(path, journal_max_records=4096).trials)
+
+db = os.path.join(tmp.name, "study.db")
+other = [
+    message(lambda: atune.create_study(storage=db, journal_max_records=4)),
+    message(lambda: atune.create_study(journal_max_bytes=4096)),
+    message(lambda: atune.load_study(db, journal_max_records=4)),
+]
+db_exists = os.path.exists(db)
+
+zero = "accepted"
+try:
+    atune.create_study(storage=os.path.join(tmp.name, "zero.atj"), journal_max_records=0)
+except BaseException as error:
+    zero = type(error).__name__
+"#,
+        );
+        let get = |name: &str| -> String { module.getattr(name).unwrap().extract().unwrap() };
+        let capped = get("capped");
+        assert!(capped.contains("journal records"), "{capped}");
+        let written: usize = module.getattr("written").unwrap().extract().unwrap();
+        assert!(
+            (1..12).contains(&written),
+            "the cap stopped the run after {written} trial(s)"
+        );
+        let small_records = get("small_records");
+        assert!(small_records.contains("journal records"), "{small_records}");
+        let small_bytes = get("small_bytes");
+        assert!(small_bytes.contains("journal bytes"), "{small_bytes}");
+        let raised: usize = module.getattr("raised").unwrap().extract().unwrap();
+        assert_eq!(raised, written);
+        let other: Vec<String> = module.getattr("other").unwrap().extract().unwrap();
+        assert_eq!(other.len(), 3);
+        for refusal in &other {
+            assert!(refusal.contains("is not one"), "{refusal}");
+        }
+        let db_exists: bool = module.getattr("db_exists").unwrap().extract().unwrap();
+        assert!(!db_exists, "no refusal created the SQLite file");
+        assert_eq!(get("zero"), "ValueError", "a zero cap is refused");
+    });
+}

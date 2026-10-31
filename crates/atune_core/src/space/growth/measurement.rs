@@ -58,7 +58,7 @@ const MIN_TOP_SET: usize = 4;
 
 /// The top set's size ceiling in both branches of [`top_set`]: at most 64
 /// trials, or at most 64 Pareto-front members.
-const MAX_TOP_SET: usize = 64;
+pub(super) const MAX_TOP_SET: usize = 64;
 
 // -------------------------------------------------------------- top set
 

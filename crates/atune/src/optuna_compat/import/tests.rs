@@ -135,6 +135,69 @@ fn over_line_and_source_are_typed_limits_before_destination_mutation() {
     assert_eq!(storage.study_count().unwrap(), 0);
 }
 
+/// Imports `text` under a model-entry limit alone.
+fn import_with_model_entries(text: &str, model_entries: usize) -> Result<super::ImportReport> {
+    import_journal_with_options(
+        Cursor::new(text.as_bytes()),
+        &MemStorage::new(),
+        ImportOptions::new().max_model_entries(model_entries),
+    )
+}
+
+#[test]
+fn each_retained_operation_kind_is_charged_to_the_model_entry_limit() {
+    // Padding studies s1 to s10 retain 20 entries, more than any one line's
+    // preflight needs, so the smallest limit is set by the retained entries.
+    let study = (0..=10).fold(String::new(), |mut text, index| {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            text,
+            "{{\"op_code\":0,\"study_name\":\"s{index}\",\"directions\":[1]}}"
+        );
+        text
+    });
+    let study = study.as_str();
+    let trial = concat!(r#"{"op_code":4,"study_id":0,"datetime_start":null}"#, "\n");
+    let param = |name: &str| {
+        let line = serde_json::json!({
+            "op_code": 5, "trial_id": 0, "param_name": name, "param_value_internal": 0.5,
+            "distribution": r#"{"name": "FloatDistribution", "attributes": {"low": 0.0, "high": 1.0, "log": false, "step": null}}"#,
+        });
+        format!("{line}\n")
+    };
+    let with_trial = format!("{study}{trial}");
+    let with_param = format!("{with_trial}{}", param("x"));
+    // (base journal, the op added to it, the op's entries: one for the record
+    // plus the entries of the JSON it retains).
+    let cases = [
+        (
+            study.to_owned(),
+            concat!(r#"{"op_code":0,"study_name":"t","directions":[1]}"#, "\n").to_owned(),
+            2,
+        ),
+        (with_trial.clone(), trial.to_owned(), 1),
+        (with_param, param("y"), 7),
+        (
+            with_trial,
+            concat!(r#"{"op_code":8,"trial_id":0,"user_attr":{"k":1}}"#, "\n").to_owned(),
+            1,
+        ),
+    ];
+    for (base, added, entries) in cases {
+        let limit = (1..1000)
+            .find(|&limit| import_with_model_entries(&base, limit).is_ok())
+            .unwrap();
+        let extended = format!("{base}{added}");
+        let error = import_with_model_entries(&extended, limit + entries - 1).unwrap_err();
+        assert!(
+            matches!(&error, Error::ResourceLimit { resource, .. }
+                if resource == super::importer::IMPORT_MODEL_ENTRIES_RESOURCE),
+            "{added}: {error}"
+        );
+        import_with_model_entries(&extended, limit + entries).unwrap();
+    }
+}
+
 #[test]
 fn operation_and_model_entry_limits_reject_many_small_records() {
     let text = concat!(
@@ -1099,5 +1162,41 @@ fn a_non_boolean_log_attribute_is_malformed() {
             super::importer::map_distribution(&doc(r#""log":false"#), 10.0, "x").unwrap();
         assert_ne!(logged, linear, "{name}");
         assert_eq!(absent, linear, "{name}");
+    }
+}
+
+include!("tests/replay_rules.rs");
+
+#[test]
+fn study_system_attrs_and_unknown_op_codes_are_counted_skips() {
+    let text = concat!(
+        r#"{"op_code":0,"study_name":"s","directions":[1]}"#,
+        "\n",
+        r#"{"op_code":3,"study_id":0,"system_attr":{"sampler":1}}"#,
+        "\n",
+        r#"{"op_code":99}"#,
+        "\n",
+    );
+    let (storage, report) = import(text);
+    assert_eq!(report.studies, 1);
+    assert_eq!(report.incompatible, 2);
+    assert_eq!(storage.study_count().unwrap(), 1);
+
+    for (text, expected) in [
+        (
+            r#"{"op_code":3,"study_id":0,"system_attr":{}}"#,
+            "SET_STUDY_SYSTEM_ATTR references an unknown study_id",
+        ),
+        (
+            r#"{"op_code":3,"system_attr":{}}"#,
+            "SET_STUDY_SYSTEM_ATTR has no valid study_id",
+        ),
+        (r#"{"study_id":0}"#, "operation has no integer op_code"),
+    ] {
+        let error = import_journal(Cursor::new(text.as_bytes()), &MemStorage::new()).unwrap_err();
+        assert!(
+            matches!(&error, Error::Storage(message) if message.contains(expected)),
+            "{text}: {error}"
+        );
     }
 }

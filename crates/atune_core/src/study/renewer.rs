@@ -322,7 +322,7 @@ mod tests {
     /// Effectively infinite for a test: a failure streak never outlasts it.
     const NEVER: Duration = Duration::from_hours(24);
     /// Diagnostic bound for a hung worker, never a pass condition.
-    const DIAGNOSTIC: Duration = Duration::from_secs(60);
+    const DIAGNOSTIC: Duration = Duration::from_mins(1);
 
     /// Replays scripted outcomes, then `Renewed`, and reports each call.
     fn scripted(

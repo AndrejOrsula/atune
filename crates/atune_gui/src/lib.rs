@@ -34,6 +34,7 @@
 mod app;
 mod data;
 mod demo;
+mod derived;
 mod findings;
 mod geometry;
 mod selection;

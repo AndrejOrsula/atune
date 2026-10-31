@@ -48,10 +48,19 @@ duplicates are upstream graph facts unless a first-party edge can remove them
 without changing behavior.
 
 CI actions use reviewed full commit SHAs; tool and interpreter inputs use exact
-versions. Automated update proposals still require review of the upstream diff
-and the affected workflow before the pin moves. Python documentation inputs are
-declared in `docs/requirements.in`; the universal, hash-checked
-`docs/requirements.txt` and its freshness check own the resolved graph.
+versions. CI takes `cargo-deny`, `cargo-audit`, `cargo-machete`,
+`cargo-llvm-cov` and `trunk` from each tool's upstream GitHub release rather
+than building them with `cargo install`:
+`.github/release/install_pinned_tool.sh` pins one archive URL and SHA-256 per
+version and runner architecture (X64 and ARM64), checks the digest and the
+binary's reported version, and installs it into a job-owned directory on
+`GITHUB_PATH`. Moving one of those versions means changing the workflow's
+version variable and the helper's rows together, with digests checked against
+upstream's published checksums. Automated update proposals still require
+review of the upstream diff and the affected workflow before the pin moves.
+Python documentation inputs are declared in `docs/requirements.in`; the
+universal, hash-checked `docs/requirements.txt` and its freshness check own the
+resolved graph.
 
 ## The gates
 
@@ -78,6 +87,10 @@ order that fails fastest.
 
 The Rust workflow also runs these checks, which are not numbered local gates:
 
+- the `rust_1_98` job: `cargo fmt`, Clippy and `cargo doc` on Rust 1.98.0
+- `git diff --check` against the empty tree, and `cargo package --list` for the
+  published crates
+- the `secret_scan` job: a checksum-pinned gitleaks over the full history
 - `cargo test --locked -p atune_core --doc --no-default-features`
 - `cargo clippy --locked -p atune_core --all-targets --no-default-features -- -D warnings`
 - `cargo check --locked -p atune --all-targets --no-default-features`
@@ -171,7 +184,10 @@ ATUNE_OPTUNA_PYTHON=/path/to/venv/bin/python cargo test --locked -p atune --feat
 These tests fail on a missing import or a version other than Optuna 5.0.0.
 The Rust workflow runs this gate on its self-hosted release runner, in an owned
 venv; the benchmark lock remains at its measured Optuna 4.9.0 baseline.
-Refresh-check Python locks with `UV_PYTHON=python3.10 python3 .github/release/check_python_locks.py`.
+Refresh-check Python locks with `python3 .github/release/check_python_locks.py`.
+Each universal lock records its Python floor (CPython 3.10 unless the checker's
+`PYTHON_FLOORS` raises it), so the result does not depend on which interpreter
+uv finds.
 
 The installed-wheel adoption gate uses `python-adoption-requirements.txt` for
 Optuna 5.0.0, Plotly, the default importance evaluator and pytest;
@@ -212,8 +228,10 @@ Clippy run also lints the workspace crates the GUI crates depend on.
 A local gate predicts CI only when it runs on CI's toolchain with CI's code
 generation. CI runs the gates on Rust 1.92.0 (the `MSRV` variable in
 `.github/workflows/rust.yml`), and the GUI crates' gates on Rust 1.95.0 (its
-`GUI_RUST` variable), with no compiler wrapper and no extra `rustflags`.
-The repository deliberately carries no `rust-toolchain.toml`, so a
+`GUI_RUST` variable), with no compiler wrapper and no extra `rustflags`,
+except on a self-hosted runner that shares an account's Cargo home and so its
+`config.toml`. The repository deliberately carries no
+`rust-toolchain.toml`, so a
 local command inherits whatever the host's rustup default and
 `~/.cargo/config.toml` say, and a newer default toolchain disagrees with CI on
 lints. Pin both per session before running the gates:
@@ -232,8 +250,11 @@ An empty `RUSTFLAGS` replaces every `build.rustflags` and
 drops a host's `-Ctarget-cpu=native`: code built for the local CPU is not what
 CI or a wheel user runs. A link-only flag can stay, for example
 `RUSTFLAGS=-Clink-arg=-fuse-ld=mold`; code-generation flags (`-Ctarget-cpu`,
-`-Ctarget-feature`, `-Copt-level`) cannot. Newer toolchains are covered by
-the Clippy rule above: stable, 1.98.0, and the 1.92 or 1.95 MSRV line.
+`-Ctarget-feature`, `-Copt-level`) cannot. Coverage is the exception for
+mold: binaries it links write no profile data, so `cargo llvm-cov` then
+reports almost nothing covered, and CI's `coverage` job sets this environment
+itself. Newer toolchains are covered by the Clippy rule above: stable,
+1.98.0, and the 1.92 or 1.95 MSRV line.
 
 On a shared or hybrid-core host, also bound parallelism.
 `available_parallelism()` counts SMT siblings and efficiency cores, so the
@@ -391,8 +412,8 @@ kept in sync by hand.
 
 ## Commits, and reporting things
 
-Commit messages follow the repository's existing convention: a type and scope,
-then what changed — `docs(guide): …`, `feat(core): …`, `fix(cli): …`.
+Commit subjects are one imperative sentence saying what changed, such as
+`Compact the journal online at format v7` or `Run the coverage job in the guide's command environment`.
 
 Report a bug as a GitHub issue with the smallest reproduction you can manage,
 including the version or commit, platform, and whether it reproduces with a

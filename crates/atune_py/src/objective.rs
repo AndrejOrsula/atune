@@ -1,11 +1,12 @@
 //! Python callback bridging for core objective and scheduler seams.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use atune_facade::clock::{Clock, SystemClock};
 use atune_facade::objective::{Objective, Outcome, TrialCtx};
 use atune_facade::scheduler::{Command, Decision, Scheduler, SchedulerState};
+use atune_facade::study::StopHandle;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyTuple, PyType};
 
@@ -13,37 +14,6 @@ use crate::errors::{AtuneError, Paused, Pruned};
 use crate::frozen::FrozenTrial;
 use crate::study::Study;
 use crate::trial::Trial;
-
-/// The clock used by one detached Python optimize call.
-#[derive(Debug)]
-pub(crate) struct RunClock {
-    /// The real epoch clock used for timeout deadlines.
-    real: SystemClock,
-    /// The deadline captured when the call started.
-    deadline_millis: u64,
-    /// Cooperative stop requested by the Python Study handle.
-    stop: Arc<AtomicBool>,
-}
-
-impl RunClock {
-    pub(crate) fn new(deadline_millis: u64, stop: Arc<AtomicBool>) -> Self {
-        Self {
-            real: SystemClock::new(),
-            deadline_millis,
-            stop,
-        }
-    }
-}
-
-impl Clock for RunClock {
-    fn now_millis(&self) -> u64 {
-        if self.stop.load(Ordering::SeqCst) {
-            self.deadline_millis
-        } else {
-            self.real.now_millis()
-        }
-    }
-}
 
 /// The deadline `timeout` seconds from now, or `u64::MAX` without a timeout.
 pub(crate) fn deadline_millis(timeout: Option<f64>) -> PyResult<u64> {
@@ -244,7 +214,7 @@ pub(crate) struct PyObjective {
     errors: Arc<ErrSlot>,
     catch: Option<Py<PyTuple>>,
     study: Arc<atune_facade::Study>,
-    stop: Option<Arc<AtomicBool>>,
+    stop: Option<StopHandle>,
 }
 
 impl PyObjective {
@@ -257,7 +227,7 @@ impl PyObjective {
         errors: Arc<ErrSlot>,
         catch: Option<Py<PyTuple>>,
         study: Arc<atune_facade::Study>,
-        stop: Option<Arc<AtomicBool>>,
+        stop: Option<StopHandle>,
     ) -> Self {
         Self {
             obj,
@@ -279,7 +249,7 @@ impl PyObjective {
             || error.is_instance_of::<pyo3::exceptions::PySystemExit>(py)
         {
             if let Some(stop) = &self.stop {
-                stop.store(true, Ordering::SeqCst);
+                stop.stop();
             }
             self.errors.record(error);
             return;

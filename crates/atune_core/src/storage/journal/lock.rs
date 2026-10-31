@@ -484,33 +484,25 @@ impl LeaseState {
     /// Renews the sidecar with a new epoch, fencing any breaker that observed
     /// the preceding epoch. The sidecar is outside the published directory,
     /// so a delayed old renewal can never write into a successor directory.
+    ///
+    /// Only an [`Error::LeaseLost`] latches the lease as lost. An I/O failure
+    /// is an [`Error::Storage`] that leaves it held, so the next renewal or
+    /// mutation checks afresh.
     fn renew(&self) -> Result<()> {
         let mut status = self
             .status
             .lock()
             .map_err(|_| Error::Storage("journal lock lease state poisoned".to_owned()))?;
-        if status.lost
-            || !matches!(
-                revoke_marker_state(
-                    &revoke_path(&self.path, self.identity.nonce, status.epoch),
-                    self.identity,
-                    status.epoch,
-                ),
-                RevokeMarkerState::Missing
-            )
-        {
-            status.lost = true;
+        if status.lost {
             return Err(Error::LeaseLost);
         }
-
-        let Some(current) = read_owner(&self.path) else {
+        let checked = self
+            .check_unrevoked(status.epoch)
+            .and_then(|()| self.check_owner(status.epoch));
+        if matches!(checked, Err(Error::LeaseLost)) {
             status.lost = true;
-            return Err(Error::LeaseLost);
-        };
-        if !current.matches(self.identity) || current.epoch != status.epoch {
-            status.lost = true;
-            return Err(Error::LeaseLost);
         }
+        checked?;
         let previous_epoch = status.epoch;
         let next = status.epoch.checked_add(1).ok_or_else(|| {
             status.lost = true;
@@ -522,69 +514,61 @@ impl LeaseState {
             epoch: next,
             at_millis: self.clock.now_millis(),
         };
-        replace_owner_file(&self.heartbeat_path, &renewed).map_err(|err| {
-            status.lost = true;
-            Error::Storage(format!("journal lock renewal: {err}"))
-        })?;
+        // A failed replacement leaves the sidecar at the current epoch, so
+        // the lease is exactly as held as before, not lost.
+        replace_owner_file(&self.heartbeat_path, &renewed)
+            .map_err(|err| Error::Storage(format!("journal lock renewal: {err}")))?;
         status.epoch = next;
-        if !matches!(
-            revoke_marker_state(
-                &revoke_path(&self.path, self.identity.nonce, previous_epoch),
-                self.identity,
-                previous_epoch,
-            ),
-            RevokeMarkerState::Missing
-        ) || !matches!(
-            revoke_marker_state(
-                &revoke_path(&self.path, self.identity.nonce, next),
-                self.identity,
-                next,
-            ),
-            RevokeMarkerState::Missing
-        ) {
+        let checked = self
+            .check_unrevoked(previous_epoch)
+            .and_then(|()| self.check_unrevoked(next));
+        if matches!(checked, Err(Error::LeaseLost)) {
             status.lost = true;
-            return Err(Error::LeaseLost);
         }
-        Ok(())
+        checked
     }
 
     /// Checks the published claim and sidecar immediately before a journal
     /// mutation. The current epoch is read under the same mutex that renewal
     /// updates, so a renewal cannot produce an in-process false mismatch.
+    ///
+    /// [`Error::LeaseLost`] only on proof: the lease is absent, names another
+    /// owner or epoch, or this epoch's revoke marker is present. A file that
+    /// cannot be read proves nothing, and is an [`Error::Storage`].
     fn assert_current(&self) -> Result<()> {
         let status = self
             .status
             .lock()
             .map_err(|_| Error::Storage("journal lock lease state poisoned".to_owned()))?;
-        if status.lost
-            || !matches!(
-                revoke_marker_state(
-                    &revoke_path(&self.path, self.identity.nonce, status.epoch),
-                    self.identity,
-                    status.epoch,
-                ),
-                RevokeMarkerState::Missing
-            )
-        {
+        if status.lost {
             return Err(Error::LeaseLost);
         }
-        let Some(current) = read_owner(&self.path) else {
-            return Err(Error::LeaseLost);
-        };
-        if !current.matches(self.identity) || current.epoch != status.epoch {
-            return Err(Error::LeaseLost);
+        self.check_unrevoked(status.epoch)?;
+        self.check_owner(status.epoch)?;
+        self.check_unrevoked(status.epoch)
+    }
+
+    /// Checks that no revoke marker fences `epoch` of this generation. Any
+    /// present marker, complete or not, fails closed as lost; one whose
+    /// presence cannot be determined is a storage error.
+    fn check_unrevoked(&self, epoch: u64) -> Result<()> {
+        let marker = revoke_path(&self.path, self.identity.nonce, epoch);
+        match revoke_marker_state(&marker, self.identity, epoch) {
+            Ok(RevokeMarkerState::Missing) => Ok(()),
+            Ok(RevokeMarkerState::Matching | RevokeMarkerState::Ambiguous) => Err(Error::LeaseLost),
+            Err(err) => Err(lock_io_error(&marker, &err)),
         }
-        if !matches!(
-            revoke_marker_state(
-                &revoke_path(&self.path, self.identity.nonce, status.epoch),
-                self.identity,
-                status.epoch,
-            ),
-            RevokeMarkerState::Missing
-        ) {
-            return Err(Error::LeaseLost);
+    }
+
+    /// Checks that the published lease is this generation at `epoch`. An
+    /// absent lease or another owner or epoch is lost; a lease that cannot be
+    /// read is a storage error.
+    fn check_owner(&self, epoch: u64) -> Result<()> {
+        match read_owner_checked(&self.path) {
+            Ok(Some(current)) if current.matches(self.identity) && current.epoch == epoch => Ok(()),
+            Ok(_) => Err(Error::LeaseLost),
+            Err(err) => Err(lock_io_error(&self.path, &err)),
         }
-        Ok(())
     }
 
     /// Releases only this generation. The claim name is nonce-specific and
@@ -633,7 +617,10 @@ fn start_renewer(
                 match wake.recv_timeout(interval) {
                     Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if lease.renew().is_err() {
+                        // Only proof ends renewal. A transient storage fault is
+                        // retried next interval, so it cannot leave a healthy
+                        // holder to be broken as stale.
+                        if matches!(lease.renew(), Err(Error::LeaseLost)) {
                             break;
                         }
                     }
@@ -725,8 +712,10 @@ impl Owner {
 /// ([`RandomState`]), mixed with the process id and the wall clock. Within a
 /// process, the counter added to the seed passes through a bijective mix, so
 /// one process never repeats a nonce. Exclusive file creation still turns
-/// any cross-process collision into a retry with the next nonce.
-fn next_nonce() -> u64 {
+/// any cross-process collision into a retry with the next nonce. Import
+/// shadows and snapshot staging files take their names from it for the same
+/// reason.
+pub(super) fn next_nonce() -> u64 {
     let seed = *NONCE_SEED.get_or_init(|| {
         let mut hasher = RandomState::new().build_hasher();
         hasher.write_u32(std::process::id());
@@ -784,18 +773,11 @@ fn revoke_path(path: &Path, nonce: u64, epoch: u64) -> PathBuf {
 /// or candidate, no breaker can still be writing it. One directory scan, so
 /// it runs once per open, never per mutation.
 fn sweep_orphan_sidecars(path: &Path, active_nonce: u64) {
-    let Some(parent) = path.parent() else {
+    let Some((name, entries)) = super::scan_beside(path) else {
         return;
     };
-    let Some(name) = path.file_name() else {
-        return;
-    };
-    let name = name.to_string_lossy();
     let lease_prefix = format!("{name}.lease-");
     let revoke_prefix = format!("{name}.revoke-");
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return;
-    };
     for entry in entries.flatten() {
         let file_name = entry.file_name();
         let file_name = file_name.to_string_lossy();
@@ -852,37 +834,63 @@ fn remove_empty_lease_directory(path: &Path) -> bool {
 }
 
 /// Validates one revoke marker without following a symlink at the initial or
-/// final metadata check. A marker that disappears, changes type, cannot be
-/// read, or contains another identity is ambiguity, never absence.
-fn revoke_marker_state(path: &Path, identity: LeaseIdentity, epoch: u64) -> RevokeMarkerState {
-    let first = match path.symlink_metadata() {
-        Ok(metadata) => metadata,
-        Err(err) if err.kind() == ErrorKind::NotFound => return RevokeMarkerState::Missing,
-        Err(_) => return RevokeMarkerState::Ambiguous,
+/// final metadata check. A marker that disappears, changes type, is not UTF-8,
+/// or contains another identity is ambiguity, never absence.
+///
+/// # Errors
+///
+/// Any other I/O failure, which leaves the marker's presence unknown.
+/// Every caller that needs [`RevokeMarkerState::Matching`] or
+/// [`RevokeMarkerState::Missing`] treats it as neither.
+fn revoke_marker_state(
+    path: &Path,
+    identity: LeaseIdentity,
+    epoch: u64,
+) -> std::io::Result<RevokeMarkerState> {
+    let first = match marker_text(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(RevokeMarkerState::Missing),
+        first => first?,
     };
-    if !first.file_type().is_file() {
-        return RevokeMarkerState::Ambiguous;
-    }
-    let Ok(first_text) = std::fs::read_to_string(path) else {
-        return RevokeMarkerState::Ambiguous;
+    // Once the marker has been seen, its vanishing is a change while reading.
+    let Some(first) = first else {
+        return Ok(RevokeMarkerState::Ambiguous);
     };
-    let Ok(second) = path.symlink_metadata() else {
-        return RevokeMarkerState::Ambiguous;
+    let Some(second) = found(marker_text(path))?.flatten() else {
+        return Ok(RevokeMarkerState::Ambiguous);
     };
-    if !second.file_type().is_file() {
-        return RevokeMarkerState::Ambiguous;
-    }
-    let Ok(second_text) = std::fs::read_to_string(path) else {
-        return RevokeMarkerState::Ambiguous;
-    };
-    if first_text != second_text {
-        return RevokeMarkerState::Ambiguous;
-    }
-    match Owner::decode(&first_text) {
-        Some(owner) if owner.matches(identity) && owner.epoch == epoch => {
+    Ok(match Owner::decode(&first) {
+        Some(owner) if first == second && owner.matches(identity) && owner.epoch == epoch => {
             RevokeMarkerState::Matching
         }
         Some(_) | None => RevokeMarkerState::Ambiguous,
+    })
+}
+
+/// One look at a revoke marker, without following a symlink: its text, or
+/// `None` when it is not a regular file, vanished while being read, or is not
+/// UTF-8.
+///
+/// # Errors
+///
+/// The metadata's own failure, `NotFound` included, or any other read failure.
+fn marker_text(path: &Path) -> std::io::Result<Option<String>> {
+    if !path.symlink_metadata()?.file_type().is_file() {
+        return Ok(None);
+    }
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// `Ok(None)` for a definite `NotFound`, so a caller can tell absence from an
+/// I/O failure that proves nothing.
+fn found<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
     }
 }
 
@@ -901,7 +909,7 @@ fn ensure_revoke_marker(path: &Path, owner: &Owner) -> bool {
                 },
                 owner.epoch,
             ),
-            RevokeMarkerState::Matching
+            Ok(RevokeMarkerState::Matching)
         ),
         Err(_) => false,
     }
@@ -1028,37 +1036,63 @@ fn discard_candidate(candidate: &Path, heartbeat: &Path) {
 }
 
 /// Reads the current lease from a published directory, or a legacy symlink/
-/// file left by an older atune build.
+/// file left by an older atune build. `None` when there is none, it cannot be
+/// decoded, or it cannot be read: acquisition and stale breaking act only on
+/// an owner they could read.
 fn read_owner(path: &Path) -> Option<Owner> {
-    let metadata = path.symlink_metadata().ok()?;
-    if metadata.file_type().is_dir() {
-        let entries = std::fs::read_dir(path).ok()?;
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let name = file_name.to_string_lossy();
-            if !name.starts_with("lease-") {
-                continue;
-            }
-            let claim = Owner::decode(&std::fs::read_to_string(entry.path()).ok()?)?;
-            let heartbeat = heartbeat_path(path, claim.nonce);
-            if let Some(renewed) = std::fs::read_to_string(heartbeat)
-                .ok()
-                .and_then(|text| Owner::decode(&text))
-                .filter(|owner| {
-                    owner.matches(LeaseIdentity {
-                        worker: claim.worker,
-                        nonce: claim.nonce,
-                    })
-                })
-            {
-                return Some(renewed);
-            }
-            return Some(claim);
-        }
-        None
-    } else {
-        read_legacy_owner(path)
+    read_owner_checked(path).ok().flatten()
+}
+
+/// [`read_owner`] for the holder's own checks, which must tell a lease that
+/// is gone from one that could not be read. `Ok(None)` means the lease
+/// is definitely absent (`NotFound`) or holds no decodable claim.
+///
+/// # Errors
+///
+/// Any other I/O failure reading the lease directory, claim or heartbeat.
+fn read_owner_checked(path: &Path) -> std::io::Result<Option<Owner>> {
+    let Some(metadata) = found(path.symlink_metadata())? else {
+        return Ok(None);
+    };
+    if !metadata.file_type().is_dir() {
+        return Ok(read_legacy_owner(path));
     }
+    let Some(entries) = found(std::fs::read_dir(path))? else {
+        return Ok(None);
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with("lease-") {
+            return read_claim(path, &entry.path());
+        }
+    }
+    Ok(None)
+}
+
+/// The owner a published lease's claim names, at its heartbeat's epoch.
+/// `Ok(None)` when the claim is gone or cannot be decoded.
+///
+/// # Errors
+///
+/// Any I/O failure but `NotFound` reading the claim or the heartbeat.
+fn read_claim(lease: &Path, claim_path: &Path) -> std::io::Result<Option<Owner>> {
+    let Some(claim) = found(std::fs::read_to_string(claim_path))?
+        .as_deref()
+        .and_then(Owner::decode)
+    else {
+        return Ok(None);
+    };
+    // A missing or foreign heartbeat leaves the claim's epoch; one that
+    // cannot be read may hold a later epoch, so it is not guessed.
+    let renewed = found(std::fs::read_to_string(heartbeat_path(lease, claim.nonce)))?
+        .and_then(|text| Owner::decode(&text))
+        .filter(|owner| {
+            owner.matches(LeaseIdentity {
+                worker: claim.worker,
+                nonce: claim.nonce,
+            })
+        });
+    Ok(Some(renewed.unwrap_or(claim)))
 }
 
 /// Reads the pre-lease owner representation for compatibility with a lock
@@ -1141,7 +1175,7 @@ fn break_stale(path: &Path, held: &Owner) -> StaleBreak {
                     },
                     held.epoch,
                 ),
-                RevokeMarkerState::Matching
+                Ok(RevokeMarkerState::Matching)
             )
         {
             return StaleBreak::Kept;
@@ -1169,7 +1203,7 @@ fn break_stale(path: &Path, held: &Owner) -> StaleBreak {
                     },
                     held.epoch,
                 ),
-                RevokeMarkerState::Matching
+                Ok(RevokeMarkerState::Matching)
             )
         {
             return StaleBreak::Kept;
@@ -1204,7 +1238,7 @@ fn break_stale(path: &Path, held: &Owner) -> StaleBreak {
                     },
                     held.epoch,
                 ),
-                RevokeMarkerState::Matching
+                Ok(RevokeMarkerState::Matching)
             ) {
                 let _ = std::fs::remove_file(&revoke);
             }
@@ -1901,5 +1935,246 @@ mod tests {
         drop(stolen);
         path.symlink_metadata()
             .expect_err("releasing the lock must remove it");
+    }
+
+    /// Whether permission bits deny this test process, probed in `dir`. A
+    /// root or capability-holding runner bypasses them, and the permission
+    /// faults below then skip rather than pass vacuously.
+    #[cfg(unix)]
+    fn permissions_are_enforced(dir: &std::path::Path) -> bool {
+        use std::os::unix::fs::PermissionsExt as _;
+        let canary = dir.join("permission-canary");
+        std::fs::write(&canary, b"").unwrap();
+        std::fs::set_permissions(&canary, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = std::fs::File::open(&canary).is_err();
+        std::fs::remove_file(&canary).unwrap();
+        denied
+    }
+
+    /// Runs `probe` while `path` has permission bits `mode`, then restores
+    /// them.
+    #[cfg(unix)]
+    fn with_mode<T>(path: &std::path::Path, mode: u32, probe: impl FnOnce() -> T) -> T {
+        use std::os::unix::fs::PermissionsExt as _;
+        let original = std::fs::metadata(path).unwrap().permissions();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let outcome = probe();
+        std::fs::set_permissions(path, original).unwrap();
+        outcome
+    }
+
+    /// an I/O error reading the holder's own claim, heartbeat or
+    /// revoke marker proves nothing about the lease. It is a storage error the
+    /// caller may retry, never `LeaseLost`, which the study treats as proof
+    /// and answers by discarding the trial's result.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_lease_files_are_a_storage_error_not_a_lost_lease() {
+        use crate::error::Error;
+        let dir = super::super::tests::temp_dir("lock-unreadable");
+        let path = dir.path().join("study.jsonl.lock");
+        let clock = Arc::new(ManualClock::new(8_000));
+        let mut held = lock(&path, 1, &clock, 10_000);
+        stop_renewer(&mut held);
+        // Past the claim's epoch, so a heartbeat that cannot be read is never
+        // silently answered by the older claim either.
+        held.lease.renew().unwrap();
+
+        // Each fault is a real `EACCES`: the lease directory cannot be listed,
+        // the heartbeat cannot be read, and the journal directory cannot be
+        // searched, so even the revoke marker cannot be checked.
+        if !permissions_are_enforced(dir.path()) {
+            return;
+        }
+        let claim = with_mode(&path, 0o000, || held.assert_current());
+        let heartbeat = with_mode(&held.lease.heartbeat_path, 0o000, || held.assert_current());
+        let marker = with_mode(dir.path(), 0o600, || held.assert_current());
+        for (what, outcome) in [
+            ("claim", claim),
+            ("heartbeat", heartbeat),
+            ("marker", marker),
+        ] {
+            assert!(
+                matches!(outcome, Err(Error::Storage(_))),
+                "an unreadable {what} must be a storage error: {outcome:?}"
+            );
+        }
+        held.assert_current()
+            .expect("the same lease is current once its files read again");
+
+        // Proof is still proof: the generation's claim and directory are gone.
+        std::fs::remove_file(&held.lease.claim_path).unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        assert!(matches!(held.assert_current(), Err(Error::LeaseLost)));
+    }
+
+    /// a renewal that fails on I/O neither proves nor causes a
+    /// lost lease, so it must not latch the lease as lost.
+    #[cfg(unix)]
+    #[test]
+    fn a_renewal_io_fault_leaves_the_lease_held() {
+        use crate::error::Error;
+        let dir = super::super::tests::temp_dir("lock-renew-fault");
+        let path = dir.path().join("study.jsonl.lock");
+        let clock = Arc::new(ManualClock::new(9_000));
+        let mut held = lock(&path, 1, &clock, 10_000);
+        stop_renewer(&mut held);
+
+        // The lease cannot be read, then the heartbeat cannot be replaced.
+        if !permissions_are_enforced(dir.path()) {
+            return;
+        }
+        let unreadable = with_mode(&path, 0o000, || held.lease.renew());
+        let unwritable = with_mode(dir.path(), 0o500, || held.lease.renew());
+        assert!(
+            matches!(unreadable, Err(Error::Storage(_))),
+            "{unreadable:?}"
+        );
+        assert!(
+            matches!(unwritable, Err(Error::Storage(_))),
+            "{unwritable:?}"
+        );
+        held.assert_current()
+            .expect("a failed renewal is not a lost lease");
+        held.lease
+            .renew()
+            .expect("renewal resumes once the fault clears");
+        held.assert_current().unwrap();
+    }
+
+    /// A breaker that fences the epoch a renewal is about to publish wins:
+    /// the renewal that finds its marker after replacing the heartbeat is
+    /// lost, and stays lost even once the marker is gone (the loss is latched until
+    /// proof).
+    #[test]
+    fn a_renewal_fenced_after_its_replacement_stays_lost() {
+        use crate::error::Error;
+        let dir = super::super::tests::temp_dir("lock-renew-fenced-next");
+        let path = dir.path().join("study.jsonl.lock");
+        let clock = Arc::new(ManualClock::new(9_200));
+        let mut held = lock(&path, 1, &clock, 10_000);
+        stop_renewer(&mut held);
+        let current = super::read_owner(&path).unwrap();
+        let next = Owner {
+            epoch: current.epoch + 1,
+            ..current
+        };
+        let marker = super::revoke_path(&path, next.nonce, next.epoch);
+        std::fs::write(&marker, next.encode()).unwrap();
+
+        assert!(matches!(held.lease.renew(), Err(Error::LeaseLost)));
+        assert_eq!(
+            super::read_owner(&path).unwrap().epoch,
+            next.epoch,
+            "the marker was found after the heartbeat was replaced"
+        );
+        std::fs::remove_file(&marker).unwrap();
+        assert!(matches!(held.assert_current(), Err(Error::LeaseLost)));
+        assert!(matches!(held.lease.renew(), Err(Error::LeaseLost)));
+    }
+
+    /// A revoke marker that vanishes while it is being validated is a change
+    /// under the reader, which fails closed as ambiguity, never as an I/O
+    /// error. The vanishing needs a race, so a second thread churns
+    /// the marker while this one validates it many times.
+    #[test]
+    fn a_revoke_marker_vanishing_mid_check_is_ambiguous_not_an_error() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = super::super::tests::temp_dir("lock-revoke-churn");
+        let path = dir.path().join("study.jsonl.lock");
+        let owner = Owner {
+            worker: WorkerId::new(1),
+            nonce: 7,
+            epoch: 3,
+            at_millis: 1_000,
+        };
+        let marker = super::revoke_path(&path, owner.nonce, owner.epoch);
+        let identity = super::LeaseIdentity {
+            worker: owner.worker,
+            nonce: owner.nonce,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let churn = {
+            let stop = Arc::clone(&stop);
+            let marker = marker.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = std::fs::write(&marker, owner.encode());
+                    let _ = std::fs::remove_file(&marker);
+                }
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut failure = None;
+        while failure.is_none() && Instant::now() < deadline {
+            for _ in 0..1_000 {
+                if let Err(err) = super::revoke_marker_state(&marker, identity, owner.epoch) {
+                    failure = Some(err);
+                    break;
+                }
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        churn.join().unwrap();
+        assert!(failure.is_none(), "{failure:?}");
+    }
+
+    /// A marker counts as this generation's only when it names this worker,
+    /// nonce and epoch: any other stable content is ambiguity, never a match.
+    #[test]
+    fn a_revoke_marker_naming_another_owner_or_epoch_is_ambiguous() {
+        let dir = super::super::tests::temp_dir("lock-revoke-foreign");
+        let path = dir.path().join("study.jsonl.lock");
+        let owner = Owner {
+            worker: WorkerId::new(1),
+            nonce: 7,
+            epoch: 3,
+            at_millis: 1_000,
+        };
+        let identity = super::LeaseIdentity {
+            worker: owner.worker,
+            nonce: owner.nonce,
+        };
+        let marker = super::revoke_path(&path, owner.nonce, owner.epoch);
+        let state = |content: &Owner| {
+            std::fs::write(&marker, content.encode()).unwrap();
+            super::revoke_marker_state(&marker, identity, owner.epoch).unwrap()
+        };
+        assert!(matches!(state(&owner), super::RevokeMarkerState::Matching));
+        let other_worker = Owner {
+            worker: WorkerId::new(2),
+            ..owner
+        };
+        let other_epoch = Owner { epoch: 4, ..owner };
+        for content in [other_worker, other_epoch] {
+            assert!(
+                matches!(state(&content), super::RevokeMarkerState::Ambiguous),
+                "{content:?}"
+            );
+        }
+    }
+
+    /// the renewal thread outlives a transient fault. A renewer
+    /// that stopped at the first failed renewal would leave a healthy holder
+    /// to be broken as stale one grace period later.
+    #[cfg(unix)]
+    #[test]
+    fn the_renewer_survives_a_transient_renewal_fault() {
+        let dir = super::super::tests::temp_dir("lock-renewer-fault");
+        let path = dir.path().join("study.jsonl.lock");
+        let clock = Arc::new(ManualClock::new(9_500));
+        // A 300 ms grace renews every 100 ms.
+        if !permissions_are_enforced(dir.path()) {
+            return;
+        }
+        let held = lock(&path, 1, &clock, 300);
+        wait_for_epoch(&path, 1);
+        // Several renewal intervals with an unwritable heartbeat directory.
+        let previous = with_mode(dir.path(), 0o500, || {
+            std::thread::sleep(Duration::from_millis(1_000));
+            super::read_owner(&path).unwrap().epoch
+        });
+        wait_for_epoch(&path, previous);
+        held.assert_current().unwrap();
     }
 }

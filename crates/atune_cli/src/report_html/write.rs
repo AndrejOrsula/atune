@@ -19,7 +19,7 @@ use crate::summary::StudySummary;
 /// on a backend fault; [`CliError::Io`](crate::common::CliError::Io) if the
 /// output cannot be written.
 pub(crate) fn report(args: &ReportArgs) -> CliResult<()> {
-    let study = common::load_study_read_only(&args.study)?;
+    let study = common::load_study_read_only(&args.study, &args.journal)?;
     let summary = StudySummary::from_reader(&study)?;
     let html = super::render_html(&summary);
 

@@ -1112,6 +1112,71 @@ fn a_real_sigkill_child_leaves_a_recoverable_journal() {
     eprintln!("kill -9 recovery: {count} trials survived, then appended one more cleanly");
 }
 
+// =========================================================================
+// a bare relative journal name
+// =========================================================================
+
+/// Child entrypoint (re-executed by
+/// [`opening_a_bare_relative_name_sweeps_what_dead_generations_left`]): opens
+/// the bare name it is given against the working directory its parent chose,
+/// so this suite never changes its own process-wide working directory.
+///
+/// Run as a normal test, without the variable, it does nothing.
+#[test]
+fn relative_open_child() {
+    let Ok(name) = std::env::var("ATUNE_JOURNAL_RELATIVE_NAME") else {
+        return;
+    };
+    assert_eq!(
+        Path::new(&name).parent(),
+        Some(Path::new("")),
+        "the child must open a bare name, whose parent is the empty path"
+    );
+    drop(JournalStorage::try_new(&name).unwrap());
+}
+
+/// A journal opened by a bare relative
+/// name sweeps the working directory, where its dead generations' lease
+/// sidecar and killed import's shadow sit, rather than the empty path
+/// `Path::parent` gives the name.
+#[test]
+#[cfg(unix)]
+fn opening_a_bare_relative_name_sweeps_what_dead_generations_left() {
+    let dir = TempDir::new("relative-name-sweep");
+    let path = dir.join("study.jsonl");
+    drop(JournalStorage::try_new(&path).unwrap());
+    // A heartbeat sidecar of a generation with no ticket or candidate.
+    let orphan_sidecar = dir.join(&format!("study.jsonl.lock.lease-{}", u64::MAX - 17));
+    std::fs::write(&orphan_sidecar, b"orphan").unwrap();
+    let orphan_shadow = dir.join("study.jsonl.import-7");
+    std::fs::create_dir(&orphan_shadow).unwrap();
+    std::fs::write(orphan_shadow.join("journal.jsonl"), b"").unwrap();
+
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "relative_open_child", "--quiet"])
+        .current_dir(dir.path())
+        .env("ATUNE_JOURNAL_RELATIVE_NAME", "study.jsonl")
+        .stdout(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "the child failed to open the bare name: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for (orphan, what) in [
+        (&orphan_sidecar, "lease sidecar"),
+        (&orphan_shadow, "import shadow"),
+    ] {
+        assert!(
+            std::fs::symlink_metadata(orphan)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            "opening by a bare relative name left the orphan {what}"
+        );
+    }
+}
+
 /// A value written to the journal must reopen **bit-for-bit** identical.
 ///
 /// The write side is exact (ryu emits the shortest round-trippable decimal),

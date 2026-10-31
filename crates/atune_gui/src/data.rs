@@ -1,11 +1,12 @@
 //! The read-only snapshot every view renders.
 //!
 //! A [`StudyData`] is a [`StudyView`] — the trials, directions and space — with
-//! precomputed PED-ANOVA importances. Native loading copies the already hydrated
-//! view from [`StudyReader`], so per-seed replicate fans and constraints arrive
-//! with the same immutable observation used for ranking. It is built once (from
-//! the bundled demo, or, natively, from a study file through the facade) and
-//! then only *read*; the GUI never writes a study.
+//! precomputed PED-ANOVA importances and findings (left empty in an
+//! observation, which paints neither: [`StudyData::observed`]). Native loading
+//! copies the already hydrated view from [`StudyReader`], so per-seed replicate
+//! fans and constraints arrive with the same immutable observation used for
+//! ranking. It is built once (from the bundled demo, or, natively, from a study
+//! file through the facade) and then only *read*; the GUI never writes a study.
 
 use atune_core::space::SpacePolicy;
 use atune_core::storage::{OutboxRecord, SnapshotConsistency};
@@ -28,7 +29,7 @@ pub(crate) struct StudyData {
     /// Persisted open-space policies, including names not yet used by a trial.
     pub policies: SpacePolicy,
     /// Normalized PED-ANOVA importances for objective 0, most important first;
-    /// empty for a multi-objective study.
+    /// empty for a multi-objective study and in an observation.
     pub importances: Vec<(String, f64)>,
     /// The doctor's advisory findings as display lines (see
     /// [`crate::findings`]), precomputed for the same reason the
@@ -107,38 +108,46 @@ impl StudyData {
         Self::try_new(name, display_source(spec), reader.snapshot())
     }
 
-    /// Builds the display model from one hydrated observation.
-    ///
-    /// `StudyReader` and `Study::snapshot` have already hydrated the canonical
-    /// view with constraint values and replicate fans. Copy that one
-    /// observation; do not perform an N+1 per-trial fan read that could
-    /// disagree with its epoch.
+    /// Builds the display model from one hydrated observation, importances
+    /// and findings included.
     ///
     /// # Errors
     ///
     /// An importance computation failure.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn try_new(
         name: String,
         source: String,
         snapshot: &StudySnapshot,
     ) -> atune::Result<Self> {
-        let view = snapshot.view().clone();
-        let importances = if view.directions().len() == 1 {
+        let mut data = Self::observed(name, source, snapshot);
+        if data.view.directions().len() == 1 {
             let raw = atune::importance::param_importances_snapshot(snapshot, 0)?;
-            atune::importance::normalized(&raw)
-        } else {
-            Vec::new()
-        };
-        Ok(Self {
+            data.importances = atune::importance::normalized(&raw);
+        }
+        data.findings = crate::findings::finding_lines_snapshot(snapshot);
+        Ok(data)
+    }
+
+    /// Builds the display model from one hydrated observation, without the
+    /// importances and findings: what an observation's charts read, and no
+    /// more, since a live owner rebuilds it on every new snapshot.
+    ///
+    /// `StudyReader` and `Study::snapshot` have already hydrated the canonical
+    /// view with constraint values and replicate fans. Copy that one
+    /// observation; do not perform an N+1 per-trial fan read that could
+    /// disagree with its epoch.
+    pub(crate) fn observed(name: String, source: String, snapshot: &StudySnapshot) -> Self {
+        Self {
             name,
             source,
             consistency: snapshot.consistency(),
             pending_finalizations: snapshot.pending_finalizations().to_vec(),
-            view,
+            view: snapshot.view().clone(),
             policies: snapshot.policies().clone(),
-            importances,
-            findings: crate::findings::finding_lines_snapshot(snapshot),
-        })
+            importances: Vec::new(),
+            findings: Vec::new(),
+        }
     }
 }
 

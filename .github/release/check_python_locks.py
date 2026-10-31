@@ -76,9 +76,15 @@ LOCK_SPECS = (
     ),
 )
 
-# Inputs whose packages need a newer Python than the interpreter uv finds
-# (CI's is 3.10): universal resolution starts at this floor instead, and the
-# floor is part of the lock's recorded compile command.
+# Where every universal resolution starts: CI's CPython 3.10. It is explicit
+# because uv otherwise takes the floor from the interpreter it discovers, and on
+# a host with uv-managed Pythons that is the newest of them rather than the
+# CPython on PATH. The floor is part of each lock's recorded
+# compile command.
+DEFAULT_PYTHON_FLOOR = "3.10"
+
+# Inputs whose packages need a newer Python than CI's: universal resolution
+# starts at this floor instead.
 PYTHON_FLOORS = {
     # rustuna 0.1.1 requires Python 3.11 or newer.
     Path(".github/release/python-overhead-requirements.in"): "3.11",
@@ -233,8 +239,8 @@ def check_freshness(input_path: Path, lock_path: Path) -> list[str]:
         cutoff = exclude_newer()
     except (OSError, ValueError) as error:
         return [f"no lock resolution instant: {error}"]
-    floor = PYTHON_FLOORS.get(input_path)
-    floor_args = ["--python-version", floor] if floor else []
+    floor = PYTHON_FLOORS.get(input_path, DEFAULT_PYTHON_FLOOR)
+    floor_args = ["--python-version", floor]
     resolution_args = (
         CALLBACK_ARGS if input_path == CALLBACK_INPUT else ["--universal", *floor_args]
     )

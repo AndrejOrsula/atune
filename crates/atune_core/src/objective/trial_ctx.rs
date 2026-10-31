@@ -246,10 +246,11 @@ impl<'runtime> TrialCtx<'runtime> {
     ///
     /// A scheduler error is no decision by contract
     /// ([`Scheduler::on_report`](crate::scheduler::Scheduler::on_report)).
-    /// Backpressure means the scheduler never saw the report: the finalizer
-    /// held this handle's seams inside a user callback for longer than the
-    /// bounded wait. The trial continues either way, but a dropped report is
-    /// warned about, because a prune or pause it would have produced is lost.
+    /// Backpressure means the scheduler never saw the report: it came from
+    /// the finalizing thread or from inside a user callback, where waiting for
+    /// the seams would wait on itself. The trial continues either way,
+    /// but a dropped report is warned about, because a prune or pause it
+    /// would have produced is lost.
     fn scheduler_decision(&self, step: u64, values: &[f64]) -> Decision {
         let scheduler = self.run.scheduler;
         match self

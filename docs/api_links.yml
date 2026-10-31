@@ -267,6 +267,8 @@ rust:
   "atune::online::Policy": "atune/online/enum.Policy.html"
   "atune::open_storage": "atune/fn.open_storage.html"
   "atune::open_storage_read_only": "atune/fn.open_storage_read_only.html"
+  "atune::open_storage_read_only_with_options": "atune/fn.open_storage_read_only_with_options.html"
+  "atune::open_storage_with_options": "atune/fn.open_storage_with_options.html"
   "atune::optuna_compat": "atune/optuna_compat/index.html"
   "atune::optuna_compat::DEFAULT_IMPORT_MAX_LINE_BYTES": "atune/optuna_compat/constant.DEFAULT_IMPORT_MAX_LINE_BYTES.html"
   "atune::optuna_compat::DEFAULT_IMPORT_MAX_MODEL_ENTRIES": "atune/optuna_compat/constant.DEFAULT_IMPORT_MAX_MODEL_ENTRIES.html"

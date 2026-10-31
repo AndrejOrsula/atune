@@ -21,7 +21,7 @@ use crate::common::{self, CliError, CliResult};
 /// [`CliError::Atune`] if the backing storage cannot be opened;
 /// [`CliError::Usage`] if the bind address is malformed or already in use.
 pub(crate) fn serve(args: &ServeArgs) -> CliResult<()> {
-    let storage = atune::open_storage(&args.storage)?;
+    let storage = common::open_storage(&args.storage, &args.journal)?;
 
     let bind = args.bind.as_deref().unwrap_or(atune::remote::DEFAULT_BIND);
     let listener = TcpListener::bind(bind)

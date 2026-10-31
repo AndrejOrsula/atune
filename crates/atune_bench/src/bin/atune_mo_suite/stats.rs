@@ -119,11 +119,10 @@ pub(super) fn wilcoxon(diffs: &[f64]) -> Wilcoxon {
             end += 1;
         }
         let run = end - start;
-        if run > 1 {
-            tied = true;
-            let t = real(run);
-            tie_term += t * t * t - t;
-        }
+        // A run of one adds `1 - 1 = 0` to the tie term.
+        tied |= run > 1;
+        let t = real(run);
+        tie_term += t * t * t - t;
         let rank = (real(start + 1) + real(end)) / 2.0;
         for d in kept.get(start..end).unwrap_or(&[]) {
             if *d > 0.0 {
@@ -152,23 +151,33 @@ pub(super) fn wilcoxon(diffs: &[f64]) -> Wilcoxon {
         };
     }
 
-    let nf = real(n);
-    let mean = nf * (nf + 1.0) / 4.0;
-    let variance = nf * (nf + 1.0) * 2.0f64.mul_add(nf, 1.0) / 24.0 - tie_term / 48.0;
-    let p_value = if variance <= 0.0 {
-        1.0
-    } else {
-        let deviation = w_plus - mean;
-        let corrected = deviation - 0.5 * deviation.signum();
-        (2.0 * normal_sf((corrected / variance.sqrt()).abs())).min(1.0)
-    };
     Wilcoxon {
         n,
         w_plus,
         w_minus,
-        p_value,
+        p_value: normal_p(n, w_plus, tie_term),
         method: Method::Normal,
     }
+}
+
+/// The two-sided normal-approximation p-value of `w_plus` over `n` ranks with
+/// the tie term `Σ(t³ − t)`, continuity-corrected as scipy does.
+fn normal_p(n: usize, w_plus: f64, tie_term: f64) -> f64 {
+    let nf = real(n);
+    let mean = nf * (nf + 1.0) / 4.0;
+    // Positive: `n ≥ 1` here, and ties lower the variance at most to
+    // `n(n+1)²/16` (a single run of all `n`).
+    let variance = nf * (nf + 1.0) * 2.0f64.mul_add(nf, 1.0) / 24.0 - tie_term / 48.0;
+    let deviation = w_plus - mean;
+    // scipy's `0.5·sign(deviation)` with `sign(0) = 0`; `f64::signum`
+    // returns `1.0` for `0.0`, which would give `p < 1` at the mean.
+    let correction = if deviation == 0.0 {
+        0.0
+    } else {
+        0.5 * deviation.signum()
+    };
+    let corrected = deviation - correction;
+    (2.0 * normal_sf((corrected / variance.sqrt()).abs())).min(1.0)
 }
 
 /// The median of `values` (the mean of the middle two for an even count);

@@ -28,7 +28,8 @@ a runner with the prerequisites (a scheduled run would fail for the wrong
 reason), or locally with `ATUNE_NFS_DIR=/path/to/nfs/scratch cargo test
 --locked -p atune_core --test journal_nfs -- --ignored --nocapture`. The `live`
 job refuses to start without a Linux `nfs`/`nfs4` mount, and keeps manifests,
-exit codes, logs, and run roots for ninety days. A failure is a regression or a
+exit codes, logs, and run roots on the runner, not in Actions storage
+(`.github/release/retain_outputs.sh`), with no automatic expiry. A failure is a regression or a
 changed external contract; read the logs to tell which. Local substitutes do
 not close this evidence row.
 

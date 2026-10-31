@@ -166,9 +166,11 @@ fn numeric_grid(dist: &Distribution) -> NumGrid {
     }
 }
 
-/// `min(round((high - low) / step) + 1, N_STEPS)`, guarding the cast.
+/// `min(round((high - low) / step) + 1, N_STEPS)`, guarding the cast and the
+/// `+ 1`: a range of at least 2^64 cells saturates to `usize::MAX` and is capped
+/// like any very wide range.
 fn cap_steps(rounded_cells: f64) -> usize {
-    (f64_to_usize(rounded_cells) + 1).min(N_STEPS)
+    f64_to_usize(rounded_cells).saturating_add(1).min(N_STEPS)
 }
 
 /// numpy's `linspace(a, b, n)`: `grids[i] = i * step + a`, with the final point

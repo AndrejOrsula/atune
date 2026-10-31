@@ -699,6 +699,57 @@ fn snapshot_rejects_wrong_kind_version_configuration_and_corruption_atomically()
         .unwrap_err();
 }
 
+/// a crafted `restart = u32::MAX` snapshot is refused with the typed
+/// error, never by an overflowing `restart + 1` (which wraps or panics on a
+/// 32-bit `usize`), and the controller stays intact.
+#[test]
+fn snapshot_with_maximal_restart_is_refused_without_overflow() {
+    let mut p = population();
+    drive(&mut p, 1.0);
+    let blob = p.snapshot().unwrap();
+    let original = p.state.clone();
+    let mut decoded: Snapshot = blob.decode().unwrap();
+    decoded.state.restart = u32::MAX;
+    // Leave the round check satisfied so only the span count can refuse it.
+    decoded.state.round = u64::from(u32::MAX);
+    let err = p
+        .restore(&StateBlob::encode("atune.ipbt", 1, &decoded).unwrap())
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Storage(msg) if msg == "ipbt: malformed snapshot state"),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(p.state, original);
+}
+
+/// The span-count invariant on its own: a snapshot whose last span is split
+/// by a zero-length one keeps every span contiguous and ending at the clock,
+/// so only `spans.len() != restart + 1` can refuse it, and it is refused
+/// intact.
+#[test]
+fn snapshot_with_a_span_count_off_its_restart_count_is_refused() {
+    let mut p = population();
+    drive(&mut p, 1.0);
+    let blob = p.snapshot().unwrap();
+    let original = p.state.clone();
+    let mut decoded: Snapshot = blob.decode().unwrap();
+    assert_eq!(
+        decoded.state.spans.len(),
+        decoded.state.restart as usize + 1
+    );
+    let at = decoded.state.spans.len() - 1;
+    let start = decoded.state.spans[at].0;
+    decoded.state.spans.insert(at, (start, start));
+    let err = p
+        .restore(&StateBlob::encode("atune.ipbt", 1, &decoded).unwrap())
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Storage(msg) if msg == "ipbt: malformed snapshot state"),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(p.state, original);
+}
+
 #[test]
 fn invalid_fitness_never_donates_archives_or_adds_rows() {
     let mut p = population();

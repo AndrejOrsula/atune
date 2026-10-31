@@ -857,6 +857,40 @@ fn valid_custom_export_and_deadline_keys_preserve_the_framework_handshake() {
     );
 }
 
+/// A zero timeout is no bound, as it is for the spacedeck executor:
+/// the child runs to completion, and no deadline reaches it.
+#[test]
+fn a_zero_timeout_runs_the_child_unbounded() {
+    let dir = fresh_dir("zero-timeout");
+    let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
+    let exec = Subprocess::try_new(
+        schema.clone(),
+        CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap(),
+    )
+    .unwrap()
+    .deadline_env("CUSTOM_DEADLINE")
+    .timeout(Duration::ZERO)
+    .env("CHILD_RECORD_DIR", as_str(&dir))
+    .env("CHILD_SLEEP_MS", "200")
+    .env("CHILD_STDOUT", "0.5");
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::new_with_trials(1))
+        .create(
+            StudyConfig::new("zero-timeout")
+                .with_seed(1)
+                .with_space(schema),
+        )
+        .unwrap();
+
+    exec.run(&study).unwrap();
+    let trial = &sorted_trials(&study)[0];
+    assert_eq!(trial.state, TrialState::Complete, "{:?}", trial.error);
+    assert_eq!(trial.values.as_deref(), Some(&[0.5][..]));
+    let record = read_record(&dir, trial.id);
+    assert_eq!(record.env.get("CUSTOM_DEADLINE"), None);
+}
+
 #[cfg(windows)]
 #[test]
 fn framework_key_collision_is_case_insensitive_on_windows() {

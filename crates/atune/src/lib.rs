@@ -273,6 +273,8 @@ mod test_support;
 /// # Ok::<(), atune::Error>(())
 /// ```
 pub use open_storage::{open_storage, open_storage_read_only};
+#[cfg(feature = "system")]
+pub use open_storage::{open_storage_read_only_with_options, open_storage_with_options};
 
 // Named-constraint key order shared by the Optuna importer and the Python
 // binding; workspace plumbing, not user API.

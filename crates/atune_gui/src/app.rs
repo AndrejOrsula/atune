@@ -13,7 +13,8 @@
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke};
 
 use crate::data::StudyData;
-use crate::geometry::{P, bands, growth, history, importance, lineage, parallel, pareto, slice};
+use crate::derived::{Derived, History};
+use crate::geometry::{P, bands, importance};
 use crate::selection::{Selection, ViewKind};
 use atune_core::storage::{OutboxRecord, SnapshotConsistency};
 
@@ -43,6 +44,9 @@ impl Palette {
 /// The read-only study viewer.
 pub(crate) struct GuiApp {
     studies: Vec<StudyData>,
+    /// Each study's chart geometry, index for index with `studies`, which
+    /// never change once the viewer holds them.
+    derived: Vec<Derived>,
     study: usize,
     view: ViewKind,
     /// The trial number whose fan the band view draws (falls back to the first
@@ -65,6 +69,7 @@ impl GuiApp {
     /// Builds the viewer with a validated visual selection.
     pub(crate) fn new_with_selection(studies: Vec<StudyData>, selection: Selection) -> Self {
         Self {
+            derived: studies.iter().map(|_| Derived::default()).collect(),
             studies,
             study: selection.study,
             view: selection.view,
@@ -74,12 +79,21 @@ impl GuiApp {
         }
     }
 
-    /// The currently selected study.
-    fn active(&self) -> &StudyData {
+    /// The currently selected study's index.
+    fn active_index(&self) -> usize {
         // `study` is only ever set from a bounded selector, but guard anyway so a
         // stray index can never panic.
-        let index = self.study.min(self.studies.len().saturating_sub(1));
-        &self.studies[index]
+        self.study.min(self.studies.len().saturating_sub(1))
+    }
+
+    /// The currently selected study.
+    fn active(&self) -> &StudyData {
+        &self.studies[self.active_index()]
+    }
+
+    /// The currently selected study's chart geometry.
+    fn active_derived(&self) -> &Derived {
+        &self.derived[self.active_index()]
     }
 
     /// Draws the whole UI into the root `ui`. Split out from
@@ -138,7 +152,7 @@ impl GuiApp {
     fn view_controls(&mut self, ui: &mut egui::Ui) {
         match self.view {
             ViewKind::Bands => {
-                let fanned = self.active().fanned_trials();
+                let fanned = self.active_derived().fanned_trials(self.active()).to_vec();
                 if fanned.is_empty() {
                     ui.label("no multi-seed trials");
                     return;
@@ -160,7 +174,10 @@ impl GuiApp {
                     });
             }
             ViewKind::Slice => {
-                let params = self.active().parameter_names();
+                let params = self
+                    .active_derived()
+                    .parameter_names(self.active())
+                    .to_vec();
                 if params.is_empty() {
                     ui.label("no parameters");
                     return;
@@ -188,7 +205,10 @@ impl GuiApp {
                     });
             }
             ViewKind::Growth => {
-                let params = self.active().parameter_names();
+                let params = self
+                    .active_derived()
+                    .parameter_names(self.active())
+                    .to_vec();
                 if params.is_empty() {
                     ui.label("no parameters");
                     return;
@@ -243,15 +263,16 @@ impl GuiApp {
     fn draw_view(&self, painter: &egui::Painter, plot: Rect, palette: &Palette) {
         frame(painter, plot, palette);
         let data = self.active();
+        let derived = self.active_derived();
         match self.view {
-            ViewKind::History => draw_history(painter, plot, palette, data),
+            ViewKind::History => draw_history(painter, plot, palette, data, derived),
             ViewKind::Bands => self.draw_bands(painter, plot, palette, data),
-            ViewKind::Parallel => draw_parallel(painter, plot, palette, data),
+            ViewKind::Parallel => draw_parallel(painter, plot, palette, data, derived),
             ViewKind::Importance => draw_importance(painter, plot, palette, data),
-            ViewKind::Pareto => draw_pareto(painter, plot, palette, data),
-            ViewKind::Lineage => draw_lineage(painter, plot, palette, data),
-            ViewKind::Slice => self.draw_slice(painter, plot, palette, data),
-            ViewKind::Growth => self.draw_growth(painter, plot, palette, data),
+            ViewKind::Pareto => draw_pareto(painter, plot, palette, data, derived),
+            ViewKind::Lineage => draw_lineage(painter, plot, palette, data, derived),
+            ViewKind::Slice => self.draw_slice(painter, plot, palette, data, derived),
+            ViewKind::Growth => self.draw_growth(painter, plot, palette, data, derived),
             ViewKind::Findings => draw_findings(painter, plot, palette, data),
         }
     }
@@ -301,7 +322,14 @@ impl GuiApp {
         );
     }
 
-    fn draw_slice(&self, painter: &egui::Painter, plot: Rect, palette: &Palette, data: &StudyData) {
+    fn draw_slice(
+        &self,
+        painter: &egui::Painter,
+        plot: Rect,
+        palette: &Palette,
+        data: &StudyData,
+        derived: &Derived,
+    ) {
         if data.view.directions().len() != 1 {
             note(
                 painter,
@@ -311,7 +339,7 @@ impl GuiApp {
             );
             return;
         }
-        let parameters = data.parameter_names();
+        let parameters = derived.parameter_names(data);
         if !parameters.contains(&self.slice_param) {
             let message = if self.slice_param.is_empty() {
                 "no parameter is available in this study".to_owned()
@@ -324,8 +352,8 @@ impl GuiApp {
             note(painter, plot, palette, &message);
             return;
         }
-        let points = slice::slice_points(&data.view, &self.slice_param, 0);
-        if points.is_empty() {
+        let cut = derived.slice(data, &self.slice_param);
+        let Some(geo) = cut.as_ref() else {
             note(
                 painter,
                 plot,
@@ -333,8 +361,7 @@ impl GuiApp {
                 "no completed trials set this parameter",
             );
             return;
-        }
-        let geo = slice::slice_geometry(&points);
+        };
         for marker in &geo.markers {
             painter.circle_filled(map(plot, *marker), 4.0, palette.marker);
         }
@@ -360,8 +387,9 @@ impl GuiApp {
         plot: Rect,
         palette: &Palette,
         data: &StudyData,
+        derived: &Derived,
     ) {
-        let parameters = data.parameter_names();
+        let parameters = derived.parameter_names(data);
         if !parameters.contains(&self.growth_param) {
             let message = if self.growth_param.is_empty() {
                 "no parameter is available in this study".to_owned()
@@ -374,8 +402,8 @@ impl GuiApp {
             note(painter, plot, palette, &message);
             return;
         }
-        let series = growth::bounds_series(&data.view, &self.growth_param);
-        if series.is_empty() {
+        let strip = derived.bounds(data, &self.growth_param);
+        let Some(geo) = strip.as_ref() else {
             note(
                 painter,
                 plot,
@@ -383,8 +411,7 @@ impl GuiApp {
                 "no finished trial recorded a numeric range for this parameter",
             );
             return;
-        }
-        let geo = growth::bounds_geometry(&series);
+        };
         for pair in geo.lows.windows(2).zip(geo.highs.windows(2)) {
             let ([l0, l1], [h0, h1]) = pair else { continue };
             let quad = vec![
@@ -417,25 +444,25 @@ impl GuiApp {
 
 /// Paints the optimization-history chart for `data` into `rect`, with the same
 /// axis insets, palette and geometry the viewer's history view uses.
-pub(crate) fn paint_history(ui: &egui::Ui, rect: Rect, data: &StudyData) {
+pub(crate) fn paint_history(ui: &egui::Ui, rect: Rect, data: &StudyData, derived: &Derived) {
     let palette = Palette::new(ui);
     let painter = ui.painter_at(rect);
     let plot = chart_plot_rect(rect);
     if plot.width() > 20.0 && plot.height() > 20.0 {
         frame(&painter, plot, &palette);
-        draw_history(&painter, plot, &palette, data);
+        draw_history(&painter, plot, &palette, data, derived);
     }
 }
 
 /// Paints the two-objective Pareto chart for `data` into `rect`, with the same
 /// axis insets, palette and geometry the viewer's Pareto view uses.
-pub(crate) fn paint_pareto(ui: &egui::Ui, rect: Rect, data: &StudyData) {
+pub(crate) fn paint_pareto(ui: &egui::Ui, rect: Rect, data: &StudyData, derived: &Derived) {
     let palette = Palette::new(ui);
     let painter = ui.painter_at(rect);
     let plot = chart_plot_rect(rect);
     if plot.width() > 20.0 && plot.height() > 20.0 {
         frame(&painter, plot, &palette);
-        draw_pareto(&painter, plot, &palette, data);
+        draw_pareto(&painter, plot, &palette, data, derived);
     }
 }
 
@@ -485,7 +512,13 @@ fn draw_findings(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &
     }
 }
 
-fn draw_history(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &StudyData) {
+fn draw_history(
+    painter: &egui::Painter,
+    plot: Rect,
+    palette: &Palette,
+    data: &StudyData,
+    derived: &Derived,
+) {
     if data.view.directions().len() != 1 {
         note(
             painter,
@@ -495,12 +528,14 @@ fn draw_history(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &S
         );
         return;
     }
-    let points = history::history(&data.view);
-    if points.is_empty() {
+    let Some(History {
+        points,
+        geometry: geo,
+    }) = derived.history(data)
+    else {
         note(painter, plot, palette, "no completed trials yet");
         return;
-    }
-    let geo = history::history_geometry(&points);
+    };
     for marker in &geo.markers {
         painter.circle_filled(map(plot, *marker), 3.5, palette.weak);
     }
@@ -514,13 +549,19 @@ fn draw_history(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &S
         palette,
         "trial",
         "objective",
-        (0.0, points_len_minus_one(points.len())),
+        (0.0, points_len_minus_one(*points)),
         geo.y_range,
     );
 }
 
-fn draw_parallel(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &StudyData) {
-    let pc = parallel::parallel_coords(&data.view, 0);
+fn draw_parallel(
+    painter: &egui::Painter,
+    plot: Rect,
+    palette: &Palette,
+    data: &StudyData,
+    derived: &Derived,
+) {
+    let pc = derived.parallel(data);
     if pc.axes.len() < 2 || pc.lines.is_empty() {
         note(
             painter,
@@ -605,7 +646,13 @@ fn draw_importance(painter: &egui::Painter, plot: Rect, palette: &Palette, data:
     axis_titles(painter, plot, palette, "importance", "parameter");
 }
 
-fn draw_pareto(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &StudyData) {
+fn draw_pareto(
+    painter: &egui::Painter,
+    plot: Rect,
+    palette: &Palette,
+    data: &StudyData,
+    derived: &Derived,
+) {
     if data.view.directions().len() != 2 {
         note(
             painter,
@@ -615,7 +662,7 @@ fn draw_pareto(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &St
         );
         return;
     }
-    let geo = pareto::pareto_geometry(&data.view);
+    let geo = derived.pareto(data);
     if geo.all.is_empty() {
         note(painter, plot, palette, "no comparable trials yet");
         return;
@@ -643,8 +690,14 @@ fn draw_pareto(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &St
     );
 }
 
-fn draw_lineage(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &StudyData) {
-    let tree = lineage::lineage_tree(&atune_core::study::fork_lineage(&data.view));
+fn draw_lineage(
+    painter: &egui::Painter,
+    plot: Rect,
+    palette: &Palette,
+    data: &StudyData,
+    derived: &Derived,
+) {
+    let tree = derived.lineage(data);
     if tree.nodes.is_empty() {
         note(painter, plot, palette, "no trials to show a lineage for");
         return;

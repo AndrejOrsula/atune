@@ -15,7 +15,7 @@ use atune::study::{Direction, StudyLoadOutcome, StudyLocator, StudyReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::cli::SamplerKind;
+use crate::cli::{JournalArgs, SamplerKind};
 
 /// Sampler identity inherited by a scripted child of `atune run`.
 pub(crate) const ENV_SAMPLER: &str = "ATUNE_SAMPLER";
@@ -136,12 +136,42 @@ pub(crate) fn write_stderr_line(text: &str) {
 /// permissions, an encrypted volume, and protected backups (encrypted when
 /// transferred).
 ///
+/// `journal` sets the caps it opens with.
+///
 /// # Errors
 ///
 /// [`CliError::Atune`] if the file cannot be created or read or is not a
 /// journal.
-pub(crate) fn open_journal(path: &Path) -> CliResult<Arc<JournalStorage>> {
-    Ok(Arc::new(JournalStorage::try_new(path)?))
+pub(crate) fn open_journal(path: &Path, journal: &JournalArgs) -> CliResult<Arc<JournalStorage>> {
+    let options = journal.options().unwrap_or_default();
+    Ok(Arc::new(JournalStorage::try_new_with_options(
+        path, options,
+    )?))
+}
+
+/// Opens (creating if absent) the storage `spec` names, through the facade's
+/// front door; `journal`'s caps need a `*.atj` spec.
+///
+/// # Errors
+///
+/// [`CliError::Usage`] if a journal cap is given for another spec;
+/// [`CliError::Atune`] if the storage cannot be opened.
+pub(crate) fn open_storage(spec: &str, journal: &JournalArgs) -> CliResult<Arc<dyn Storage>> {
+    match journal.options() {
+        Some(options) => atune::open_storage_with_options(spec, options).map_err(journal_cap_error),
+        None => Ok(atune::open_storage(spec)?),
+    }
+}
+
+/// Reports a journal cap given for a spec that is not a journal as a usage
+/// mistake, and any other failure as itself.
+fn journal_cap_error(error: AtuneError) -> CliError {
+    match error {
+        AtuneError::Unsupported(message) => CliError::usage(format!(
+            "--journal-max-records and --journal-max-bytes: {message}"
+        )),
+        error => error.into(),
+    }
 }
 
 /// Loads the study a **read-only** viewer (`top`, `report`) points at.
@@ -162,7 +192,7 @@ pub(crate) fn open_journal(path: &Path) -> CliResult<Arc<JournalStorage>> {
 /// [`CliError::Usage`] if the local file is absent or the storage holds no
 /// study yet;
 /// [`CliError::Atune`] on a backend fault.
-pub(crate) fn load_study_read_only(path: &Path) -> CliResult<StudyReader> {
+pub(crate) fn load_study_read_only(path: &Path, journal: &JournalArgs) -> CliResult<StudyReader> {
     let spec = path.to_str().ok_or_else(|| {
         CliError::usage(format!(
             "study path `{}` is not valid UTF-8",
@@ -175,7 +205,12 @@ pub(crate) fn load_study_read_only(path: &Path) -> CliResult<StudyReader> {
     if !is_remote_storage_spec(path) && !path.exists() {
         return Err(no_study_yet(path));
     }
-    let storage = atune::open_storage_read_only(spec)?;
+    let storage = match journal.options() {
+        Some(options) => {
+            atune::open_storage_read_only_with_options(spec, options).map_err(journal_cap_error)?
+        }
+        None => atune::open_storage_read_only(spec)?,
+    };
     let Some(study_id) = locate_study(storage.as_ref())? else {
         return Err(no_study_yet(path));
     };
@@ -316,14 +351,25 @@ pub(crate) fn render_value(dist: Option<&Distribution>, value: &ParamValue) -> S
 /// Escapes a dynamic field before it is emitted as human-readable terminal
 /// text. Renderer-owned separators remain outside this helper, so a newline
 /// added by the caller stays structural while a newline in the field becomes
-/// a visible literal escape.
+/// a visible literal escape. Unicode bidirectional controls (U+061C, U+200E,
+/// U+200F, U+202A–U+202E, U+2066–U+2069) are escaped too: a terminal applies
+/// them to the text around the field, so one could reorder what a reader sees.
 pub(crate) fn escape_plain_text(value: &str) -> String {
     use core::fmt::Write as _;
 
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
         match character {
-            '\u{0}'..='\u{1f}' | '\u{7f}' | '\u{80}'..='\u{9f}' | '\u{2028}' | '\u{2029}' => {
+            '\u{0}'..='\u{1f}'
+            | '\u{7f}'
+            | '\u{80}'..='\u{9f}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{61c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => {
                 let _ = write!(escaped, "\\u{{{:x}}}", u32::from(character));
             }
             _ => escaped.push(character),
@@ -354,6 +400,15 @@ mod tests {
         assert_eq!(
             escape_plain_text(controls),
             r"\u{0}\u{1}\u{8}\u{9}\u{a}\u{d}\u{1b}\u{1f}\u{7f}\u{80}\u{9f}\u{2028}\u{2029}"
+        );
+        let bidi = "\u{61c}\u{200e}\u{200f}\u{202a}\u{202e}\u{2066}\u{2069}";
+        assert_eq!(
+            escape_plain_text(bidi),
+            r"\u{61c}\u{200e}\u{200f}\u{202a}\u{202e}\u{2066}\u{2069}"
+        );
+        assert_eq!(
+            escape_plain_text("\u{61b}\u{61d}\u{200d}\u{2010}\u{2029}\u{202f}\u{2065}\u{206a}"),
+            "\u{61b}\u{61d}\u{200d}\u{2010}\\u{2029}\u{202f}\u{2065}\u{206a}"
         );
         assert_eq!(
             escape_plain_text("\u{1b}]8;;https://example.invalid\u{7}label\u{1b}\\"),

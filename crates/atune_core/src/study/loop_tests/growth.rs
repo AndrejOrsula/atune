@@ -17,7 +17,7 @@ use crate::study::{StudyEvent, StudyObserver};
 use std::sync::{OnceLock, Weak};
 
 /// Diagnostic bound for a hung study, never a pass condition.
-const DIAGNOSTIC: std::time::Duration = std::time::Duration::from_secs(120);
+const DIAGNOSTIC: std::time::Duration = std::time::Duration::from_mins(2);
 
 /// The open seed range of `x`.
 fn seed() -> Distribution {

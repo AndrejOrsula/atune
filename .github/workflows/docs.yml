@@ -76,6 +76,8 @@ env:
   # setup-python Linux asset.
   OPTIONAL_PYTHON_VERSION: "3.12.15"
   UV_VERSION: "0.8.24"
+  # The wasm bundler (`install trunk`); `release-staging.yml` pins the same.
+  TRUNK_VERSION: "0.21.14"
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -157,15 +159,21 @@ jobs:
       - name: documentation build Python locks are fresh
         run: python3 .github/release/check_python_locks.py
 
-      # Pinned to the version the bundle was first built with, and built from the
-      # registry rather than fetched through a third-party installer action. It
-      # costs a few minutes on a cold cache and buys two things this job learned
-      # to value: the bundler is the same one whose CLI grammar the
-      # step below was written against — `trunk build`'s flag order and manifest
-      # discovery are both version-sensitive — and there is one less
-      # unverifiable dependency in the path that publishes the site.
+      # Pinned to the version the bundle was first built with, and taken from
+      # trunk's own GitHub release rather than through a third-party installer
+      # action: the static musl binary for this runner's architecture, whose
+      # archive SHA-256 `.github/release/install_pinned_tool.sh` checks before
+      # anything runs, instead of minutes of `cargo install` on every run. It
+      # buys two things this job learned to value: the bundler is the same one
+      # whose CLI grammar the step below was written against — `trunk build`'s
+      # flag order and manifest discovery are both version-sensitive — and
+      # there is one less unverifiable dependency in the path that publishes the
+      # site. The job-owned directory goes on GITHUB_PATH ahead of any `trunk`
+      # an earlier run left in the account's Cargo home.
       - name: install trunk
-        run: cargo install trunk --locked --version 0.21.14
+        run: >-
+          bash .github/release/install_pinned_tool.sh
+          "$RUNNER_TEMP/atune-ci-tools" trunk "$TRUNK_VERSION"
 
       # The site version being built, decided once and used by every later step.
       # `mike` serves each version under `/atune/<version>/`, and
@@ -220,7 +228,12 @@ jobs:
       # against — and since the venv goes first on `PATH`, that interpreter is
       # also the one pyo3 links `libpython` against for every later `cargo`
       # step. The abi3 wheel would keep working either way; the *claim* would be
-      # false. Found in review.
+      # false. Found in review. It names setup-python's interpreter by path,
+      # because a version alone still lets uv prefer a managed CPython of that
+      # version: on a self-hosted runner that shares an account's uv data, that
+      # is another build, and pyo3's embedded interpreter then pairs
+      # setup-python's `libpython` with a standard library that compiles
+      # `math` in, so `cargo dev generate-all` cannot import it.
       - name: one virtualenv, on PATH for every later step
         run: |
           set -euxo pipefail
@@ -228,8 +241,9 @@ jobs:
           test -d "$RUNNER_TEMP"
           atune_docs_venv_parent="$(mktemp -d "$RUNNER_TEMP/atune-docs-venv.XXXXXXXX")"
           docs_venv="$atune_docs_venv_parent/venv"
-          uv venv --python "${{ env.PYTHON_VERSION }}" "$docs_venv"
+          uv venv --python "$pythonLocation/bin/python3" "$docs_venv"
           "$docs_venv/bin/python" --version
+          "$docs_venv/bin/python" -c 'import os, sys; assert os.path.realpath(sys.base_prefix) == os.path.realpath(os.environ["pythonLocation"]), sys.base_prefix'
           export VIRTUAL_ENV="$docs_venv"
           echo "VIRTUAL_ENV=$VIRTUAL_ENV" >> "$GITHUB_ENV"
           echo "$docs_venv/bin" >> "$GITHUB_PATH"
@@ -642,7 +656,7 @@ jobs:
   python-3-12:
     name: optional CPython 3.12 installed-wheel regressions
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux]
     continue-on-error: true
     # A bound, because the default is GitHub's six hours: one release build of
     # `atune_py` plus two pytest files, so this is a hang, not a slow runner.
@@ -697,7 +711,7 @@ jobs:
     if: >-
       github.event_name == 'release'
       || (github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux]
     timeout-minutes: 10
 
     permissions:
@@ -786,7 +800,7 @@ jobs:
           test -d "$RUNNER_TEMP"
           atune_docs_venv_parent="$(mktemp -d "$RUNNER_TEMP/atune-docs-venv.XXXXXXXX")"
           docs_venv="$atune_docs_venv_parent/venv"
-          uv venv --python "${{ env.PYTHON_VERSION }}" "$docs_venv"
+          uv venv --python "$pythonLocation/bin/python3" "$docs_venv"
           "$docs_venv/bin/python" --version
           export VIRTUAL_ENV="$docs_venv"
           echo "VIRTUAL_ENV=$VIRTUAL_ENV" >> "$GITHUB_ENV"

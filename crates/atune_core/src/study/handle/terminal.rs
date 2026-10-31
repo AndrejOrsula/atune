@@ -850,11 +850,12 @@ impl Study {
         }
         // Another worker may still be inside an ordinary sampler/scheduler
         // callback. The state-free terminal commit is safe, but finalization
-        // admission must wait for that callback to leave. The enclosing
-        // optimization loop recovers after all workers join and runs them
-        // again for any child that recovery creates; a manual caller can
-        // invoke `recover_finalizations` explicitly.
-        if self.seam_calls_in_flight()? {
+        // admission must wait for that callback to leave. This handle's next
+        // finalization rescans for the outbox before it releases; the
+        // enclosing optimization loop still recovers after all workers join
+        // and runs them again for any child that recovery creates, and a
+        // manual caller can invoke `recover_finalizations` explicitly.
+        if self.defer_while_seam_calls()? {
             return Ok(());
         }
         let Some(admission) = self.try_enter_finalization_for_recovery()? else {

@@ -32,7 +32,7 @@ const MIN_INTERVAL_MS: u64 = 100;
 /// on a terminal fault; [`CliError::Atune`](crate::common::CliError::Atune) on a
 /// backend fault while re-syncing.
 pub(crate) fn top(args: &TopArgs) -> CliResult<()> {
-    let mut reader = common::load_study_read_only(&args.study)?;
+    let mut reader = common::load_study_read_only(&args.study, &args.journal)?;
     let interval = Duration::from_millis(args.interval.max(MIN_INTERVAL_MS));
     let mut guard = RawTerminal::enter()?;
     run_loop(&mut guard.terminal, &mut reader, interval)
@@ -463,7 +463,7 @@ mod tests {
         let mut frames = Vec::new();
         // A long interval: the fake poll, not the clock, decides when the
         // refresh deadline "passes" (poll 3 reports a timeout).
-        let interval = Duration::from_secs(60);
+        let interval = Duration::from_mins(1);
         run_loop_with_events(
             &mut reader,
             interval,

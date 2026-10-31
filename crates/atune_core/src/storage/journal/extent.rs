@@ -103,11 +103,20 @@ pub(super) fn read_metadata<T: serde::de::DeserializeOwned, R: std::io::BufRead>
     Ok((value, bytes.len() as u64))
 }
 
-// FNV-1a detects torn writes and accidental corruption; it is not authentication.
-fn checksum(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+/// FNV-1a 64's offset basis: the hash of no bytes.
+pub(super) const FNV_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// Continues an FNV-1a 64 hash over `bytes`, so hashing a stream in pieces
+/// gives the hash of the whole.
+pub(super) fn fnv1a(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
     })
+}
+
+// FNV-1a detects torn writes and accidental corruption; it is not authentication.
+fn checksum(bytes: &[u8]) -> u64 {
+    fnv1a(FNV_BASIS, bytes)
 }
 
 fn validate_pointer(pointer: &Pointer) -> Result<()> {

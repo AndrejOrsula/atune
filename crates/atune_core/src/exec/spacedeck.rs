@@ -257,8 +257,10 @@ impl SpacedeckExecutor {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidSpace`] when the target is empty or a command
-    /// placeholder is absent from `schema`.
+    /// Returns [`Error::InvalidSpace`] when the target is empty, a parameter's
+    /// exported key `ATUNE_PARAM_<name>` is not an environment name spacedeck
+    /// accepts (`[A-Za-z_][A-Za-z0-9_]*`), or a command placeholder is absent
+    /// from `schema`.
     pub fn try_new(schema: &SpaceSchema, target: &str, template: CommandTemplate) -> Result<Self> {
         let target = target.to_owned();
         if target.trim().is_empty() || target.contains('\0') {
@@ -270,6 +272,7 @@ impl SpacedeckExecutor {
             &schema.names().map(str::to_owned).collect::<Vec<_>>(),
             Some(DEFAULT_PARAM_PREFIX),
         )?;
+        refuse_unexportable_names(schema)?;
         for name in template.placeholder_names() {
             if !schema.contains(&name) {
                 return Err(Error::InvalidSpace(format!(
@@ -303,7 +306,8 @@ impl SpacedeckExecutor {
     /// The spacedeck CLI itself is killed, failing the trial, if it has not
     /// answered within this timeout plus a grace of one minute. Without a
     /// timeout, or with a zero one (spacedeck's "no bound"), it is waited for
-    /// indefinitely.
+    /// indefinitely, so a trial that hangs holds its worker slot
+    /// while its lease keeps renewing; set a timeout whenever one can hang.
     #[must_use]
     pub const fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
@@ -597,6 +601,32 @@ fn remote_timeout_millis(timeout: Duration) -> u128 {
     timeout.as_nanos().div_ceil(1_000_000)
 }
 
+/// spacedeck refuses an `--env` name it could not `export`, which would
+/// fail every trial; the process executor keeps its wider names.
+fn refuse_unexportable_names(schema: &SpaceSchema) -> Result<()> {
+    for name in schema.names() {
+        let key = format!("{DEFAULT_PARAM_PREFIX}{name}");
+        if !is_portable_env_name(&key) {
+            return Err(Error::InvalidSpace(format!(
+                "parameter `{name}` cannot be exported through spacedeck: `{key}` is not \
+                 an environment name spacedeck accepts (`[A-Za-z_][A-Za-z0-9_]*`)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether spacedeck accepts `name` for `--env`: what POSIX calls a name, an
+/// initial ASCII letter or underscore followed by ASCII letters, digits and
+/// underscores.
+fn is_portable_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// `timeout` rounded up to whole milliseconds, the bound spacedeck enforces
 /// for it (see [`remote_timeout_millis`]); saturates at [`Duration::MAX`].
 fn whole_millis_up(timeout: Duration) -> Duration {
@@ -795,6 +825,64 @@ mod tests {
                 "{pick:?}"
             );
         }
+    }
+
+    /// spacedeck refuses an `--env` name that is not
+    /// `^[A-Za-z_][A-Za-z0-9_]*$`, and the name it checks is the exported
+    /// key `ATUNE_PARAM_<name>`, so the constructor refuses what would fail
+    /// every trial and accepts what spacedeck exports (`1lr` included).
+    #[test]
+    fn a_parameter_spacedeck_cannot_export_is_refused_at_construction() {
+        let try_new = |name: &str| {
+            let schema = SpaceSchema::try_new([ParamSpec::try_new(
+                name,
+                Distribution::try_new_with_float(0.01, 0.1).unwrap(),
+            )
+            .unwrap()])
+            .unwrap();
+            SpacedeckExecutor::try_new(
+                &schema,
+                "@test",
+                CommandTemplate::try_new("trainer", [format!("--x={{{name}}}")]).unwrap(),
+            )
+        };
+        for name in ["opt.lr", "lr-max", "lr max", "lr\u{e9}"] {
+            match try_new(name) {
+                Err(Error::InvalidSpace(message)) => assert!(
+                    message.contains(&format!("`{name}`")),
+                    "{name}: the error names the parameter: {message}"
+                ),
+                other => panic!("{name}: expected InvalidSpace, got {other:?}"),
+            }
+        }
+        for name in ["lr", "lr_max", "_lr", "1lr", "LR2"] {
+            try_new(name).unwrap_or_else(|error| panic!("{name}: {error}"));
+        }
+    }
+
+    #[test]
+    fn a_blank_target_or_an_undeclared_placeholder_is_refused_at_construction() {
+        let schema = SpaceSchema::try_new([ParamSpec::try_new(
+            "lr",
+            Distribution::try_new_with_float(0.01, 0.1).unwrap(),
+        )
+        .unwrap()])
+        .unwrap();
+        let template = |arg: &str| CommandTemplate::try_new("trainer", [arg]).unwrap();
+        for target in ["", "  ", "@a\0b"] {
+            assert!(
+                matches!(
+                    SpacedeckExecutor::try_new(&schema, target, template("--x={lr}")),
+                    Err(Error::InvalidSpace(message)) if message.contains("target selector")
+                ),
+                "{target:?}"
+            );
+        }
+        assert!(matches!(
+            SpacedeckExecutor::try_new(&schema, "@test", template("--x={momentum}")),
+            Err(Error::InvalidSpace(message)) if message.contains("`{momentum}`")
+        ));
+        SpacedeckExecutor::try_new(&schema, "@test", template("--x={lr}")).unwrap();
     }
 
     #[test]

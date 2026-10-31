@@ -1729,6 +1729,48 @@ fn motpe_splits_a_partial_front_with_hssp() {
     let reference = motpe::motpe_reference(&[vec![1.0, 3.0], vec![2.0, 2.0], vec![3.0, 1.0]], 2);
     assert!((reference[0] - 3.3).abs() < 1e-12);
     assert!((reference[1] - 3.3).abs() < 1e-12);
+    // A negative worst loss moves toward zero: ten percent of its magnitude.
+    let reference = motpe::motpe_reference(&[vec![-2.0], vec![-3.0]], 1);
+    assert!((reference[0] + 1.8).abs() < 1e-12, "{reference:?}");
+}
+
+/// a finite loss whose ten-percent margin overflows (`f64::MAX / 1.05`)
+/// must still give HSSP a finite reference point. The tell used to succeed and
+/// the next ask to fail with "reference point must be finite".
+#[test]
+fn hssp_accepts_a_finite_loss_near_f64_max() {
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new("x", dist.clone()).unwrap()]).unwrap();
+    let study = Study::builder()
+        .sampler(Arc::new(Tpe::new().with_hssp(true).with_startup_trials(0)))
+        .clock(Arc::new(ManualClock::new(0)))
+        .create(
+            StudyConfig::new("hssp-overflow")
+                .with_directions([Direction::Minimize, Direction::Minimize])
+                .unwrap()
+                .with_space(space)
+                .with_seed(7),
+        )
+        .unwrap();
+    // One mutually nondominated front of four rows; the linear split's good
+    // set takes one of them, so the front is partial and HSSP runs.
+    let huge = f64::MAX / 1.05;
+    assert!(huge.is_finite() && (1.1 * huge).is_infinite());
+    for values in [
+        vec![huge, 0.0],
+        vec![1.0, 2.0],
+        vec![2.0, 1.0],
+        vec![0.0, 3.0],
+    ] {
+        let ctx = study.ask().unwrap().expect("unbounded budget");
+        study.tell(ctx, Outcome::from(values)).unwrap();
+    }
+    let mut ctx = study
+        .ask()
+        .expect("the ask after a finite near-f64::MAX loss must succeed")
+        .expect("unbounded budget");
+    let x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear).unwrap();
+    assert!(dist.contains(&ParamValue::F64(x)), "x={x} out of support");
 }
 
 /// **A pending row never enters the good set.** The constant liar imputes a

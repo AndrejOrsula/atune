@@ -281,18 +281,23 @@ impl CrossThreadJoin {
     }
 }
 
-struct PreAdmittedJoin {
+/// Longer than the 1 s callback wait removed, after which a waiting seam
+/// call used to give up with backpressure.
+const SLOW_CALLBACK: Duration = Duration::from_millis(1_500);
+
+/// A terminal callback that wakes a pre-admitted worker, then outlasts
+/// [`SLOW_CALLBACK`] without waiting on it.
+struct SlowCallback {
     trigger: std::sync::mpsc::SyncSender<()>,
-    result: Mutex<std::sync::mpsc::Receiver<Result<()>>>,
-    report_calls: AtomicBool,
-    timed_out: AtomicBool,
+    attempted: AtomicBool,
+    finished: AtomicBool,
 }
 
-struct PreAdmittedJoinScheduler {
-    join: Arc<PreAdmittedJoin>,
+struct SlowCallbackScheduler {
+    slow: Arc<SlowCallback>,
 }
 
-impl Scheduler for PreAdmittedJoinScheduler {
+impl Scheduler for SlowCallbackScheduler {
     fn on_report(
         &self,
         _study: &StudyView,
@@ -300,35 +305,19 @@ impl Scheduler for PreAdmittedJoinScheduler {
         _step: u64,
         _values: &[f64],
     ) -> Result<Decision> {
-        self.join.report_calls.store(true, Ordering::SeqCst);
         Ok(Decision::Continue)
     }
 
     fn on_trial_end(&self, _study: &StudyView, _trial: &FrozenTrial) -> Result<Vec<Command>> {
-        self.join.trigger.send(()).map_err(|error| {
+        if self.slow.attempted.swap(true, Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
+        self.slow.trigger.send(()).map_err(|error| {
             Error::Scheduler(format!("pre-admitted worker trigger failed: {error}"))
         })?;
-        let received = self
-            .join
-            .result
-            .lock()
-            .expect("pre-admitted result lock")
-            .recv_timeout(GATE_TIMEOUT);
-        match received {
-            Ok(Ok(())) => Ok(Vec::new()),
-            Ok(Err(error)) => Err(Error::Scheduler(format!(
-                "pre-admitted worker failed: {error}"
-            ))),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                self.join.timed_out.store(true, Ordering::SeqCst);
-                Err(Error::Scheduler(
-                    "pre-admitted worker did not return before timeout".into(),
-                ))
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(Error::Scheduler(
-                "pre-admitted worker dropped its result".into(),
-            )),
-        }
+        thread::sleep(SLOW_CALLBACK);
+        self.slow.finished.store(true, Ordering::SeqCst);
+        Ok(Vec::new())
     }
 
     fn state(&self) -> Result<Option<StateBlob>> {
@@ -2192,16 +2181,17 @@ fn callback_cross_thread_join_gets_typed_backpressure_without_deadlock() {
     result.expect("callback-join finalization");
 }
 
+/// A live trial's seam call waits out another thread's slow
+/// terminal callback, however long it runs, instead of failing its trial with
+/// backpressure once the old 1 s bound passed.
 #[test]
-fn callback_pre_admitted_context_gets_bounded_backpressure_without_deadlock() {
+fn a_pre_admitted_context_waits_out_a_slow_callback() {
     let (trigger_tx, trigger_rx) = std::sync::mpsc::sync_channel(1);
-    let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-    let join = Arc::new(PreAdmittedJoin {
+    let slow = Arc::new(SlowCallback {
         trigger: trigger_tx,
-        result: Mutex::new(result_rx),
-        report_calls: AtomicBool::new(false),
-        timed_out: AtomicBool::new(false),
+        attempted: AtomicBool::new(false),
+        finished: AtomicBool::new(false),
     });
     let storage = Arc::new(MemStorage::new());
     let storage_trait: Arc<dyn Storage> = Arc::clone(&storage) as Arc<dyn Storage>;
@@ -2212,28 +2202,30 @@ fn callback_pre_admitted_context_gets_bounded_backpressure_without_deadlock() {
                 Arc::new(Probe::new(false, false)),
                 None,
             )))
-            .scheduler(Arc::new(PreAdmittedJoinScheduler {
-                join: Arc::clone(&join),
+            .scheduler(Arc::new(SlowCallbackScheduler {
+                slow: Arc::clone(&slow),
             }))
             .worker(WorkerId::new(601))
             .parallelism(2)
-            .create(StudyConfig::new("pre-admitted-context"))
-            .expect("create pre-admitted study"),
+            .create(StudyConfig::new("slow-callback"))
+            .expect("create slow-callback study"),
     );
 
     let child_owner = Arc::clone(&owner);
+    let child_slow = Arc::clone(&slow);
     let child = thread::spawn(move || {
         let mut ctx = child_owner
             .ask()
             .expect("ask pre-admitted trial")
             .expect("pre-admitted trial available");
         ready_tx.send(()).expect("signal pre-admitted context");
-        trigger_rx.recv().expect("wait for callback");
-        let outcome = match ctx.report(0, &[0.0]) {
-            Ok(()) => child_owner.tell(ctx, Outcome::from(0.0)),
-            Err(error) => Err(error),
-        };
-        let _ = result_tx.send(outcome);
+        trigger_rx.recv().expect("wait for the callback");
+        let dist = Distribution::try_new_with_float(0.0, 1.0).expect("unit interval");
+        let suggested = ctx.suggest("x", &dist).map(|_| ());
+        let after_callback = child_slow.finished.load(Ordering::SeqCst);
+        let reported = ctx.report(0, &[0.0]);
+        let told = child_owner.tell(ctx, Outcome::from(0.0));
+        (suggested, reported, after_callback, told)
     });
 
     ready_rx
@@ -2243,23 +2235,25 @@ fn callback_pre_admitted_context_gets_bounded_backpressure_without_deadlock() {
         .ask()
         .expect("ask callback owner trial")
         .expect("callback owner trial available");
-    let _ = owner.tell(ctx, Outcome::from(1.0));
-    child.join().expect("pre-admitted worker thread");
+    owner
+        .tell(ctx, Outcome::from(1.0))
+        .expect("the slow callback's trial finalizes");
+    let (suggested, reported, after_callback, told) =
+        child.join().expect("pre-admitted worker thread");
 
+    suggested.expect("the suggestion waits out the slow callback");
     assert!(
-        !join.timed_out.load(Ordering::SeqCst),
-        "a pre-admitted context waited for the finalizer that was joining it"
+        after_callback,
+        "the suggestion returned before the callback that held the seam finished"
     );
-    assert!(
-        !join.report_calls.load(Ordering::SeqCst),
-        "a pre-admitted context entered the scheduler seam during finalization"
-    );
+    reported.expect("the report reaches the scheduler");
+    told.expect("the pre-admitted trial finalizes");
     let completed = owner
         .view()
         .expect("read completed trials")
         .completed()
         .count();
-    assert_eq!(completed, 2, "both pre-admitted trials finish");
+    assert_eq!(completed, 2, "both trials complete");
 }
 
 fn run_current_finalizer_reentry_probe() {
@@ -2328,16 +2322,24 @@ fn run_current_finalizer_reentry_probe() {
         .expect("pre-admitted observer context terminalizes");
 }
 
+/// What the observer's child thread saw: its report's result, and whether
+/// the observer had already returned when the report did.
+type ChildReport = (std::result::Result<(), String>, bool);
+
+/// an observer hands a live context to another thread and returns
+/// without waiting on it. That thread's report waits the observer out,
+/// however long it takes; before, it gave up on the seam after 1 s.
 #[test]
-fn observer_cross_thread_reentry_gets_bounded_backpressure() {
+fn observer_cross_thread_reentry_waits_for_the_observer() {
     let storage = Arc::new(MemStorage::new());
     let storage_trait: Arc<dyn Storage> = Arc::clone(&storage) as Arc<dyn Storage>;
     let pre_admitted: Arc<Mutex<Option<TrialCtx<'static>>>> = Arc::new(Mutex::new(None));
-    let child_slot: Arc<Mutex<Option<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
-    let timed_out = Arc::new(AtomicBool::new(false));
+    let child_slot: Arc<Mutex<Option<thread::JoinHandle<ChildReport>>>> =
+        Arc::new(Mutex::new(None));
+    let finished = Arc::new(AtomicBool::new(false));
     let observer_context = Arc::clone(&pre_admitted);
     let observer_child = Arc::clone(&child_slot);
-    let observer_timed_out = Arc::clone(&timed_out);
+    let observer_finished = Arc::clone(&finished);
     let owner: &'static Study = Box::leak(Box::new(
         Study::builder()
             .storage(storage_trait)
@@ -2362,22 +2364,14 @@ fn observer_cross_thread_reentry_gets_bounded_backpressure() {
                 let Some(mut ctx) = observer_context.lock().expect("context lock").take() else {
                     return;
                 };
-                let (done, result) = std::sync::mpsc::sync_channel(1);
+                let returned = Arc::clone(&observer_finished);
                 let child = thread::spawn(move || {
                     let outcome = ctx.report(0, &[0.0]).map_err(|error| error.to_string());
-                    let _ = done.send(outcome);
+                    (outcome, returned.load(Ordering::SeqCst))
                 });
                 *observer_child.lock().expect("child slot lock") = Some(child);
-                match result.recv_timeout(GATE_TIMEOUT) {
-                    Ok(Ok(())) => {}
-                    Ok(Err(_))
-                    | Err(
-                        std::sync::mpsc::RecvTimeoutError::Timeout
-                        | std::sync::mpsc::RecvTimeoutError::Disconnected,
-                    ) => {
-                        observer_timed_out.store(true, Ordering::SeqCst);
-                    }
-                }
+                thread::sleep(SLOW_CALLBACK);
+                observer_finished.store(true, Ordering::SeqCst);
             }))
             .worker(WorkerId::new(603))
             .create(StudyConfig::new("observer-cross-thread-reentry"))
@@ -2396,14 +2390,15 @@ fn observer_cross_thread_reentry_gets_bounded_backpressure() {
     owner
         .tell(context, Outcome::from(1.0))
         .expect("observer finalizer context terminalizes");
-    let child = child_slot.lock().expect("child slot lock").take();
-    if let Some(child) = child {
-        child.join().expect("observer child thread");
-    }
-    assert!(
-        !timed_out.load(Ordering::SeqCst),
-        "observer child waited for the finalizer that was joining it"
-    );
+    let (outcome, after_observer) = child_slot
+        .lock()
+        .expect("child slot lock")
+        .take()
+        .expect("the observer spawned its child")
+        .join()
+        .expect("observer child thread");
+    assert_eq!(outcome, Ok(()), "the child's report succeeds");
+    assert!(after_observer, "the child's report waited out the observer");
 }
 
 #[test]
@@ -3399,4 +3394,126 @@ fn deferred_resume_is_asked_before_parallel_optimize_returns() {
     owner
         .tell(held, Outcome::from(0.0))
         .expect("close the holder trial");
+}
+
+/// Holds its first report inside the scheduler seam until released, and
+/// records every trial end it is told about.
+struct HeldReportScheduler {
+    entered: std::sync::mpsc::SyncSender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    held: AtomicBool,
+    ended: Mutex<Vec<TrialId>>,
+}
+
+impl HeldReportScheduler {
+    fn new() -> (
+        Self,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (entered, entered_result) = std::sync::mpsc::sync_channel(1);
+        let (release, release_result) = std::sync::mpsc::sync_channel(1);
+        (
+            Self {
+                entered,
+                release: Mutex::new(release_result),
+                held: AtomicBool::new(false),
+                ended: Mutex::new(Vec::new()),
+            },
+            entered_result,
+            release,
+        )
+    }
+
+    fn ended(&self) -> Vec<TrialId> {
+        self.ended.lock().expect("ended trials lock").clone()
+    }
+}
+
+impl Scheduler for HeldReportScheduler {
+    fn on_report(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _step: u64,
+        _values: &[f64],
+    ) -> Result<Decision> {
+        if !self.held.swap(true, Ordering::SeqCst) {
+            let _ = self.entered.send(());
+            self.release
+                .lock()
+                .expect("report release lock")
+                .recv_timeout(CALLBACK_HOLD_TIMEOUT)
+                .map_err(|error| Error::Scheduler(format!("held report timed out: {error}")))?;
+        }
+        Ok(Decision::Continue)
+    }
+
+    fn on_trial_end(&self, _study: &StudyView, trial: &FrozenTrial) -> Result<Vec<Command>> {
+        self.ended.lock().expect("ended trials lock").push(trial.id);
+        Ok(Vec::new())
+    }
+}
+
+/// a tell that meets another worker's seam call on the same handle
+/// commits state-free and leaves its outbox for later. The handle's next
+/// finalization drains it, so its callbacks and effects do not wait for the
+/// recovery that ends an optimize round.
+#[test]
+fn the_next_finalization_drains_an_outbox_a_seam_call_deferred() {
+    let (scheduler, entered, release) = HeldReportScheduler::new();
+    let scheduler = Arc::new(scheduler);
+    let storage = Arc::new(MemStorage::new());
+    let study = Study::builder()
+        .storage(Arc::clone(&storage) as Arc<dyn Storage>)
+        .scheduler(Arc::clone(&scheduler) as Arc<dyn Scheduler>)
+        .worker(WorkerId::new(611))
+        .create(StudyConfig::new("deferred-drain"))
+        .expect("create deferred-drain study");
+
+    let mut held = study.ask().expect("ask the holder").expect("holder trial");
+    let held_id = held.meta().id;
+    let held = thread::scope(|scope| {
+        let holder = scope.spawn(move || {
+            let report = held.report(0, &[0.0]);
+            (held, report)
+        });
+        entered
+            .recv_timeout(GATE_TIMEOUT)
+            .expect("the holder enters its scheduler seam call");
+        let deferred = study.ask().expect("ask beside the holder").expect("trial");
+        let deferred_id = deferred.meta().id;
+        study
+            .tell(deferred, Outcome::from(1.0))
+            .expect("the state-free tell commits");
+        assert!(
+            scheduler.ended().is_empty(),
+            "the tell defers its callbacks while the seam call is in flight"
+        );
+        release.send(()).expect("release the held report");
+        let (held, report) = holder.join().expect("holder thread");
+        report.expect("the held report returns once released");
+        (held, deferred_id)
+    });
+    let (held, deferred_id) = held;
+    study
+        .tell(held, Outcome::from(0.0))
+        .expect("the holder's tell finalizes");
+
+    let ended = scheduler.ended();
+    assert!(
+        ended.contains(&deferred_id),
+        "the next finalization drains the deferred outbox; trial ends seen: {ended:?}"
+    );
+    assert!(ended.contains(&held_id), "trial ends seen: {ended:?}");
+    assert!(
+        storage
+            .trial_lifecycle()
+            .expect("lifecycle")
+            .list_outbox()
+            .expect("list outbox")
+            .iter()
+            .all(|record| record.phase == OutboxPhase::Done),
+        "no outbox is left for the round-end recovery"
+    );
 }
