@@ -1,7 +1,7 @@
 use super::Aggregate;
 use super::json_safe;
+use crate::direction::Direction;
 use crate::error::{Error, Result};
-use crate::study::Direction;
 use serde::{Deserialize, Serialize};
 
 /// One replicate's result within a fan.

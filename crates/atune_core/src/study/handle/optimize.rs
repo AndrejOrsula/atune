@@ -43,6 +43,42 @@ fn back_off(retries: u32) {
     std::thread::yield_now();
 }
 
+/// One worker's consecutive refused `ask`s since it last started a trial.
+#[derive(Debug, Default)]
+struct AskRetries {
+    /// Lost ask races, fatal past [`MAX_CONSECUTIVE_LOST_RACES`].
+    lost: u32,
+    /// Backpressure refusals, which lengthen the wait before the next `ask`.
+    refused: u32,
+}
+
+impl AskRetries {
+    /// Absorbs one refused `ask` that a retry may outlast, or hands back the
+    /// error that ends the worker.
+    fn absorb(&mut self, err: Error) -> Result<()> {
+        match err {
+            // Finalization callbacks reject seam admission immediately so a
+            // callback may join a worker that touches this handle. This branch
+            // retries only the pre-objective ask boundary; any already-running
+            // objective still follows its normal terminal result path and is
+            // never replayed here. Repeated refusals back off rather than spin.
+            Error::Backpressure(_) => {
+                back_off(self.refused);
+                self.refused = self.refused.saturating_add(1);
+                Ok(())
+            }
+            err if err.is_retryable() => {
+                self.lost += 1;
+                if self.lost > MAX_CONSECUTIVE_LOST_RACES {
+                    return Err(err);
+                }
+                Ok(())
+            }
+            err => Err(err),
+        }
+    }
+}
+
 impl Study {
     /// Runs trials until the budget is spent.
     ///
@@ -262,43 +298,23 @@ impl Study {
     /// The loop itself; [`run_worker`](Study::run_worker) wraps it to publish
     /// the stop flag on every exit path.
     fn worker_loop(&self, objective: &dyn Objective, stop: Option<&AtomicBool>) -> Result<()> {
-        let mut lost = 0_u32;
-        let mut refused = 0_u32;
-        loop {
-            if stop.is_some_and(|stop| stop.load(Ordering::SeqCst)) {
-                // Another worker has failed. This one holds nothing (the trial
-                // it held finished on the previous iteration), so it stops
-                // without claiming a further slot.
-                return Ok(());
-            }
+        let mut retries = AskRetries::default();
+        // Once another worker has failed, this one stops without claiming a
+        // further slot. It holds nothing: the trial it held finished on the
+        // previous iteration.
+        while !stop.is_some_and(|stop| stop.load(Ordering::SeqCst)) {
             match self.ask() {
                 Ok(Some(ctx)) => {
-                    lost = 0;
-                    refused = 0;
+                    retries = AskRetries::default();
                     self.run_asked(objective, ctx)?;
                 }
                 // The budget is spent, or an exhaustive sampler has handed out
                 // every point. Both are how a study ends, not how it fails.
                 Ok(None) | Err(Error::SpaceExhausted) => return Ok(()),
-                // Finalization callbacks reject seam admission immediately so
-                // a callback may join a worker that touches this handle. This
-                // branch retries only the pre-objective ask boundary; any
-                // already-running objective still follows its normal terminal
-                // result path and is never replayed here. Repeated refusals
-                // back off rather than spin.
-                Err(Error::Backpressure(_)) => {
-                    back_off(refused);
-                    refused = refused.saturating_add(1);
-                }
-                Err(err) if err.is_retryable() => {
-                    lost += 1;
-                    if lost > MAX_CONSECUTIVE_LOST_RACES {
-                        return Err(err);
-                    }
-                }
-                Err(err) => return Err(err),
+                Err(err) => retries.absorb(err)?,
             }
         }
+        Ok(())
     }
 
     /// Runs one asked trial; an error it returns ends this worker.
@@ -343,40 +359,48 @@ impl Study {
         if self.protocol.fans() {
             return self.run_fan(objective, ctx);
         }
-        let attempt = ctx.attempt();
-        let trial = ctx.meta().id;
         let result = evaluate(objective, &mut ctx);
         // Tell the trial its own terminal (or paused) state first.
         if ctx.is_pruned() {
-            self.tell_pruned(ctx)?;
+            self.tell_pruned(ctx)
         } else if ctx.is_paused() {
-            self.tell_paused(ctx)?;
+            self.tell_paused(ctx)
         } else {
-            match result {
-                Ok(outcome) => {
-                    let expected = self.config.directions().len();
-                    if outcome.len() == expected {
-                        self.tell(ctx, outcome)?;
-                    } else {
-                        // A shape mismatch is the objective's mistake, so it
-                        // fails that trial rather than the study.
-                        let message = format!(
-                            "objective returned {} value(s) for a study with {expected} direction(s)",
-                            outcome.len()
-                        );
-                        self.fail(ctx, &message, trial, attempt)?;
-                    }
-                }
-                Err(err) if err.is_pruned() => self.tell_pruned(ctx)?,
-                Err(err) if err.is_paused() => self.tell_paused(ctx)?,
-                Err(err) => {
-                    let message = err.to_string();
-                    self.fail(ctx, &message, trial, attempt)?;
-                }
-            }
+            self.tell_result(ctx, result)
         }
+    }
 
-        Ok(())
+    /// Tells the objective's own `result`, for a trial whose context recorded
+    /// neither a prune nor a pause.
+    fn tell_result(&self, ctx: TrialCtx<'_>, result: Result<Outcome>) -> Result<()> {
+        match result {
+            Ok(outcome) => self.tell_shaped(ctx, outcome),
+            Err(err) if err.is_pruned() => self.tell_pruned(ctx),
+            Err(err) if err.is_paused() => self.tell_paused(ctx),
+            Err(err) => self.fail_attempt(ctx, &err.to_string()),
+        }
+    }
+
+    /// Tells `outcome` when it holds one value per study direction.
+    fn tell_shaped(&self, ctx: TrialCtx<'_>, outcome: Outcome) -> Result<()> {
+        let expected = self.config.directions().len();
+        if outcome.len() == expected {
+            return self.tell(ctx, outcome);
+        }
+        // A shape mismatch is the objective's mistake, so it fails that trial
+        // rather than the study.
+        let message = format!(
+            "objective returned {} value(s) for a study with {expected} direction(s)",
+            outcome.len()
+        );
+        self.fail_attempt(ctx, &message)
+    }
+
+    /// [`fail`](Study::fail)s the trial `ctx` runs, as its current attempt.
+    fn fail_attempt(&self, ctx: TrialCtx<'_>, message: &str) -> Result<()> {
+        let trial = ctx.meta().id;
+        let attempt = ctx.attempt();
+        self.fail(ctx, message, trial, attempt)
     }
 }
 

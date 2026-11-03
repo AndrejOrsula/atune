@@ -5,7 +5,7 @@ use crate::id::{StudyId, TrialId, WorkerId};
 use crate::space::Distribution;
 use crate::storage::lifecycle::TrialReservation;
 use crate::storage::{OutboxEffectKey, OutboxKey, OutboxRecord, Scope, StateBlob};
-use crate::study::StudyConfig;
+use crate::study_data::StudyConfig;
 use crate::trial::FrozenTrial;
 use std::collections::{BTreeMap, BTreeSet};
 

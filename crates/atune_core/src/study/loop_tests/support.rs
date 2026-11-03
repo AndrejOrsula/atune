@@ -387,6 +387,8 @@ macro_rules! lifecycle_proxy {
             trial | { TrialLifecycleStorage::observe(&this.inner, trial) },
             renew | this,
             request | { TrialLifecycleStorage::renew(&this.inner, request) },
+            renew_batch | this,
+            requests | { TrialLifecycleStorage::renew_batch(&this.inner, requests) },
             terminal_owned | this,
             owner,
             request,
@@ -418,6 +420,7 @@ macro_rules! lifecycle_proxy {
         claim |$claim_self:ident, $claim_request:ident| $claim_body:block,
         observe |$observe_self:ident, $observe_trial:ident| $observe_body:block,
         renew |$renew_self:ident, $renew_request:ident| $renew_body:block,
+        renew_batch |$batch_self:ident, $batch_requests:ident| $batch_body:block,
         terminal_owned |$terminal_self:ident, $terminal_owner:ident, $terminal_request:ident, $terminal_intent:ident| $terminal_body:block,
         acquire |$acquire_self:ident, $acquire_request:ident| $acquire_body:block,
         release |$release_self:ident, $release_token:ident| $release_body:block,
@@ -481,6 +484,14 @@ macro_rules! lifecycle_proxy {
             fn renew(&self, $renew_request: RenewRequest) -> Result<LeaseObservation> {
                 let $renew_self = self;
                 $renew_body
+            }
+
+            fn renew_batch(
+                &self,
+                $batch_requests: &[RenewRequest],
+            ) -> Result<Vec<Result<LeaseObservation>>> {
+                let $batch_self = self;
+                $batch_body
             }
 
             fn fail_stale(&self, request: FailStaleRequest) -> Result<bool> {
@@ -1038,6 +1049,10 @@ pub(super) struct LeaseHooks {
     /// Errors the next study finalization acquisitions return, in order,
     /// before reaching storage; an empty script passes every call through.
     pub(super) acquire_script: Mutex<VecDeque<Error>>,
+    /// Answers for the next trial reservations, in order: `Some` refuses the
+    /// call with that error before reaching storage, `None` passes it
+    /// through; an empty script passes every call through.
+    pub(super) reserve_script: Mutex<VecDeque<Option<Error>>>,
     /// Fenced mutations still to commit and then report as failed, as a
     /// lost response would.
     pub(super) fenced_lost_responses: AtomicUsize,
@@ -1061,6 +1076,12 @@ pub(super) struct LeaseProgress {
     pub(super) terminal_started: bool,
     /// Whether a thread that called `renew` has exited.
     pub(super) renewer_exited: bool,
+    /// Every `renew_batch` call.
+    pub(super) batches: usize,
+    /// Requests across every `renew_batch` call.
+    pub(super) batched: usize,
+    /// `renew` calls made outside any `renew_batch`.
+    pub(super) unbatched: usize,
 }
 
 #[cfg(feature = "system")]
@@ -1069,6 +1090,8 @@ thread_local! {
     /// reporting the exit) when that thread ends, before its join returns.
     static RENEWER_EXIT: std::cell::RefCell<Option<RenewerExit>> =
         const { std::cell::RefCell::new(None) };
+    /// Set on a thread while its `renew_batch` renews request by request.
+    static IN_RENEW_BATCH: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     /// Armed on the claiming thread by `hide_lifecycle_after_claim`.
     static HIDE_LIFECYCLE_ONCE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
@@ -1150,13 +1173,31 @@ impl LeaseHooks {
             exit.borrow_mut()
                 .get_or_insert_with(|| RenewerExit(Arc::clone(self)));
         });
+        let batched = IN_RENEW_BATCH.get();
         self.update(|progress| {
             progress.renewals += 1;
+            progress.unbatched += usize::from(!batched);
             if progress.terminal_started {
                 progress.renewals_after_terminal += 1;
             }
         });
         take_one(&self.renew_failures)
+    }
+
+    /// Records one batch of `size` requests, renewed one by one by `renew`.
+    pub(super) fn renew_batch(
+        &self,
+        requests: &[RenewRequest],
+        renew: impl Fn(RenewRequest) -> Result<LeaseObservation>,
+    ) -> Vec<Result<LeaseObservation>> {
+        self.update(|progress| {
+            progress.batches += 1;
+            progress.batched += requests.len();
+        });
+        IN_RENEW_BATCH.set(true);
+        let results = requests.iter().map(|request| renew(*request)).collect();
+        IN_RENEW_BATCH.set(false);
+        results
     }
 }
 
@@ -1249,7 +1290,20 @@ impl Storage for HookedStorage {
 lifecycle_proxy!(
     HookedStorage,
     reserve | this,
-    request | { TrialLifecycleStorage::reserve_and_create_if_budget(&this.inner, request) },
+    request | {
+        let scripted = this
+            .hooks
+            .reserve_script
+            .lock()
+            .expect("reservation script mutex poisoned")
+            .pop_front();
+        match scripted {
+            Some(Some(error)) => Err(error),
+            Some(None) | None => {
+                TrialLifecycleStorage::reserve_and_create_if_budget(&this.inner, request)
+            }
+        }
+    },
     claim | this,
     request | {
         if take_one(&this.hooks.claim_failures) {
@@ -1285,6 +1339,12 @@ lifecycle_proxy!(
             return Err(Error::LeaseLost);
         }
         TrialLifecycleStorage::renew(&this.inner, request)
+    },
+    renew_batch | this,
+    requests | {
+        Ok(this.hooks.renew_batch(requests, |request| {
+            TrialLifecycleStorage::renew(this, request)
+        }))
     },
     terminal_owned | this,
     owner,

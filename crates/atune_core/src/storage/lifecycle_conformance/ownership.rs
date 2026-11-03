@@ -2,6 +2,7 @@
 //! abandon, stale-owner fencing, constraint arity, and pause and reclaim.
 
 use super::support;
+use crate::direction::Direction;
 use crate::error::Error;
 use crate::id::WorkerId;
 use crate::pareto::constraint::{CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, TrialConstraints};
@@ -12,7 +13,6 @@ use crate::storage::lifecycle::{
     TerminalOutcome, TerminalRequest,
 };
 use crate::storage::{Cursor, Scope, StateBlob, Storage};
-use crate::study::Direction;
 use crate::trial::TrialState;
 use std::sync::Arc;
 
@@ -149,6 +149,102 @@ pub fn check_claim_and_heartbeat(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     assert_eq!(observation.heartbeat_seq(), 1);
     let (_, after) = storage.sync(study, before).expect("sync after claim");
     assert_eq!(after.get(), before.get() + 1, "claim emits one delta");
+}
+
+/// Checks that a batched renewal answers each request as a lone
+/// [`renew`](crate::storage::TrialLifecycleStorage::renew) would: live
+/// owners renew, a stale or paused owner is refused for its own request only,
+/// and a repeated trial renews once per request, in order.
+pub fn check_batched_renewal(new_storage: &dyn Fn() -> Box<dyn Storage>) {
+    let storage = new_storage();
+    let lifecycle = support::lifecycle(&*storage);
+    let study = support::make_study(&*storage, "lifecycle-batch", &[Direction::Minimize]);
+    let [live, other, reclaimed, paused] = [1, 2, 3, 4].map(|worker| {
+        let reservation = support::make_reservation(&*storage, study, Some(4));
+        support::claim(&*storage, reservation, worker, 10)
+    });
+    for token in [reclaimed, paused] {
+        lifecycle
+            .fenced_mutate(FencedMutationRequest::new(token, FencedMutation::Pause))
+            .expect("pause");
+    }
+    let successor = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Paused(reclaimed.trial_id()),
+            WorkerId::new(5),
+            20,
+        ))
+        .expect("reclaim");
+    let untouched = [reclaimed, paused].map(|token| {
+        lifecycle
+            .observe(token.trial_id())
+            .expect("observe a refused owner")
+    });
+    assert!(
+        lifecycle.renew_batch(&[]).expect("empty batch").is_empty(),
+        "an empty batch answers nothing"
+    );
+
+    let results = lifecycle
+        .renew_batch(&[
+            RenewRequest::new(live, 30),
+            RenewRequest::new(reclaimed, 30),
+            RenewRequest::new(other, 31),
+            RenewRequest::new(live, 32),
+            RenewRequest::new(paused, 33),
+        ])
+        .expect("the batch as a whole succeeds");
+
+    assert_eq!(results.len(), 5, "one answer per request");
+    let renewed = |index: usize| {
+        results[index]
+            .as_ref()
+            .unwrap_or_else(|error| panic!("request {index} was refused: {error}"))
+    };
+    assert_eq!(
+        (renewed(0).heartbeat_millis(), renewed(0).heartbeat_seq()),
+        (Some(30), 2)
+    );
+    assert_eq!(
+        (renewed(2).heartbeat_millis(), renewed(2).heartbeat_seq()),
+        (Some(31), 2)
+    );
+    assert_eq!(
+        [renewed(0).owner(), renewed(2).owner()],
+        [Some(WorkerId::new(1)), Some(WorkerId::new(2))],
+        "each answer names the owner that claimed its trial"
+    );
+    assert_eq!(
+        (renewed(3).heartbeat_millis(), renewed(3).heartbeat_seq()),
+        (Some(32), 3),
+        "a repeated trial renews again after its first request"
+    );
+    assert!(matches!(results[1], Err(Error::LeaseLost)), "a stale epoch");
+    assert!(
+        matches!(results[4], Err(Error::LeaseLost)),
+        "a paused owner"
+    );
+    for (index, token) in [(3, live), (2, other)] {
+        assert_eq!(
+            lifecycle.observe(token.trial_id()).expect("observe"),
+            *renewed(index),
+            "each answer is the durable observation"
+        );
+    }
+    for (before, token) in untouched.iter().zip([reclaimed, paused]) {
+        assert_eq!(
+            lifecycle.observe(token.trial_id()).expect("observe"),
+            *before,
+            "a refused request leaves its trial untouched"
+        );
+    }
+    assert_eq!(
+        lifecycle
+            .observe(reclaimed.trial_id())
+            .expect("observe the successor")
+            .epoch(),
+        successor.epoch()
+    );
 }
 
 /// Checks conditional reservation abandonment and durable failure reason.

@@ -52,9 +52,9 @@ system = ["atune/system", "atune/sqlite", "atune/remote"]
 
 atune_core.workspace = true
 # The facade, for PED-ANOVA importance and the doctor's advisory engine (the
-# wasm-clean `importance` + `diagnose` features — `libm` and `serde`, nothing
-# OS-facing) and — under `system` — the journal, SQLite and remote observer
-# backends behind `open_storage_read_only` for native loading.
+# wasm-clean `importance` + `diagnose` features — `serde`, nothing OS-facing)
+# and — under `system` — the journal, SQLite and remote observer backends
+# behind `open_storage_read_only` for native loading.
 # `default-features` stays off (the workspace pin), so a wasm build pulls no
 # `faer`, no `rusqlite`, no `std::net`.
 atune = { workspace = true, features = ["importance", "diagnose"] }

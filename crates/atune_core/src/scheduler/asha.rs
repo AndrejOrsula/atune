@@ -18,9 +18,10 @@
 
 use super::api::{Decision, FanReportMode, Scheduler, SchedulerState};
 use super::rung::{self, RungLadder, RungTable};
+use crate::direction::Direction;
 use crate::error::Result;
-use crate::study::{Direction, StudyView};
 use crate::trial::TrialMeta;
+use crate::view::StudyView;
 
 /// The default reduction factor `η`: keep the top third at each rung.
 pub const DEFAULT_REDUCTION_FACTOR: u32 = 3;
@@ -237,9 +238,10 @@ impl Scheduler for AshaPruner {
 #[cfg(test)]
 mod tests {
     use super::{AshaPruner, Decision, Scheduler};
+    use crate::direction::Direction;
     use crate::id::{StudyId, TrialId, TrialNumber};
-    use crate::study::{Direction, StudyView};
     use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+    use crate::view::StudyView;
 
     const STUDY: StudyId = StudyId::new(1);
 

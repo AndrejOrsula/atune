@@ -30,15 +30,36 @@ struct ActiveRunState {
 }
 
 impl ActiveRunState {
-    /// Applies a requested stop to the bound handle. Both [`ActiveRunSlot::stop`]
-    /// and [`ActiveRunGuard::bind_stop`] call it after their own write, so
-    /// whichever runs second sees the other's and the request is never lost.
+    /// Records a stop request and applies it to the bound handle, if any.
+    fn request_stop(&self) {
+        self.requested.store(true, Ordering::SeqCst);
+        self.apply_stop();
+    }
+
+    /// Applies a requested stop to the bound handle. Both
+    /// [`request_stop`](Self::request_stop) and [`ActiveRunGuard::bind_stop`]
+    /// call it after their own write, so whichever runs second sees the
+    /// other's and the request is never lost.
     fn apply_stop(&self) {
         if self.requested.load(Ordering::SeqCst)
             && let Some(stop) = self.stop.get()
         {
             stop.stop();
         }
+    }
+}
+
+/// One run's stop request, held by the seams that run hands to core (an
+/// objective's or a callback's interrupt stops the run that raised it). It
+/// keeps only the run-local state, so holding it past the run is harmless.
+#[derive(Debug, Clone)]
+pub(crate) struct RunStop(Arc<ActiveRunState>);
+
+impl RunStop {
+    /// Requests stop for this run, as [`ActiveRunSlot::stop`] does for the
+    /// current one.
+    pub(crate) fn request(&self) {
+        self.0.request_stop();
     }
 }
 
@@ -98,8 +119,7 @@ impl ActiveRunSlot {
             .lock()
             .map_err(|_| super::poisoned_ownership_state())?;
         if let Some(state) = active.as_ref() {
-            state.requested.store(true, Ordering::SeqCst);
-            state.apply_stop();
+            state.request_stop();
         }
         Ok(())
     }
@@ -110,10 +130,14 @@ impl ActiveRunGuard {
     /// handle's next `ask` (stopping through the clock corrupted lease
     /// heartbeats). A stop requested earlier in the run applies at once. A run
     /// binds once; the first binding is kept.
-    pub(crate) fn bind_stop(&self, stop: StopHandle) -> &StopHandle {
-        let bound = self.state.stop.get_or_init(|| stop);
+    pub(crate) fn bind_stop(&self, stop: StopHandle) {
+        self.state.stop.get_or_init(|| stop);
         self.state.apply_stop();
-        bound
+    }
+
+    /// This run's stop request, for the seams the run hands to core.
+    pub(crate) fn run_stop(&self) -> RunStop {
+        RunStop(Arc::clone(&self.state))
     }
 }
 

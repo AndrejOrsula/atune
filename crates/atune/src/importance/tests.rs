@@ -1131,7 +1131,11 @@ impl SplitMix64 {
 /// deciding parameter would be reported as the irrelevant one.
 ///
 /// Here `wide` alone decides the objective and `narrow` is noise, so a working
-/// grid must rank `wide` strictly above it.
+/// grid must rank `wide` strictly above it. `narrow` walks a fixed permutation
+/// of the trial order (`7n mod 20`), not `1 − unit`: a reversed copy of the
+/// deciding order is a monotone function of `wide`, whose importance ties
+/// `wide`'s in exact arithmetic, so the strict comparison would rest on the
+/// last-bit rounding of `Φ` (the shared calculation flipped it by 2 ULP).
 #[test]
 fn a_float_range_wider_than_f64_max_still_resolves_importance() {
     let wide = Distribution::try_new_with_float(f64::MIN, f64::MAX).unwrap();
@@ -1151,7 +1155,8 @@ fn a_float_range_wider_than_f64_max_still_resolves_importance() {
             let value = w.as_f64().unwrap() / f64::MAX;
             let mut params = Assignment::new();
             params.insert("wide", w);
-            params.insert("narrow", ParamValue::F64(1.0 - unit));
+            let shuffled = f64::from(u32::try_from(n * 7 % 20).unwrap()) / 19.0;
+            params.insert("narrow", ParamValue::F64(shuffled));
             complete(n, params, dists.clone(), value)
         })
         .collect();

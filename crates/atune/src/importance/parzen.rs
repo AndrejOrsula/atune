@@ -23,6 +23,11 @@
 // Design provenance: the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
 
 use atune_core::space::{Distribution, ParamValue};
+// `Phi` is the workspace's shared standard-normal CDF,
+// `0.5 * erfc(-z / sqrt(2))` on `libm`'s port of the FreeBSD/SunPro FDLIBM
+// `s_erf.c` that C's `erf`/`erfc`, and so Optuna, reduce to: sub-ULP, which is
+// what lets the numeric goldens match Optuna to floating-point precision.
+use atune_core::special::norm_cdf as phi;
 
 /// The numeric grid resolution, `n_steps` in the paper. Overridden downwards
 /// for a stepped or small-log-integer range (see [`numeric_grid`]).
@@ -348,17 +353,6 @@ fn discrete_truncnorm(x: f64, mu: f64, sigma: f64, n_steps: f64) -> f64 {
     let numerator = phi((x + 0.5 - mu) / sigma) - phi((x - 0.5 - mu) / sigma);
     let denominator = phi((n_steps - 0.5 - mu) / sigma) - phi((-0.5 - mu) / sigma);
     numerator / denominator
-}
-
-/// The standard-normal CDF, `Phi(z) = 0.5 * (1 + erf(z / sqrt(2)))`.
-///
-/// `erf` is [`libm::erf`], a Rust port of the same FreeBSD/SunPro `s_erf.c`
-/// FDLIBM routine that C's `math.erf` — and therefore, for the sub-2000-element
-/// arrays PED-ANOVA evaluates, Optuna's own `erf` — reduces to. It is accurate
-/// to well under one ULP, which is what lets the numeric goldens match Optuna
-/// to floating-point precision.
-fn phi(z: f64) -> f64 {
-    0.5 * (1.0 + libm::erf(z / core::f64::consts::SQRT_2))
 }
 
 // ------------------------------------------------------ categorical estimator

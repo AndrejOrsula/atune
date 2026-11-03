@@ -8,9 +8,11 @@
 //! ranking. It is built once (from the bundled demo, or, natively, from a study
 //! file through the facade) and then only *read*; the GUI never writes a study.
 
+use atune_core::id::TrialNumber;
 use atune_core::space::SpacePolicy;
 use atune_core::storage::{OutboxRecord, SnapshotConsistency};
 use atune_core::study::{StudySnapshot, StudyView};
+use atune_core::trial::FrozenTrial;
 use std::collections::BTreeSet;
 
 /// One study, ready to render.
@@ -138,6 +140,7 @@ impl StudyData {
     /// observation; do not perform an N+1 per-trial fan read that could
     /// disagree with its epoch.
     pub(crate) fn observed(name: String, source: String, snapshot: &StudySnapshot) -> Self {
+        copies::add(snapshot.view().len());
         Self {
             name,
             source,
@@ -149,6 +152,77 @@ impl StudyData {
             findings: Vec::new(),
         }
     }
+
+    /// Folds `snapshot`, a later observation of the same study, into data
+    /// [`observed`](Self::observed) earlier, copying only the trials numbered
+    /// in `changed`: the caller vouches that no other trial differs.
+    ///
+    /// Returns whether a changed trial moved what the history or Pareto chart
+    /// plots, or `None` when `snapshot` cannot be this data's successor —
+    /// another study or objective count, a changed trial it lacks, or a new
+    /// trial `changed` missed — and the data, now partly folded, must be
+    /// observed again.
+    pub(crate) fn update(
+        &mut self,
+        snapshot: &StudySnapshot,
+        changed: impl IntoIterator<Item = TrialNumber>,
+    ) -> Option<bool> {
+        let next = snapshot.view();
+        if next.study() != self.view.study() || next.directions() != self.view.directions() {
+            return None;
+        }
+        let mut charts = false;
+        for number in changed {
+            let trial = next.get(number)?;
+            charts |= charted(self.view.get(number)) != charted(Some(trial));
+            copies::add(1);
+            self.view.upsert(trial.clone());
+        }
+        if self.view.len() != next.len() {
+            return None;
+        }
+        self.view.apply(Vec::new(), next.cursor()).ok()?;
+        self.consistency = snapshot.consistency();
+        self.pending_finalizations = snapshot.pending_finalizations().to_vec();
+        self.policies.clone_from(snapshot.policies());
+        Some(charts)
+    }
+}
+
+/// What the history and Pareto charts read of a trial: the objective vector it
+/// competes on and its constraints. `None` for a trial neither chart counts (a
+/// running, paused or failed one, or none at all).
+fn charted(trial: Option<&FrozenTrial>) -> Option<(&[f64], &[f64])> {
+    let trial = trial?;
+    Some((trial.objective_value()?, trial.constraints.as_slice()))
+}
+
+/// How many trials this thread has copied out of snapshots: what the tests
+/// read to see that a revision copies its delta and no more.
+#[cfg(test)]
+pub(crate) mod copies {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COPIED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Counts `trials` more copied trials.
+    pub(crate) fn add(trials: usize) {
+        COPIED.with(|copied| copied.set(copied.get() + trials));
+    }
+
+    /// The trials copied since the last call.
+    pub(crate) fn take() -> usize {
+        COPIED.with(|copied| copied.replace(0))
+    }
+}
+
+/// Outside tests nothing counts copies.
+#[cfg(not(test))]
+mod copies {
+    /// Counts nothing.
+    pub(crate) const fn add(_trials: usize) {}
 }
 
 /// Native canonical-fixture helpers shared by GUI unit tests.

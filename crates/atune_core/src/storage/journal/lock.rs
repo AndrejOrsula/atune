@@ -1333,37 +1333,6 @@ mod tests {
         fn exit(&self, _span: &tracing::span::Id) {}
     }
 
-    fn open_global_metrics_gate() {
-        #[derive(Debug)]
-        struct Permissive;
-
-        impl tracing::Subscriber for Permissive {
-            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
-                true
-            }
-
-            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
-            }
-
-            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
-            }
-
-            fn event(&self, _event: &tracing::Event<'_>) {}
-
-            fn enter(&self, _span: &tracing::span::Id) {}
-
-            fn exit(&self, _span: &tracing::span::Id) {}
-        }
-
-        static OPEN: std::sync::Once = std::sync::Once::new();
-        OPEN.call_once(|| {
-            let _ = tracing::subscriber::set_global_default(Permissive);
-        });
-    }
-
     fn lock(path: &std::path::Path, worker: u64, clock: &Arc<ManualClock>, grace: u64) -> FileLock {
         let clock: Arc<dyn Clock> = Arc::<ManualClock>::clone(clock);
         FileLock::acquire(path, WorkerId::new(worker), &clock, grace, 50).unwrap()
@@ -1391,7 +1360,7 @@ mod tests {
 
     #[test]
     fn subscriber_panic_after_lock_acquisition_releases_the_lease() {
-        open_global_metrics_gate();
+        crate::telemetry::tests::open_global_gates();
         let dir = super::super::tests::temp_dir("lock-telemetry-panic");
         let path = dir.path().join("study.jsonl.lock");
         let thread_path = path.clone();
@@ -1410,7 +1379,7 @@ mod tests {
 
     #[test]
     fn stale_takeover_records_a_contended_success() {
-        open_global_metrics_gate();
+        crate::telemetry::tests::open_global_gates();
         let events = Arc::new(Mutex::new(Vec::new()));
         let dir = super::super::tests::temp_dir("lock-contended-success");
         let path = dir.path().join("study.jsonl.lock");

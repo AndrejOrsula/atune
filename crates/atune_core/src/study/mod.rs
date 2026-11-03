@@ -31,6 +31,8 @@ pub(crate) mod space_policy;
 
 mod estimate;
 mod handle;
+#[cfg(feature = "system")]
+mod lease_renewals;
 mod ledger;
 mod lineage;
 mod locator;
@@ -40,7 +42,6 @@ mod reader;
 mod renewer;
 mod snapshot;
 mod stop;
-mod view;
 
 #[cfg(test)]
 mod loop_tests;
@@ -60,7 +61,6 @@ pub use observer::{StudyEvent, StudyObserver, TracingObserver};
 pub use reader::StudyReader;
 pub use snapshot::StudySnapshot;
 pub use stop::StopHandle;
-pub use view::{IncumbentPoint, StudyView};
 
 // The identity data types live beside the storage capability, but are
 // re-exported here because adapters meet them through `StudyLocator`.
@@ -70,14 +70,14 @@ pub use crate::storage::{StudyCatalog, StudyCreateOutcome, StudyLoadOutcome, Stu
 // caller meets it through a `StudyView`.
 pub use crate::storage::Cursor;
 
-mod budget;
-mod config;
-mod direction;
-
 #[cfg(test)]
 #[path = "configuration_tests.rs"]
 mod configuration;
 
-pub use budget::{Budget, ResourceUnit};
-pub use config::StudyConfig;
-pub use direction::Direction;
+// The study's data types are defined in the crate-private modules
+// `crate::direction`, `crate::study_data` and `crate::view`, so the seams can
+// name them without importing `study`; this module stays their public
+// path.
+pub use crate::direction::Direction;
+pub use crate::study_data::{Budget, ResourceUnit, StudyConfig};
+pub use crate::view::{IncumbentPoint, StudyView};

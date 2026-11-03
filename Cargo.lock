@@ -206,7 +206,6 @@ dependencies = [
  "atune_derive",
  "exacl",
  "faer",
- "libm",
  "proptest",
  "rand 0.10.3",
  "rand_chacha",
@@ -256,6 +255,7 @@ dependencies = [
 name = "atune_core"
 version = "0.1.0"
 dependencies = [
+ "libm",
  "proptest",
  "rand 0.10.3",
  "rand_chacha",

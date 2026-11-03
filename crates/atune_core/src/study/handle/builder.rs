@@ -593,15 +593,18 @@ impl StudyBuilder {
         existing_trials: u64,
     ) -> Study {
         let storage = self.backend();
+        let clock = self.clock.take().unwrap_or_else(default_clock);
+        let renewals = crate::study::runtime::lease_renewals(&storage, &clock);
         let view = CachedView::new(view, self.budget.max_fidelity_units.is_some());
         Study {
             id,
             storage,
+            renewals,
             sampler: self.sampler.unwrap_or_else(|| Arc::new(Random::new())),
             scheduler: self
                 .scheduler
                 .unwrap_or_else(|| Arc::new(NopScheduler::new())),
-            clock: self.clock.unwrap_or_else(default_clock),
+            clock,
             observer: self.observer,
             worker: self.worker,
             budget: self.budget,

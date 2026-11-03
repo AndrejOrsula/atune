@@ -24,7 +24,7 @@ use crate::storage::{
     FinalizationIntent, OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPhase, Scope,
     StateBlob,
 };
-use crate::study::StudyConfig;
+use crate::study_data::StudyConfig;
 use crate::trial::{TrialState, TrialTemplate};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};

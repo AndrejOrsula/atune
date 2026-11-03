@@ -19,7 +19,8 @@ use super::{
 };
 use super::{encode, lifecycle, outbox};
 use atune_core::storage::OutboxEffectKey;
-use rusqlite::OptionalExtension;
+use core::ops::Deref;
+use rusqlite::{Connection, OptionalExtension};
 
 impl TrialLifecycleStorage for SqliteStorage {
     fn observe_finalization(&self, study: StudyId) -> Result<FinalizationObservation> {
@@ -238,63 +239,18 @@ impl TrialLifecycleStorage for SqliteStorage {
     }
 
     fn renew(&self, request: RenewRequest) -> Result<LeaseObservation> {
+        self.write(|tx| renew_in(tx, request))
+    }
+
+    /// Renews every request in one write transaction, one commit for the
+    /// batch. Each request runs under its own savepoint, so a refused
+    /// renewal leaves no write behind and the others still commit.
+    fn renew_batch(&self, requests: &[RenewRequest]) -> Result<Vec<Result<LeaseObservation>>> {
         self.write(|tx| {
-            if !token_matches(tx, request.token)? {
-                return Err(Error::LeaseLost);
-            }
-            let current = trial_state_row(tx, request.token.trial_id())?;
-            let lifecycle = lifecycle_entry(tx, request.token.trial_id(), "renew")?;
-            let next_heartbeat_seq = lifecycle
-                .heartbeat_seq
-                .checked_add(1)
-                .ok_or_else(|| encode::overflow("heartbeat sequence"))?;
-            let changed = tx
-                .execute(
-                    "UPDATE trial SET heartbeat_millis = ?1
-                     WHERE id = ?2 AND state = 'running'
-                       AND EXISTS (
-                           SELECT 1 FROM trial_lifecycle
-                           WHERE trial = ?2 AND owner = ?3 AND epoch = ?4
-                       )",
-                    rusqlite::params![
-                        encode::to_i64(request.heartbeat_millis),
-                        encode::to_i64(request.token.trial_id().get()),
-                        encode::to_i64(request.token.worker().get()),
-                        encode::to_i64(request.token.epoch()),
-                    ],
-                )
-                .map_err(|err| encode::sql("renewing a lifecycle heartbeat", &err))?;
-            if changed == 0 {
-                return Err(Error::LeaseLost);
-            }
-            let metadata_changed = tx
-                .execute(
-                    "UPDATE trial_lifecycle SET heartbeat_seq = ?1
-                     WHERE trial = ?2 AND owner = ?3 AND epoch = ?4",
-                    rusqlite::params![
-                        encode::to_i64(next_heartbeat_seq),
-                        encode::to_i64(request.token.trial_id().get()),
-                        encode::to_i64(request.token.worker().get()),
-                        encode::to_i64(request.token.epoch()),
-                    ],
-                )
-                .map_err(|err| encode::sql("recording a renewed heartbeat", &err))?;
-            if metadata_changed == 0 {
-                return Err(Error::LeaseLost);
-            }
-            let lock = TrialLock {
-                study: current.study,
-                row: study_row(tx, current.study)?,
-            };
-            touch(tx, request.token.trial_id(), &lock)?;
-            Ok(LeaseObservation::new(
-                request.token.trial_id(),
-                TrialState::Running,
-                Some(request.token.worker()),
-                request.token.epoch(),
-                Some(request.heartbeat_millis),
-                next_heartbeat_seq,
-            ))
+            requests
+                .iter()
+                .map(|request| savepointed(tx, || renew_in(tx, *request)))
+                .collect()
         })
     }
 
@@ -1087,4 +1043,107 @@ impl TrialLifecycleStorage for SqliteStorage {
             put_state_row(tx, &request.scope, &request.blob, &data)
         })
     }
+}
+
+/// One owner's heartbeat renewal inside the caller's write transaction.
+fn renew_in<C: Deref<Target = Connection>>(
+    tx: &C,
+    request: RenewRequest,
+) -> Result<LeaseObservation> {
+    let (study, next_heartbeat_seq) = next_heartbeat(tx, request.token)?;
+    record_heartbeat(tx, request, next_heartbeat_seq)?;
+    let lock = TrialLock {
+        study,
+        row: study_row(tx, study)?,
+    };
+    touch(tx, request.token.trial_id(), &lock)?;
+    Ok(LeaseObservation::new(
+        request.token.trial_id(),
+        TrialState::Running,
+        Some(request.token.worker()),
+        request.token.epoch(),
+        Some(request.heartbeat_millis),
+        next_heartbeat_seq,
+    ))
+}
+
+/// The study of `token`'s trial and the heartbeat sequence its renewal
+/// records, refusing a token that no longer owns the trial.
+fn next_heartbeat<C: Deref<Target = Connection>>(
+    tx: &C,
+    token: TrialOwnerToken,
+) -> Result<(StudyId, u64)> {
+    if !token_matches(tx, token)? {
+        return Err(Error::LeaseLost);
+    }
+    let current = trial_state_row(tx, token.trial_id())?;
+    let lifecycle = lifecycle_entry(tx, token.trial_id(), "renew")?;
+    let next_heartbeat_seq = lifecycle
+        .heartbeat_seq
+        .checked_add(1)
+        .ok_or_else(|| encode::overflow("heartbeat sequence"))?;
+    Ok((current.study, next_heartbeat_seq))
+}
+
+/// Writes `request`'s heartbeat and `next_heartbeat_seq` for its owner,
+/// refusing an owner the rows no longer name.
+fn record_heartbeat<C: Deref<Target = Connection>>(
+    tx: &C,
+    request: RenewRequest,
+    next_heartbeat_seq: u64,
+) -> Result<()> {
+    let changed = tx
+        .execute(
+            "UPDATE trial SET heartbeat_millis = ?1
+             WHERE id = ?2 AND state = 'running'
+               AND EXISTS (
+                   SELECT 1 FROM trial_lifecycle
+                   WHERE trial = ?2 AND owner = ?3 AND epoch = ?4
+               )",
+            rusqlite::params![
+                encode::to_i64(request.heartbeat_millis),
+                encode::to_i64(request.token.trial_id().get()),
+                encode::to_i64(request.token.worker().get()),
+                encode::to_i64(request.token.epoch()),
+            ],
+        )
+        .map_err(|err| encode::sql("renewing a lifecycle heartbeat", &err))?;
+    if changed == 0 {
+        return Err(Error::LeaseLost);
+    }
+    let metadata_changed = tx
+        .execute(
+            "UPDATE trial_lifecycle SET heartbeat_seq = ?1
+             WHERE trial = ?2 AND owner = ?3 AND epoch = ?4",
+            rusqlite::params![
+                encode::to_i64(next_heartbeat_seq),
+                encode::to_i64(request.token.trial_id().get()),
+                encode::to_i64(request.token.worker().get()),
+                encode::to_i64(request.token.epoch()),
+            ],
+        )
+        .map_err(|err| encode::sql("recording a renewed heartbeat", &err))?;
+    if metadata_changed == 0 {
+        return Err(Error::LeaseLost);
+    }
+    Ok(())
+}
+
+/// Runs `op` under a savepoint of `tx`, rolling back what it wrote when it
+/// fails. The inner result is `op`'s answer; the outer one a savepoint fault.
+fn savepointed<C: Deref<Target = Connection>, T>(
+    tx: &C,
+    op: impl FnOnce() -> Result<T>,
+) -> Result<Result<T>> {
+    tx.execute_batch("SAVEPOINT atune_renew")
+        .map_err(|err| encode::sql("opening a renewal savepoint", &err))?;
+    let answer = op();
+    let close = if answer.is_ok() {
+        "RELEASE atune_renew"
+    } else {
+        "ROLLBACK TO atune_renew; RELEASE atune_renew"
+    };
+    tx.execute_batch(close)
+        .map_err(|err| encode::sql("closing a renewal savepoint", &err))?;
+    Ok(answer)
 }

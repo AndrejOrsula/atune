@@ -148,6 +148,7 @@
 mod admission;
 mod durable_dir;
 mod extent;
+mod group_commit;
 mod journal_storage;
 mod lock;
 mod log;
@@ -156,6 +157,10 @@ mod record;
 mod snapshot;
 mod state;
 
+#[cfg(test)]
+mod group_tests;
+#[cfg(test)]
+mod leader_tests;
 #[cfg(test)]
 mod tests;
 

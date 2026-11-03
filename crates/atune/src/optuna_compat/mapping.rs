@@ -1,9 +1,11 @@
-//! The exact atune → Optuna value mappings.
+//! The exact atune ↔ Optuna value mappings.
 //!
-//! Every function here is a total, pure translation of one atune concept into
-//! the shape Optuna's journal reader expects. They are the load-bearing half of
-//! the export: get these wrong and Optuna either refuses the file or shows the
-//! wrong numbers.
+//! Every function here is a pure translation of one concept between atune and
+//! Optuna: trial states, study directions, objective values, parameters,
+//! intermediate values and categorical choices. The journal export, the RDB
+//! export and the journal import all convert through these, so the three
+//! cannot drift apart: get one wrong and Optuna either refuses the file or
+//! shows the wrong numbers, or an import reads them back wrong.
 //!
 //! **An open search space exports its trials, not its policy.** A grown
 //! study's trials are exported faithfully — each carries the distribution it
@@ -18,7 +20,8 @@ use std::collections::HashSet;
 
 use atune_core::space::{CatChoiceValue, CatChoices, Distribution, ParamValue};
 use atune_core::study::Direction;
-use atune_core::trial::TrialState;
+use atune_core::trial::{FrozenTrial, TrialState};
+use serde_json::Value;
 
 use super::json::Json;
 
@@ -55,6 +58,25 @@ pub(crate) const fn direction_code(direction: Direction) -> i64 {
     }
 }
 
+/// The atune direction an Optuna `StudyDirection` integer names: the inverse
+/// of [`direction_code`], `None` for `NOT_SET` or an unknown code.
+pub(crate) fn direction_from_code(code: i64) -> Option<Direction> {
+    [Direction::Minimize, Direction::Maximize]
+        .into_iter()
+        .find(|direction| direction_code(*direction) == code)
+}
+
+/// Optuna `TrialState.RUNNING`.
+pub(crate) const STATE_RUNNING: i64 = 0;
+/// Optuna `TrialState.COMPLETE`.
+pub(crate) const STATE_COMPLETE: i64 = 1;
+/// Optuna `TrialState.PRUNED`.
+pub(crate) const STATE_PRUNED: i64 = 2;
+/// Optuna `TrialState.FAIL`.
+pub(crate) const STATE_FAIL: i64 = 3;
+/// Optuna `TrialState.WAITING`.
+pub(crate) const STATE_WAITING: i64 = 4;
+
 /// Optuna's `TrialState` integer value.
 ///
 /// `RUNNING = 0`, `COMPLETE = 1`, `PRUNED = 2`, `FAIL = 3`, `WAITING = 4`.
@@ -65,12 +87,85 @@ pub(crate) const fn direction_code(direction: Direction) -> i64 {
 /// the one state atune can hold that Optuna cannot represent exactly.
 pub(crate) const fn state_code(state: TrialState) -> i64 {
     match state {
-        TrialState::Running | TrialState::Paused => 0,
-        TrialState::Complete => 1,
-        TrialState::Pruned => 2,
-        TrialState::Failed => 3,
-        TrialState::Waiting => 4,
+        TrialState::Running | TrialState::Paused => STATE_RUNNING,
+        TrialState::Complete => STATE_COMPLETE,
+        TrialState::Pruned => STATE_PRUNED,
+        TrialState::Failed => STATE_FAIL,
+        TrialState::Waiting => STATE_WAITING,
     }
+}
+
+/// The real state label of a trial whose objective vector contains a `NaN`, or
+/// `None` when the trial exports normally.
+///
+/// A `NaN` objective cannot be represented in Optuna's RDB `trial_values`
+/// table, and Optuna's own `tell` marks such a trial `FAIL` rather than
+/// writing a value. Both writers do the same: the journal and RDB exports
+/// write the trial as `FAIL` ([`exported_state`]) with no value
+/// ([`exported_objective`]) and record the degradation in
+/// `atune:original_state` / `atune:objective_not_finite`. Only `Complete` and
+/// `Pruned` trials have an objective vector, so the label is `"complete"` or
+/// `"pruned"`.
+pub(crate) fn nan_objective_degrade(trial: &FrozenTrial) -> Option<&'static str> {
+    let values = trial.objective_value()?;
+    values
+        .iter()
+        .any(|value| value.is_nan())
+        .then_some(match trial.state {
+            TrialState::Pruned => "pruned",
+            _ => "complete",
+        })
+}
+
+/// The state both exports write for `trial`: its own, or `Failed` once a
+/// `NaN` objective degrades it ([`nan_objective_degrade`]).
+pub(crate) fn exported_state(trial: &FrozenTrial) -> TrialState {
+    if nan_objective_degrade(trial).is_some() {
+        TrialState::Failed
+    } else {
+        trial.state
+    }
+}
+
+/// The objective vector both exports write for `trial`, if any.
+///
+/// It is [`objective_value`](FrozenTrial::objective_value), so a pruned trial
+/// without values contributes its last intermediate value; a degraded trial
+/// ([`nan_objective_degrade`]) writes none.
+pub(crate) fn exported_objective(trial: &FrozenTrial) -> Option<&[f64]> {
+    if nan_objective_degrade(trial).is_some() {
+        None
+    } else {
+        trial.objective_value()
+    }
+}
+
+/// The params both exports write for `trial`, each with its recorded
+/// distribution and Optuna internal value ([`internal_repr`]), in name order.
+///
+/// A param without a recorded distribution, or whose kind disagrees with it,
+/// cannot be reconstructed by Optuna and is dropped rather than emitted as an
+/// inconsistent record. An atune-produced study never hits this.
+pub(crate) fn exported_params(
+    trial: &FrozenTrial,
+) -> impl Iterator<Item = (&String, &Distribution, f64)> {
+    trial.params.iter().filter_map(|(name, param)| {
+        let dist = trial.distributions.get(name)?;
+        Some((name, dist, internal_repr(dist, param)?))
+    })
+}
+
+/// The `(step, value)` intermediate values both exports write.
+///
+/// Optuna stores one float per step; for a multi-objective study only objective
+/// 0's curve is kept (Optuna has no multi-objective intermediate values), and a
+/// step with no value is skipped.
+pub(crate) fn exported_intermediates(
+    intermediates: &[(u64, Vec<f64>)],
+) -> impl Iterator<Item = (u64, f64)> + '_ {
+    intermediates
+        .iter()
+        .filter_map(|(step, values)| values.first().map(|first| (*step, *first)))
 }
 
 /// The Optuna distribution JSON *string* for an atune distribution.
@@ -195,6 +290,95 @@ fn python_key(value: &CatChoiceValue) -> PythonKey<'_> {
         }
         CatChoiceValue::F64(value) => PythonKey::Float(value.to_bits()),
         CatChoiceValue::String(value) => PythonKey::Text(value),
+    }
+}
+
+/// `true` if the choices are exactly the two JSON booleans `[false, true]` — the
+/// idiomatic form atune's `Bool` exports as.
+pub(crate) fn is_boolean_choices(choices: &[Value]) -> bool {
+    matches!(choices, [Value::Bool(false), Value::Bool(true)])
+}
+
+/// A categorical choice as atune's typed payload, labelled as Python's `str()`
+/// labels it: the label `suggest_categorical` records for the same choice, so
+/// imported trials share a schema with the trials a Python study adds.
+/// JSON `null` has no payload and stays the string choice `None`; an
+/// integer outside `i64`, an array or an object is incompatible.
+pub(crate) fn typed_choice(choice: &Value) -> Result<(String, CatChoiceValue), String> {
+    match choice {
+        Value::String(text) => Ok((text.clone(), CatChoiceValue::String(text.clone()))),
+        Value::Bool(flag) => {
+            let label = if *flag { "True" } else { "False" };
+            Ok((label.to_owned(), CatChoiceValue::Bool(*flag)))
+        }
+        Value::Number(number) => {
+            if let Some(integer) = number.as_i64() {
+                Ok((integer.to_string(), CatChoiceValue::I64(integer)))
+            } else if number.is_f64()
+                && let Some(float) = number.as_f64()
+            {
+                Ok((python_float_str(float), CatChoiceValue::F64(float)))
+            } else {
+                Err(format!(
+                    "categorical integer choice {number} is outside i64"
+                ))
+            }
+        }
+        Value::Null => Ok(("None".to_owned(), CatChoiceValue::String("None".to_owned()))),
+        Value::Array(_) | Value::Object(_) => Err("categorical choice is not a scalar".to_owned()),
+    }
+}
+
+/// Python's `str()` of a finite float: the shortest digits that read back
+/// exactly, the nearer candidate on an exact tie, positional from `1e-04` up to
+/// `1e16` with at least one fractional digit, else scientific with a signed
+/// exponent of at least two digits (`1e-05`, `1e+16`).
+pub(crate) fn python_float_str(value: f64) -> String {
+    let magnitude = value.abs();
+    // `{:e}` gives the shortest digits that round-trip, but breaks an exact tie
+    // between two of them upward; the correctly rounded string of the same
+    // length breaks it to even, as Python does, whenever it round-trips too.
+    let shortest = format!("{magnitude:e}");
+    let length = shortest.split('e').next().map_or(1, |mantissa| {
+        mantissa.bytes().filter(u8::is_ascii_digit).count()
+    });
+    let nearest = format!("{magnitude:.*e}", length.saturating_sub(1));
+    let formatted = if nearest.parse::<f64>() == Ok(magnitude) {
+        nearest
+    } else {
+        shortest
+    };
+    let (mantissa, exponent) = formatted.split_once('e').unwrap_or((&formatted, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let sign = if value.is_sign_negative() { "-" } else { "" };
+    if !(-5 < exponent && exponent < 16) {
+        let (lead, rest) = digits.split_at(1);
+        let fraction = if rest.is_empty() {
+            String::new()
+        } else {
+            format!(".{rest}")
+        };
+        let exponent_sign = if exponent < 0 { '-' } else { '+' };
+        return format!(
+            "{sign}{lead}{fraction}e{exponent_sign}{:02}",
+            exponent.unsigned_abs()
+        );
+    }
+    // The decimal point sits `exponent + 1` digits into `digits`, which is in
+    // `-3..=16` here.
+    let point = exponent + 1;
+    if point <= 0 {
+        let zeros = "0".repeat(usize::try_from(-point).unwrap_or(0));
+        return format!("{sign}0.{zeros}{digits}");
+    }
+    let point = usize::try_from(point).unwrap_or(0);
+    if digits.len() <= point {
+        let zeros = "0".repeat(point - digits.len());
+        format!("{sign}{digits}{zeros}.0")
+    } else {
+        let (whole, fraction) = digits.split_at(point);
+        format!("{sign}{whole}.{fraction}")
     }
 }
 

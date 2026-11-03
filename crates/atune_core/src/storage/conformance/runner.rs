@@ -4,7 +4,7 @@ use super::support;
 use crate::id::TrialId;
 use crate::space::Assignment;
 use crate::storage::{Cursor, Scope, StateBlob, Storage};
-use crate::study::StudyConfig;
+use crate::study_data::StudyConfig;
 use crate::trial::TrialTemplate;
 
 /// Absurd but well-typed inputs produce a `Result`, never a panic.
@@ -155,6 +155,7 @@ pub fn run_all(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     super::typed_state::check_user_attrs_round_trip_and_reserve_atune_prefix(new_storage);
     super::sync::check_sync_returns_deltas_after_the_cursor(new_storage);
     super::sync::check_sync_at_head_is_empty_and_idempotent(new_storage);
+    super::sync::check_refused_writes_leave_sync_at_the_head(new_storage);
     super::sync::check_sync_tolerates_a_cursor_from_the_future(new_storage);
     super::sync::check_sync_coalesces_latest_snapshot_per_changed_trial(new_storage);
     super::sync::check_sync_limited_pages_fold_to_one_full_sync(new_storage);

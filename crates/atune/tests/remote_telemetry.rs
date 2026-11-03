@@ -108,7 +108,7 @@ impl tracing::Subscriber for Capture {
 /// but nothing could hear them.
 ///
 /// The same fix, for the same mechanism, as `atune_core`'s
-/// `study::handle::telemetry_tests::open_the_global_gates`, which measured 0
+/// `telemetry::tests::open_global_gates` (first measured in `study::handle`), which measured 0
 /// failures in 80 after it. This file is the copy that missed it; the two
 /// cannot share one helper, because they are different binaries.
 ///

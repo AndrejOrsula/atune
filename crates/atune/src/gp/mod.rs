@@ -147,7 +147,6 @@
 mod acquisition;
 mod ard;
 mod ehvi;
-mod erfcx;
 mod kernel;
 // `pub(crate)` (not `pub`) so the sibling `pb2` facade scheduler can reuse the
 // `faer` Cholesky (`factor`/`solve`/`solve_lower`/`log_det`) for its own
@@ -160,14 +159,13 @@ mod sampler;
 mod settings;
 
 pub use acquisition::MAX_PENDING;
-pub use erfcx::{ASYMPTOTIC_THRESHOLD, erfcx};
 pub use kernel::{
     ArdMatern52, Matern52, SQRT5, euclidean_distance, matern52, matern52_dlengthscale,
     matern52_squared,
 };
 pub use logei::{
-    HALF_LN_2PI, HALF_LN_PI_2, NEG_INV_SQRT_EPS, log_ei, log_h, log_std_normal_cdf,
-    log_std_normal_pdf, log1mexp, std_normal_cdf,
+    ASYMPTOTIC_THRESHOLD, HALF_LN_2PI, HALF_LN_PI_2, NEG_INV_SQRT_EPS, erfcx, log_ei, log_h,
+    log_std_normal_cdf, log_std_normal_pdf, log1mexp, std_normal_cdf,
 };
 pub use mle::HyperFit;
 use model::GpKernel;

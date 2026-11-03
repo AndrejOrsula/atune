@@ -1,6 +1,7 @@
 //! Study catalog, creation, configuration, and unknown-id conformance checks.
 
 use super::support;
+use crate::direction::Direction;
 #[cfg(doc)]
 use crate::error::Error;
 use crate::id::{StudyId, TrialId};
@@ -9,7 +10,8 @@ use crate::space::{Distribution, ParamSpec, SpaceSchema};
 use crate::storage::{
     Cursor, Scope, StateBlob, Storage, StudyCreateOutcome, StudyLoadOutcome, StudySummary,
 };
-use crate::study::{Direction, ResourceUnit, StudyConfig, StudyLocator};
+use crate::study::StudyLocator;
+use crate::study_data::{ResourceUnit, StudyConfig};
 use crate::trial::TrialState;
 use std::sync::Arc;
 

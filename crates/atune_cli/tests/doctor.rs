@@ -35,22 +35,29 @@ fn atune() -> Command {
 
 /// Writes one complete trial recording `(x = value, objective)`.
 fn write_trial(storage: &JournalStorage, study: StudyId, value: f64, objective: f64) {
+    write_point(storage, study, &[("x", value)], objective);
+}
+
+/// Writes one complete trial recording each `(name, value)` of `point`, every
+/// one in `uniform(0, 100)`, and `objective`.
+fn write_point(storage: &JournalStorage, study: StudyId, point: &[(&str, f64)], objective: f64) {
     let record = storage.create_trial(study, None).unwrap();
     assert!(
         storage
             .try_transition(record.id, TrialState::Waiting, TrialState::Running)
             .unwrap()
     );
-    storage
-        .write_params(
-            record.id,
-            &[(
-                "x".to_owned(),
+    let params: Vec<_> = point
+        .iter()
+        .map(|&(name, value)| {
+            (
+                name.to_owned(),
                 Distribution::try_new_with_float(0.0, 100.0).unwrap(),
                 ParamValue::F64(value),
-            )],
-        )
-        .unwrap();
+            )
+        })
+        .collect();
+    storage.write_params(record.id, &params).unwrap();
     storage.set_values(record.id, &[objective]).unwrap();
     assert!(
         storage
@@ -165,4 +172,57 @@ fn doctor_reports_the_same_finding_on_an_imported_optuna_journal() {
     assert_eq!(findings[0]["parameter"], "x");
     assert_eq!(findings[0]["rule"]["kind"], "BoundaryPressure");
     assert_eq!(findings[0]["rule"]["side"], "High");
+}
+
+/// `--sampler gp` and `--sampler cmaes` name the samplers `atune run` now
+/// builds, and the budget floor follows each: on ten completed trials over
+/// three parameters GP-EI wants 4 per parameter and CMA-ES 50, while TPE's
+/// floor of 8 is already met.
+#[test]
+fn doctor_budget_floor_follows_gp_and_cmaes() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("three.atj");
+    let storage = JournalStorage::try_new(&path).unwrap();
+    let study = storage.create_study(StudyConfig::new("three")).unwrap();
+    for i in 0..10_u32 {
+        let spread = f64::from(i) * 9.0 + 5.0;
+        let point = [
+            ("a", spread),
+            ("b", 95.0 - spread),
+            ("c", f64::from(i * 37 % 90) + 5.0),
+        ];
+        write_point(&storage, study, &point, f64::from(i));
+    }
+    drop(storage);
+
+    let budget_floor = |sampler: &str| -> Option<Value> {
+        let output = atune()
+            .args([
+                "doctor",
+                "--format",
+                "json",
+                "--sampler",
+                sampler,
+                "--study",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            matches!(output.status.code(), Some(0 | 3)),
+            "{sampler}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["completed"], 10, "{sampler}");
+        json["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| finding["rule"]["kind"] == "BudgetStarved")
+            .map(|finding| finding["rule"]["needed"].clone())
+    };
+    assert_eq!(budget_floor("tpe"), None);
+    assert_eq!(budget_floor("gp"), Some(Value::from(12)));
+    assert_eq!(budget_floor("cmaes"), Some(Value::from(50)));
 }

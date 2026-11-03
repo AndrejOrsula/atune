@@ -1,9 +1,10 @@
 //! The scheduler that never intervenes.
 
-use super::api::{Decision, FanReportMode, Scheduler, ScriptedSchedulerCapability};
+use super::api::{Decision, FanReportMode, Scheduler};
 use crate::error::Result;
-use crate::study::StudyView;
+use crate::study_data::ScriptedSchedulerCapability;
 use crate::trial::TrialMeta;
+use crate::view::StudyView;
 
 /// Lets every trial run to completion.
 ///
@@ -79,8 +80,8 @@ mod tests {
     use super::NopScheduler;
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::scheduler::{Decision, Scheduler};
-    use crate::study::StudyView;
     use crate::trial::{FrozenTrial, TrialMeta};
+    use crate::view::StudyView;
 
     fn view() -> StudyView {
         StudyView::new(StudyId::new(0), vec![], None)

@@ -8,7 +8,7 @@ use crate::attrs::UserAttrs;
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId};
 use crate::space::{Distribution, ParamValue};
-use crate::study::StudyConfig;
+use crate::study_data::StudyConfig;
 use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

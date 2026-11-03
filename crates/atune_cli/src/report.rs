@@ -152,10 +152,7 @@ fn best_report(
             out.push_str(&pareto_front_text(pareto_front));
             return out;
         }
-        if any_complete {
-            return "no best trial: no completed trial has a non-NaN objective value\n".to_owned();
-        }
-        return "no completed trials yet\n".to_owned();
+        return format!("{}\n", summary::no_best_reason(any_complete));
     };
     let mut out = format!(
         "best trial #{}: {}\n",

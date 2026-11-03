@@ -53,6 +53,12 @@
 //!   from [`direction_code`](super::mapping::direction_code) /
 //!   [`state_code`](super::mapping::state_code) so the RDB name, the journal
 //!   integer and the `Paused → RUNNING` decision have a single source of truth.
+//! - **What each trial writes** — its state
+//!   ([`exported_state`](super::mapping::exported_state)), objective values
+//!   ([`exported_objective`](super::mapping::exported_objective)), params
+//!   ([`exported_params`](super::mapping::exported_params)) and intermediate
+//!   values ([`exported_intermediates`](super::mapping::exported_intermediates))
+//!   come from the helpers the journal export calls.
 //! - **Study and trial user attrs plus generated `atune:` attrs** — flattened by the *same*
 //!   [`study_user_attrs`](super::study_user_attrs) /
 //!   [`trial_user_attrs`](super::trial_user_attrs) the journal uses, their JSON
@@ -99,7 +105,7 @@
 //!   with `state = 'FAIL'` and **no** `trial_values` row — exactly what Optuna's
 //!   own `tell` does with a `NaN` objective — and the real state is preserved in
 //!   the `atune:original_state` / `atune:objective_not_finite` user attrs (see
-//!   [`super::nan_objective_degrade`]). A `NaN` **intermediate** is not lossy: it uses
+//!   [`super::mapping::nan_objective_degrade`]). A `NaN` **intermediate** is not lossy: it uses
 //!   Optuna's native `NAN` variant and loads back as `nan`.
 mod encoding;
 mod export;

@@ -296,8 +296,8 @@ fn check_rust_reverse_with(
 /// `atune/gp/kernel/struct.Matern52.html` exists while `atune::gp::kernel` does
 /// not resolve, and the page a reader actually reaches is the inlined
 /// `atune/gp/struct.Matern52.html`. Sixteen of `atune/gp`'s pages, and every one
-/// under `atune/open_storage/`, `atune/carbs/acquisition/`, `atune/gp/logei/`,
-/// `atune/gp/erfcx/` and `atune/gp/mle/`, are that artefact. Demanding a key for
+/// under `atune/open_storage/`, `atune/carbs/acquisition/`, `atune/gp/logei/`
+/// and `atune/gp/mle/`, are that artefact. Demanding a key for
 /// them would demand a key for a path nobody can write.
 #[cfg(test)]
 fn collect_pages(directory: &Path, doc: &Path, into: &mut Vec<String>) -> Result<()> {

@@ -4,7 +4,7 @@ use crate::space::Distribution;
 use crate::storage::{
     OutboxEffectKey, OutboxKey, OutboxRecord, Scope, StateBlob, TrialReservation,
 };
-use crate::study::StudyConfig;
+use crate::study_data::StudyConfig;
 use crate::trial::FrozenTrial;
 use std::collections::{BTreeMap, BTreeSet};
 

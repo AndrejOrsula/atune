@@ -9,6 +9,7 @@ macro_rules! lifecycle_conformance_tests {
             @emit $factory,
             check_budget_concurrency,
             check_claim_and_heartbeat,
+            check_batched_renewal,
             check_abandon,
             check_raw_mutators_reject_lifecycle_records,
             check_renew_vs_stale_fail_race,
@@ -30,7 +31,7 @@ macro_rules! lifecycle_conformance_tests {
     };
 }
 
-/// Generates the -OUTBOX checks for an adapter that implements the outbox
+/// Generates the outbox checks for an adapter that implements the outbox
 /// extension of the lifecycle capability.
 ///
 /// The extension is separate from the older lifecycle macro so an adapter can
@@ -74,5 +75,22 @@ macro_rules! lifecycle_state_conformance_tests {
             let factory = $factory;
             $crate::storage::lifecycle_conformance::check_pause_with_state_atomicity(&factory);
         }
+    };
+}
+
+/// Generates the lifecycle checks for a backend whose handles share a
+/// location, from the same opener factory as
+/// [`storage_location_conformance_tests!`](crate::storage_location_conformance_tests).
+///
+/// The generated tests have fixed names. Put this invocation in its own module
+/// to prevent name collisions with another expansion or local test.
+#[macro_export]
+macro_rules! lifecycle_location_conformance_tests {
+    ($factory:expr $(,)?) => {
+        $crate::lifecycle_conformance_tests!(
+            @emit $factory,
+            check_budget_is_global_across_handles,
+            check_one_owner_across_handles,
+        );
     };
 }

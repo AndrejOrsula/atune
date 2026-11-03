@@ -7,8 +7,8 @@ use crate::sampler::nsga2::{
 use crate::sampler::{Random, Sampler, SamplerState};
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use crate::storage::StateBlob;
-use crate::study::StudyView;
 use crate::trial::{FrozenTrial, TrialMeta};
+use crate::view::StudyView;
 use std::sync::{Mutex, MutexGuard};
 
 use super::niching;

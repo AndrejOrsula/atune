@@ -2,11 +2,12 @@
 //! interleaved writers.
 
 use super::support;
+use crate::direction::Direction;
 #[cfg(all(feature = "system", not(target_family = "wasm")))]
 use crate::error::Result;
 use crate::id::StudyId;
 use crate::storage::{Cursor, Storage};
-use crate::study::{Direction, StudyView};
+use crate::study::StudyView;
 use crate::trial::TrialState;
 
 // =========================================================================
@@ -259,6 +260,117 @@ pub fn check_sync_at_head_is_empty_and_idempotent(new_storage: &dyn Fn() -> Box<
             "the cursor equals the input exactly when there is nothing new",
             cursor == head,
             &format!("round {round}: {head} -> {cursor}"),
+        );
+    }
+}
+
+/// A refused or lost write leaves nothing a [`Storage::sync`] reader can see:
+/// a sync at the head stays empty and keeps its cursor.
+///
+/// Pins [`Storage::try_transition`]'s "a rejected or lost call leaves the
+/// trial untouched" (a stale `from`, a race lost against a finished trial, an
+/// illegal `to`, a self-transition, a transition out of a finished state),
+/// [`Storage::write_params`]'s all-or-nothing batch, and the immutability of
+/// finished trials under [`Storage::write_params`], [`Storage::report`],
+/// [`Storage::set_values`], [`Storage::set_error`] and [`Storage::heartbeat`],
+/// against [`Storage::sync`]'s cursor that is "equal to it exactly when there
+/// is nothing new". An untouched trial is nothing new, so a backend that
+/// re-emits it as a delta after a refusal fails.
+pub fn check_refused_writes_leave_sync_at_the_head(new_storage: &dyn Fn() -> Box<dyn Storage>) {
+    const CHECK: &str = "check_refused_writes_leave_sync_at_the_head";
+    let storage = new_storage();
+    let storage = storage.as_ref();
+    let study = support::single_objective(CHECK, storage, "refused-sync");
+    let running = support::trial_in(CHECK, storage, study, TrialState::Running);
+    support::expect_ok(
+        CHECK,
+        "write_params must accept a valid batch",
+        storage.write_params(running, &[support::float_param("x", 0.0, 1.0, 0.5)]),
+    );
+    let finished = support::trial_in(CHECK, storage, study, TrialState::Complete);
+    let waiting = support::new_trial(CHECK, storage, study);
+    let (_, head) = support::expect_ok(
+        CHECK,
+        "sync must succeed",
+        storage.sync(study, Cursor::BEGIN),
+    );
+
+    // Each entry reports whether the storage accepted the write.
+    let refusals: [(&str, &dyn Fn() -> bool); 11] = [
+        ("a transition from a stale state", &|| {
+            storage
+                .try_transition(running, TrialState::Waiting, TrialState::Running)
+                .is_ok_and(|won| won)
+        }),
+        ("a race lost against a finished trial", &|| {
+            storage
+                .try_transition(finished, TrialState::Running, TrialState::Complete)
+                .is_ok_and(|won| won)
+        }),
+        ("an illegal transition from the current state", &|| {
+            storage
+                .try_transition(waiting, TrialState::Waiting, TrialState::Complete)
+                .is_ok_and(|won| won)
+        }),
+        ("a self-transition", &|| {
+            storage
+                .try_transition(running, TrialState::Running, TrialState::Running)
+                .is_ok_and(|won| won)
+        }),
+        ("a transition out of a finished state", &|| {
+            storage
+                .try_transition(finished, TrialState::Complete, TrialState::Running)
+                .is_ok_and(|won| won)
+        }),
+        ("a batch with one incompatible entry", &|| {
+            storage
+                .write_params(
+                    running,
+                    &[
+                        support::float_param("y", 0.0, 1.0, 0.5),
+                        support::cat_param("x", &["a", "b"], 0),
+                    ],
+                )
+                .is_ok()
+        }),
+        ("write_params against a finished trial", &|| {
+            storage
+                .write_params(finished, &[support::float_param("x", 0.0, 1.0, 0.75)])
+                .is_ok()
+        }),
+        ("report against a finished trial", &|| {
+            storage.report(finished, 9, &[0.5]).is_ok()
+        }),
+        ("set_values against a finished trial", &|| {
+            storage.set_values(finished, &[0.75]).is_ok()
+        }),
+        ("set_error against a finished trial", &|| {
+            storage.set_error(finished, "after the fact").is_ok()
+        }),
+        ("heartbeat against a finished trial", &|| {
+            storage.heartbeat(finished, 99).is_ok()
+        }),
+    ];
+    for (what, refusal) in refusals {
+        support::expect_true(
+            CHECK,
+            "each write under test is refused or lost",
+            !refusal(),
+            &format!("{what} was accepted"),
+        );
+        let (deltas, cursor) =
+            support::expect_ok(CHECK, "sync must succeed", storage.sync(study, head));
+        support::expect_true(
+            CHECK,
+            "a refused or lost write leaves no delta for a sync at the head",
+            deltas.is_empty(),
+            &format!("after {what}: {deltas:?}"),
+        );
+        support::expect_true(
+            CHECK,
+            "a refused or lost write leaves the head cursor where it was",
+            cursor == head,
+            &format!("after {what}: {head} -> {cursor}"),
         );
     }
 }

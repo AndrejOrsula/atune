@@ -2,12 +2,13 @@ use super::Side;
 use super::measurement;
 use super::policy::{GrowthReason, Open, Sides, SpacePolicy};
 use super::proposal;
+use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::id::TrialNumber;
 use crate::pareto::{self, Point};
 use crate::space::{Distribution, ParamSpec, ParamValue, SpaceSchema};
-use crate::study::{Direction, StudyView};
 use crate::trial::{FrozenTrial, TrialState};
+use crate::view::StudyView;
 use std::collections::{BTreeMap, BTreeSet};
 
 // ===================================================================== replay
@@ -241,9 +242,8 @@ impl Front {
     }
 
     /// The top set in quality order, or `None` when two declared widths share
-    /// the front: [`pareto::quality_cmp`] orders across widths by trial number
-    /// alone, which with each width's own order is no total order to read a
-    /// head by, so that (ragged, never hydrated) case sorts from scratch.
+    /// the front: that (ragged, never hydrated) case sorts from scratch
+    /// rather than merge the groups' heads.
     fn top_set(&self) -> Option<Vec<usize>> {
         let group = match self.declared.len() {
             0 => &self.undeclared,

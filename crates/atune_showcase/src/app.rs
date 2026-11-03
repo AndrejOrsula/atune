@@ -26,6 +26,8 @@
 mod canvas;
 #[cfg(test)]
 mod model_tests;
+#[cfg(test)]
+mod observation_tests;
 mod paint;
 mod refresh;
 mod session;
@@ -33,9 +35,10 @@ mod session;
 use crate::model_job::ModelKey;
 use session::{
     BEST, CMAES, Colors, FunctionMap, LEARNER_LANDSCAPE, LandscapeJob, MAP_LEFT, ModelJob,
-    ModelPicture, ModelState, NEWEST, Replay, TITLE_HEIGHT, TPE_GOOD, UNIT_UV, tick,
+    ModelPicture, ModelState, NEWEST, Observed, Replay, TITLE_HEIGHT, TPE_GOOD, UNIT_UV, tick,
 };
 pub use session::{
     Brush, LANDSCAPE_SLICE, LEARNER_SMOOTHING, MODEL_SLICE, POLICY_HEIGHT, POLICY_HOLD,
-    POLICY_RATE, Pace, Painted, Panels, Session, View, apply_kit, compact, layout,
+    POLICY_RATE, Pace, Painted, Panels, Session, View, apply_kit, canvas_font, compact,
+    install_fonts, layout,
 };

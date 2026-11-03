@@ -112,11 +112,12 @@ pub use pow3::{MIN_ALPHA, Pow3Fit, REMAINING_FACTOR, fit_pow3};
 mod tests {
     use super::pow3;
     use super::{FREEZE_THAW_BLOB_KIND, FREEZE_THAW_BLOB_VERSION};
+    use crate::direction::Direction;
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::scheduler::{Command, Decision, FreezeThaw, Pow3Fit, Scheduler};
     use crate::storage::StateBlob;
-    use crate::study::{Direction, StudyView};
     use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+    use crate::view::StudyView;
 
     const STUDY: StudyId = StudyId::new(1);
 

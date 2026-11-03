@@ -1,10 +1,11 @@
 //! Chart geometry derived from one study, built on its first paint and kept.
 //!
-//! A [`StudyData`] never changes once built, so nothing a view draws from it
-//! needs deriving again on the next frame. One [`Derived`] serves exactly
-//! one `StudyData`: its owner builds the two together and never mutates the
-//! data afterwards — the viewer keeps one per loaded study,
-//! [`StudyObservation`](crate::StudyObservation) one per snapshot.
+//! Nothing a view draws from an unchanged [`StudyData`] needs deriving again on
+//! the next frame. One [`Derived`] serves exactly one `StudyData`: its
+//! owner builds the two together, and whenever it changes the data it calls
+//! [`Derived::forget`] — the viewer keeps one per loaded study and never
+//! changes it, [`StudyObservation`](crate::StudyObservation) one per observed
+//! study, kept across the snapshots it folds in.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -35,6 +36,17 @@ pub(crate) struct History {
 }
 
 impl Derived {
+    /// Forgets what a change of its [`StudyData`] made stale: every view's
+    /// geometry, except the history and Pareto charts' while `charts` is
+    /// false (no charted value moved).
+    pub(crate) fn forget(&mut self, charts: bool) {
+        let kept = core::mem::take(self);
+        if !charts {
+            self.history = kept.history;
+            self.pareto = kept.pareto;
+        }
+    }
+
     /// [`StudyData::parameter_names`].
     pub(crate) fn parameter_names(&self, data: &StudyData) -> &[String] {
         self.parameters.get_or_init(|| data.parameter_names())
@@ -172,6 +184,37 @@ mod tests {
                 let expected = (!series.is_empty()).then(|| growth::bounds_geometry(&series));
                 assert_eq!(*strip, expected, "bounds of {param}");
             }
+        }
+    }
+
+    /// Forgetting drops every view's geometry, or every view's but the
+    /// history and Pareto charts' when no charted value moved.
+    #[test]
+    fn forgetting_drops_what_a_change_made_stale() {
+        let studies = demo::demo_studies();
+        let [single, double, _] = studies.as_slice() else {
+            panic!("the demo has three studies");
+        };
+        let charted = |derived: &Derived, data: &crate::data::StudyData| {
+            (
+                derived
+                    .history(data)
+                    .map(|history| history.geometry.clone()),
+                derived.pareto(data).clone(),
+            )
+        };
+        let fresh = |data: &crate::data::StudyData| charted(&Derived::default(), data);
+        assert_ne!(fresh(double), fresh(single));
+        assert_ne!(double.parameter_names(), single.parameter_names());
+        for charts in [false, true] {
+            let mut derived = Derived::default();
+            charted(&derived, double);
+            derived.parameter_names(double);
+            derived.forget(charts);
+
+            assert_eq!(derived.parameter_names(single), single.parameter_names());
+            let expected = if charts { fresh(single) } else { fresh(double) };
+            assert_eq!(charted(&derived, single), expected, "charts {charts}");
         }
     }
 }

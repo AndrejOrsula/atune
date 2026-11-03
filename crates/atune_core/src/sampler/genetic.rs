@@ -11,14 +11,15 @@
 //! algorithm (ranking, survival, DE) and its own error wording, which is
 //! passed in.
 
+use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::id::TrialNumber;
 use crate::pareto::Point;
 use crate::sampler::nsga2::variation;
 use crate::sampler::nsga2::variation::GeneKind;
 use crate::space::{Assignment, Distribution, SpaceSchema};
-use crate::study::{Direction, StudyView};
 use crate::trial::TrialState;
+use crate::view::StudyView;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

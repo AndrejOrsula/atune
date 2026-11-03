@@ -36,7 +36,9 @@ use tempfile::TempDir;
 /// exits with that code (0 → success, 42 → the prune sentinel, else failure),
 /// `CHILD_SLEEP_MS=<n>` sleeps first (so a timeout can kill it), and
 /// `CHILD_SURVIVED=<path>` creates that file once the sleep ends (so a test can
-/// prove the child never outlived its kill).
+/// prove the child never outlived its kill), and `CHILD_ASK=<atune>` runs
+/// `<atune> ask z 'uniform(0,1)'` under the inherited handoff first, failing the
+/// trial when that nested ask fails (so a test can prove a child can ask).
 const CHILD_SRC: &str = r#"
 use std::env;
 use std::time::Duration;
@@ -55,6 +57,16 @@ fn main() {
     }
     if let Ok(path) = env::var("CHILD_SURVIVED") {
         std::fs::write(path, "survived").unwrap();
+    }
+    if let Ok(atune) = env::var("CHILD_ASK") {
+        let asked = std::process::Command::new(atune)
+            .args(["ask", "z", "uniform(0,1)"])
+            .output()
+            .unwrap();
+        if !asked.status.success() {
+            eprintln!("nested ask failed: {}", String::from_utf8_lossy(&asked.stderr));
+            std::process::exit(1);
+        }
     }
     if let Ok(code) = env::var("CHILD_EXIT") {
         eprintln!("child exiting with {code}");
@@ -541,20 +553,33 @@ fn scripted_cli_rejects_a_legacy_ambiguous_scheduler() {
 /// A torn/malformed pointer fails before a study or trial can be created.
 #[test]
 fn malformed_session_fails_loudly_before_creation() {
-    let dir = TempDir::new().unwrap();
+    pointer_fails_before_creation(b"{\"version\":1", "json");
+}
+
+/// An empty pointer, another `ask`'s claim not yet filled where hard links are
+/// unavailable, refuses `ask` before it can claim a trial.
+#[test]
+fn empty_session_fails_loudly_before_creation() {
+    pointer_fails_before_creation(b"", "is publishing a current trial");
+}
+
+/// Runs `ask` beside a `pointer` file and checks that it fails with `expected`
+/// on stderr before touching the journal.
+fn pointer_fails_before_creation(pointer: &[u8], expected: &str) {
+    let dir = TempDir::new().expect("create a temp dir");
     let study = journal(&dir, "torn.atj");
-    std::fs::write(session(&study), b"{\"version\":1").unwrap();
+    std::fs::write(session(&study), pointer).expect("write the pointer");
 
     atune()
         .args(["ask", "--study", &study, "x", "uniform(0,1)"])
         .assert()
         .failure()
-        .stderr(predicates::str::contains("json"));
+        .stderr(predicates::str::contains(expected));
     assert_eq!(
         JournalStorage::try_new_read_only(&study)
-            .unwrap()
+            .expect("open the journal read-only")
             .ops()
-            .unwrap(),
+            .expect("count journal operations"),
         0,
         "no journal operation may precede session validation"
     );
@@ -1460,7 +1485,23 @@ fn an_open_ask_declares_and_a_closed_respelling_is_refused() {
 /// a loser of the pointer race retires the trial it claimed.
 #[test]
 fn concurrent_standalone_asks_leave_one_running_trial() {
-    let dir = TempDir::new().unwrap();
+    race_standalone_asks(&[]);
+}
+
+/// Without hard links the pointer race still has one winner.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "the fault hook exists only in debug builds"
+)]
+fn concurrent_standalone_asks_without_hard_links_leave_one_running_trial() {
+    race_standalone_asks(&[("ATUNE_SESSION_NO_HARD_LINK", "1")]);
+}
+
+/// Races eight standalone asks after one told trial, each child with `envs`,
+/// and checks that exactly one trial runs and the pointer names it.
+fn race_standalone_asks(envs: &[(&str, &str)]) {
+    let dir = TempDir::new().expect("create a temp dir");
     let study = journal(&dir, "concurrent-ask.atj");
     atune()
         .args(["ask", "--study", &study, "x", "uniform(0,1)"])
@@ -1475,6 +1516,7 @@ fn concurrent_standalone_asks_leave_one_running_trial() {
         .map(|_| {
             std::process::Command::new(env!("CARGO_BIN_EXE_atune"))
                 .args(["ask", "--study", &study, "x", "uniform(0,1)"])
+                .envs(envs.iter().copied())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
@@ -1492,7 +1534,8 @@ fn concurrent_standalone_asks_leave_one_running_trial() {
         .collect();
     assert_eq!(running.len(), 1, "{trials:#?}");
     let pointer: Value =
-        serde_json::from_str(&std::fs::read_to_string(session(&study)).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(session(&study)).expect("read the pointer"))
+            .expect("parse the pointer");
     assert_eq!(pointer["trial"], running[0]["id"], "{trials:#?}");
 }
 
@@ -1720,4 +1763,232 @@ fn zero_counts_are_refused_at_parse_time() {
         assert!(refused.stdout.is_empty(), "{flag} 0 printed to stdout");
     }
     assert!(!Path::new(&study).exists(), "no study file was written");
+}
+
+/// Runs `atune run --sampler <sampler>` for `trials` single-worker trials of
+/// the toy objective at seed 1, with `envs` set on the run (children inherit
+/// them), and returns the run's stdout and its trials.
+fn run_with_sampler(
+    dir: &TempDir,
+    sampler: &str,
+    trials: &str,
+    envs: &[(&str, &str)],
+) -> (String, Vec<Value>) {
+    let study = journal(dir, &format!("{sampler}.atj"));
+    let mut command = atune();
+    command.args([
+        "run",
+        "--study",
+        &study,
+        "--trials",
+        trials,
+        "--seed",
+        "1",
+        "--sampler",
+        sampler,
+        "--param",
+        // The grid enumerates only stepped spaces: five points on [0, 1].
+        if sampler == "grid" {
+            "x=uniform(0,1,0.25)"
+        } else {
+            "x=uniform(0,1)"
+        },
+        "--",
+        &child(),
+        "--x={x}",
+    ]);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let output = command.output().expect("run atune run");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{sampler}: {stdout}{stderr}");
+    (stdout, trials_json(&study))
+}
+
+/// `--sampler gp` and `--sampler cmaes` drive `atune run` to completion, and
+/// each sampler choice, at one seed, proposes its own sequence: none of the
+/// five is another one under a different name.
+#[test]
+fn run_drives_each_sampler_choice_to_its_own_search() {
+    let dir = TempDir::new().unwrap();
+    let mut searches: Vec<(&str, Vec<f64>)> = Vec::new();
+    for sampler in ["random", "tpe", "qmc", "gp", "cmaes"] {
+        let (stdout, trials) = run_with_sampler(&dir, sampler, "14", &[]);
+        assert!(
+            stdout.contains(&format!("14 trials on 1 worker(s), sampler {sampler}\n")),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("14 trial(s): 14 complete, 0 pruned, 0 failed"),
+            "{stdout}"
+        );
+        let xs: Vec<f64> = trials
+            .iter()
+            .map(|trial| trial["params"]["x"].as_f64().expect("x is recorded"))
+            .collect();
+        assert_eq!(xs.len(), 14, "{sampler}");
+        assert!(
+            xs.iter().all(|x| (0.0..=1.0).contains(x)),
+            "{sampler}: {xs:?}"
+        );
+        for (other, seen) in &searches {
+            assert_ne!(&xs, seen, "{sampler} repeats {other}'s search");
+        }
+        searches.push((sampler, xs));
+    }
+}
+
+/// A child of `atune run --sampler gp|cmaes` can `atune ask` for a parameter
+/// the run did not declare, on every trial — including the ones that start
+/// after CMA-ES has persisted its state.
+#[test]
+fn children_of_a_gp_or_cmaes_run_can_ask() {
+    let dir = TempDir::new().unwrap();
+    let atune_bin = assert_cmd::cargo::cargo_bin("atune");
+    let atune_bin = atune_bin.to_str().expect("the binary path is UTF-8");
+    for sampler in ["gp", "cmaes"] {
+        let (stdout, trials) = run_with_sampler(&dir, sampler, "4", &[("CHILD_ASK", atune_bin)]);
+        assert!(
+            stdout.contains("4 trial(s): 4 complete, 0 pruned, 0 failed"),
+            "{sampler}: {stdout}"
+        );
+        assert_eq!(trials.len(), 4, "{sampler}");
+        for trial in &trials {
+            let z = trial["params"]["z"].as_f64();
+            assert!(
+                z.is_some_and(|z| (0.0..=1.0).contains(&z)),
+                "{sampler}: the child's ask recorded no z in {trial}"
+            );
+        }
+    }
+}
+
+/// A child of `atune run --sampler grid` can `atune ask` for a parameter
+/// the grid does not cover: its ask rebuilds the grid from the study's stored
+/// space instead of refusing for want of one, and the uncovered parameter
+/// takes the grid's uniform fallback.
+#[test]
+fn children_of_a_grid_run_can_ask() {
+    let dir = TempDir::new().unwrap();
+    let atune_bin = assert_cmd::cargo::cargo_bin("atune");
+    let atune_bin = atune_bin.to_str().expect("the binary path is UTF-8");
+    let (stdout, trials) = run_with_sampler(&dir, "grid", "5", &[("CHILD_ASK", atune_bin)]);
+    assert!(
+        stdout.contains("5 trial(s): 5 complete, 0 pruned, 0 failed"),
+        "{stdout}"
+    );
+    let mut xs: Vec<f64> = trials
+        .iter()
+        .map(|trial| trial["params"]["x"].as_f64().expect("x is recorded"))
+        .collect();
+    xs.sort_by(f64::total_cmp);
+    assert_eq!(
+        xs,
+        [0.0, 0.25, 0.5, 0.75, 1.0],
+        "the grid visits every point once"
+    );
+    for trial in &trials {
+        let z = trial["params"]["z"].as_f64();
+        assert!(
+            z.is_some_and(|z| (0.0..=1.0).contains(&z)),
+            "the child's ask recorded no z in {trial}"
+        );
+    }
+}
+
+/// A standalone `atune ask` works under `--sampler gp`, whose state is
+/// recomputed from the study, and its `tell` reads the sampler back from the
+/// session pointer; it refuses `--sampler cmaes`, whose state would be lost
+/// between invocations, before creating a study.
+#[test]
+fn standalone_ask_takes_gp_and_refuses_cmaes() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "gp.atj");
+    atune()
+        .args([
+            "ask",
+            "--study",
+            &study,
+            "--sampler",
+            "gp",
+            "x",
+            "uniform(0,1)",
+        ])
+        .assert()
+        .success();
+    atune()
+        .args(["tell", "--study", &study, "0.25"])
+        .assert()
+        .success();
+    let trials = trials_json(&study);
+    assert_eq!(trials.len(), 1);
+    assert_eq!(trials[0]["state"], "complete");
+
+    let refused = journal(&dir, "cmaes.atj");
+    atune()
+        .args([
+            "ask",
+            "--study",
+            &refused,
+            "--sampler",
+            "cmaes",
+            "x",
+            "uniform(0,1)",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains(
+            "scripted ask/tell does not support stateful samplers",
+        ));
+    assert!(
+        !session(&refused).exists(),
+        "no session pointer was written"
+    );
+    atune()
+        .args(["trials", "--study", &refused])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("no study in"));
+}
+
+/// Only a child's environment handoff may join under a stateful sampler: a
+/// session pointer edited to name `cmaes` is refused by `ask` and `tell`
+/// alike, and the trial stays running for the restored pointer to finish.
+#[test]
+fn a_pointer_naming_cmaes_is_refused_by_ask_and_tell() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "pointer-cmaes.atj");
+    atune()
+        .args(["ask", "--study", &study, "x", "uniform(0,1)"])
+        .assert()
+        .success();
+    let pointer = session(&study);
+    let original = std::fs::read(&pointer).unwrap();
+    let mut value: Value = serde_json::from_slice(&original).unwrap();
+    value["sampler"] = Value::from("cmaes");
+    std::fs::write(&pointer, serde_json::to_vec(&value).unwrap()).unwrap();
+
+    for command in [vec!["ask", "y", "uniform(0,1)"], vec!["tell", "0.5"]] {
+        atune()
+            .args(&command[..1])
+            .args(["--study", &study])
+            .args(&command[1..])
+            .assert()
+            .code(2)
+            .stderr(predicates::str::contains(
+                "scripted ask/tell does not support stateful samplers",
+            ));
+    }
+    let trials = trials_json(&study);
+    assert_eq!(trials[0]["state"], "running");
+    assert!(trials[0]["params"].get("y").is_none(), "no y was written");
+
+    std::fs::write(&pointer, original).unwrap();
+    atune()
+        .args(["tell", "--study", &study, "0.5"])
+        .assert()
+        .success();
+    assert_eq!(trials_json(&study)[0]["state"], "complete");
 }

@@ -101,7 +101,7 @@ impl tracing::Subscriber for MetricCapture {
 }
 
 fn capture_metrics(f: impl FnOnce()) -> Vec<CapturedMetric> {
-    open_global_metrics_gate();
+    crate::telemetry::tests::open_global_gates();
     let events = Arc::new(Mutex::new(Vec::new()));
     tracing::subscriber::with_default(
         MetricCapture {
@@ -113,41 +113,6 @@ fn capture_metrics(f: impl FnOnce()) -> Vec<CapturedMetric> {
         .expect("metric capture has no outstanding subscribers")
         .into_inner()
         .expect("journal metric capture mutex poisoned")
-}
-
-/// Opens tracing's process-global interest gate before a scoped capture runs.
-///
-/// `tracing` caches a callsite's interest from the global dispatcher; a scoped
-/// subscriber alone is not enough when another test first touched the metric
-/// callsite under `NoSubscriber`.
-fn open_global_metrics_gate() {
-    #[derive(Debug)]
-    struct Permissive;
-
-    impl tracing::Subscriber for Permissive {
-        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-
-        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-
-        fn event(&self, _event: &tracing::Event<'_>) {}
-
-        fn enter(&self, _span: &tracing::span::Id) {}
-
-        fn exit(&self, _span: &tracing::span::Id) {}
-    }
-
-    static OPEN: std::sync::Once = std::sync::Once::new();
-    OPEN.call_once(|| {
-        let _ = tracing::subscriber::set_global_default(Permissive);
-    });
 }
 
 // =========================================================================
@@ -298,6 +263,28 @@ mod conformance {
     crate::lifecycle_conformance_tests!(fresh);
     crate::lifecycle_state_conformance_tests!(fresh);
     crate::outbox_conformance_tests!(fresh);
+}
+
+mod location_conformance {
+    //! The opt-in location suite: each check gets a fresh journal path, and
+    //! every call of its opener opens one more writable handle on that file —
+    //! a reopen after the last handle was dropped, or a second live handle.
+
+    use crate::storage::{JournalStorage, Storage};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn fresh_location() -> Box<dyn Fn() -> Box<dyn Storage>> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = super::conformance_root().join(format!("location-{n}.jsonl"));
+        Box::new(move || {
+            Box::new(JournalStorage::try_new(&path).expect("open a journal handle"))
+                as Box<dyn Storage>
+        })
+    }
+
+    crate::storage_location_conformance_tests!(fresh_location);
+    crate::lifecycle_location_conformance_tests!(fresh_location);
 }
 
 #[test]
@@ -2851,9 +2838,14 @@ fn journal_lease_guard_renews_with_the_real_worker() {
         .unwrap();
     let storage_dyn: Arc<dyn Storage> = Arc::<JournalStorage>::clone(&storage);
     let gauge = Box::leak(Box::new(ActiveTrialLeaseGauge::new()));
-    let mut guard =
-        LeaseGuard::start_with_gauge(&storage_dyn, clock_dyn, token, OperationId::NONE, gauge)
-            .unwrap();
+    let mut guard = LeaseGuard::start_with_gauge(
+        &storage_dyn,
+        &crate::study::runtime::lease_renewals(&storage_dyn, &clock_dyn),
+        token,
+        OperationId::NONE,
+        gauge,
+    )
+    .unwrap();
 
     let deadline = Instant::now() + std::time::Duration::from_secs(30);
     while storage
@@ -2883,6 +2875,185 @@ fn journal_lease_guard_renews_with_the_real_worker() {
         0,
         "stopping the real worker releases the gauge"
     );
+}
+
+/// Opens a journal at `path` and claims `trials` live trials in one study.
+fn journal_with_live_trials(
+    path: &Path,
+    trials: u64,
+) -> (JournalStorage, Vec<crate::storage::TrialOwnerToken>) {
+    let storage =
+        JournalStorage::try_new_with_options(path, JournalOptions::new().snapshot_every(None))
+            .unwrap();
+    let study = storage.create_study(StudyConfig::new("batched")).unwrap();
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let tokens = (1..=trials)
+        .map(|worker| {
+            let ReservationOutcome::Created(reservation) = lifecycle
+                .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+                .unwrap()
+            else {
+                panic!("an unbounded study reserves");
+            };
+            lifecycle
+                .claim(ClaimRequest::new(
+                    ClaimTarget::Reservation(reservation),
+                    WorkerId::new(worker),
+                    10,
+                ))
+                .unwrap()
+        })
+        .collect();
+    (storage, tokens)
+}
+
+/// How many durable publications and append-lock acquisitions `f` made.
+fn publications(f: impl FnOnce()) -> (usize, usize) {
+    let events = capture_metrics(f);
+    let count = |metric: &str| {
+        events
+            .iter()
+            .filter(|event| event.metric == metric && event.outcome == "ok")
+            .count()
+    };
+    (count("journal_bytes_staged"), count("journal_lock_wait"))
+}
+
+/// a batch renewing every live trial of a handle is one append
+/// under one lock acquisition and one durable publication, whatever its size,
+/// and a stale token in it is refused for its own request only.
+#[test]
+fn a_batched_renewal_is_one_locked_durable_write() {
+    let dir = temp_dir("batched-renewal");
+    let path = dir.join("study.jsonl");
+    let (storage, tokens) = journal_with_live_trials(&path, 8);
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let stale = crate::storage::TrialOwnerToken::new(
+        tokens[3].trial_id(),
+        tokens[3].worker(),
+        tokens[3].epoch() + 1,
+    );
+    let mut requests: Vec<RenewRequest> = tokens
+        .iter()
+        .map(|token| RenewRequest::new(*token, 20))
+        .collect();
+    requests[3] = RenewRequest::new(stale, 20);
+    let ops = storage.ops().unwrap();
+
+    let mut results = Vec::new();
+    let (published, locked) = publications(|| {
+        results = lifecycle.renew_batch(&requests).unwrap();
+    });
+
+    assert_eq!((published, locked), (1, 1), "one lock, one durable write");
+    assert_eq!(storage.ops().unwrap(), ops + 7, "one record per renewal");
+    for (index, result) in results.iter().enumerate() {
+        if index == 3 {
+            assert!(
+                matches!(result, Err(crate::error::Error::LeaseLost)),
+                "{result:?}"
+            );
+        } else {
+            assert_eq!(result.as_ref().unwrap().heartbeat_seq(), 2);
+        }
+    }
+    drop(storage);
+    let reopened = JournalStorage::try_new_read_only(&path).unwrap();
+    let reader = reopened.trial_lifecycle().unwrap();
+    for (index, token) in tokens.iter().enumerate() {
+        let expected = if index == 3 { 1 } else { 2 };
+        assert_eq!(
+            reader.observe(token.trial_id()).unwrap().heartbeat_seq(),
+            expected,
+            "a reader replays the batch record by record"
+        );
+    }
+}
+
+/// A batch whose every request is refused writes nothing, and a batch naming
+/// one trial twice plans the repeat against the first request's renewal, in
+/// the same write.
+#[test]
+fn a_refused_batch_writes_nothing_and_a_repeat_writes_again() {
+    let dir = temp_dir("batched-repeat");
+    let path = dir.join("study.jsonl");
+    let (storage, tokens) = journal_with_live_trials(&path, 2);
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let stale = crate::storage::TrialOwnerToken::new(
+        tokens[0].trial_id(),
+        tokens[0].worker(),
+        tokens[0].epoch() + 1,
+    );
+    let ops = storage.ops().unwrap();
+
+    let mut refused = Vec::new();
+    let (published, _) = publications(|| {
+        refused = lifecycle
+            .renew_batch(&[RenewRequest::new(stale, 20)])
+            .unwrap();
+    });
+    assert_eq!(published, 0, "a refused batch writes nothing");
+    assert!(matches!(refused[..], [Err(crate::error::Error::LeaseLost)]));
+    assert_eq!(storage.ops().unwrap(), ops);
+
+    let mut results = Vec::new();
+    let (published, locked) = publications(|| {
+        results = lifecycle
+            .renew_batch(&[
+                RenewRequest::new(tokens[0], 21),
+                RenewRequest::new(tokens[1], 21),
+                RenewRequest::new(tokens[0], 22),
+            ])
+            .unwrap();
+    });
+    assert_eq!(
+        (published, locked),
+        (1, 1),
+        "the repeat joins the same write"
+    );
+    let seqs: Vec<u64> = results
+        .iter()
+        .map(|result| result.as_ref().unwrap().heartbeat_seq())
+        .collect();
+    assert_eq!(seqs, [2, 2, 3]);
+    assert_eq!(storage.ops().unwrap(), ops + 3);
+}
+
+/// For a batch, if renewal memory cannot apply, the whole call fails
+/// before anything of its group is published, and the handle re-reads the
+/// journal, so no renewal of the group is half-applied.
+#[test]
+fn a_batch_that_fails_to_apply_writes_nothing_and_rereads() {
+    let dir = temp_dir("batched-unapplied");
+    let path = dir.join("study.jsonl");
+    let (storage, tokens) = journal_with_live_trials(&path, 2);
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let requests = [
+        RenewRequest::new(tokens[0], 20),
+        RenewRequest::new(tokens[1], 20),
+    ];
+
+    let ops = storage.ops().unwrap();
+
+    super::journal_storage::fail_apply_after(1);
+    match lifecycle.renew_batch(&requests) {
+        Err(crate::error::Error::Storage(detail)) => {
+            assert!(detail.contains("injected apply failure"), "{detail}");
+        }
+        other => panic!("an unapplied batch fails the call: {other:?}"),
+    }
+    assert_eq!(
+        storage.ops().unwrap(),
+        ops,
+        "nothing of the group was published"
+    );
+    for token in &tokens {
+        assert_eq!(
+            lifecycle.observe(token.trial_id()).unwrap().heartbeat_seq(),
+            1,
+            "the handle re-read the journal, not its half-applied memory"
+        );
+    }
 }
 
 #[test]
@@ -2949,7 +3120,7 @@ fn journal_metric_child() {
     let release = std::env::var("ATUNE_JOURNAL_METRIC_RELEASE").unwrap();
     let output = std::env::var("ATUNE_JOURNAL_METRIC_OUTPUT").unwrap();
 
-    open_global_metrics_gate();
+    crate::telemetry::tests::open_global_gates();
     let events = Arc::new(Mutex::new(Vec::new()));
     tracing::subscriber::with_default(
         MetricCapture {
@@ -4585,17 +4756,38 @@ fn an_import_into_a_compacted_journal_extends_its_base() {
 /// A record that was published but could not be applied to the
 /// handle's memory is an uncertain outcome, and the handle's next call
 /// re-reads the journal, so it agrees with the file and with a fresh handle.
+///
+/// Since a record is applied when it is planned into its group, before
+/// the group publishes, so a record memory cannot apply there publishes
+/// nothing (`a_record_that_fails_to_apply_in_its_group_is_not_published`).
+/// Only a record published alone, one that does not fit under the byte cap
+/// behind an empty group, applies after its publication: here record 22,
+/// after the study and twenty state overwrites, takes that path and is
+/// published behind the compacted journal's base.
 #[test]
 fn a_published_record_that_fails_to_apply_is_uncertain_and_reread() {
     let dir = temp_dir("unapplied-record");
     let path = dir.join("study.jsonl");
     let storage = JournalStorage::try_new(&path).unwrap();
     let study = storage.create_study(StudyConfig::new("unapplied")).unwrap();
+    for round in 0..20 {
+        let blob = StateBlob::new("test.superseded", 1, serde_json::json!(vec![round; 100]));
+        storage
+            .put_state(Scope::Named(study, "superseded".into()), blob)
+            .unwrap();
+    }
+    drop(storage);
+    let cap = super::test_support::logical_len(&path) + 10;
+    let storage = JournalStorage::try_new_with_options(
+        &path,
+        JournalOptions::new().max_journal_bytes(usize::try_from(cap).unwrap()),
+    )
+    .unwrap();
 
     super::journal_storage::fail_next_apply();
     match storage.set_study_user_attr(study, "written", serde_json::json!(1)) {
         Err(crate::error::Error::OutcomeUncertain(detail)) => {
-            assert!(detail.contains("record 2 was written"), "{detail}");
+            assert!(detail.contains("record 22 was written"), "{detail}");
         }
         other => panic!("an unapplied record is an uncertain outcome: {other:?}"),
     }
@@ -4613,6 +4805,7 @@ fn a_published_record_that_fails_to_apply_is_uncertain_and_reread() {
     storage
         .set_study_user_attr(study, "after", serde_json::json!(2))
         .unwrap();
+    // The compaction's base, the record behind it, and this one.
     assert_eq!(
         storage.ops().unwrap(),
         3,
@@ -4623,6 +4816,33 @@ fn a_published_record_that_fails_to_apply_is_uncertain_and_reread() {
     let attrs = reopened.study_user_attrs(study).unwrap();
     assert_eq!(attrs.get("written"), Some(&serde_json::json!(1)));
     assert_eq!(attrs.get("after"), Some(&serde_json::json!(2)));
+}
+
+/// A single record memory cannot apply, planned into its group, fails:
+/// The call returns the apply error. The handle re-reads the journal before its
+/// next call.
+#[test]
+fn a_record_that_fails_to_apply_in_its_group_is_not_published() {
+    let dir = temp_dir("unapplied-grouped");
+    let path = dir.join("study.jsonl");
+    let storage = JournalStorage::try_new(&path).unwrap();
+    let study = storage.create_study(StudyConfig::new("unapplied")).unwrap();
+
+    super::journal_storage::fail_next_apply();
+    let failed = storage.set_study_user_attr(study, "planned", serde_json::json!(1));
+    assert!(
+        matches!(&failed, Err(crate::error::Error::Storage(detail)) if detail.contains("injected apply failure")),
+        "{failed:?}"
+    );
+    // Memory had applied the record; only a re-read forgets it.
+    assert!(storage.study_user_attrs(study).unwrap().is_empty());
+    assert_eq!(storage.ops().unwrap(), 1);
+    storage
+        .set_study_user_attr(study, "after", serde_json::json!(2))
+        .unwrap();
+    let reopened = JournalStorage::try_new_read_only(&path).unwrap();
+    let attrs = reopened.study_user_attrs(study).unwrap();
+    assert_eq!(attrs.keys().collect::<Vec<_>>(), ["after"]);
 }
 
 /// a snapshot taken on a fork of the same journal matches this

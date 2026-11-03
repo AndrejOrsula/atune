@@ -1,8 +1,8 @@
 use crate::error::{Error, Result};
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use crate::storage::StateBlob;
-use crate::study::StudyView;
 use crate::trial::TrialMeta;
+use crate::view::StudyView;
 
 /// Sampler state as the framework persists it.
 ///
@@ -188,8 +188,8 @@ mod tests {
     use crate::error::Result;
     use crate::sampler::Random;
     use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
-    use crate::study::StudyView;
     use crate::trial::TrialMeta;
+    use crate::view::StudyView;
 
     /// A do-nothing sampler, present only to prove the seam is implementable
     /// and object-safe with the documented defaults.

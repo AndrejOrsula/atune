@@ -129,3 +129,15 @@ pub(crate) fn param_point(dist: Option<&Distribution>, value: &ParamValue) -> (f
         }
     }
 }
+
+/// Why a single-objective study has no best trial, in the words `best`, the
+/// `run` summary and `top` all use. `any_complete` tells "nothing has
+/// completed" apart from "every completed trial scored NaN", which the
+/// ranking skips.
+pub(crate) const fn no_best_reason(any_complete: bool) -> &'static str {
+    if any_complete {
+        "no best trial: no completed trial has a non-NaN objective value"
+    } else {
+        "no completed trials yet"
+    }
+}

@@ -15,8 +15,8 @@
 // Design provenance:
 // the determinism contract — `docs/concepts/determinism.md`.
 
+use crate::direction::Direction;
 use crate::error::{Error, Result};
-use crate::study::Direction;
 use serde::{Deserialize, Serialize};
 
 /// One continuous knob's state.

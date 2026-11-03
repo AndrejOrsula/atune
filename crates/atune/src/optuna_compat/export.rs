@@ -8,7 +8,10 @@ use atune_core::study::{Study, StudyConfig, StudyReader};
 use atune_core::trial::FrozenTrial;
 
 use super::json::Json;
-use super::mapping::{OP_CREATE_STUDY, OP_CREATE_TRIAL, OP_SET_STUDY_USER_ATTR};
+use super::mapping::{
+    OP_CREATE_STUDY, OP_CREATE_TRIAL, OP_SET_STUDY_USER_ATTR, exported_intermediates,
+    exported_objective, exported_params, exported_state, nan_objective_degrade,
+};
 
 use super::mapping::EXPORT_WORKER_ID;
 
@@ -224,16 +227,7 @@ fn create_trial_op(config: &StudyConfig, export: &ExportTrial<'_>) -> Json {
 
     let mut distributions = Vec::new();
     let mut params = Vec::new();
-    for (name, param) in &trial.params {
-        // A param without a recorded distribution, or whose kind disagrees with
-        // it, cannot be reconstructed by Optuna; drop it rather than emit an
-        // inconsistent record. An atune-produced study never hits this.
-        let Some(dist) = trial.distributions.get(name) else {
-            continue;
-        };
-        let Some(internal) = super::mapping::internal_repr(dist, param) else {
-            continue;
-        };
+    for (name, dist, internal) in exported_params(trial) {
         distributions.push((
             name.clone(),
             Json::Str(super::mapping::distribution_json(dist)),
@@ -253,11 +247,7 @@ fn create_trial_op(config: &StudyConfig, export: &ExportTrial<'_>) -> Json {
         ),
         (
             "state".into(),
-            Json::Int(if nan_objective_degrade(trial).is_some() {
-                super::mapping::state_code(atune_core::trial::TrialState::Failed)
-            } else {
-                super::mapping::state_code(trial.state)
-            }),
+            Json::Int(super::mapping::state_code(exported_state(trial))),
         ),
         ("value".into(), value),
         ("values".into(), values),
@@ -292,14 +282,11 @@ fn create_trial_op(config: &StudyConfig, export: &ExportTrial<'_>) -> Json {
 /// Single-objective: `value` is the number, `values` is `null`. Multi-objective:
 /// `value` is `null`, `values` is the vector. A trial with no objective value
 /// (running, waiting, failed, or a pruned trial with no intermediate) gets two
-/// `null`s. The value itself is
-/// [`objective_value`](atune_core::trial::FrozenTrial::objective_value), so a
-/// pruned trial contributes its last intermediate value.
+/// `null`s, as does a trial degraded for a `NaN` objective. The value itself
+/// is [`exported_objective`], so a pruned trial contributes its last
+/// intermediate value.
 fn objective_fields(trial: &FrozenTrial, multi: bool) -> (Json, Json) {
-    if nan_objective_degrade(trial).is_some() {
-        return (Json::Null, Json::Null);
-    }
-    match trial.objective_value() {
+    match exported_objective(trial) {
         None => (Json::Null, Json::Null),
         // Exactly one value in a single-objective study: Optuna's `value`.
         Some([single]) if !multi => (Json::Float(*single), Json::Null),
@@ -309,39 +296,11 @@ fn objective_fields(trial: &FrozenTrial, multi: bool) -> (Json, Json) {
     }
 }
 
-/// The real state label of a trial whose objective vector contains a `NaN`, or
-/// `None` when the trial exports normally.
-///
-/// A `NaN` objective cannot be represented in Optuna's RDB `trial_values`
-/// table, and Optuna's own `tell` marks such a trial `FAIL` rather than
-/// writing a value. Both writers do the same: the journal and RDB exports
-/// write the trial as `FAIL` with no value and record the degradation in
-/// `atune:original_state` / `atune:objective_not_finite`. Only `Complete` and
-/// `Pruned` trials have an objective vector, so the label is `"complete"` or
-/// `"pruned"`.
-pub(super) fn nan_objective_degrade(trial: &FrozenTrial) -> Option<&'static str> {
-    let values = trial.objective_value()?;
-    values
-        .iter()
-        .any(|value| value.is_nan())
-        .then_some(match trial.state {
-            atune_core::trial::TrialState::Pruned => "pruned",
-            _ => "complete",
-        })
-}
-
-/// A trial's intermediate values as Optuna's `{step_string: value}` map.
-///
-/// Optuna stores one float per step; for a multi-objective study only objective
-/// 0's curve is kept (Optuna has no multi-objective intermediate values).
+/// A trial's intermediate values ([`exported_intermediates`]) as Optuna's
+/// `{step_string: value}` map.
 fn intermediate_values(intermediates: &[(u64, Vec<f64>)]) -> Vec<(String, Json)> {
-    intermediates
-        .iter()
-        .filter_map(|(step, values)| {
-            values
-                .first()
-                .map(|first| (step.to_string(), Json::Float(*first)))
-        })
+    exported_intermediates(intermediates)
+        .map(|(step, value)| (step.to_string(), Json::Float(value)))
         .collect()
 }
 

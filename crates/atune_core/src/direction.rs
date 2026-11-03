@@ -1,3 +1,10 @@
+//! The objective sense, [`Direction`].
+//!
+//! A crate-private leaf: it imports nothing from this crate, so the seams and
+//! the domain modules (`pareto`, `space`, `seed_protocol`, `online`) can name
+//! the direction without importing `study`. The public path is
+//! unchanged: `study::Direction` re-exports it.
+
 use serde::{Deserialize, Serialize};
 
 /// Which way is better for one objective.

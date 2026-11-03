@@ -20,8 +20,9 @@ use crate::sampler::Sampler;
 use crate::scheduler::HyperbandPruner;
 use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use crate::storage::{MemStorage, StateBlob, Storage};
-use crate::study::{Budget, Direction, Study, StudyConfig, StudyView};
+use crate::study::{Budget, Direction, Study, StudyConfig};
 use crate::trial::{FrozenTrial, TrialMeta, TrialState, TrialTemplate};
+use crate::view::StudyView;
 use std::sync::Arc;
 
 // ---- helpers ------------------------------------------------------------

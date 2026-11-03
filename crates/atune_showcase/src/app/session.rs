@@ -224,6 +224,15 @@ pub(in crate::app) struct ModelHover {
     pub(in crate::app) reading: Option<(f64, f64)>,
 }
 
+/// The chart's observation of the run and the controller state it reflects.
+pub(in crate::app) struct Observed {
+    pub(in crate::app) generation: u64,
+    pub(in crate::app) revision: u64,
+    /// How many of the controller's records it has folded in.
+    pub(in crate::app) records: usize,
+    pub(in crate::app) observation: StudyObservation,
+}
+
 /// The model map: the picture shown (or `None` while too few trials have
 /// completed), the run state it describes, and the job that will replace it.
 #[derive(Default)]
@@ -253,7 +262,7 @@ pub struct Session {
     pub(in crate::app) edits: u64,
     pub(in crate::app) stroke: Vec<[f64; 2]>,
     pub(in crate::app) last_step: Option<f64>,
-    pub(in crate::app) observation: Option<(u64, u64, StudyObservation)>,
+    pub(in crate::app) observation: Option<Observed>,
     pub(in crate::app) function_map: Option<FunctionMap>,
     pub(in crate::app) landscape: Option<LandscapeJob>,
     pub(in crate::app) landscape_seconds: Option<f64>,
@@ -629,6 +638,42 @@ pub fn apply_kit(style: &mut egui::Style, dark: bool) {
     visuals.widgets.noninteractive.bg_stroke.color = colors.grid;
 }
 
+/// The demo kit's typeface, Inter 4.000 Regular, under the SIL Open Font
+/// License 1.1 (`fonts/OFL-Inter.txt`).
+const INTER: &[u8] = include_bytes!("../../fonts/Inter-Regular.otf");
+
+/// Puts Inter first in egui's proportional family, as the kit's
+/// `--demo-font` does for the page's chrome.
+///
+/// egui's bundled fonts stay behind it as fallbacks for the glyphs Inter
+/// lacks; monospace text keeps egui's Hack.
+pub fn install_fonts(ctx: &egui::Context) {
+    ctx.add_font(egui::FontInsert::new(
+        "Inter",
+        egui::FontData::from_static(INTER),
+        vec![egui::InsertFontFamily {
+            family: egui::FontFamily::Proportional,
+            priority: egui::FontPriority::Highest,
+        }],
+    ));
+}
+
+/// The first font of the context's proportional family, the font the
+/// canvas's text is drawn in.
+///
+/// Valid only after the context's first pass, like [`egui::Context::fonts`].
+#[must_use]
+pub fn canvas_font(ctx: &egui::Context) -> Option<String> {
+    ctx.fonts(|fonts| {
+        fonts
+            .definitions()
+            .families
+            .get(&egui::FontFamily::Proportional)?
+            .first()
+            .cloned()
+    })
+}
+
 /// The canvas's panels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Panels {
@@ -800,6 +845,41 @@ mod tests {
         })
         .shapes
         .len()
+    }
+
+    #[test]
+    fn the_canvas_draws_its_text_in_the_kits_inter() {
+        let width = |ctx: &Context| {
+            let mut width = 0.0;
+            crate::run_headless(ctx, RawInput::default(), |ui| {
+                width = ui
+                    .painter()
+                    .layout_no_wrap(
+                        "Trials 100 best 0.0421".to_owned(),
+                        egui::FontId::proportional(14.0),
+                        egui::Color32::WHITE,
+                    )
+                    .size()
+                    .x;
+            });
+            width
+        };
+        let stock = Context::default();
+        let stock_width = width(&stock);
+        let kit = Context::default();
+        super::install_fonts(&kit);
+        let kit_width = width(&kit);
+        assert_eq!(super::canvas_font(&kit).as_deref(), Some("Inter"));
+        assert_ne!(
+            super::canvas_font(&stock).as_deref(),
+            Some("Inter"),
+            "egui's stock proportional font is not Inter"
+        );
+        // Laid out in another face, the same line takes another width.
+        assert!(
+            (kit_width - stock_width).abs() > 1.0,
+            "Inter {kit_width} against egui's default {stock_width}"
+        );
     }
 
     #[test]

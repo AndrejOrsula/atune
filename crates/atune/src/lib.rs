@@ -128,9 +128,9 @@
 //!   in the [`importance`] module: a closed-form, fully deterministic
 //!   [`param_importances`] over completed trials,
 //!   matching Optuna's `PedAnovaImportanceEvaluator` to floating-point
-//!   precision. In the facade rather than `atune_core` only because it wants a
-//!   high-accuracy `erf` (`libm`); a default or `--no-default-features` build
-//!   compiles neither.
+//!   precision, through `atune_core`'s shared FDLIBM-based `Φ`. Needs no
+//!   dependency of its own; a default or `--no-default-features` build omits the
+//!   module.
 //! - **`gp`** — the in-house **GP-EI** sampler, in the `atune::gp` module
 //!   (only present with the feature, which is why this is not a link),
 //!   re-exported as [`sampler::GpEi`](sampler). A Matérn-5/2 Gaussian process over

@@ -4,7 +4,7 @@ use std::io::BufRead;
 use atune_core::UserAttrs;
 use atune_core::error::{Error, Result};
 use atune_core::seed_protocol::{Aggregate, Pairing, SeedProtocol};
-use atune_core::space::{CatChoiceValue, CatChoices, Distribution, ParamValue, Scale};
+use atune_core::space::{CatChoices, Distribution, ParamValue, Scale};
 use atune_core::storage::{
     ImportBatch, ImportBatchResult, ImportOutcome as BatchOutcome, ImportStudy, ImportTrial,
     ImportTrialOutcome, ParamWrite, Storage,
@@ -12,16 +12,17 @@ use atune_core::storage::{
 use atune_core::study::{ResourceUnit, StudyConfig};
 use serde_json::Value;
 
+use super::super::mapping::{
+    STATE_COMPLETE, STATE_FAIL, STATE_PRUNED, STATE_RUNNING, STATE_WAITING, is_boolean_choices,
+    typed_choice,
+};
 use super::constraints;
 use super::input;
 use super::model;
 use super::model::{ModelAdmission, PendingModel, PendingParam, PendingStudy, PendingTrial};
 
-// Optuna `TrialState` integers.
-pub(super) const STATE_RUNNING: i64 = 0;
-pub(super) const STATE_COMPLETE: i64 = 1;
-pub(super) const STATE_PRUNED: i64 = 2;
-pub(super) const STATE_FAIL: i64 = 3;
+#[cfg(test)]
+pub(super) use super::super::mapping::python_float_str;
 
 /// The default maximum number of source bytes admitted by an Optuna import.
 pub const DEFAULT_IMPORT_MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
@@ -290,16 +291,36 @@ struct StagedTrial {
     intermediates: Vec<(u64, Vec<f64>)>,
     user_attrs: UserAttrs,
     constraints: Option<Vec<f64>>,
-    outcome: StagedOutcome,
+    outcome: BatchOutcome,
 }
 
-/// The lifecycle outcome corresponding to the source Optuna state.
-#[derive(Debug)]
-enum StagedOutcome {
-    Complete(Vec<f64>),
-    Pruned,
-    Failed(String),
-    Unfinished,
+/// The first hard (malformed or invalid) and the first incompatible error found
+/// while staging one trial. A hard error wins over an incompatibility, so
+/// malformed source data is never reported as a harmless skip.
+#[derive(Default)]
+struct StageErrors {
+    hard: Option<Error>,
+    incompatible: Option<Error>,
+}
+
+impl StageErrors {
+    /// Keeps `error` unless one of its kind was recorded first.
+    fn record(&mut self, error: Error) {
+        let slot = if matches!(error, Error::Incompatible { .. }) {
+            &mut self.incompatible
+        } else {
+            &mut self.hard
+        };
+        slot.get_or_insert(error);
+    }
+
+    /// The error that decides the trial, if any.
+    fn into_result(self) -> Result<()> {
+        match self.hard.or(self.incompatible) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
 }
 
 /// A malformed source is a hard import error, never a semantic skip.
@@ -364,10 +385,6 @@ fn stage_trials(
 }
 
 /// Semantically validates one complete source trial without touching storage.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one staged trial validates all fields before any destination mutation"
-)]
 fn stage_trial(
     studies: &[PendingStudy],
     ordinal: usize,
@@ -385,111 +402,17 @@ fn stage_trial(
         ));
     }
 
-    let mut params = Vec::with_capacity(trial.params.len());
-    let mut names = BTreeSet::new();
-    let mut hard_error = None;
-    let mut incompatible_error = None;
-    for param in &trial.params {
-        if !names.insert(param.name.as_str()) && hard_error.is_none() {
-            hard_error = Some(malformed(format!(
-                "trial {ordinal} records parameter `{}` more than once",
-                param.name
-            )));
-        }
-        match build_param(param) {
-            Ok((distribution, value)) => {
-                params.push(ParamWrite {
-                    name: param.name.clone(),
-                    distribution,
-                    value,
-                });
-            }
-            Err(error @ Error::Incompatible { .. }) => {
-                if incompatible_error.is_none() {
-                    incompatible_error = Some(error);
-                }
-            }
-            Err(error) => {
-                if hard_error.is_none() {
-                    hard_error = Some(error);
-                }
-            }
-        }
-    }
-
+    let mut errors = StageErrors::default();
+    let params = stage_params(ordinal, trial, &mut errors);
     let (error_text, constraints, user_attrs) = trial_metadata(trial, report, max_model_entries)?;
-    let outcome = match trial.state {
-        Some(STATE_COMPLETE) => {
-            let values = trial
-                .objective
-                .as_ref()
-                .ok_or_else(|| malformed(format!("complete trial {ordinal} has no objective")))?;
-            if values.len() != study.directions.len() {
-                incompatible_error.get_or_insert_with(|| {
-                    incompatible(
-                        format!("trial {ordinal}"),
-                        format!(
-                            "objective arity {} does not match study arity {}",
-                            values.len(),
-                            study.directions.len()
-                        ),
-                    )
-                });
-            }
-            StagedOutcome::Complete(values.clone())
-        }
-        Some(STATE_PRUNED) => {
-            if let Some(values) = &trial.objective
-                && values.len() != study.directions.len()
-            {
-                incompatible_error.get_or_insert_with(|| {
-                    incompatible(
-                        format!("trial {ordinal}"),
-                        format!(
-                            "pruned objective arity {} does not match study arity {}",
-                            values.len(),
-                            study.directions.len()
-                        ),
-                    )
-                });
-            }
-            StagedOutcome::Pruned
-        }
-        Some(STATE_FAIL) => {
-            if trial.objective.is_some() {
-                hard_error.get_or_insert_with(|| {
-                    malformed(format!("failed trial {ordinal} carries objective values"))
-                });
-            }
-            StagedOutcome::Failed(error_text.unwrap_or_else(|| "Optuna trial failed".to_owned()))
-        }
-        Some(0 | 4) | None => {
-            if trial.objective.is_some() {
-                hard_error.get_or_insert_with(|| {
-                    malformed(format!(
-                        "unfinished trial {ordinal} carries objective values"
-                    ))
-                });
-            }
-            StagedOutcome::Unfinished
-        }
-        Some(other) => {
-            incompatible_error.get_or_insert_with(|| {
-                incompatible(
-                    format!("trial {ordinal}"),
-                    format!("Optuna state code {other} is not supported"),
-                )
-            });
-            StagedOutcome::Unfinished
-        }
-    };
-
-    if let Some(error) = hard_error {
-        return Err(error);
-    }
-    if let Some(error) = incompatible_error {
-        return Err(error);
-    }
+    let outcome = staged_outcome(
+        ordinal,
+        trial,
+        study.directions.len(),
+        error_text,
+        &mut errors,
+    )?;
+    errors.into_result()?;
 
     Ok(StagedTrial {
         study: trial.study,
@@ -503,6 +426,106 @@ fn stage_trial(
         constraints,
         outcome,
     })
+}
+
+/// Builds every recorded param, recording (not returning) the errors so the
+/// rest of the trial is still validated.
+fn stage_params(ordinal: usize, trial: &PendingTrial, errors: &mut StageErrors) -> Vec<ParamWrite> {
+    let mut params = Vec::with_capacity(trial.params.len());
+    let mut names = BTreeSet::new();
+    for param in &trial.params {
+        if !names.insert(param.name.as_str()) {
+            errors.record(malformed(format!(
+                "trial {ordinal} records parameter `{}` more than once",
+                param.name
+            )));
+        }
+        match build_param(param) {
+            Ok((distribution, value)) => params.push(ParamWrite {
+                name: param.name.clone(),
+                distribution,
+                value,
+            }),
+            Err(error) => errors.record(error),
+        }
+    }
+    params
+}
+
+/// The lifecycle outcome of an Optuna state (the Optuna → atune state
+/// mapping), with the objective values that state may carry.
+///
+/// A complete trial without values is refused at once; every other mismatch is
+/// recorded so the trial's remaining fields are still validated. `RUNNING`,
+/// `WAITING` and a trial without a state are unfinished.
+fn staged_outcome(
+    ordinal: usize,
+    trial: &PendingTrial,
+    arity: usize,
+    error_text: Option<String>,
+    errors: &mut StageErrors,
+) -> Result<BatchOutcome> {
+    let objective = trial.objective.as_ref();
+    Ok(match trial.state {
+        Some(STATE_COMPLETE) => {
+            let values = objective
+                .ok_or_else(|| malformed(format!("complete trial {ordinal} has no objective")))?;
+            check_arity(ordinal, "objective", values, arity, errors);
+            BatchOutcome::Complete(values.clone())
+        }
+        Some(STATE_PRUNED) => {
+            // a pruned trial's values are checked but not carried, so a
+            // multi-objective pruned trial loses them; carrying them needs a
+            // payload on `ImportOutcome::Pruned` here.
+            if let Some(values) = objective {
+                check_arity(ordinal, "pruned objective", values, arity, errors);
+            }
+            BatchOutcome::Pruned
+        }
+        Some(STATE_FAIL) => {
+            reject_objective(ordinal, "failed", objective, errors);
+            BatchOutcome::Failed(error_text.unwrap_or_else(|| "Optuna trial failed".to_owned()))
+        }
+        Some(STATE_RUNNING | STATE_WAITING) | None => {
+            reject_objective(ordinal, "unfinished", objective, errors);
+            BatchOutcome::Unfinished
+        }
+        Some(other) => {
+            errors.record(incompatible(
+                format!("trial {ordinal}"),
+                format!("Optuna state code {other} is not supported"),
+            ));
+            BatchOutcome::Unfinished
+        }
+    })
+}
+
+/// Records an incompatibility when `values` does not have one value per
+/// study objective.
+fn check_arity(ordinal: usize, what: &str, values: &[f64], arity: usize, errors: &mut StageErrors) {
+    if values.len() != arity {
+        errors.record(incompatible(
+            format!("trial {ordinal}"),
+            format!(
+                "{what} arity {} does not match study arity {arity}",
+                values.len()
+            ),
+        ));
+    }
+}
+
+/// Records a malformed source when a state that has no objective carries one.
+fn reject_objective(
+    ordinal: usize,
+    state: &str,
+    objective: Option<&Vec<f64>>,
+    errors: &mut StageErrors,
+) {
+    if objective.is_some() {
+        errors.record(malformed(format!(
+            "{state} trial {ordinal} carries objective values"
+        )));
+    }
 }
 
 /// Converts the source-indexed staged model into the compact batch accepted by
@@ -551,12 +574,7 @@ fn import_batch(
             intermediates: trial.intermediates,
             user_attrs: trial.user_attrs,
             constraints: trial.constraints,
-            outcome: match trial.outcome {
-                StagedOutcome::Complete(values) => BatchOutcome::Complete(values),
-                StagedOutcome::Pruned => BatchOutcome::Pruned,
-                StagedOutcome::Failed(reason) => BatchOutcome::Failed(reason),
-                StagedOutcome::Unfinished => BatchOutcome::Unfinished,
-            },
+            outcome: trial.outcome,
         });
     }
 
@@ -930,95 +948,6 @@ pub(super) fn map_distribution(
         });
     }
     Ok(pair)
-}
-
-/// `true` if the choices are exactly the two JSON booleans `[false, true]` — the
-/// idiomatic form atune's `Bool` exports as.
-fn is_boolean_choices(choices: &[Value]) -> bool {
-    matches!(choices, [Value::Bool(false), Value::Bool(true)])
-}
-
-/// A categorical choice as atune's typed payload, labelled as Python's `str()`
-/// labels it: the label `suggest_categorical` records for the same choice, so
-/// imported trials share a schema with the trials a Python study adds.
-/// JSON `null` has no payload and stays the string choice `None`; an
-/// integer outside `i64`, an array or an object is incompatible.
-fn typed_choice(choice: &Value) -> core::result::Result<(String, CatChoiceValue), String> {
-    match choice {
-        Value::String(text) => Ok((text.clone(), CatChoiceValue::String(text.clone()))),
-        Value::Bool(flag) => {
-            let label = if *flag { "True" } else { "False" };
-            Ok((label.to_owned(), CatChoiceValue::Bool(*flag)))
-        }
-        Value::Number(number) => {
-            if let Some(integer) = number.as_i64() {
-                Ok((integer.to_string(), CatChoiceValue::I64(integer)))
-            } else if number.is_f64()
-                && let Some(float) = number.as_f64()
-            {
-                Ok((python_float_str(float), CatChoiceValue::F64(float)))
-            } else {
-                Err(format!(
-                    "categorical integer choice {number} is outside i64"
-                ))
-            }
-        }
-        Value::Null => Ok(("None".to_owned(), CatChoiceValue::String("None".to_owned()))),
-        Value::Array(_) | Value::Object(_) => Err("categorical choice is not a scalar".to_owned()),
-    }
-}
-
-/// Python's `str()` of a finite float: the shortest digits that read back
-/// exactly, the nearer candidate on an exact tie, positional from `1e-04` up to
-/// `1e16` with at least one fractional digit, else scientific with a signed
-/// exponent of at least two digits (`1e-05`, `1e+16`).
-pub(super) fn python_float_str(value: f64) -> String {
-    let magnitude = value.abs();
-    // `{:e}` gives the shortest digits that round-trip, but breaks an exact tie
-    // between two of them upward; the correctly rounded string of the same
-    // length breaks it to even, as Python does, whenever it round-trips too.
-    let shortest = format!("{magnitude:e}");
-    let length = shortest.split('e').next().map_or(1, |mantissa| {
-        mantissa.bytes().filter(u8::is_ascii_digit).count()
-    });
-    let nearest = format!("{magnitude:.*e}", length.saturating_sub(1));
-    let formatted = if nearest.parse::<f64>() == Ok(magnitude) {
-        nearest
-    } else {
-        shortest
-    };
-    let (mantissa, exponent) = formatted.split_once('e').unwrap_or((&formatted, "0"));
-    let exponent: i32 = exponent.parse().unwrap_or(0);
-    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    let sign = if value.is_sign_negative() { "-" } else { "" };
-    if !(-5 < exponent && exponent < 16) {
-        let (lead, rest) = digits.split_at(1);
-        let fraction = if rest.is_empty() {
-            String::new()
-        } else {
-            format!(".{rest}")
-        };
-        let exponent_sign = if exponent < 0 { '-' } else { '+' };
-        return format!(
-            "{sign}{lead}{fraction}e{exponent_sign}{:02}",
-            exponent.unsigned_abs()
-        );
-    }
-    // The decimal point sits `exponent + 1` digits into `digits`, which is in
-    // `-3..=16` here.
-    let point = exponent + 1;
-    if point <= 0 {
-        let zeros = "0".repeat(usize::try_from(-point).unwrap_or(0));
-        return format!("{sign}0.{zeros}{digits}");
-    }
-    let point = usize::try_from(point).unwrap_or(0);
-    if digits.len() <= point {
-        let zeros = "0".repeat(point - digits.len());
-        format!("{sign}{digits}{zeros}.0")
-    } else {
-        let (whole, fraction) = digits.split_at(point);
-        format!("{sign}{whole}.{fraction}")
-    }
 }
 
 // -------------------------------------------------------------- scalar helpers

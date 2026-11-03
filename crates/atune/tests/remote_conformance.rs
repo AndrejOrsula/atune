@@ -84,6 +84,31 @@ mod outbox_conformance {
     atune_core::outbox_conformance_tests!(fresh);
 }
 
+mod location_conformance {
+    //! The opt-in location suite over the wire: each check gets one `serve`
+    //! loop over its own `MemStorage`, and every call of its opener dials one
+    //! more client connection to that server — the server is the location.
+    //!
+    //! The accept loop has no shutdown hook, so each location's server thread
+    //! outlives its check, as the other `serve` tests in this file do.
+
+    use super::{Arc, MemStorage, RemoteStorage, TcpListener, thread};
+    use atune_core::storage::Storage;
+
+    fn fresh_location() -> Box<dyn Fn() -> Box<dyn Storage>> {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback listener");
+        let addr = listener.local_addr().expect("listener address");
+        thread::spawn(move || atune::remote::serve(Arc::new(MemStorage::new()), listener));
+        Box::new(move || {
+            Box::new(RemoteStorage::try_new(addr).expect("connect to the location's server"))
+                as Box<dyn Storage>
+        })
+    }
+
+    atune_core::storage_location_conformance_tests!(fresh_location);
+    atune_core::lifecycle_location_conformance_tests!(fresh_location);
+}
+
 /// Guards against the concurrent conformance checks silently degrading to no-ops
 /// in the build that is actually gated (mirrors the sqlite suite's guard).
 #[test]

@@ -1,5 +1,5 @@
 use super::{
-    Arc, Assignment, BTreeMap, ClaimRequest, ClaimTarget, Clock, Command, Error, FencedMutation,
+    Assignment, BTreeMap, ClaimRequest, ClaimTarget, Clock, Command, Error, FencedMutation,
     FrozenTrial, LeaseGuard, Ordering, PendingReplacement, Queued, RETRY_STATE, ReservationOutcome,
     ReserveAndCreateRequest, Result, RetryRecord, SpaceSchema, StartTrial, Study, StudyEvent,
     StudyView, TerminalOutcome, TrialCtx, TrialId, TrialLifecycleStorage, TrialMeta,
@@ -525,29 +525,28 @@ impl Study {
                 }
             }
         };
-        let mut lease =
-            match LeaseGuard::start(&self.storage, Arc::clone(&self.clock), token, operation) {
-                Ok(lease) => lease,
-                Err(error) => {
-                    // This thread still holds the ask's seam scope, so a
-                    // finalization admission could never be granted here.
-                    let cleanup = self.fail_unstarted_state_free(
-                        lifecycle,
-                        token,
-                        meta.number,
+        let mut lease = match LeaseGuard::start(&self.storage, &self.renewals, token, operation) {
+            Ok(lease) => lease,
+            Err(error) => {
+                // This thread still holds the ask's seam scope, so a
+                // finalization admission could never be granted here.
+                let cleanup = self.fail_unstarted_state_free(
+                    lifecycle,
+                    token,
+                    meta.number,
+                    &error,
+                    operation,
+                );
+                return Err(match cleanup {
+                    Ok(()) => error,
+                    Err(cleanup) => super::coordination::combine_errors(
+                        "trial startup failed and durable terminal cleanup failed",
                         &error,
-                        operation,
-                    );
-                    return Err(match cleanup {
-                        Ok(()) => error,
-                        Err(cleanup) => super::coordination::combine_errors(
-                            "trial startup failed and durable terminal cleanup failed",
-                            &error,
-                            &cleanup,
-                        ),
-                    });
-                }
-            };
+                        &cleanup,
+                    ),
+                });
+            }
+        };
         if let Err(error) = self.begin_trial_operation(trial, operation) {
             lease.stop();
             let cleanup =
@@ -784,22 +783,20 @@ impl Study {
                 continue;
             };
 
-            let lease =
-                match LeaseGuard::start(&self.storage, Arc::clone(&self.clock), token, operation) {
-                    Ok(lease) => lease,
-                    Err(error) => {
-                        let rollback =
-                            self.rollback_resumed_claim(lifecycle, target, token, &error);
-                        return Err(match rollback {
-                            Ok(()) => error,
-                            Err(cleanup) => super::coordination::combine_errors(
-                                "resume setup failed and rollback cleanup failed",
-                                &error,
-                                &cleanup,
-                            ),
-                        });
-                    }
-                };
+            let lease = match LeaseGuard::start(&self.storage, &self.renewals, token, operation) {
+                Ok(lease) => lease,
+                Err(error) => {
+                    let rollback = self.rollback_resumed_claim(lifecycle, target, token, &error);
+                    return Err(match rollback {
+                        Ok(()) => error,
+                        Err(cleanup) => super::coordination::combine_errors(
+                            "resume setup failed and rollback cleanup failed",
+                            &error,
+                            &cleanup,
+                        ),
+                    });
+                }
+            };
             let mut ctx = match self.build_resume_ctx(record, lease, operation) {
                 Ok(ctx) => ctx,
                 Err(error) => {

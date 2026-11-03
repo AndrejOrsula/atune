@@ -4,6 +4,7 @@ use crate::space::{Distribution, ParamValue};
 use crate::storage::{Cursor, MemStorage, Scope, StateBlob, Storage};
 use crate::study::StudyConfig;
 use crate::trial::{TrialState, TrialTemplate};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 // The suite's own tests: a battery that cannot fail is worthless, so each
@@ -12,21 +13,53 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::storage::conformance;
 
-/// Asserts that `check` rejects a backend carrying `defect`.
+/// Asserts that `check` rejects a backend carrying `defect`, and returns the
+/// panic payload the joined thread captured.
 ///
-/// The joined thread captures the panic payload; only the fact that it
-/// panicked is asserted here.
-fn must_reject(defect: Defect, check: fn(&dyn Fn() -> Box<dyn Storage>), check_name: &str) {
+/// Only the fact that it panicked is asserted here; [`must_reject_naming`]
+/// also asserts what the report says.
+fn must_reject(
+    defect: Defect,
+    check: fn(&dyn Fn() -> Box<dyn Storage>),
+    check_name: &str,
+) -> Box<dyn std::any::Any + Send> {
     let factory = move || Box::new(BrokenStorage::new(defect)) as Box<dyn Storage>;
     let outcome = std::thread::spawn(move || check(&factory)).join();
-    match outcome {
-        Err(_) => {}
-        Ok(()) => {
-            panic!(
-                "{check_name} passed against a backend that {defect:?} — the check does not bite"
-            );
-        }
-    }
+    let Err(payload) = outcome else {
+        panic!("{check_name} passed against a backend that {defect:?} — the check does not bite");
+    };
+    payload
+}
+
+/// Asserts that `check` rejects a backend carrying `defect`, and that its
+/// report names `invariant` — so the check fails for the defect it is meant to
+/// catch, not for an unrelated reason.
+fn must_reject_naming(
+    defect: Defect,
+    check: fn(&dyn Fn() -> Box<dyn Storage>),
+    check_name: &str,
+    invariant: &str,
+) {
+    let payload = must_reject(defect, check, check_name);
+    expect_report_names(payload.as_ref(), check_name, invariant);
+}
+
+/// Asserts that a check's panic `payload` names both `check_name` and
+/// `invariant`.
+fn expect_report_names(payload: &(dyn std::any::Any + Send), check_name: &str, invariant: &str) {
+    let report = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+        })
+        .unwrap_or_default();
+    assert!(
+        report.contains(check_name) && report.contains(invariant),
+        "{check_name} failed for another reason than `{invariant}`:\n{report}"
+    );
 }
 
 #[test]
@@ -96,12 +129,113 @@ fn every_headline_invariant_is_actually_enforced() {
         conformance::check_sync_limited_pages_fold_to_one_full_sync,
         "check_sync_limited_pages_fold_to_one_full_sync",
     );
+    must_reject_naming(
+        Defect::ReEmitsARefusedTransition,
+        conformance::check_refused_writes_leave_sync_at_the_head,
+        "check_refused_writes_leave_sync_at_the_head",
+        "a refused or lost write leaves no delta for a sync at the head",
+    );
+}
+
+/// An unsabotaged [`BrokenStorage`] leaves a sync at the head alone, so the
+/// rejection of [`Defect::ReEmitsARefusedTransition`] above is caused by that
+/// defect alone.
+#[test]
+fn an_unsabotaged_wrapper_leaves_sync_at_the_head() {
+    conformance::check_refused_writes_leave_sync_at_the_head(
+        &(|| Box::new(BrokenStorage::new(Defect::Nothing)) as Box<dyn Storage>),
+    );
 }
 
 /// The reference backend must, of course, still pass everything.
 #[test]
 fn the_reference_backend_passes_the_whole_suite() {
     super::run_all(&(|| Box::new(MemStorage::new()) as Box<dyn Storage>));
+}
+
+/// The factory type the location checks take.
+type Location = Box<dyn Fn() -> Box<dyn Storage>>;
+
+/// A location whose handles share one [`MemStorage`], each sabotaged by
+/// `defect`.
+fn shared_location(defect: Defect) -> Location {
+    let shared = Arc::new(MemStorage::new());
+    Box::new(move || Box::new(BrokenStorage::on(Arc::clone(&shared), defect)) as Box<dyn Storage>)
+}
+
+/// A location that keeps nothing: every handle opens a fresh, empty store, as
+/// a backend whose acknowledged writes never reach its file would.
+fn amnesiac_location() -> Location {
+    Box::new(|| Box::new(MemStorage::new()) as Box<dyn Storage>)
+}
+
+/// Asserts that the location check `check` panics against `location`, and
+/// that its report names `invariant` — so the check fails for the defect it is
+/// meant to catch, not for an unrelated reason.
+fn must_reject_location(
+    location: fn() -> Location,
+    check: fn(&dyn Fn() -> Location),
+    check_name: &str,
+    invariant: &str,
+) {
+    let outcome = std::thread::spawn(move || check(&location)).join();
+    let Err(payload) = outcome else {
+        panic!("{check_name} passed against a defective location — the check does not bite");
+    };
+    expect_report_names(payload.as_ref(), check_name, invariant);
+}
+
+/// Locations whose handles share one correct store pass every location check
+/// that does not need the catalog capability (which [`BrokenStorage`] lacks),
+/// so the rejections below are caused by their defects alone.
+#[test]
+fn a_correct_shared_location_passes_the_location_checks() {
+    let location = || shared_location(Defect::Nothing);
+    conformance::check_committed_state_survives_reopen(&location);
+    conformance::check_refused_writes_leave_nothing_after_reopen(&location);
+    conformance::check_two_handles_see_each_others_commits(&location);
+    conformance::check_handles_number_trials_race_free(&location);
+    conformance::check_exactly_one_handle_wins_a_transition(&location);
+}
+
+#[test]
+fn every_location_invariant_is_actually_enforced() {
+    must_reject_location(
+        amnesiac_location,
+        conformance::check_committed_state_survives_reopen,
+        "check_committed_state_survives_reopen",
+        "a handle on the location must read the study's configuration",
+    );
+    must_reject_location(
+        || shared_location(Defect::WritesParamsOneByOne),
+        conformance::check_refused_writes_leave_nothing_after_reopen,
+        "check_refused_writes_leave_nothing_after_reopen",
+        "a reopened handle observes the study exactly as it was before the refused",
+    );
+    must_reject_location(
+        amnesiac_location,
+        conformance::check_two_handles_see_each_others_commits,
+        "check_two_handles_see_each_others_commits",
+        "a second handle must read a study the first one created",
+    );
+    must_reject_location(
+        || shared_location(Defect::SkipsATrialNumber),
+        conformance::check_handles_number_trials_race_free,
+        "check_handles_number_trials_race_free",
+        "handles creating trials at once observe every number exactly once",
+    );
+    must_reject_location(
+        amnesiac_location,
+        conformance::check_study_catalog_create_if_empty_is_atomic_across_handles,
+        "check_study_catalog_create_if_empty_is_atomic_across_handles",
+        "exactly one handle creates the study",
+    );
+    must_reject_location(
+        || shared_location(Defect::ReportsALostRaceAsAnError),
+        conformance::check_exactly_one_handle_wins_a_transition,
+        "check_exactly_one_handle_wins_a_transition",
+        "a contended transition is Ok(true) or Ok(false), never an error",
+    );
 }
 
 #[test]
@@ -118,6 +252,9 @@ fn locator_rejects_a_backend_without_the_catalog_capability() {
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Defect {
+    /// Sabotages nothing: the correct shared location the location checks are
+    /// calibrated against.
+    Nothing,
     /// Leaves a gap in the per-study trial numbering.
     SkipsATrialNumber,
     /// Turns a lost `try_transition` race into an error.
@@ -146,6 +283,10 @@ enum Defect {
     /// Marks an exactly full page as truncated, so the caller always comes
     /// back for an empty page that the bound never cut off.
     ClaimsMoreOnAFullPage,
+    /// Bumps an unfinished trial's sync sequence when a transition on it is
+    /// lost or refused, so a reader at the head is handed the untouched trial
+    /// again.
+    ReEmitsARefusedTransition,
 }
 
 /// A [`MemStorage`](crate::storage::MemStorage) with exactly one invariant
@@ -153,7 +294,7 @@ enum Defect {
 #[cfg(test)]
 #[derive(Debug)]
 struct BrokenStorage {
-    inner: MemStorage,
+    inner: Arc<MemStorage>,
     defect: Defect,
     creations: AtomicU64,
 }
@@ -161,8 +302,22 @@ struct BrokenStorage {
 #[cfg(test)]
 impl BrokenStorage {
     fn new(defect: Defect) -> Self {
+        Self::on(Arc::new(MemStorage::new()), defect)
+    }
+
+    /// Bumps `trial`'s sync sequence without changing it, unless it is
+    /// finished: an empty batch is a write that alters nothing else.
+    fn touch_unfinished(&self, trial: TrialId) -> Result<()> {
+        if self.inner.get_trial(trial)?.state.is_finished() {
+            return Ok(());
+        }
+        self.inner.write_params(trial, &[])
+    }
+
+    /// One more handle on `inner`, which other handles may share.
+    fn on(inner: Arc<MemStorage>, defect: Defect) -> Self {
         Self {
-            inner: MemStorage::new(),
+            inner,
             defect,
             creations: AtomicU64::new(0),
         }
@@ -177,6 +332,28 @@ impl Storage for BrokenStorage {
 
     fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
         self.inner.study_config(study)
+    }
+
+    fn study_user_attrs(&self, study: StudyId) -> Result<crate::attrs::UserAttrs> {
+        self.inner.study_user_attrs(study)
+    }
+
+    fn set_study_user_attr(
+        &self,
+        study: StudyId,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<()> {
+        self.inner.set_study_user_attr(study, key, value)
+    }
+
+    fn set_trial_user_attr(
+        &self,
+        trial: TrialId,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<()> {
+        self.inner.set_trial_user_attr(trial, key, value)
     }
 
     fn create_trial(
@@ -200,7 +377,13 @@ impl Storage for BrokenStorage {
     }
 
     fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
-        let outcome = self.inner.try_transition(trial, from, to)?;
+        let outcome = self.inner.try_transition(trial, from, to);
+        if self.defect == Defect::ReEmitsARefusedTransition
+            && !outcome.as_ref().is_ok_and(|won| *won)
+        {
+            self.touch_unfinished(trial)?;
+        }
+        let outcome = outcome?;
         if !outcome && self.defect == Defect::ReportsALostRaceAsAnError {
             return Err(Error::LostRace);
         }

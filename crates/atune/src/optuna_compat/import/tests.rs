@@ -1166,6 +1166,7 @@ fn a_non_boolean_log_attribute_is_malformed() {
 }
 
 include!("tests/replay_rules.rs");
+include!("tests/conversion_pins.rs");
 
 #[test]
 fn study_system_attrs_and_unknown_op_codes_are_counted_skips() {

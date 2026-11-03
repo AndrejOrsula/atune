@@ -19,6 +19,7 @@
 )]
 
 mod finalization;
+mod location;
 mod ownership;
 mod runner;
 mod state_compatibility;
@@ -33,9 +34,10 @@ pub use finalization::{
     check_fail_stale_outbox_atomicity, check_finalized_state, check_outbox_atomic_intent,
     check_outbox_fault_order_and_replay, check_terminal_atomicity,
 };
+pub use location::{check_budget_is_global_across_handles, check_one_owner_across_handles};
 pub use ownership::{
-    check_abandon, check_budget_concurrency, check_claim_and_heartbeat, check_constraint_arity,
-    check_pause_and_reclaim_epoch, check_pause_with_state_atomicity,
+    check_abandon, check_batched_renewal, check_budget_concurrency, check_claim_and_heartbeat,
+    check_constraint_arity, check_pause_and_reclaim_epoch, check_pause_with_state_atomicity,
     check_raw_mutators_reject_lifecycle_records, check_renew_vs_stale_fail_race,
     check_stale_token_rejection,
 };

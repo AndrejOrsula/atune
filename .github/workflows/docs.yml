@@ -54,8 +54,14 @@ on:
 # `cancel-in-progress: true`, a second dispatch could kill the first
 # mid-`mike deploy --push`, or between that push and `mike set-default --push`,
 # leaving `gh-pages` with a new version and a stale root redirect.
+#
+# Push runs are keyed by commit: a group holds one running and one
+# pending run, so with pushes grouped by branch a later push replaced an
+# earlier commit's pending run whatever `cancel-in-progress` says. A push run
+# never deploys, so its own group cannot race a deploy; releases and
+# dispatches keep the ref group, and the job-level group serialises `deploy`.
 concurrency:
-  group: "${{ github.workflow }} @ ${{ github.event.pull_request.head.label || github.head_ref || github.ref }}"
+  group: "${{ github.workflow }} @ ${{ github.event_name == 'push' && github.sha || github.event.pull_request.head.label || github.head_ref || github.ref }}"
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:

@@ -9,11 +9,11 @@ use syn::visit::{self, Visit};
 use syn::{Attribute, Item, Meta, Token};
 
 /// Maximum number of `#[expect(...)]` attributes.
-const EXPECT_CEILING: usize = 432;
+const EXPECT_CEILING: usize = 428;
 /// Maximum number of `too_many_lines` expectations.
-const TOO_MANY_LINES_CEILING: usize = 61;
+const TOO_MANY_LINES_CEILING: usize = 59;
 /// Maximum production `too_many_lines` expectations.
-const PRODUCTION_TOO_MANY_LINES_CEILING: usize = 32;
+const PRODUCTION_TOO_MANY_LINES_CEILING: usize = 30;
 
 /// A ceiling's constant name, the count it bounds, and its value.
 type Ceiling = (&'static str, fn(&Counts) -> usize, usize);
@@ -430,7 +430,10 @@ fn count_file(file: &syn::File, test_file: bool) -> Result<Counts, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Counts, EXPECT_CEILING, check_sources, count_sources};
+    use super::{
+        Counts, EXPECT_CEILING, PRODUCTION_TOO_MANY_LINES_CEILING, TOO_MANY_LINES_CEILING,
+        check_sources, count_sources,
+    };
     use std::path::{Path, PathBuf};
     fn pair(path: &str, text: &str) -> (PathBuf, String) {
         (PathBuf::from(path), text.to_owned())
@@ -449,9 +452,11 @@ mod tests {
     }
     #[test]
     fn baseline_at_ceiling_passes() {
-        let production = "#[expect(clippy::too_many_lines)] fn a() {}\n".repeat(32);
-        let tests = "#[expect(clippy::too_many_lines)] fn a() {}\n".repeat(29)
-            + &"#[expect(unused)] fn b() {}\n".repeat(EXPECT_CEILING - 61);
+        let production = "#[expect(clippy::too_many_lines)] fn a() {}\n"
+            .repeat(PRODUCTION_TOO_MANY_LINES_CEILING);
+        let tests = "#[expect(clippy::too_many_lines)] fn a() {}\n"
+            .repeat(TOO_MANY_LINES_CEILING - PRODUCTION_TOO_MANY_LINES_CEILING)
+            + &"#[expect(unused)] fn b() {}\n".repeat(EXPECT_CEILING - TOO_MANY_LINES_CEILING);
         assert!(
             check_sources(vec![
                 pair("src/lib.rs", &production),

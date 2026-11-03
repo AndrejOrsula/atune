@@ -157,6 +157,56 @@ fn replay_equal_infeasible_violations_break_ties_by_trial_number() {
     );
 }
 
+/// A raw view's front may hold feasible candidates of two declared widths.
+/// Each width ranks by objective, here a scramble of the trial
+/// number, so ordering across widths by trial number made cycles, and the
+/// from-scratch sort panicked ("does not correctly implement a total order")
+/// once the front passed 20 members. The total order ranks the wider
+/// declaration first: the top set is the width-2 candidates' best, every one
+/// pressing `x`'s upper bound, where the width-1 candidates sit at `x = 50`.
+#[test]
+fn a_ragged_width_front_ranks_the_wider_declaration_first() {
+    let policy = SpacePolicy::new()
+        .insert("x", Open::new_with_linear(0.0..=100.0).up())
+        .unwrap();
+    let mut view = view(vec![Direction::Minimize]);
+    for number in 0..32_u32 {
+        // Width 2 for numbers 2 and 3 modulo 4, width 1 for the rest; the
+        // objective is `7n mod 32`, a permutation.
+        let wide = number % 4 >= 2;
+        let (value, constraints) = if wide {
+            (99.5, vec![-1.0, -1.0])
+        } else {
+            (50.0, vec![-1.0])
+        };
+        let objective = f64::from(number * 7 % 32);
+        let mut trial = done(number.into(), objective, "x", ParamValue::F64(value));
+        trial.constraints = constraints;
+        view.upsert(trial);
+    }
+
+    let widened = widen(&policy, &view, crate::space::SpaceSchema::new()).unwrap();
+    assert_eq!(
+        widened.distribution("x"),
+        Some(&Distribution::Float {
+            low: 0.0,
+            high: 200.0,
+            log: false,
+            step: None
+        }),
+        "the width-2 best press the upper bound"
+    );
+    let mut replay = GrowthReplay::new(&policy, view.directions());
+    replay.advance(&view);
+    // The width-2 numbers whose `7n mod 32` is 1, 2, 5, 6, 9, 10, 13, 14;
+    // 8 of 32.
+    assert_eq!(
+        replay.top_set(Direction::Minimize),
+        [23, 14, 19, 10, 15, 6, 11, 2],
+        "the wider declaration's best, by objective"
+    );
+}
+
 #[test]
 fn purity_and_stability_hold_and_warm_equals_cold_across_a_gap_fill() {
     let (policy, view) = pressed_view();
@@ -1028,13 +1078,6 @@ mod top_set_property {
     /// Cases of the long-study property, each a few hundred replays.
     const LARGE_CASES: u32 = 32;
 
-    /// At most this many trials in a ragged study. Across declared widths
-    /// [`quality_cmp`] is no total order, and the from-scratch sort both
-    /// sides use panics on that once the front outgrows the standard
-    /// library's 20-element insertion sort: a defect of the replay before
-    /// the incremental implementation, recorded rather than fixed here.
-    const RAGGED_TRIALS: usize = 20;
-
     /// Objectives with ties, signed zeros, infinities and `NaN`.
     const OBJECTIVES: [f64; 8] = [
         -1.0,
@@ -1114,9 +1157,7 @@ mod top_set_property {
                     prop::sample::select(vec![0.0, 50.0, 99.5]),
                 );
                 prop::collection::vec(trial, trials.clone()).prop_map(move |rows| {
-                    let limit = if ragged { RAGGED_TRIALS } else { usize::MAX };
                     rows.into_iter()
-                        .take(limit)
                         .map(|(state, objective, mut constraints, declared, own, x)| {
                             let len = match (ragged, declared) {
                                 (true, _) => own,

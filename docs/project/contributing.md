@@ -113,7 +113,8 @@ The Rust workflow also runs these checks, which are not numbered local gates:
   on `GUI_RUST`, with the pinned `cargo-llvm-cov` in `CARGO_LLVM_COV`: the
   `coverage` job writes the line, region and function totals to the run's step
   summary and never fails the run, because coverage has no floor; read a drop
-  there, since no gate catches it
+  there, since no gate catches it. When no totals appear, nothing was
+  measured, and the job (never the run) fails to say so
 
 Python lock freshness is checked in CI by
 `python3 docs/_build/check_requirements_lock.py` (`docs.yml`) and

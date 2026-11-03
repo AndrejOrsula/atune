@@ -63,6 +63,7 @@ fn an_optimize_run_records_its_claim_and_outbox_measurements() {
         fn exit(&self, _span: &tracing::span::Id) {}
     }
 
+    crate::telemetry::tests::open_global_gates();
     let seen = Seen::default();
     let rows = StdArc::clone(&seen.metrics);
     tracing::subscriber::with_default(seen, || {

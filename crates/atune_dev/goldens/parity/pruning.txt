@@ -23,5 +23,5 @@ seed: 42
 trials: 60
 sampler: Tpe
 best.number: 48
-best.value: 0.2968204036530273
-best.param.x: 0.0005241073567310197
+best.value: 0.29682041770073536
+best.param.x: 0.0005241214044391044

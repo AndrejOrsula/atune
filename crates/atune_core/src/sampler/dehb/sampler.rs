@@ -1,12 +1,13 @@
 use super::de::BoundaryFix;
 use super::state::{DehbState, Job, Schedule, ScheduleCursor, SubPop};
+use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::sampler::{Random, Sampler, SamplerState};
 use crate::scheduler::DEFAULT_REDUCTION_FACTOR;
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use crate::storage::StateBlob;
-use crate::study::{Direction, StudyView};
 use crate::trial::{FrozenTrial, TrialMeta};
+use crate::view::StudyView;
 use std::sync::{Mutex, MutexGuard};
 
 /// The default DE scale factor `F` in the rand/1 mutation `x_r1 + F·(x_r2 −

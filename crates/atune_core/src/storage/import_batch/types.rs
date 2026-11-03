@@ -18,7 +18,7 @@ pub struct ImportBatch {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImportStudy {
     /// The complete study configuration.
-    pub config: crate::study::StudyConfig,
+    pub config: crate::study_data::StudyConfig,
     /// Portable user-owned study attributes.
     pub user_attrs: UserAttrs,
 }

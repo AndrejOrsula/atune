@@ -299,6 +299,48 @@ fn finite_overflow_violations_keep_their_order_in_pareto_and_quality_ranking() {
     );
 }
 
+/// Across declared widths the wider declaration ranks first, before
+/// feasibility, objective and trial number, as any declaration ranks before
+/// none; one width keeps its own order.
+#[test]
+fn quality_ranks_a_wider_constraint_declaration_first() {
+    use core::cmp::Ordering::{Greater, Less};
+    let directions = [Minimize];
+    let (good, bad) = ([0.0], [9.0]);
+    let narrow_feasible = Point::new(&good, &[-1.0]);
+    let wide_infeasible = Point::new(&bad, &[1.0, 1.0]);
+    assert_eq!(
+        quality_cmp(wide_infeasible, 1, narrow_feasible, 0, &directions),
+        Less
+    );
+    assert_eq!(
+        quality_cmp(narrow_feasible, 0, wide_infeasible, 1, &directions),
+        Greater
+    );
+    assert_eq!(
+        quality_cmp(
+            Point::new_with_unconstrained(&good),
+            0,
+            Point::new(&bad, &[1.0]),
+            1,
+            &directions
+        ),
+        Greater,
+        "any declaration before none"
+    );
+    assert_eq!(
+        quality_cmp(
+            Point::new(&good, &[-1.0]),
+            1,
+            narrow_feasible,
+            0,
+            &directions
+        ),
+        Greater,
+        "one width: objective, then trial number"
+    );
+}
+
 #[test]
 fn violation_comparison_is_transitive_exact_on_overflow_and_preserves_normal_ties() {
     let low = [1.0e308, 1.0e308];
@@ -1151,6 +1193,89 @@ mod constraint_front_property {
                 constraint_front_indices(&constraints),
                 pairwise_front(&constraints)
             );
+        }
+    }
+}
+
+/// [`quality_cmp`] is a total order over every candidate a raw view can
+/// hold, ragged constraint widths included: reflexive in its equal
+/// answer, antisymmetric, and transitive in both its strict and its equal
+/// answers, which is what a sort needs.
+mod quality_order_property {
+    use crate::pareto::{Point, quality_cmp};
+    use crate::study::Direction;
+    use core::cmp::Ordering;
+    use proptest::prelude::*;
+
+    /// Objectives with ties, signed zeros, infinities and `NaN`.
+    const OBJECTIVES: [f64; 7] = [
+        -1.0,
+        -0.0,
+        0.0,
+        1.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+
+    /// Constraint values reaching every branch of the constraint layer.
+    const CONSTRAINTS: [f64; 8] = [
+        -1.0,
+        -0.0,
+        0.5,
+        1.0,
+        1e308,
+        f64::MAX,
+        f64::NAN,
+        f64::INFINITY,
+    ];
+
+    /// One candidate: objective, constraint row of width 0 to 3, trial number.
+    fn candidates() -> impl Strategy<Value = Vec<(f64, Vec<f64>, u64)>> {
+        prop::collection::vec(
+            (
+                prop::sample::select(OBJECTIVES.to_vec()),
+                prop::collection::vec(prop::sample::select(CONSTRAINTS.to_vec()), 0..=3),
+                0_u64..6,
+            ),
+            1..10,
+        )
+    }
+
+    proptest! {
+        #[test]
+        fn quality_cmp_is_a_total_order_across_ragged_widths(
+            candidates in candidates(),
+            maximize in any::<bool>(),
+        ) {
+            let directions = [if maximize { Direction::Maximize } else { Direction::Minimize }];
+            let cmp = |i: usize, j: usize| {
+                let ((a, a_row, a_trial), (b, b_row, b_trial)) = (&candidates[i], &candidates[j]);
+                quality_cmp(
+                    Point::new(core::slice::from_ref(a), a_row),
+                    *a_trial,
+                    Point::new(core::slice::from_ref(b), b_row),
+                    *b_trial,
+                    &directions,
+                )
+            };
+            let n = candidates.len();
+            for i in 0..n {
+                prop_assert_eq!(cmp(i, i), Ordering::Equal);
+                for j in 0..n {
+                    prop_assert_eq!(cmp(i, j), cmp(j, i).reverse(), "antisymmetric");
+                    for k in 0..n {
+                        let (ij, jk, ik) = (cmp(i, j), cmp(j, k), cmp(i, k));
+                        if ij == jk {
+                            prop_assert_eq!(ik, ij, "transitive");
+                        } else if ij == Ordering::Equal {
+                            prop_assert_eq!(ik, jk, "equal members rank alike");
+                        } else if jk == Ordering::Equal {
+                            prop_assert_eq!(ik, ij, "equal members rank alike");
+                        }
+                    }
+                }
+            }
         }
     }
 }

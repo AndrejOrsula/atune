@@ -420,6 +420,67 @@ study.optimize(objective, n_trials=2)
     });
 }
 
+/// A `KeyboardInterrupt` or `SystemExit` raised by a callback ends an
+/// unbounded run after the trial that raised it and re-raises verbatim, as an
+/// objective's does; any other callback exception still lets the run continue.
+/// The objective stops the run itself after `SAFETY` calls, so a run the
+/// interrupt fails to stop ends there instead of running forever.
+#[test]
+fn an_interrupting_callback_ends_an_unbounded_run() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"interrupting_callback",
+            cr#"
+import atune
+SAFETY = 20
+def run(error):
+    study = atune.create_study(direction="minimize", seed=0)
+    calls = {"objective": 0, "callback": 0}
+    def objective(trial):
+        calls["objective"] += 1
+        if calls["objective"] == SAFETY:
+            study.stop()
+        return trial.suggest_float("x", 0.0, 1.0)
+    def callback(_study, _trial):
+        calls["callback"] += 1
+        raise error
+    try:
+        study.optimize(objective, n_trials=None, callbacks=[callback])
+    except BaseException as raised:
+        outcome = (type(raised).__name__, raised is error)
+    else:
+        outcome = ("nothing", False)
+    return (len(study.trials), calls["objective"], calls["callback"]) + outcome
+interrupt = run(KeyboardInterrupt("callback interrupt"))
+exit = run(SystemExit(3))
+other = run(ValueError("callback boom"))
+"#,
+        );
+        let outcome = |name: &str| -> (usize, usize, usize, String, bool) {
+            module.getattr(name).unwrap().extract().unwrap()
+        };
+        assert_eq!(
+            outcome("interrupt"),
+            (1, 1, 1, "KeyboardInterrupt".to_owned(), true),
+            "(trials, objective calls, callback calls, raised, verbatim): a callback's \
+             KeyboardInterrupt must end the run after its trial and re-raise"
+        );
+        assert_eq!(
+            outcome("exit"),
+            (1, 1, 1, "SystemExit".to_owned(), true),
+            "a callback's SystemExit must end the run after its trial and re-raise"
+        );
+        assert_eq!(
+            outcome("other"),
+            (20, 20, 20, "ValueError".to_owned(), true),
+            "any other callback exception lets the run continue to the safety stop, then \
+             re-raises"
+        );
+    });
+}
+
 /// 46. `Study.stop()` from inside a **callback** ends the run, with
 ///     `n_trials=None` — the two features that only compose if the callback runs
 ///     before the next `ask`.

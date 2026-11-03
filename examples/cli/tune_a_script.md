@@ -161,3 +161,43 @@ best trial #[..]: f = [..]
   kp = [..]
 
 ```
+
+### Model-based samplers
+
+`--sampler` chooses how each trial's values are proposed; the rest of the
+command line stays as it is. Besides `tpe`, `random`, `qmc` and `grid`, two
+samplers build an explicit model of the objective, which suits a handful of
+continuous knobs and a program that is expensive to run:
+
+- **`gp`** fits a Gaussian process to the finished trials and proposes the
+  point with the best expected improvement. Like `tpe`, it starts with ten
+  independent draws.
+- **`cmaes`** adapts a multivariate normal search distribution, generation by
+  generation, after one independent draw. It keeps that distribution in the
+  study file, so a resumed run continues it rather than starting over.
+
+Both propose their values out of floating-point linear algebra, so this page
+does not pin the winning values; `[..]` marks them, as above:
+
+```console
+$ atune run --study gp.atj --trials 12 --seed 7 --sampler gp --param 'kp=uniform(0.05, 1.0)' \
+>   --param 'ki=loguniform(1e-4, 1e-1)' -- ./thermostat.sh --kp={kp} --ki={ki}
+atune run: study `gp` (new), 12 trials on 1 worker(s), sampler gp
+atune run: done — 12 trial(s): 12 complete, 0 pruned, 0 failed
+best trial #[..]: f = [..]
+  ki = [..]
+  kp = [..]
+
+$ atune run --study cmaes.atj --trials 12 --seed 7 --sampler cmaes --param 'kp=uniform(0.05, 1.0)' \
+>   --param 'ki=loguniform(1e-4, 1e-1)' -- ./thermostat.sh --kp={kp} --ki={ki}
+atune run: study `cmaes` (new), 12 trials on 1 worker(s), sampler cmaes
+atune run: done — 12 trial(s): 12 complete, 0 pruned, 0 failed
+best trial #[..]: f = [..]
+  ki = [..]
+  kp = [..]
+
+```
+
+`atune run` keeps every trial on the no-op scheduler: a child process reports
+only its final value, and a pruning scheduler acts on intermediate reports. A
+program that knows it is losing can still stop itself with exit status `42`.

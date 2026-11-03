@@ -1,13 +1,14 @@
 //! The in-house Wilcoxon signed-rank statistic and the [`WilcoxonPruner`]
 //! built on it.
 
+use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::id::TrialId;
-use crate::sampler::tpe::math;
 use crate::scheduler::rung;
 use crate::scheduler::{Command, Decision, Scheduler, SchedulerState};
-use crate::study::{Direction, StudyView};
+use crate::special::norm_cdf;
 use crate::trial::{FrozenTrial, TrialMeta};
+use crate::view::StudyView;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -68,7 +69,7 @@ impl WilcoxonReport {
                 self.w_minus
             };
             let z = (w_worse - self.mean() - 0.5) / variance.sqrt();
-            1.0 - normal_cdf(z)
+            1.0 - norm_cdf(z)
         } else {
             // A degenerate sample (no ranks, or fully tied) carries no evidence.
             1.0
@@ -201,12 +202,6 @@ fn validate_alpha(alpha: f64) -> Result<()> {
 )]
 fn count(n: usize) -> f64 {
     n as f64
-}
-
-/// The standard normal CDF via TPE's Abramowitz & Stegun 7.1.26 error function
-/// (absolute error < 1.5e-7 — ample for a `p`-value threshold).
-pub(super) fn normal_cdf(z: f64) -> f64 {
-    0.5 * (1.0 + math::erf(z / core::f64::consts::SQRT_2))
 }
 
 // ---------------------------------------------------------------- WilcoxonPruner

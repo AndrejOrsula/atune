@@ -50,6 +50,8 @@ mod growth;
 mod identity;
 mod lease;
 mod optimize;
+mod outbox_group;
+mod outbox_walk;
 mod queries;
 mod reevaluation;
 mod retry;

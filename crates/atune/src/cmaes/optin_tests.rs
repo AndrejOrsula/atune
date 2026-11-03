@@ -936,7 +936,8 @@ fn separable_diagonal_update_matches_reference_formula() {
 /// inverse, at textbook values and round-tripping each other.
 #[test]
 fn the_normal_helpers_are_calibrated() {
-    // The erfc fit's fractional error is below 1.2e-7 (Numerical Recipes).
+    // The shared `Φ` (`atune_core::special`) is far inside this bound; the
+    // full-precision accuracy test lives with it.
     let relative = |got: f64, want: f64| ((got - want) / want).abs();
     assert!(relative(margin::norm_cdf(0.0), 0.5) < 1.2e-7);
     assert!(relative(margin::norm_cdf(1.959_963_984_540_054), 0.975) < 1.2e-7);

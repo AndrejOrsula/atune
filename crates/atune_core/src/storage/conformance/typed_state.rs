@@ -13,7 +13,8 @@ use crate::storage::{
     ClaimRequest, ClaimTarget, Cursor, FencedMutation, FencedMutationRequest,
     FinalizedStateRequest, Scope, StateBlob, Storage, TrialLifecycleStorage,
 };
-use crate::study::{Budget, RetryPolicy, Study, StudyConfig};
+use crate::study::{RetryPolicy, Study};
+use crate::study_data::{Budget, StudyConfig};
 use crate::trial::TrialState;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

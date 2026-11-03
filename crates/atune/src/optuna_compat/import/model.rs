@@ -8,11 +8,13 @@ use atune_core::error::Result;
 use atune_core::study::Direction;
 use serde_json::Value;
 
-use super::super::mapping::{OP_CREATE_STUDY, OP_CREATE_TRIAL, OP_SET_STUDY_USER_ATTR};
+use super::super::mapping::{
+    OP_CREATE_STUDY, OP_CREATE_TRIAL, OP_SET_STUDY_USER_ATTR, STATE_COMPLETE, STATE_FAIL,
+    STATE_PRUNED, STATE_RUNNING, direction_from_code,
+};
 use super::importer;
 use super::importer::{
     IMPORT_MODEL_BYTES_RESOURCE, IMPORT_MODEL_ENTRIES_RESOURCE, ImportOptions, ImportReport,
-    STATE_COMPLETE, STATE_FAIL, STATE_PRUNED, STATE_RUNNING,
 };
 use super::input;
 
@@ -1069,17 +1071,15 @@ fn parse_directions(
     admission.admit_json_array(array)?;
     let mut directions = Vec::with_capacity(array.len());
     for entry in array {
-        directions.push(match entry.as_i64() {
-            Some(2) => Direction::Maximize,
-            Some(1) => Direction::Minimize,
-            Some(other) => {
-                return Err(importer::incompatible(
-                    "study direction",
-                    format!("unknown Optuna direction code {other}"),
-                ));
-            }
-            None => return Err(importer::malformed("study direction is not an integer")),
-        });
+        let code = entry
+            .as_i64()
+            .ok_or_else(|| importer::malformed("study direction is not an integer"))?;
+        directions.push(direction_from_code(code).ok_or_else(|| {
+            importer::incompatible(
+                "study direction",
+                format!("unknown Optuna direction code {code}"),
+            )
+        })?);
     }
     Ok(directions)
 }

@@ -2,6 +2,7 @@
 //! incompatible or malformed seam-state headers without partial effects.
 
 use super::support;
+use crate::direction::Direction;
 use crate::error::Error;
 use crate::id::{StudyId, TrialId, WorkerId};
 use crate::storage::lifecycle::{
@@ -12,7 +13,6 @@ use crate::storage::{
     Cursor, FinalizationIntent, OutboxAdvanceRequest, OutboxEffectIntent, OutboxKey, OutboxPhase,
     ReplacementSpec, Scope, StateBlob, Storage,
 };
-use crate::study::Direction;
 use crate::trial::TrialState;
 
 #[derive(Clone, Copy, Debug)]

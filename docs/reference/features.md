@@ -47,7 +47,7 @@ Enables `atune_core/conformance`.
 
 In-house GP-EI (logEI) sampler. A Matérn-5/2 Gaussian process over the `[0, 1]^d` unit hypercube with a `faer` Cholesky and the numerically-stable analytic Log Expected Improvement (Ament et al. 2023). Off by default because `faer`, the linear-algebra dependency it needs, is the heaviest thing in the graph.
 
-Enables `dep:faer`, `dep:libm`, `dep:rand`, `dep:rand_chacha`, `dep:serde`.
+Enables `dep:faer`, `dep:rand`, `dep:rand_chacha`, `dep:serde`.
 
 ### `pb2`
 
@@ -77,9 +77,9 @@ Enables `system`, `dep:rusqlite`, `dep:serde`, `dep:serde_json`.
 
 ### `importance`
 
-In-house PED-ANOVA hyperparameter-importance analysis: the `atune::importance` module, computing closed-form, deterministic importances over completed trials. It lives in the facade, not `atune_core`, only because it wants a high-accuracy `erf`; `libm` supplies it (a Rust port of the same FDLIBM routine C's `math.erf` reduces to, which is what makes the importances match Optuna's `PedAnovaImportanceEvaluator` to floating-point precision). `libm` is pure Rust with no further edges and is pulled in only by this feature, so a default or `--no-default-features` build never compiles it.
+In-house PED-ANOVA hyperparameter-importance analysis: the `atune::importance` module, computing closed-form, deterministic importances over completed trials. It needs no dependency of its own: its `Φ` is `atune_core`'s shared `special::norm_cdf`, built on `libm`'s port of the same FDLIBM routine C's `erf`/`erfc` reduce to, which is what makes the importances match Optuna's `PedAnovaImportanceEvaluator` to floating-point precision.
 
-Enables `dep:libm`.
+Enables no other feature and pulls no dependency.
 
 ### `diagnose`
 

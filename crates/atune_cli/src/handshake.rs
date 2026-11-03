@@ -31,6 +31,7 @@ mod tests {
             crate::cli::SamplerKind::Random,
             crate::cli::SamplerKind::Tpe,
             crate::cli::SamplerKind::Qmc,
+            crate::cli::SamplerKind::Gp,
         ] {
             let sampler = crate::common::build_sampler(kind, None).unwrap();
             pending_session::reject_stateful_script_sampler(&sampler).unwrap();

@@ -52,7 +52,7 @@ use crate::storage::{
     ReplacementOutcome, Scope, SnapshotConsistency, SnapshotRequest, StateBlob, StorageSnapshot,
     StudyCreateOutcome, StudyLoadOutcome, StudySummary, SyncPage,
 };
-use crate::study::StudyConfig;
+use crate::study_data::StudyConfig;
 use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};

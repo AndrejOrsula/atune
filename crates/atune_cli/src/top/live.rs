@@ -723,6 +723,31 @@ mod tests {
         assert!(text.contains("no history yet"), "{text}");
     }
 
+    /// A study whose only complete trial scored NaN has no best, and `top`
+    /// says why instead of denying the completed trial its header counts.
+    #[test]
+    fn a_nan_only_study_explains_why_it_has_no_best() {
+        let config = StudyConfig::new("nan").with_seed(1);
+        let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
+        let mut trial = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), STUDY, 0);
+        trial.state = TrialState::Complete;
+        trial.values = Some(vec![f64::NAN]);
+        view.upsert(trial);
+        let summary = StudySummary::new(&config, &view);
+        assert_eq!(summary.counts.complete, 1);
+        assert!(summary.best.is_none());
+
+        let area = Rect::new(0, 0, 80, 20);
+        let mut buf = Buffer::empty(area);
+        super::super::render::render_into(&mut buf, area, &summary, 1000);
+        let text = buffer_text(&buf);
+        assert!(
+            text.contains("no best trial: no completed trial has a non-NaN objective value"),
+            "{text}"
+        );
+        assert!(!text.contains("no completed trials yet"), "{text}");
+    }
+
     #[test]
     fn spark_bars_rise_toward_the_optimum() {
         // Maximize: an improving curve → non-decreasing bars, best is tallest.

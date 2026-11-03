@@ -1,8 +1,8 @@
 use super::StudyView;
+use crate::direction::Direction;
 use crate::error::Error;
 use crate::id::{StudyId, TrialId, TrialNumber};
 use crate::storage::Cursor;
-use crate::study::Direction;
 use crate::trial::{FrozenTrial, TrialDelta, TrialState};
 use std::collections::BTreeMap;
 

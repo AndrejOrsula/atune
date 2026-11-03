@@ -1,8 +1,8 @@
+use super::{ResourceUnit, ScriptedSchedulerCapability};
+use crate::direction::Direction;
 use crate::error::{Error, Result};
-use crate::scheduler::ScriptedSchedulerCapability;
 use crate::seed_protocol::{Aggregate, MAX_FAN_WIDTH, SeedProtocol};
 use crate::space::SpaceSchema;
-use crate::study::{Direction, ResourceUnit};
 use serde::{Deserialize, Serialize};
 
 /// Everything a study is created from.

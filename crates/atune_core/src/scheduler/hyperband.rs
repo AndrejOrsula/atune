@@ -16,8 +16,8 @@ use super::asha::AshaPruner;
 use super::rung::{self, RungLadder};
 use crate::error::Result;
 use crate::id::TrialNumber;
-use crate::study::StudyView;
 use crate::trial::TrialMeta;
+use crate::view::StudyView;
 
 /// Asynchronous Hyperband: a fan of [`AshaPruner`] brackets over one ladder.
 ///
@@ -224,10 +224,11 @@ impl Scheduler for HyperbandPruner {
 mod tests {
     use super::super::rung;
     use super::HyperbandPruner;
+    use crate::direction::Direction;
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::scheduler::{Decision, Scheduler};
-    use crate::study::{Direction, StudyView};
     use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+    use crate::view::StudyView;
 
     const STUDY: StudyId = StudyId::new(1);
 

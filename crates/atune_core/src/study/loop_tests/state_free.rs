@@ -458,6 +458,7 @@ fn a_report_overlapping_a_callback_waits_and_keeps_its_decision() {
     let study = &study;
     let finishing = study.ask().unwrap().unwrap();
     let mut reporting = study.ask().unwrap().unwrap();
+    crate::telemetry::tests::open_global_gates();
     let capture = StudyEvents::default();
     let seen = Arc::clone(&capture.seen);
 
@@ -554,6 +555,7 @@ fn a_report_from_inside_a_callback_is_dropped_and_warned() {
     let finishing = study.ask().unwrap().unwrap();
     let reporting = study.ask().unwrap().unwrap();
     IN_CALLBACK.with_borrow_mut(|parked| *parked = Some(reporting));
+    crate::telemetry::tests::open_global_gates();
     let capture = StudyEvents::default();
     let seen = Arc::clone(&capture.seen);
 

@@ -80,8 +80,8 @@ use crate::error::{Error, Result};
 use crate::sampler::Random;
 use crate::seed;
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
-use crate::study::StudyView;
 use crate::trial::TrialMeta;
+use crate::view::StudyView;
 
 /// Bits of resolution in a Sobol coordinate (`u32` direction numbers).
 const BITS: usize = 32;
@@ -761,8 +761,8 @@ mod tests {
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::sampler::{Random, Sampler};
     use crate::space::{Distribution, ParamSpec, ParamValue, SpaceSchema};
-    use crate::study::StudyView;
     use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+    use crate::view::StudyView;
     use std::collections::{BTreeMap, BTreeSet};
 
     const STUDY: StudyId = StudyId::new(1);

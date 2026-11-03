@@ -64,6 +64,18 @@ pub(super) fn fail_next_compaction_dir_sync() {
     FAIL_COMPACTION_DIR_SYNC.set(true);
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Heads this thread renamed into place: one per durable publication.
+    static PUBLICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The durable publications this thread made since the last call.
+#[cfg(test)]
+pub(super) fn take_publications() -> usize {
+    PUBLICATIONS.replace(0)
+}
+
 /// Wraps an I/O failure opening or inspecting the journal at `path`, before a
 /// [`Log`] exists to name it.
 fn path_io_error(path: &Path, err: &std::io::Error) -> Error {
@@ -1504,6 +1516,8 @@ impl Log {
             self.data = None;
             return Err(error);
         }
+        #[cfg(test)]
+        PUBLICATIONS.set(PUBLICATIONS.get() + 1);
         if durability == Durability::Record {
             // The rename has already committed. A directory-sync failure can
             // only leave the name less durable after a power loss; it cannot

@@ -64,8 +64,12 @@ mod wrappers;
 
 pub use api::{
     Command, Decision, FanReportMode, PopulationDecision, PopulationReport, PopulationReportMode,
-    RestartMode, Scheduler, SchedulerState, ScriptedSchedulerCapability,
+    Scheduler, SchedulerState,
 };
+// Defined beside the `StudyConfig` that records them; this module
+// stays their public path. `RestartMode` lives there so storage's outbox can
+// name it without importing `scheduler`.
+pub use crate::study_data::{RestartMode, ScriptedSchedulerCapability};
 pub use asha::{AshaPruner, DEFAULT_REDUCTION_FACTOR};
 pub use freeze_thaw::{
     DEFAULT_FREEZE_FACTOR, DEFAULT_KAPPA, DEFAULT_MIN_POINTS, FREEZE_THAW_BLOB_KIND,
@@ -98,8 +102,8 @@ mod tests {
     use crate::error::{Error, Result};
     use crate::id::{StudyId, TrialId};
     use crate::space::Assignment;
-    use crate::study::StudyView;
     use crate::trial::{FrozenTrial, TrialMeta};
+    use crate::view::StudyView;
 
     /// Proves the seam is implementable with only `on_report`.
     #[derive(Debug)]

@@ -43,6 +43,8 @@ pub(super) fn parse_sampler_kind(value: &str) -> CliResult<SamplerKind> {
         "tpe" => Ok(SamplerKind::Tpe),
         "qmc" => Ok(SamplerKind::Qmc),
         "grid" => Ok(SamplerKind::Grid),
+        "gp" => Ok(SamplerKind::Gp),
+        "cmaes" => Ok(SamplerKind::Cmaes),
         other => Err(CliError::usage(format!(
             "unsupported session sampler {other:?}"
         ))),
@@ -62,51 +64,15 @@ fn session_path(study: &Path) -> PathBuf {
 /// Reads the current-trial pointer, if a prior `ask` left one.
 ///
 /// A missing file is no current operation. Malformed/torn content fails loudly
-/// so a new ask cannot strand the record it used to identify.
+/// so a new ask cannot strand the record it used to identify. An empty file is
+/// another `ask`'s claim on a filesystem without hard links, about to be
+/// replaced by its record ([`publish_exclusive`]), or left by an `ask` killed
+/// in that instant; it fails loudly too, saying so.
 pub(super) fn read_session(study: &Path) -> CliResult<Option<ScriptSession>> {
-    let text = match std::fs::read_to_string(session_path(study)) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let Some(text) = read_pointer(&session_path(study))? else {
+        return Ok(None);
     };
-    let value: serde_json::Value = serde_json::from_str(&text)?;
-    let field = |name: &str| {
-        value
-            .get(name)
-            .ok_or_else(|| CliError::usage(format!("session record is missing `{name}`")))
-    };
-    let version = field("version")?
-        .as_u64()
-        .ok_or_else(|| CliError::usage("session record `version` is not an unsigned integer"))?;
-    if version != SESSION_VERSION {
-        return Err(CliError::usage(format!(
-            "unsupported session record version {version}; expected {SESSION_VERSION}"
-        )));
-    }
-    let number = |name: &str| -> CliResult<u64> {
-        field(name)?.as_u64().ok_or_else(|| {
-            CliError::usage(format!(
-                "session record `{name}` is not an unsigned integer"
-            ))
-        })
-    };
-    let storage = field("storage")?
-        .as_str()
-        .ok_or_else(|| CliError::usage("session record `storage` is not a string"))?
-        .to_owned();
-    let sampler = parse_sampler_kind(
-        field("sampler")?
-            .as_str()
-            .ok_or_else(|| CliError::usage("session record `sampler` is not a string"))?,
-    )?;
-    let session = ScriptSession {
-        storage,
-        study: StudyId::new(number("study")?),
-        trial: TrialId::new(number("trial")?),
-        worker: WorkerId::new(number("worker")?),
-        epoch: number("epoch")?,
-        sampler,
-    };
+    let session = parse_session(&serde_json::from_str(&text)?)?;
     if session.storage != canonical_storage_identity(study)? {
         return Err(CliError::usage(
             "session record belongs to a different journal path",
@@ -115,21 +81,82 @@ pub(super) fn read_session(study: &Path) -> CliResult<Option<ScriptSession>> {
     Ok(Some(session))
 }
 
+/// The pointer file's text, `None` if there is none, refusing an empty claim.
+fn read_pointer(path: &Path) -> CliResult<Option<String>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if text.is_empty() {
+        return Err(CliError::Runtime(format!(
+            "another `atune ask` is publishing a current trial for this study; rerun to join it, or remove {} if no `atune ask` is running",
+            path.display()
+        )));
+    }
+    Ok(Some(text))
+}
+
+/// Decodes a version-1 session record, whichever journal it names.
+fn parse_session(value: &serde_json::Value) -> CliResult<ScriptSession> {
+    require_session_version(value)?;
+    Ok(ScriptSession {
+        storage: record_string(value, "storage")?.to_owned(),
+        sampler: parse_sampler_kind(record_string(value, "sampler")?)?,
+        study: StudyId::new(record_number(value, "study")?),
+        trial: TrialId::new(record_number(value, "trial")?),
+        worker: WorkerId::new(record_number(value, "worker")?),
+        epoch: record_number(value, "epoch")?,
+    })
+}
+
+/// Refuses a session record of any version but [`SESSION_VERSION`].
+fn require_session_version(value: &serde_json::Value) -> CliResult<()> {
+    let version = record_number(value, "version")?;
+    if version != SESSION_VERSION {
+        return Err(CliError::usage(format!(
+            "unsupported session record version {version}; expected {SESSION_VERSION}"
+        )));
+    }
+    Ok(())
+}
+
+/// A session record field that must be present.
+fn record_field<'a>(value: &'a serde_json::Value, name: &str) -> CliResult<&'a serde_json::Value> {
+    value
+        .get(name)
+        .ok_or_else(|| CliError::usage(format!("session record is missing `{name}`")))
+}
+
+/// A session record field that must be an unsigned integer.
+fn record_number(value: &serde_json::Value, name: &str) -> CliResult<u64> {
+    record_field(value, name)?.as_u64().ok_or_else(|| {
+        CliError::usage(format!(
+            "session record `{name}` is not an unsigned integer"
+        ))
+    })
+}
+
+/// A session record field that must be a string.
+fn record_string<'a>(value: &'a serde_json::Value, name: &str) -> CliResult<&'a str> {
+    record_field(value, name)?
+        .as_str()
+        .ok_or_else(|| CliError::usage(format!("session record `{name}` is not a string")))
+}
+
 /// Records the trial a scripted `ask` just created, for the matching `tell`.
 ///
 /// The pointer is published without replacing an existing one. Two
 /// standalone `ask`s that both found no pointer race to publish here; the
 /// loser fails, and its caller retires the trial it claimed, instead of
-/// silently orphaning the winner's running trial. On a filesystem
-/// without hard links, publication falls back to the replacing `rename`.
+/// silently orphaning the winner's running trial. That holds on a
+/// filesystem without hard links too ([`publish_exclusive`]).
 ///
 /// # Errors
 ///
 /// [`CliError::Runtime`] if another `ask` published a pointer first;
 /// [`CliError::Io`] if the pointer file cannot be written.
 pub(super) fn write_session(study: &Path, session: &ScriptSession) -> CliResult<()> {
-    use std::io::Write as _;
-
     if session.storage != canonical_storage_identity(study)? {
         return Err(CliError::usage(
             "refusing to write a session for a different journal path",
@@ -145,40 +172,8 @@ pub(super) fn write_session(study: &Path, session: &ScriptSession) -> CliResult<
         "sampler": session.sampler.to_string(),
     }))?;
     let target = session_path(study);
-    let suffix = SESSION_TEMP_ID.fetch_add(1, Ordering::SeqCst);
-    let temp = target.with_file_name(format!(
-        "{}.tmp-{}-{suffix}",
-        target
-            .file_name()
-            .and_then(std::ffi::OsStr::to_str)
-            .unwrap_or("atune.session"),
-        std::process::id()
-    ));
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        // The CLI tests' fault hook; release builds never read it.
-        if cfg!(debug_assertions) && std::env::var_os("ATUNE_SESSION_WRITE_FAIL").is_some() {
-            return Err(std::io::Error::other(
-                "injected scripted-session publish failure",
-            ));
-        }
-        match std::fs::hard_link(&temp, &target) {
-            // The pointer is published; the temporary name is only a leftover.
-            Ok(()) => drop(std::fs::remove_file(&temp)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(error);
-            }
-            Err(_) => std::fs::rename(&temp, &target)?,
-        }
-        std::fs::File::open(parent_directory(&target))?.sync_all()?;
-        Ok(())
-    })();
-    if let Err(error) = write_result {
+    let temp = temp_path(&target);
+    if let Err(error) = write_and_publish(&temp, &target, &bytes) {
         let _ = std::fs::remove_file(&temp);
         if error.kind() == std::io::ErrorKind::AlreadyExists {
             return Err(CliError::Runtime(
@@ -189,6 +184,90 @@ pub(super) fn write_session(study: &Path, session: &ScriptSession) -> CliResult<
         return Err(error.into());
     }
     Ok(())
+}
+
+/// A process- and call-unique temporary name beside `target`.
+fn temp_path(target: &Path) -> PathBuf {
+    let suffix = SESSION_TEMP_ID.fetch_add(1, Ordering::SeqCst);
+    target.with_file_name(format!(
+        "{}.tmp-{}-{suffix}",
+        target
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or("atune.session"),
+        std::process::id()
+    ))
+}
+
+/// Writes and syncs `bytes` to the fresh `temp`, then publishes it as `target`.
+fn write_and_publish(temp: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    // The CLI tests' fault hook; release builds never read it.
+    if cfg!(debug_assertions) && std::env::var_os("ATUNE_SESSION_WRITE_FAIL").is_some() {
+        return Err(std::io::Error::other(
+            "injected scripted-session publish failure",
+        ));
+    }
+    publish_exclusive(temp, target, link_session)
+}
+
+/// Links `temp` to `target`, failing if `target` exists.
+///
+/// Debug builds honour `ATUNE_SESSION_NO_HARD_LINK`, the CLI tests' stand-in
+/// for a filesystem without hard links; release builds never read it.
+fn link_session(temp: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("ATUNE_SESSION_NO_HARD_LINK").is_some() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "injected missing hard-link support",
+        ));
+    }
+    std::fs::hard_link(temp, target)
+}
+
+/// Publishes the complete record at `temp` as `target`, failing with
+/// [`AlreadyExists`](std::io::ErrorKind::AlreadyExists) if a pointer is there.
+///
+/// `link` is the no-replace primitive ([`link_session`]). Where it fails for
+/// another reason, such as a filesystem without hard links, the name is
+/// claimed by an exclusive create and the record renamed over that claim, so
+/// a rival publisher still loses instead of being overwritten. Until
+/// the rename, readers see the claim as an empty pointer ([`read_session`]).
+fn publish_exclusive(
+    temp: &Path,
+    target: &Path,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match link(temp, target) {
+        // The pointer is published; the temporary name is only a leftover.
+        Ok(()) => drop(std::fs::remove_file(temp)),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(error);
+        }
+        Err(_) => {
+            drop(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(target)?,
+            );
+            if let Err(error) = std::fs::rename(temp, target) {
+                // Only this publisher's claim is there: an empty pointer left
+                // behind would refuse every later `ask`.
+                let _ = std::fs::remove_file(target);
+                return Err(error);
+            }
+        }
+    }
+    std::fs::File::open(parent_directory(target))?.sync_all()
 }
 
 /// Directory whose entry must be synced after publishing `path`.
@@ -234,6 +313,18 @@ mod tests {
         }
     }
 
+    /// Every sampler `atune run` can export as `ATUNE_SAMPLER`, and a pointer
+    /// can record, parses back to itself.
+    #[test]
+    fn every_sampler_name_round_trips() {
+        use clap::ValueEnum as _;
+
+        for kind in SamplerKind::value_variants() {
+            assert_eq!(parse_sampler_kind(&kind.to_string()).unwrap(), *kind);
+        }
+        parse_sampler_kind("gp-ei").unwrap_err();
+    }
+
     #[test]
     fn a_published_pointer_is_never_replaced() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -253,6 +344,61 @@ mod tests {
         assert_eq!(names.len(), 2, "no temporary is left behind: {names:?}");
     }
 
+    /// A link primitive that always fails as a filesystem without hard links.
+    fn unsupported(_: &Path, _: &Path) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    /// Without hard links, a second publisher is still refused.
+    #[test]
+    fn without_hard_links_a_published_pointer_is_never_replaced() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("study.atj.session");
+        let first = dir.path().join("first.tmp");
+        let second = dir.path().join("second.tmp");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"second").unwrap();
+
+        publish_exclusive(&first, &target, unsupported).unwrap();
+        let error = publish_exclusive(&second, &target, unsupported).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+        assert!(!first.exists(), "the record itself became the pointer");
+    }
+
+    /// A claim the record cannot replace is retired instead of left behind
+    /// as an empty pointer that would refuse every later `ask`.
+    #[test]
+    fn a_failed_rename_retires_the_claim() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("study.atj.session");
+
+        let error =
+            publish_exclusive(&dir.path().join("missing.tmp"), &target, unsupported).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(!target.exists(), "the claim is gone");
+    }
+
+    /// An empty pointer is a claim another `ask` has not filled yet: the reader
+    /// says so instead of reporting a JSON syntax error.
+    #[test]
+    fn an_empty_pointer_reads_as_a_publish_in_progress() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let study = dir.path().join("study.atj");
+        std::fs::write(&study, b"").unwrap();
+        std::fs::write(session_path(&study), b"").unwrap();
+
+        let error = read_session(&study).unwrap_err();
+
+        assert!(matches!(error, CliError::Runtime(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("is publishing a current trial"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn clearing_keeps_a_pointer_that_names_another_operation() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -266,6 +412,16 @@ mod tests {
 
         clear_session(&study, &current);
         assert_eq!(read_session(&study).unwrap(), None);
+    }
+
+    #[test]
+    fn each_publish_gets_its_own_temporary_name() {
+        let target = Path::new("runs/study.atj.session");
+
+        let (first, second) = (temp_path(target), temp_path(target));
+
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), Some(Path::new("runs")));
     }
 
     #[test]

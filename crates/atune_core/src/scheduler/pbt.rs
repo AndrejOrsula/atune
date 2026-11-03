@@ -13,15 +13,17 @@
 // the scheduler and execution models — `docs/extending/scheduler.md`, `docs/extending/objective-and-executor.md`.
 
 use super::api::{
-    Decision, FanReportMode, PopulationDecision, PopulationReport, PopulationReportMode,
-    RestartMode, Scheduler, SchedulerState,
+    Decision, FanReportMode, PopulationDecision, PopulationReport, PopulationReportMode, Scheduler,
+    SchedulerState,
 };
 use super::rung;
+use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::seed::{self, Stream};
 use crate::space::{Assignment, Distribution, ParamValue};
-use crate::study::{Direction, StudyView};
+use crate::study_data::RestartMode;
 use crate::trial::{FrozenTrial, TrialMeta};
+use crate::view::StudyView;
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
 use std::cell::OnceCell;
@@ -973,6 +975,7 @@ mod tests {
         DEFAULT_PERTURB_DOWN, DEFAULT_PERTURB_UP, I64_MAX_EXCLUSIVE_F64, I64_MIN_F64, Pbt, Perturb,
         TieBreak,
     };
+    use crate::direction::Direction;
     use crate::error::Error;
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::scheduler::{
@@ -980,8 +983,8 @@ mod tests {
     };
     use crate::seed::{self, Stream};
     use crate::space::{Distribution, ParamValue};
-    use crate::study::{Direction, StudyView};
     use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+    use crate::view::StudyView;
     use rand::RngExt;
     use std::collections::BTreeSet;
 

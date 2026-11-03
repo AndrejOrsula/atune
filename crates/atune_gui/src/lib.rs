@@ -39,9 +39,11 @@ mod findings;
 mod geometry;
 mod selection;
 
+mod egui_charts;
 mod observation;
 mod startup;
 
+pub use egui_charts::EguiCharts;
 pub use observation::StudyObservation;
 
 #[cfg(not(target_arch = "wasm32"))]

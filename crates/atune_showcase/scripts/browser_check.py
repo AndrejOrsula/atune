@@ -1982,7 +1982,7 @@ def reload_kit(page: DevTools, timeout: float) -> dict[str, object]:
 
 
 def scenario_demo_kit(browser: Browser, out: Path, timeout: float) -> dict:
-    """The portfolio's demo kit v1: its scripts, scheme order, toggle, links and words."""
+    """The portfolio's demo kit v1: its scripts, font, scheme order, toggle, links and words."""
     results = {}
     # Dark by default: the system preference is not consulted.
     page = browser.page(
@@ -1997,6 +1997,8 @@ def scenario_demo_kit(browser: Browser, out: Path, timeout: float) -> dict:
             "embedded: root.hasAttribute('data-embedded'),"
             "background: getComputedStyle(root).backgroundColor,"
             "accent: getComputedStyle(root).getPropertyValue('--demo-accent').trim(),"
+            "font: getComputedStyle(root).getPropertyValue('--demo-font').trim(),"
+            "canvas_font: document.getElementById('atune_canvas').dataset.canvasFont ?? null,"
             "scripts: [...document.scripts].map(s => s.getAttribute('src')).filter(Boolean),"
             "sheets: [...document.querySelectorAll('link[rel=stylesheet]')].map(l => l.getAttribute('href')),"
             "icon: document.querySelector('link[rel=icon]')?.getAttribute('href') ?? null,"
@@ -2018,6 +2020,12 @@ def scenario_demo_kit(browser: Browser, out: Path, timeout: float) -> dict:
             f"kit assets {kit}",
         )
         check(kit["homes"] == KIT_HOME, f"links back to the portfolio {kit['homes']}")
+        # The canvas draws its text in the kit's Inter, like the page's chrome.
+        check(
+            kit["font"].startswith("'Inter Demo', Inter,")
+            and kit["canvas_font"] == "Inter",
+            f"the canvas font {kit['canvas_font']!r} under the kit's {kit['font']!r}",
+        )
         scheme = kit_scheme(page)
         toggle = scheme["toggle"]
         check(

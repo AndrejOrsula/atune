@@ -694,6 +694,9 @@ impl Study {
     /// the finished trial recorded. Optuna instead propagates it immediately and
     /// stops the study; this binding's answer is the one its failure contract
     /// already gives for the objective, and `catch=` does *not* apply to it.
+    /// A `KeyboardInterrupt` or `SystemExit` is the exception to both rules:
+    /// from a callback or an objective, it ends the run after the trial in
+    /// flight, as [`stop`](Study::stop) does, and then re-raises.
     ///
     /// `callbacks` requires `n_jobs == 1` and raises otherwise. A callback runs
     /// on the worker thread that finished the trial, and this `Study` handle is
@@ -754,7 +757,7 @@ impl Study {
         let catch = objective::validated_catch(catch)?;
         // One slot for the whole run: an objective's exception and a callback's
         // land in the same place, so "the first one wins" is true across both.
-        let errors = Arc::new(ErrSlot::default());
+        let errors = Arc::new(ErrSlot::for_run(run.run_stop()));
         let scheduler = me.run_scheduler(slf, callbacks, workers, &errors)?;
         let budget = me.run_budget(py, n_trials, timeout, max_resource)?;
         // Resume the same study with a bounded, parallel handle. `load` restores
@@ -775,19 +778,14 @@ impl Study {
             .load(me.inner.id())
             .map_err(errors::err_to_py)?;
         // From here `study.stop()` reaches this handle's next `ask`.
-        let stop = run.bind_stop(handle.stop_handle()).clone();
+        run.bind_stop(handle.stop_handle());
         // Released before the run: an objective or a callback that calls back
         // into this `Study` takes its own borrow, and holding one across the run
         // would make a future `&mut self` binding fail there instead of here.
         let objective_study = Arc::clone(&me.inner);
         drop(me);
-        let pyobj = PyObjective::new_with_callbacks(
-            objective,
-            Arc::clone(&errors),
-            catch,
-            objective_study,
-            Some(stop),
-        );
+        let pyobj =
+            PyObjective::new_with_callbacks(objective, Arc::clone(&errors), catch, objective_study);
         // Release the outer GIL so core's worker threads can attach;
         // `PyObjective::evaluate` re-takes it per objective call.
         let result = py.detach(|| handle.optimize_with(&pyobj));

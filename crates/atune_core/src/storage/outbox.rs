@@ -6,9 +6,9 @@
 //! until it reaches the done phase.
 
 use crate::id::{StudyId, TrialId, WorkerId};
-use crate::scheduler::RestartMode;
 use crate::storage::trial_state::TrialStateSpec;
 use crate::storage::{Scope, StateBlob};
+use crate::study_data::RestartMode;
 use crate::trial::TrialTemplate;
 use serde::{Deserialize, Serialize};
 

@@ -650,6 +650,13 @@ pub enum SamplerKind {
     Qmc,
     /// Every point of a finite space, once each (needs a declared space).
     Grid,
+    /// Gaussian-process expected improvement (logEI), refitted on the
+    /// finished trials at every decision.
+    Gp,
+    /// CMA-ES over the continuous parameters. It keeps state between trials,
+    /// so a standalone `atune ask` refuses it; a child of `atune run` can
+    /// still ask for extra parameters.
+    Cmaes,
 }
 
 impl core::fmt::Display for SamplerKind {
@@ -659,6 +666,8 @@ impl core::fmt::Display for SamplerKind {
             Self::Tpe => "tpe",
             Self::Qmc => "qmc",
             Self::Grid => "grid",
+            Self::Gp => "gp",
+            Self::Cmaes => "cmaes",
         })
     }
 }
@@ -670,9 +679,9 @@ impl core::fmt::Display for SamplerKind {
 /// they can construct today, but a study `atune doctor` reads may have been
 /// created elsewhere (the Rust or Python API) with a sampler this CLI never
 /// offers as a construction target — `Nsga2` for a multi-objective study in
-/// particular. Mirrors `atune::auto_sampler::SamplerChoice`'s
-/// always-constructible variants; `GpEi` and `Cmaes` are not named here
-/// because this binary does not compile the `gp`/`cmaes` features in.
+/// particular. Mirrors `atune::auto_sampler::SamplerChoice` one for one,
+/// including the `gp` (`GpEi`) and `cmaes` (`Cmaes`) variants this binary
+/// compiles in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SamplerChoiceKind {
     /// Uniform independent draws.
@@ -686,6 +695,10 @@ pub enum SamplerChoiceKind {
     /// Multi-objective NSGA-II.
     #[value(name = "nsga2")]
     Nsga2,
+    /// Gaussian-process expected improvement (GP-EI).
+    Gp,
+    /// CMA-ES.
+    Cmaes,
 }
 
 impl core::fmt::Display for SamplerChoiceKind {
@@ -696,6 +709,8 @@ impl core::fmt::Display for SamplerChoiceKind {
             Self::Qmc => "qmc",
             Self::Grid => "grid",
             Self::Nsga2 => "nsga2",
+            Self::Gp => "gp",
+            Self::Cmaes => "cmaes",
         })
     }
 }
@@ -766,4 +781,41 @@ impl core::fmt::Display for OutputFormat {
 /// ranged parser.
 fn positive_usize() -> clap::builder::RangedU64ValueParser<usize> {
     clap::builder::RangedU64ValueParser::new().range(1..)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SamplerChoiceKind, SamplerKind};
+    use clap::ValueEnum;
+
+    /// Every sampler name the CLI prints (the `run` banner, `ATUNE_SAMPLER`,
+    /// the session pointer) is the spelling its `--sampler` flag parses.
+    #[test]
+    fn sampler_names_print_as_their_flag_spelling() {
+        fn names<T: ValueEnum + core::fmt::Display>() -> Vec<(String, String)> {
+            T::value_variants()
+                .iter()
+                .map(|kind| {
+                    let flag = kind
+                        .to_possible_value()
+                        .map(|value| value.get_name().to_owned());
+                    (kind.to_string(), flag.unwrap_or_default())
+                })
+                .collect()
+        }
+        for (printed, flag) in names::<SamplerKind>()
+            .into_iter()
+            .chain(names::<SamplerChoiceKind>())
+        {
+            assert_eq!(printed, flag);
+        }
+        let printed: Vec<String> = SamplerChoiceKind::value_variants()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            printed,
+            ["random", "tpe", "qmc", "grid", "nsga2", "gp", "cmaes"]
+        );
+    }
 }

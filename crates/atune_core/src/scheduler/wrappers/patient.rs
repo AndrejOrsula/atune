@@ -1,12 +1,13 @@
 //! [`Patient`]: a decorator that holds back an inner scheduler's prune until
 //! the trial has gone `patience` reports without improving its own best.
 
+use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::id::TrialId;
 use crate::scheduler::forwarding::SchedulerForwarder;
 use crate::scheduler::{Command, Decision, Scheduler, SchedulerState, ScriptedSchedulerCapability};
-use crate::study::{Direction, StudyView};
 use crate::trial::{FrozenTrial, TrialMeta};
+use crate::view::StudyView;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -251,13 +252,14 @@ impl Scheduler for Patient {
 #[cfg(test)]
 mod poison_tests {
     use super::Patient;
+    use crate::direction::Direction;
     use crate::error::{Error, Result};
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::scheduler::{
         Command, Decision, PopulationDecision, PopulationReport, PopulationReportMode, Scheduler,
     };
-    use crate::study::{Direction, StudyView};
     use crate::trial::{FrozenTrial, TrialMeta};
+    use crate::view::StudyView;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

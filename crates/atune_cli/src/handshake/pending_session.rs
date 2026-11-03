@@ -4,7 +4,7 @@ use atune::atune_core::scheduler::ScriptedSchedulerCapability;
 use atune::atune_core::storage::{RenewRequest, TrialLifecycleStorage};
 use atune::exec::{ENV_STUDY, ENV_TRIAL, ENV_TRIAL_EPOCH, ENV_TRIAL_WORKER};
 use atune::id::{StudyId, TrialId, WorkerId};
-use atune::sampler::Sampler;
+use atune::sampler::{Sampler, SamplerState};
 use atune::storage::JournalStorage;
 use atune::study::{Study, StudyConfig};
 use atune::trial::TrialState;
@@ -81,16 +81,34 @@ fn now_millis() -> u64 {
         })
 }
 
-/// CLI samplers are deliberately the stateless Random/TPE/QMC set. Refuse a
-/// future stateful addition until its state can be atomically coupled to each
-/// cross-process parameter write instead of silently losing it.
+/// Scripted ask/tell runs only samplers that keep no state between
+/// invocations (Random, TPE, QMC, GP-EI): refuse a stateful one (CMA-ES)
+/// until its state can be atomically coupled to each cross-process parameter
+/// write instead of silently losing it.
 pub(super) fn reject_stateful_script_sampler(sampler: &Arc<dyn Sampler>) -> CliResult<()> {
     if sampler.state()?.is_some() {
-        return Err(CliError::usage(
-            "scripted ask/tell does not support stateful samplers; use `atune run`",
-        ));
+        return Err(stateful_sampler_error());
     }
     Ok(())
+}
+
+/// A joined `ask` writes only the parameter it drew, so its draw must leave
+/// the sampler state exactly as `before`: CMA-ES draws a parameter
+/// outside its relative space from the seeded `Random` stream, which touches
+/// none of its state; a draw that changes state is refused before the write.
+pub(super) fn reject_state_change(
+    sampler: &Arc<dyn Sampler>,
+    before: Option<&SamplerState>,
+) -> CliResult<()> {
+    if sampler.state()?.as_ref() != before {
+        return Err(stateful_sampler_error());
+    }
+    Ok(())
+}
+
+/// The refusal both stateful-sampler checks report.
+fn stateful_sampler_error() -> CliError {
+    CliError::usage("scripted ask/tell does not support stateful samplers; use `atune run`")
 }
 
 /// Refuses a study whose scheduler is not exactly the built-in no-op scheduler

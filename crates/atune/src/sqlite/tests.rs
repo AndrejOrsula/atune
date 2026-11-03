@@ -3790,3 +3790,69 @@ fn sqlite_study_reader_excludes_malformed_objectives_from_importance() {
         "malformed objective records must not alter canonical importance"
     );
 }
+
+/// Frames in the WAL since its last truncation, then truncates it again.
+fn wal_frames_since_truncation(storage: &SqliteStorage) -> i64 {
+    let conn = storage.lock().unwrap();
+    let frames = conn
+        .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| row.get(1))
+        .unwrap();
+    let busy: i64 = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(busy, 0, "no reader blocks the truncation");
+    frames
+}
+
+/// A batched renewal commits once for the whole batch: its WAL holds
+/// each touched page once, where the same renewals one by one commit (and
+/// write those pages) once per trial.
+#[test]
+fn a_batched_renewal_is_one_commit() {
+    const LIVE: u64 = 8;
+    let (_dir, path) = lifecycle_temp_path("renew-batch");
+    let storage = SqliteStorage::try_new(&path).unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("lifecycle-renew-batch"))
+        .unwrap();
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let tokens: Vec<_> = (0..LIVE)
+        .map(|worker| {
+            let ReservationOutcome::Created(reservation) = lifecycle
+                .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(LIVE)))
+                .unwrap()
+            else {
+                panic!("the lifecycle budget admits {LIVE} trials");
+            };
+            lifecycle
+                .claim(ClaimRequest::new(
+                    ClaimTarget::Reservation(reservation),
+                    WorkerId::new(worker + 1),
+                    10,
+                ))
+                .unwrap()
+        })
+        .collect();
+    let requests: Vec<_> = tokens
+        .iter()
+        .map(|token| RenewRequest::new(*token, 20))
+        .collect();
+    wal_frames_since_truncation(&storage);
+
+    let answers = lifecycle.renew_batch(&requests).unwrap();
+    let batched = wal_frames_since_truncation(&storage);
+    for request in &requests {
+        lifecycle.renew(*request).unwrap();
+    }
+    let one_by_one = wal_frames_since_truncation(&storage);
+
+    let seqs: Vec<u64> = answers
+        .into_iter()
+        .map(|answer| answer.unwrap().heartbeat_seq())
+        .collect();
+    assert_eq!(seqs, vec![2; tokens.len()]);
+    assert!(
+        batched > 0 && batched * 2 <= one_by_one,
+        "{batched} WAL frames for the batch, {one_by_one} one by one"
+    );
+}

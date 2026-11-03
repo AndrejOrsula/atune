@@ -10,8 +10,8 @@ use std::collections::VecDeque;
 
 use super::arithmetic::Volume;
 use super::hypervolume::{self, MAX_EXACT_HYPERVOLUME_DIM};
+use crate::direction::Direction;
 use crate::error::{Error, Result};
-use crate::study::Direction;
 
 /// The **hypervolume indicator** for any number of objectives, computed
 /// exactly by the WFG algorithm.

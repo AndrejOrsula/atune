@@ -133,10 +133,7 @@ mod rdb;
 pub use export::{
     ExportTrial, export_reader, export_study, write_journal, write_journal_with_attrs,
 };
-use export::{
-    nan_objective_degrade, study_user_attrs, trial_system_attrs, trial_user_attrs,
-    validate_export_attrs,
-};
+use export::{study_user_attrs, trial_system_attrs, trial_user_attrs, validate_export_attrs};
 pub use import::{
     DEFAULT_IMPORT_MAX_LINE_BYTES, DEFAULT_IMPORT_MAX_MODEL_ENTRIES, DEFAULT_IMPORT_MAX_OPERATIONS,
     DEFAULT_IMPORT_MAX_SOURCE_BYTES, ImportOptions, ImportReport, import_journal,
@@ -463,5 +460,232 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    /// Trials crossing every branch of the export's state, value, param,
+    /// choice and intermediate conversions, for a single- (`multi = false`)
+    /// or two-objective study. Shared with the RDB export's pin.
+    pub(super) fn conversion_fixture(multi: bool) -> (StudyConfig, Vec<FrozenTrial>) {
+        let directions = if multi {
+            vec![Direction::Minimize, Direction::Maximize]
+        } else {
+            vec![Direction::Maximize]
+        };
+        let config = StudyConfig::new("pin")
+            .with_seed(11)
+            .with_directions(directions)
+            .unwrap();
+        let objective = |single: f64| {
+            if multi {
+                vec![single, -single]
+            } else {
+                vec![single]
+            }
+        };
+        let finished = |state: TrialState, number: u64| {
+            let mut t = trial(number, 100 + number);
+            t.state = state;
+            t.finished_at_millis = Some(1_609_459_260_000 + number);
+            t
+        };
+
+        // Complete: every distribution kind, typed choices, two dropped params
+        // (no distribution; a kind the distribution disagrees with) and an
+        // empty intermediate the export skips.
+        let mut complete = finished(TrialState::Complete, 0);
+        complete.params.insert("lr", ParamValue::F64(0.001));
+        complete.params.insert("units", ParamValue::I64(128));
+        complete.params.insert("width", ParamValue::Cat(1));
+        complete.params.insert("norm", ParamValue::Bool(true));
+        complete.params.insert("orphan", ParamValue::F64(0.5));
+        complete.params.insert("mismatch", ParamValue::I64(3));
+        complete.distributions = fixture_distributions();
+        complete.values = Some(objective(0.25));
+        complete.constraints = vec![0.5, -1.0];
+        complete.intermediates = vec![(10, objective(0.8)), (15, Vec::new()), (20, objective(0.5))];
+
+        // Pruned without values: the last intermediate is its value.
+        let mut pruned = finished(TrialState::Pruned, 1);
+        pruned.intermediates = vec![(5, objective(0.9)), (6, objective(0.7))];
+        // Pruned with values: the values win.
+        let mut pruned_values = finished(TrialState::Pruned, 2);
+        pruned_values.values = Some(objective(0.6));
+        pruned_values.intermediates = vec![(5, objective(0.65))];
+        // NaN objectives degrade to FAIL, complete and pruned.
+        let mut nan = finished(TrialState::Complete, 3);
+        nan.values = Some(objective(f64::NAN));
+        let mut nan_pruned = finished(TrialState::Pruned, 4);
+        nan_pruned.intermediates = vec![(1, objective(f64::NAN))];
+        // Failed, with its error.
+        let mut failed = finished(TrialState::Failed, 5);
+        failed.error = Some("boom".into());
+        // Unfinished states; a paused trial exports as RUNNING.
+        let mut running = trial(6, 106);
+        running.state = TrialState::Running;
+        running.intermediates = vec![(3, objective(f64::INFINITY))];
+        let mut waiting = trial(7, 107);
+        waiting.state = TrialState::Waiting;
+        let mut paused = trial(8, 108);
+        paused.state = TrialState::Paused;
+        paused.intermediates = vec![(4, objective(f64::NEG_INFINITY))];
+        // Non-finite objectives that stay COMPLETE.
+        let mut infinite = finished(TrialState::Complete, 9);
+        infinite.values = Some(vec![f64::INFINITY; config.directions().len()]);
+        infinite.values.as_mut().unwrap()[0] = f64::NEG_INFINITY;
+        // A complete trial with no values, and one carrying more values than
+        // the study has objectives.
+        let empty = finished(TrialState::Complete, 10);
+        let mut wide = finished(TrialState::Complete, 11);
+        wide.values = Some(vec![1.0, 2.0, 3.0]);
+        // Created at the epoch, unfinished timestamp on a finished trial.
+        let mut epoch =
+            FrozenTrial::new(TrialId::new(112), TrialNumber::new(12), StudyId::new(0), 0);
+        epoch.state = TrialState::Complete;
+        epoch.values = Some(objective(1.0));
+
+        let trials = vec![
+            complete,
+            pruned,
+            pruned_values,
+            nan,
+            nan_pruned,
+            failed,
+            running,
+            waiting,
+            paused,
+            infinite,
+            empty,
+            wide,
+            epoch,
+        ];
+        (config, trials)
+    }
+
+    /// The complete fixture trial's distributions: every kind, typed choices,
+    /// and one (`mismatch`) whose kind its param disagrees with.
+    fn fixture_distributions() -> std::collections::BTreeMap<String, Distribution> {
+        use atune_core::space::CatChoiceValue;
+        [
+            (
+                "lr",
+                Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
+            ),
+            ("units", Distribution::try_new_with_int(1, 512).unwrap()),
+            (
+                "width",
+                Distribution::new_with_categorical_choices(
+                    CatChoices::try_new_with_typed_choices([
+                        ("32", CatChoiceValue::I64(32)),
+                        ("0.5", CatChoiceValue::F64(0.5)),
+                        ("on", CatChoiceValue::Bool(true)),
+                        ("s", CatChoiceValue::String("s".to_owned())),
+                    ])
+                    .unwrap(),
+                ),
+            ),
+            ("norm", Distribution::Bool),
+            (
+                "mismatch",
+                Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, dist)| (name.to_owned(), dist))
+        .collect()
+    }
+
+    /// The journal export of [`conversion_fixture`], byte for byte.
+    fn conversion_journal(multi: bool) -> String {
+        let (config, trials) = conversion_fixture(multi);
+        let exports: Vec<_> = trials.iter().map(|t| ExportTrial::new(t, None)).collect();
+        let mut buf = Vec::new();
+        write_journal(&mut buf, &config, &exports).unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn single_objective_conversions_export_byte_for_byte() {
+        assert_eq!(
+            conversion_journal(false),
+            concat!(
+                r##"{"op_code":0,"worker_id":"atune-export","study_name":"pin","directions":[2]}"##,
+                "\n",
+                r##"{"op_code":2,"worker_id":"atune-export","study_id":0,"user_attr":{"atune:exported_by":"atune optuna-compat"}}"##,
+                "\n",
+                r##"{"op_code":2,"worker_id":"atune-export","study_id":0,"user_attr":{"atune:seed":"11"}}"##,
+                "\n",
+                r##"{"op_code":2,"worker_id":"atune-export","study_id":0,"user_attr":{"atune:resource_unit":"steps"}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":1,"value":0.25,"values":null,"datetime_complete":"2021-01-01T00:01:00.000000+00:00","distributions":{"lr":"{\"name\":\"FloatDistribution\",\"attributes\":{\"low\":0.00001,\"high\":0.1,\"log\":true,\"step\":null}}","norm":"{\"name\":\"CategoricalDistribution\",\"attributes\":{\"choices\":[false,true]}}","units":"{\"name\":\"IntDistribution\",\"attributes\":{\"low\":1,\"high\":512,\"log\":false,\"step\":1}}","width":"{\"name\":\"CategoricalDistribution\",\"attributes\":{\"choices\":[32,0.5,true,\"s\"]}}"},"params":{"lr":0.001,"norm":1.0,"units":128.0,"width":1.0},"user_attrs":{"atune:trial_id":"100"},"system_attrs":{"constraints":[0.5,-1.0]},"intermediate_values":{"10":0.8,"20":0.5}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":2,"value":0.7,"values":null,"datetime_complete":"2021-01-01T00:01:00.001000+00:00","distributions":{},"params":{},"user_attrs":{"atune:trial_id":"101"},"system_attrs":{},"intermediate_values":{"5":0.9,"6":0.7}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":2,"value":0.6,"values":null,"datetime_complete":"2021-01-01T00:01:00.002000+00:00","distributions":{},"params":{},"user_attrs":{"atune:trial_id":"102"},"system_attrs":{},"intermediate_values":{"5":0.65}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":3,"value":null,"values":null,"datetime_complete":"2021-01-01T00:01:00.003000+00:00","distributions":{},"params":{},"user_attrs":{"atune:trial_id":"103","atune:original_state":"complete","atune:objective_not_finite":true},"system_attrs":{},"intermediate_values":{}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":3,"value":null,"values":null,"datetime_complete":"2021-01-01T00:01:00.004000+00:00","distributions":{},"params":{},"user_attrs":{"atune:trial_id":"104","atune:original_state":"pruned","atune:objective_not_finite":true},"system_attrs":{},"intermediate_values":{"1":NaN}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":3,"value":null,"values":null,"datetime_complete":"2021-01-01T00:01:00.005000+00:00","distributions":{},"params":{},"user_attrs":{"atune:trial_id":"105","atune:error":"boom"},"system_attrs":{},"intermediate_values":{}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":0,"value":null,"values":null,"distributions":{},"params":{},"user_attrs":{"atune:trial_id":"106"},"system_attrs":{},"intermediate_values":{"3":Infinity}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":4,"value":null,"values":null,"distributions":{},"params":{},"user_attrs":{"atune:trial_id":"107"},"system_attrs":{},"intermediate_values":{}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":0,"value":null,"values":null,"distributions":{},"params":{},"user_attrs":{"atune:trial_id":"108"},"system_attrs":{},"intermediate_values":{"4":-Infinity}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":1,"value":-Infinity,"values":null,"datetime_complete":"2021-01-01T00:01:00.009000+00:00","distributions":{},"params":{},"user_attrs":{"atune:trial_id":"109"},"system_attrs":{},"intermediate_values":{}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":1,"value":null,"values":null,"datetime_complete":"2021-01-01T00:01:00.010000+00:00","distributions":{},"params":{},"user_attrs":{"atune:trial_id":"110"},"system_attrs":{},"intermediate_values":{}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":1,"value":null,"values":[1.0,2.0,3.0],"datetime_complete":"2021-01-01T00:01:00.011000+00:00","distributions":{},"params":{},"user_attrs":{"atune:trial_id":"111"},"system_attrs":{},"intermediate_values":{}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"1970-01-01T00:00:00.000000+00:00","state":1,"value":1.0,"values":null,"distributions":{},"params":{},"user_attrs":{"atune:trial_id":"112"},"system_attrs":{},"intermediate_values":{}}"##,
+                "\n",
+            )
+        );
+    }
+
+    #[test]
+    fn multi_objective_conversions_export_byte_for_byte() {
+        assert_eq!(
+            conversion_journal(true),
+            concat!(
+                r##"{"op_code":0,"worker_id":"atune-export","study_name":"pin","directions":[1,2]}"##,
+                "\n",
+                r##"{"op_code":2,"worker_id":"atune-export","study_id":0,"user_attr":{"atune:exported_by":"atune optuna-compat"}}"##,
+                "\n",
+                r##"{"op_code":2,"worker_id":"atune-export","study_id":0,"user_attr":{"atune:seed":"11"}}"##,
+                "\n",
+                r##"{"op_code":2,"worker_id":"atune-export","study_id":0,"user_attr":{"atune:resource_unit":"steps"}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":1,"value":null,"values":[0.25,-0.25],"datetime_complete":"2021-01-01T00:01:00.000000+00:00","distributions":{"lr":"{\"name\":\"FloatDistribution\",\"attributes\":{\"low\":0.00001,\"high\":0.1,\"log\":true,\"step\":null}}","norm":"{\"name\":\"CategoricalDistribution\",\"attributes\":{\"choices\":[false,true]}}","units":"{\"name\":\"IntDistribution\",\"attributes\":{\"low\":1,\"high\":512,\"log\":false,\"step\":1}}","width":"{\"name\":\"CategoricalDistribution\",\"attributes\":{\"choices\":[32,0.5,true,\"s\"]}}"},"params":{"lr":0.001,"norm":1.0,"units":128.0,"width":1.0},"user_attrs":{"atune:trial_id":"100"},"system_attrs":{"constraints":[0.5,-1.0]},"intermediate_values":{"10":0.8,"20":0.5}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":2,"value":null,"values":[0.7,-0.7],"datetime_complete":"2021-01-01T00:01:00.001000+00:00","distributions":{},"params":{},"user_attrs":{"atune:trial_id":"101"},"system_attrs":{},"intermediate_values":{"5":0.9,"6":0.7}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":2,"value":null,"values":[0.6,-0.6],"datetime_complete":"2021-01-01T00:01:00.002000+00:00","distributions":{},"params":{},"user_attrs":{"atune:trial_id":"102"},"system_attrs":{},"intermediate_values":{"5":0.65}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":3,"value":null,"values":null,"datetime_complete":"2021-01-01T00:01:00.003000+00:00","distributions":{},"params":{},"user_attrs":{"atune:trial_id":"103","atune:original_state":"complete","atune:objective_not_finite":true},"system_attrs":{},"intermediate_values":{}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":3,"value":null,"values":null,"datetime_complete":"2021-01-01T00:01:00.004000+00:00","distributions":{},"params":{},"user_attrs":{"atune:trial_id":"104","atune:original_state":"pruned","atune:objective_not_finite":true},"system_attrs":{},"intermediate_values":{"1":NaN}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":3,"value":null,"values":null,"datetime_complete":"2021-01-01T00:01:00.005000+00:00","distributions":{},"params":{},"user_attrs":{"atune:trial_id":"105","atune:error":"boom"},"system_attrs":{},"intermediate_values":{}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":0,"value":null,"values":null,"distributions":{},"params":{},"user_attrs":{"atune:trial_id":"106"},"system_attrs":{},"intermediate_values":{"3":Infinity}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":4,"value":null,"values":null,"distributions":{},"params":{},"user_attrs":{"atune:trial_id":"107"},"system_attrs":{},"intermediate_values":{}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":0,"value":null,"values":null,"distributions":{},"params":{},"user_attrs":{"atune:trial_id":"108"},"system_attrs":{},"intermediate_values":{"4":-Infinity}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":1,"value":null,"values":[-Infinity,Infinity],"datetime_complete":"2021-01-01T00:01:00.009000+00:00","distributions":{},"params":{},"user_attrs":{"atune:trial_id":"109"},"system_attrs":{},"intermediate_values":{}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":1,"value":null,"values":null,"datetime_complete":"2021-01-01T00:01:00.010000+00:00","distributions":{},"params":{},"user_attrs":{"atune:trial_id":"110"},"system_attrs":{},"intermediate_values":{}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"2021-01-01T00:00:00.000000+00:00","state":1,"value":null,"values":[1.0,2.0,3.0],"datetime_complete":"2021-01-01T00:01:00.011000+00:00","distributions":{},"params":{},"user_attrs":{"atune:trial_id":"111"},"system_attrs":{},"intermediate_values":{}}"##,
+                "\n",
+                r##"{"op_code":4,"worker_id":"atune-export","study_id":0,"datetime_start":"1970-01-01T00:00:00.000000+00:00","state":1,"value":null,"values":[1.0,-1.0],"distributions":{},"params":{},"user_attrs":{"atune:trial_id":"112"},"system_attrs":{},"intermediate_values":{}}"##,
+                "\n",
+            )
+        );
     }
 }

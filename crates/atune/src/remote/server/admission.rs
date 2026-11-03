@@ -6,19 +6,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::Instant;
 
 use atune_core::telemetry::{Metric, OperationId, Outcome};
 
-use crate::remote::wire::{self, WireError};
+use crate::remote::wire::{self, HANDSHAKE_TIMEOUT, WireError};
 
-use super::connection_handlers;
-
-/// How long the refusal desk will wait on a peer it is turning away.
-const REFUSAL_TIMEOUT: Duration = Duration::from_secs(1);
-
-/// The largest hello a refused peer may make the server buffer.
-const REFUSAL_FRAME_BYTES: usize = 64 * 1024;
+use super::connection_handlers::{self, MAX_HANDSHAKE_FRAME_BYTES};
 
 /// How many refusals may be waiting on the desk at once.
 const REFUSAL_QUEUE: usize = 64;
@@ -140,7 +134,7 @@ impl RefusalDesk {
                     if worker_stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    refuse(&refusal.stream, &refusal.message);
+                    refuse(refusal.stream, &refusal.message);
                 }
             })?;
         Ok(Self {
@@ -172,17 +166,23 @@ impl Drop for RefusalDesk {
 
 /// Tells one peer, in the frame its handshake is already waiting for, that it
 /// cannot be served.
-fn refuse(stream: &TcpStream, message: &str) {
-    let _ = stream.set_read_timeout(Some(REFUSAL_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(REFUSAL_TIMEOUT));
+///
+/// The exchange runs under the admitted handshake's bounds: the
+/// handshake frame cap and one absolute [`HANDSHAKE_TIMEOUT`] deadline that a
+/// trickled byte does not refresh. A peer still sending its hello when the
+/// deadline passes is dropped unanswered, and the desk moves on.
+fn refuse(stream: TcpStream, message: &str) {
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let mut reader = BufReader::new(stream);
     // Drain the hello before answering it. Closing with unread bytes sends an
     // RST and can discard the refusal frame.
-    let _ = wire::read_frame(&mut BufReader::new(stream), REFUSAL_FRAME_BYTES);
+    let _ = wire::read_frame_with_deadline(&mut reader, MAX_HANDSHAKE_FRAME_BYTES, deadline);
     let hello = connection_handlers::rejected_hello(
         0,
         Some(WireError::Storage(format!("remote: {message}"))),
     );
-    let _ = wire::write_frame(stream, &hello);
+    // Past the deadline this fails before writing a byte.
+    let _ = wire::write_frame_with_deadline(reader.get_ref(), &hello, deadline);
 }
 
 /// Refuses `stream` through the bounded desk, spawning the desk on first use.
@@ -212,10 +212,16 @@ pub(super) fn refuse_off_the_accept_loop(
 
 #[cfg(test)]
 mod tests {
-    use super::{Admission, prepare_worker_stream};
-    use std::io;
+    use super::{Admission, RefusalDesk, prepare_worker_stream};
+    use crate::remote::wire::{self, HANDSHAKE_TIMEOUT, ServerHello, WireError};
+    use std::io::{self, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::sync::Arc;
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// How long a dropped peer may take to observe its close.
+    const SETTLE_AFTER_DROP: Duration = Duration::from_secs(2);
 
     fn connected_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
@@ -250,5 +256,77 @@ mod tests {
         assert_eq!(error.to_string(), "injected clone failure");
         assert_eq!(admission.in_use(), 0);
         assert!(admission.try_acquire().is_some());
+    }
+
+    /// A peer that trickles its hello one byte at a time, each byte inside the
+    /// old per-read timeout, never finishing the frame.
+    fn trickling_peer(peer: TcpStream) -> (mpsc::Sender<()>, thread::JoinHandle<()>) {
+        let (stop, stopped) = mpsc::channel::<()>();
+        let writer = thread::spawn(move || {
+            let mut peer = peer;
+            while stopped.recv_timeout(Duration::from_millis(900))
+                == Err(mpsc::RecvTimeoutError::Timeout)
+            {
+                if peer.write_all(b" ").is_err() {
+                    break;
+                }
+            }
+        });
+        (stop, writer)
+    }
+
+    #[test]
+    fn a_trickled_refusal_is_dropped_at_the_handshake_deadline() {
+        let desk = RefusalDesk::spawn().expect("the refusal desk spawns");
+        let (slow_peer, slow_server) = connected_pair();
+        let mut slow_reader = slow_peer.try_clone().expect("clone the slow peer");
+        let (slow_peer_stop, slow_writer) = trickling_peer(slow_peer);
+        let (mut next_peer, next_server) = connected_pair();
+        let started = Instant::now();
+        let bound = HANDSHAKE_TIMEOUT + Duration::from_secs(2);
+
+        desk.refuse(slow_server, "first refusal".to_owned());
+        desk.refuse(next_server, "second refusal".to_owned());
+        next_peer
+            .write_all(b"{\"atune_wire\":5}\n")
+            .expect("the second peer sends its hello");
+        next_peer
+            .set_read_timeout(Some(bound))
+            .expect("bound the second peer's wait");
+        let bytes = wire::read_frame(&mut BufReader::new(&next_peer), 4096)
+            .expect("the second peer is answered before the bound")
+            .expect("the second peer receives a refusal frame");
+        let hello: ServerHello = serde_json::from_slice(&bytes).expect("the refusal decodes");
+        assert!(!hello.accepted);
+        // Real incarnations start at 1; the desk serves no session to name.
+        assert_eq!(hello.server_incarnation, 0);
+        assert!(
+            matches!(&hello.error, Some(WireError::Storage(message)) if message.contains("second refusal")),
+            "the second peer gets its own typed refusal: {:?}",
+            hello.error
+        );
+        assert!(
+            started.elapsed() < bound,
+            "the trickling peer held the desk past its deadline: {:?}",
+            started.elapsed()
+        );
+
+        // The trickling peer itself was dropped, not answered.
+        slow_reader
+            .set_read_timeout(Some(SETTLE_AFTER_DROP))
+            .expect("bound the slow peer's wait");
+        let mut rest = Vec::new();
+        match slow_reader.read_to_end(&mut rest) {
+            Ok(_) => assert!(rest.is_empty(), "a dropped peer gets no frame: {rest:?}"),
+            Err(err) => assert!(
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                ),
+                "the slow peer must see its connection closed, got {err:?}"
+            ),
+        }
+        drop(slow_peer_stop);
+        slow_writer.join().expect("the trickling writer joins");
     }
 }

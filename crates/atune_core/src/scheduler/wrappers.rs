@@ -45,9 +45,9 @@
 use super::{AshaPruner, MedianPruner, Scheduler};
 use super::{FanReportMode, PopulationDecision, PopulationReport, PopulationReportMode};
 #[cfg(doc)]
-use crate::study::StudyView;
-#[cfg(doc)]
 use crate::trial::FrozenTrial;
+#[cfg(doc)]
+use crate::view::StudyView;
 
 mod patient;
 mod wilcoxon;
@@ -63,6 +63,7 @@ pub use wilcoxon::{
 mod tests {
     use super::wilcoxon;
     use super::{Patient, WilcoxonPruner};
+    use crate::direction::Direction;
     use crate::error::{Error, Result};
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::scheduler::{
@@ -70,8 +71,8 @@ mod tests {
         SchedulerState, ScriptedSchedulerCapability,
     };
     use crate::storage::StateBlob;
-    use crate::study::{Direction, StudyView};
     use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+    use crate::view::StudyView;
     use std::sync::{Arc, Mutex};
 
     const STUDY: StudyId = StudyId::new(1);
@@ -142,11 +143,34 @@ mod tests {
         assert_eq!(empty.one_sided_p(true), 1.0);
     }
 
+    /// The `p`-value itself, against 40-digit `mpmath` evaluations of
+    /// `1 − Φ((W − n(n+1)/4 − ½) / σ)`, `σ² = n(n+1)(2n+1)/24 − Σ(t³ − t)/48`:
+    /// both tails, the continuity correction and the tie correction.
     #[test]
-    fn normal_cdf_is_calibrated() {
-        assert!((wilcoxon::normal_cdf(0.0) - 0.5).abs() < 1e-9);
-        assert!((wilcoxon::normal_cdf(1.6449) - 0.95).abs() < 1e-3);
-        assert!((wilcoxon::normal_cdf(-1.6449) - 0.05).abs() < 1e-3);
+    fn one_sided_p_matches_the_normal_approximation() {
+        let close = |got: f64, want: f64, what: &str| {
+            assert!(
+                (got - want).abs() <= 1e-14,
+                "{what}: got {got:.17e}, want {want:.17e}"
+            );
+        };
+        // W⁺ = 33, W⁻ = 3, n = 8, no ties: σ² = 51.
+        let d = [0.5, 0.7, -0.2, 0.9, 0.3, -0.1, 0.4, 0.8];
+        let report = wilcoxon::wilcoxon_signed_rank(&d);
+        close(
+            report.one_sided_p(true),
+            0.021_157_637_452_856_987,
+            "W+ tail",
+        );
+        close(
+            report.one_sided_p(false),
+            0.985_013_013_206_722_1,
+            "W- tail",
+        );
+        // |d| = [1, 1, 2, 2]: two tie pairs, Σ(t³ − t) = 12, σ² = 7.5 − 0.25.
+        let tied = wilcoxon::wilcoxon_signed_rank(&[1.0, -1.0, 2.0, 2.0]);
+        close(tied.one_sided_p(true), 0.132_602_696_295_753_8, "tied W+");
+        close(tied.one_sided_p(false), 0.931_302_587_072_099_6, "tied W-");
     }
 
     /// The paired decision: the same data yields opposite verdicts under the two

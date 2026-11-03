@@ -1,11 +1,12 @@
 //! Differential coverage of the compact marginal path against the general model.
 
 use super::{Obs, Tpe};
+use crate::direction::Direction;
 use crate::id::{StudyId, TrialId, TrialNumber};
 use crate::sampler::Sampler;
 use crate::space::{Distribution, ParamValue, SpaceSchema};
-use crate::study::{Direction, StudyView};
 use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+use crate::view::StudyView;
 
 #[test]
 fn compact_marginal_matches_general_model_for_every_setting_combination() {

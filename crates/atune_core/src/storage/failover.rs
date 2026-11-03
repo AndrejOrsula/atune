@@ -979,32 +979,6 @@ mod tests {
         );
     }
 
-    /// Raises the process-global `tracing` gates once so a scoped subscriber
-    /// is consulted at all; see `study::handle`'s `open_the_global_gates`
-    /// for the measured reason.
-    fn open_the_global_gates() {
-        struct Permissive;
-        impl tracing::Subscriber for Permissive {
-            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
-                true
-            }
-            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
-            }
-            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
-            }
-            fn event(&self, _event: &tracing::Event<'_>) {}
-            fn enter(&self, _span: &tracing::span::Id) {}
-            fn exit(&self, _span: &tracing::span::Id) {}
-        }
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            // Err means another test set one first, which is just as good.
-            let _ = tracing::subscriber::set_global_default(Permissive);
-        });
-    }
-
     /// a fault after a stale failure committed (here, creating its
     /// replacement) still logs that trial's fail-over before the sweep
     /// returns the error, and the next sweep's outbox recovery creates the
@@ -1075,7 +1049,7 @@ mod tests {
             fn exit(&self, _: &tracing::span::Id) {}
         }
 
-        open_the_global_gates();
+        crate::telemetry::tests::open_global_gates();
         let storage = MemStorage::new();
         let study = storage.create_study(StudyConfig::new("failover")).unwrap();
         let first = running(&storage, study, None, WorkerId::new(2), 0);

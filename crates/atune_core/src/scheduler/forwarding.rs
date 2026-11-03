@@ -5,8 +5,8 @@ use super::api::{
     Scheduler, SchedulerState,
 };
 use crate::error::Result;
-use crate::study::StudyView;
 use crate::trial::{FrozenTrial, TrialMeta};
+use crate::view::StudyView;
 use std::sync::Arc;
 
 /// The exact inner-scheduler seam shared by scheduler decorators.

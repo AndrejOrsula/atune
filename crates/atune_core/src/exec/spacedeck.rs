@@ -1042,32 +1042,6 @@ mod tests {
         }
     }
 
-    /// Raises the process-global `tracing` gates once so a scoped subscriber
-    /// is consulted at all; see `study::handle`'s `open_the_global_gates`
-    /// for the measured reason.
-    fn open_the_global_gates() {
-        struct Permissive;
-        impl tracing::Subscriber for Permissive {
-            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
-                true
-            }
-            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
-            }
-            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
-            }
-            fn event(&self, _event: &tracing::Event<'_>) {}
-            fn enter(&self, _span: &tracing::span::Id) {}
-            fn exit(&self, _span: &tracing::span::Id) {}
-        }
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            // Err means another test set one first, which is just as good.
-            let _ = tracing::subscriber::set_global_default(Permissive);
-        });
-    }
-
     /// [`run_one_with`], also returning the outcome of each
     /// `subprocess_outcome` measurement the trial emitted. The study runs
     /// sequentially, so its objective runs on this thread, inside the scope.
@@ -1077,7 +1051,7 @@ mod tests {
         envelope: &str,
         configure: impl FnOnce(SpacedeckExecutor) -> SpacedeckExecutor,
     ) -> (FrozenTrial, Vec<String>) {
-        open_the_global_gates();
+        crate::telemetry::tests::open_global_gates();
         let outcomes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let trial =
             tracing::subscriber::with_default(Outcomes(std::sync::Arc::clone(&outcomes)), || {

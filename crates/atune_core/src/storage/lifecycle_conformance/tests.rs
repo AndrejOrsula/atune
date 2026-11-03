@@ -10,6 +10,32 @@ fn the_memory_oracle_passes_the_lifecycle_suite() {
     super::run_all(&(|| Box::new(MemStorage::new()) as Box<dyn Storage>));
 }
 
+/// The location lifecycle checks reject a location whose handles share
+/// nothing: every handle opens a fresh, empty store, as a backend whose
+/// acknowledged writes never reach its file would.
+#[test]
+fn the_location_lifecycle_checks_reject_a_location_that_keeps_nothing() {
+    fn amnesiac() -> Box<dyn Fn() -> Box<dyn Storage>> {
+        Box::new(|| Box::new(MemStorage::new()) as Box<dyn Storage>)
+    }
+    for (name, check) in [
+        (
+            "check_budget_is_global_across_handles",
+            super::check_budget_is_global_across_handles as fn(&dyn Fn() -> _),
+        ),
+        (
+            "check_one_owner_across_handles",
+            super::check_one_owner_across_handles,
+        ),
+    ] {
+        let outcome = std::thread::spawn(move || check(&amnesiac)).join();
+        assert!(
+            outcome.is_err(),
+            "{name} passed against a location that keeps nothing — the check does not bite"
+        );
+    }
+}
+
 #[cfg(feature = "system")]
 mod journal_durability {
     use super::super::support;

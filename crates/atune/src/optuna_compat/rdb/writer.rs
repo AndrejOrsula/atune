@@ -121,185 +121,176 @@ fn write_study_user_attrs(
     Ok(())
 }
 
-/// Every trial and its child rows (params, values, intermediates, user attrs).
-///
-/// The six statements are prepared once and reused across trials; they borrow
-/// `tx` immutably and are dropped when this function returns, before the commit.
-/// The child-row ids are 1-based running counters across the whole study.
+/// Every trial and its child rows (params, values, intermediates, user and
+/// system attrs). The child-row ids are 1-based running counters across the
+/// whole study.
 fn write_trials(
     tx: &rusqlite::Transaction<'_>,
     config: &StudyConfig,
     trials: &[ExportTrial<'_>],
 ) -> Result<()> {
-    let mut trial_stmt = tx
-        .prepare(
-            "INSERT INTO trials \
-             (trial_id, number, study_id, state, datetime_start, datetime_complete) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )
-        .map_err(|err| sql("preparing trials", &err))?;
-    let mut param_stmt = tx
-        .prepare(
-            "INSERT INTO trial_params \
-             (param_id, trial_id, param_name, param_value, distribution_json) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )
-        .map_err(|err| sql("preparing trial_params", &err))?;
-    let mut value_stmt = tx
-        .prepare(
-            "INSERT INTO trial_values (trial_value_id, trial_id, objective, value, value_type) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )
-        .map_err(|err| sql("preparing trial_values", &err))?;
-    let mut inter_stmt = tx
-        .prepare(
-            "INSERT INTO trial_intermediate_values \
-             (trial_intermediate_value_id, trial_id, step, intermediate_value, \
-             intermediate_value_type) VALUES (?1, ?2, ?3, ?4, ?5)",
-        )
-        .map_err(|err| sql("preparing trial_intermediate_values", &err))?;
-    let mut user_stmt = tx
-        .prepare(
-            "INSERT INTO trial_user_attributes \
-             (trial_user_attribute_id, trial_id, \"key\", value_json) VALUES (?1, ?2, ?3, ?4)",
-        )
-        .map_err(|err| sql("preparing trial_user_attributes", &err))?;
-
-    let mut system_stmt = tx
-        .prepare(
-            "INSERT INTO trial_system_attributes \
-             (trial_system_attribute_id, trial_id, \"key\", value_json) VALUES (?1, ?2, ?3, ?4)",
-        )
-        .map_err(|err| sql("preparing trial_system_attributes", &err))?;
-    let mut system_id = 0_i64;
-
-    let mut param_id = 0_i64;
-    let mut value_id = 0_i64;
-    let mut inter_id = 0_i64;
-    let mut user_id = 0_i64;
-
+    let mut rows = TrialRows::prepare(tx)?;
     for (index, export) in trials.iter().enumerate() {
-        let trial = export.trial;
-        let trial_id = encoding::index_to_i64(index) + 1;
-        let started = encoding::rdb_datetime(trial.created_at_millis);
-        let completed = encoding::complete_datetime(trial);
-        // A trial whose objective vector contains a `NaN` cannot be a loadable
-        // COMPLETE/PRUNED Optuna trial (Optuna's `trial_values` has no `NaN`
-        // variant); it is exported as `FAIL` with no value rows, its real state
-        // kept in `atune:` attrs — exactly Optuna's own `tell` semantics.
-        let degraded = super::super::nan_objective_degrade(trial);
-        let state = if degraded.is_some() {
-            "FAIL"
-        } else {
-            encoding::state_name(trial.state)
-        };
-
-        trial_stmt
-            .execute(params![
-                trial_id,
-                encoding::trial_number_to_i64(trial.number.get()),
-                STUDY_ID,
-                state,
-                started,
-                completed
-            ])
-            .map_err(|err| sql("inserting a trial", &err))?;
-
-        write_params(&mut param_stmt, &mut param_id, trial_id, trial)?;
-        // A degraded trial writes no `trial_values` row (its objective is `NaN`).
-        if degraded.is_none() {
-            write_values(&mut value_stmt, &mut value_id, trial_id, trial)?;
-        }
-        write_intermediates(&mut inter_stmt, &mut inter_id, trial_id, trial)?;
-        write_trial_user_attrs(&mut user_stmt, &mut user_id, trial_id, config, export)?;
-        for (key, value) in super::super::trial_system_attrs(trial) {
-            system_id += 1;
-            system_stmt
-                .execute(params![system_id, trial_id, key, value.to_line()])
-                .map_err(|err| sql("inserting a trial system attribute", &err))?;
-        }
+        rows.write(encoding::index_to_i64(index) + 1, config, export)?;
     }
     Ok(())
 }
 
-/// A trial's `trial_params` rows (`next_id` is the running 1-based `param_id`).
-///
-/// Same drop rule as the journal: a param with no matching recorded distribution
-/// cannot be reconstructed by Optuna and is skipped rather than mis-encoded.
-fn write_params(
-    stmt: &mut rusqlite::Statement<'_>,
-    next_id: &mut i64,
-    trial_id: i64,
-    trial: &FrozenTrial,
-) -> Result<()> {
-    for (name, param) in &trial.params {
-        let Some(dist) = trial.distributions.get(name) else {
-            continue;
-        };
-        let Some(internal) = mapping::internal_repr(dist, param) else {
-            continue;
-        };
-        *next_id += 1;
+/// One child table's prepared insert and the last 1-based id it allocated.
+struct ChildRows<'tx> {
+    stmt: rusqlite::Statement<'tx>,
+    last_id: i64,
+}
+
+impl<'tx> ChildRows<'tx> {
+    fn prepare(tx: &'tx rusqlite::Transaction<'_>, insert: &str, what: &str) -> Result<Self> {
+        let stmt = tx.prepare(insert).map_err(|err| sql(what, &err))?;
+        Ok(Self { stmt, last_id: 0 })
+    }
+
+    /// Allocates the next row id.
+    fn next_id(&mut self) -> i64 {
+        self.last_id += 1;
+        self.last_id
+    }
+}
+
+/// The six per-trial inserts, prepared once and reused across trials; they
+/// borrow `tx` immutably and are dropped before the commit.
+struct TrialRows<'tx> {
+    trials: rusqlite::Statement<'tx>,
+    params: ChildRows<'tx>,
+    values: ChildRows<'tx>,
+    intermediates: ChildRows<'tx>,
+    user_attrs: ChildRows<'tx>,
+    system_attrs: ChildRows<'tx>,
+}
+
+impl<'tx> TrialRows<'tx> {
+    fn prepare(tx: &'tx rusqlite::Transaction<'_>) -> Result<Self> {
+        Ok(Self {
+            trials: tx
+                .prepare(
+                    "INSERT INTO trials \
+                     (trial_id, number, study_id, state, datetime_start, datetime_complete) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .map_err(|err| sql("preparing trials", &err))?,
+            params: ChildRows::prepare(
+                tx,
+                "INSERT INTO trial_params \
+                 (param_id, trial_id, param_name, param_value, distribution_json) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "preparing trial_params",
+            )?,
+            values: ChildRows::prepare(
+                tx,
+                "INSERT INTO trial_values (trial_value_id, trial_id, objective, value, value_type) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "preparing trial_values",
+            )?,
+            intermediates: ChildRows::prepare(
+                tx,
+                "INSERT INTO trial_intermediate_values \
+                 (trial_intermediate_value_id, trial_id, step, intermediate_value, \
+                 intermediate_value_type) VALUES (?1, ?2, ?3, ?4, ?5)",
+                "preparing trial_intermediate_values",
+            )?,
+            user_attrs: ChildRows::prepare(
+                tx,
+                "INSERT INTO trial_user_attributes \
+                 (trial_user_attribute_id, trial_id, \"key\", value_json) VALUES (?1, ?2, ?3, ?4)",
+                "preparing trial_user_attributes",
+            )?,
+            system_attrs: ChildRows::prepare(
+                tx,
+                "INSERT INTO trial_system_attributes \
+                 (trial_system_attribute_id, trial_id, \"key\", value_json) VALUES (?1, ?2, ?3, ?4)",
+                "preparing trial_system_attributes",
+            )?,
+        })
+    }
+
+    /// One trial's row, then its child rows.
+    ///
+    /// A trial whose objective vector contains a `NaN` cannot be a loadable
+    /// COMPLETE/PRUNED Optuna trial (Optuna's `trial_values` has no `NaN`
+    /// variant); [`mapping::exported_state`] writes it as `FAIL` and
+    /// [`mapping::exported_objective`] gives it no value rows, its real state
+    /// kept in `atune:` attrs — exactly Optuna's own `tell` semantics.
+    fn write(
+        &mut self,
+        trial_id: i64,
+        config: &StudyConfig,
+        export: &ExportTrial<'_>,
+    ) -> Result<()> {
+        let trial = export.trial;
+        self.trials
+            .execute(params![
+                trial_id,
+                encoding::trial_number_to_i64(trial.number.get()),
+                STUDY_ID,
+                encoding::state_name(mapping::exported_state(trial)),
+                encoding::rdb_datetime(trial.created_at_millis),
+                encoding::complete_datetime(trial)
+            ])
+            .map_err(|err| sql("inserting a trial", &err))?;
+        write_params(&mut self.params, trial_id, trial)?;
+        write_values(&mut self.values, trial_id, trial)?;
+        write_intermediates(&mut self.intermediates, trial_id, trial)?;
+        write_trial_user_attrs(&mut self.user_attrs, trial_id, config, export)?;
+        write_trial_system_attrs(&mut self.system_attrs, trial_id, trial)
+    }
+}
+
+/// A trial's `trial_params` rows, the params [`mapping::exported_params`]
+/// keeps (the journal's drop rule).
+fn write_params(rows: &mut ChildRows<'_>, trial_id: i64, trial: &FrozenTrial) -> Result<()> {
+    for (name, dist, internal) in mapping::exported_params(trial) {
+        let id = rows.next_id();
         let distribution = mapping::distribution_json(dist);
-        stmt.execute(params![*next_id, trial_id, name, internal, distribution])
+        rows.stmt
+            .execute(params![id, trial_id, name, internal, distribution])
             .map_err(|err| sql("inserting a trial param", &err))?;
     }
     Ok(())
 }
 
-/// A trial's `trial_values` rows — one per objective, non-finite (`±inf`) via
-/// `value_type`.
+/// A trial's `trial_values` rows — one per objective of
+/// [`mapping::exported_objective`], non-finite (`±inf`) via `value_type`.
 ///
-/// A pruned trial contributes its last intermediate through `objective_value`; a
-/// running/waiting/failed trial has no value and writes no row. A `NaN`-objective
-/// trial never reaches here — [`write_trials`] degrades it to `FAIL` first (see
-/// [`super::super::nan_objective_degrade`]).
-fn write_values(
-    stmt: &mut rusqlite::Statement<'_>,
-    next_id: &mut i64,
-    trial_id: i64,
-    trial: &FrozenTrial,
-) -> Result<()> {
-    let Some(values) = trial.objective_value() else {
+/// A pruned trial contributes its last intermediate; a running, waiting,
+/// failed or `NaN`-degraded trial has no value and writes no row.
+fn write_values(rows: &mut ChildRows<'_>, trial_id: i64, trial: &FrozenTrial) -> Result<()> {
+    let Some(values) = mapping::exported_objective(trial) else {
         return Ok(());
     };
     for (objective, &raw) in values.iter().enumerate() {
-        *next_id += 1;
+        let id = rows.next_id();
         let (value, value_type) = encoding::value_and_type(raw);
-        stmt.execute(params![
-            *next_id,
-            trial_id,
-            encoding::index_to_i64(objective),
-            value,
-            value_type
-        ])
-        .map_err(|err| sql("inserting a trial value", &err))?;
+        rows.stmt
+            .execute(params![
+                id,
+                trial_id,
+                encoding::index_to_i64(objective),
+                value,
+                value_type
+            ])
+            .map_err(|err| sql("inserting a trial value", &err))?;
     }
     Ok(())
 }
 
-/// A trial's `trial_intermediate_values` rows: objective-0's curve only (Optuna
-/// has no multi-objective intermediates), matching the journal export.
-fn write_intermediates(
-    stmt: &mut rusqlite::Statement<'_>,
-    next_id: &mut i64,
-    trial_id: i64,
-    trial: &FrozenTrial,
-) -> Result<()> {
-    for (step, values) in &trial.intermediates {
-        let Some(&first) = values.first() else {
-            continue;
-        };
-        *next_id += 1;
+/// A trial's `trial_intermediate_values` rows: [`mapping::exported_intermediates`],
+/// objective 0's curve, matching the journal export.
+fn write_intermediates(rows: &mut ChildRows<'_>, trial_id: i64, trial: &FrozenTrial) -> Result<()> {
+    for (step, first) in mapping::exported_intermediates(&trial.intermediates) {
+        let id = rows.next_id();
+        let step = encoding::intermediate_step_to_i64(step)?;
         let (value, value_type) = encoding::intermediate_value_and_type(first);
-        stmt.execute(params![
-            *next_id,
-            trial_id,
-            encoding::intermediate_step_to_i64(*step)?,
-            value,
-            value_type
-        ])
-        .map_err(|err| sql("inserting an intermediate value", &err))?;
+        rows.stmt
+            .execute(params![id, trial_id, step, value, value_type])
+            .map_err(|err| sql("inserting an intermediate value", &err))?;
     }
     Ok(())
 }
@@ -308,10 +299,8 @@ fn write_intermediates(
 /// artifact. `SQLite`'s INTEGER and Optuna's step field are signed 64-bit values.
 fn validate_intermediate_steps(trials: &[ExportTrial<'_>]) -> Result<()> {
     for export in trials {
-        for (step, values) in &export.trial.intermediates {
-            if !values.is_empty() {
-                encoding::intermediate_step_to_i64(*step)?;
-            }
+        for (step, _) in mapping::exported_intermediates(&export.trial.intermediates) {
+            encoding::intermediate_step_to_i64(step)?;
         }
     }
     Ok(())
@@ -320,17 +309,33 @@ fn validate_intermediate_steps(trials: &[ExportTrial<'_>]) -> Result<()> {
 /// A trial's `trial_user_attributes` rows: the typed side-tables, flattened by
 /// the journal's own [`super::super::trial_user_attrs`] mapping, `value_json` = `json.dumps`.
 fn write_trial_user_attrs(
-    stmt: &mut rusqlite::Statement<'_>,
-    next_id: &mut i64,
+    rows: &mut ChildRows<'_>,
     trial_id: i64,
     config: &StudyConfig,
     export: &ExportTrial<'_>,
 ) -> Result<()> {
     for (key, value) in super::super::trial_user_attrs(config, export) {
-        *next_id += 1;
+        let id = rows.next_id();
         let value_json = value.to_line();
-        stmt.execute(params![*next_id, trial_id, key, value_json])
+        rows.stmt
+            .execute(params![id, trial_id, key, value_json])
             .map_err(|err| sql("inserting a trial user attribute", &err))?;
+    }
+    Ok(())
+}
+
+/// A trial's `trial_system_attributes` rows: Optuna's canonical constraints,
+/// as the journal writes them.
+fn write_trial_system_attrs(
+    rows: &mut ChildRows<'_>,
+    trial_id: i64,
+    trial: &FrozenTrial,
+) -> Result<()> {
+    for (key, value) in super::super::trial_system_attrs(trial) {
+        let id = rows.next_id();
+        rows.stmt
+            .execute(params![id, trial_id, key, value.to_line()])
+            .map_err(|err| sql("inserting a trial system attribute", &err))?;
     }
     Ok(())
 }

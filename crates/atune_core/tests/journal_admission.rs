@@ -13,7 +13,8 @@ mod support;
 use atune_core::error::Error;
 use atune_core::id::{StudyId, WorkerId};
 use atune_core::storage::lifecycle::{
-    ClaimRequest, ClaimTarget, RenewRequest, ReserveAndCreateRequest, TrialOwnerToken,
+    ClaimRequest, ClaimTarget, RenewRequest, ReserveAndCreateRequest, TrialLifecycleStorage,
+    TrialOwnerToken,
 };
 use atune_core::storage::{Cursor, JournalOptions, JournalStorage, ReservationOutcome, Storage};
 use atune_core::study::StudyConfig;
@@ -476,6 +477,175 @@ fn renewals_far_past_the_record_cap_stay_admitted() {
         .observe(token.trial_id())
         .expect("observe after reopen");
     assert_eq!(observed.heartbeat_seq(), renewals + 1);
+}
+
+/// batched renewals of several live trials cross the record cap as
+/// lone renewals do. A batch the cap refuses compacts the journal and is
+/// published behind the base, so the live journal stays under the cap and
+/// every renewal in every batch is kept.
+#[test]
+fn batched_renewals_far_past_the_record_cap_stay_admitted() {
+    const TRIALS: u64 = 8;
+    let dir = TempDir::new("batched-renewal-cap");
+    let path = dir.join("study.jsonl");
+    let limited = options().max_records(RENEWAL_CAP);
+    let storage =
+        JournalStorage::try_new_with_options(&path, limited.clone()).expect("open journal");
+    let study = storage
+        .create_study(StudyConfig::new("batched-renewal-cap"))
+        .expect("create study");
+    let tokens: Vec<_> = (1..=TRIALS)
+        .map(|worker| claimed(&storage, study, WorkerId::new(worker)))
+        .collect();
+    let lifecycle = storage.trial_lifecycle().expect("journal lifecycle");
+
+    let ticks = 16 * RENEWAL_CAP as u64 / TRIALS;
+    for tick in 1..=ticks {
+        let requests: Vec<_> = tokens
+            .iter()
+            .map(|token| RenewRequest::new(*token, 1_000 + tick))
+            .collect();
+        let results = lifecycle
+            .renew_batch(&requests)
+            .unwrap_or_else(|error| panic!("batch {tick} of {ticks} refused: {error}"));
+        assert!(
+            results.iter().all(Result::is_ok),
+            "batch {tick}: a renewal was refused: {results:?}"
+        );
+    }
+
+    let ops = storage.ops().expect("count the live records");
+    assert!(
+        (1..=RENEWAL_CAP as u64).contains(&ops),
+        "the live journal stays under the cap: {ops} records"
+    );
+    assert!(
+        header(&path)["compaction"]["generation"].as_u64() > Some(1),
+        "the batches crossed the cap more than once: {}",
+        header(&path)
+    );
+    drop(storage);
+    let reopened = JournalStorage::try_new_read_only_with_options(&path, limited)
+        .expect("the compacted journal reopens under the same cap");
+    let reader = reopened.trial_lifecycle().expect("journal lifecycle");
+    for token in &tokens {
+        assert_eq!(
+            reader
+                .observe(token.trial_id())
+                .expect("observe after reopen")
+                .heartbeat_seq(),
+            ticks + 1,
+            "no renewal of any batch was lost to compaction"
+        );
+    }
+}
+
+/// A soak: 64 live trials renewing once a second for 4.5 hours,
+/// the load that once spent the lifetime record cap, stay admitted under the
+/// default caps; the live journal stays under them, compaction stays rare
+/// rather than churning, and the result reopens under the same options.
+#[test]
+#[ignore = "about 10^6 durable appends. Run with --ignored --nocapture"]
+fn a_million_renewals_of_64_live_trials_stay_admitted() {
+    renewal_soak("renewal-soak", |lifecycle, tokens, at| {
+        for token in tokens {
+            lifecycle
+                .renew(RenewRequest::new(*token, at))
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "renewal at {at} ms of trial {} refused: {error}",
+                        token.trial_id()
+                    )
+                });
+        }
+    });
+}
+
+/// Models a study handle renewing all live leases with one durable write per second.
+#[test]
+#[ignore = "about 10^6 batched renewals. Run with --ignored --nocapture"]
+fn a_million_batched_renewals_of_64_live_trials_stay_admitted() {
+    renewal_soak("batched-renewal-soak", |lifecycle, tokens, at| {
+        let requests: Vec<_> = tokens
+            .iter()
+            .map(|token| RenewRequest::new(*token, at))
+            .collect();
+        let answers = lifecycle
+            .renew_batch(&requests)
+            .unwrap_or_else(|error| panic!("batch at {at} ms refused: {error}"));
+        assert!(
+            answers.iter().all(Result::is_ok),
+            "batch at {at} ms: a renewal was refused: {answers:?}"
+        );
+    });
+}
+
+/// Renews 64 live trials once a simulated second for 4.5 hours through
+/// `tick(lifecycle, tokens, at_millis)`, then checks the admission bounds.
+fn renewal_soak(name: &str, tick: impl Fn(&dyn TrialLifecycleStorage, &[TrialOwnerToken], u64)) {
+    const TRIALS: u64 = 64;
+    const RENEWALS_PER_TRIAL: u64 = 4 * 3_600 + 1_800;
+    let dir = TempDir::new(name);
+    let path = dir.join("study.jsonl");
+    let defaults = JournalOptions::new();
+    let storage =
+        JournalStorage::try_new_with_options(&path, defaults.clone()).expect("open journal");
+    let study = storage
+        .create_study(StudyConfig::new(name))
+        .expect("create study");
+    let tokens: Vec<_> = (0..TRIALS)
+        .map(|worker| claimed(&storage, study, WorkerId::new(worker)))
+        .collect();
+    let lifecycle = storage.trial_lifecycle().expect("journal lifecycle");
+
+    let started = std::time::Instant::now();
+    for second in 1..=RENEWALS_PER_TRIAL {
+        tick(lifecycle, &tokens, 1_000 * (1 + second));
+    }
+    let elapsed = started.elapsed();
+    let renewals = TRIALS * RENEWALS_PER_TRIAL;
+    let ops = storage.ops().expect("count the live records");
+    let generation = header(&path)["compaction"]["generation"]
+        .as_u64()
+        .unwrap_or(0);
+    eprintln!(
+        "soak {name}: {renewals} renewals of {TRIALS} trials in {:.1} s ({}/s); {ops} live records; compaction generation {generation}; {} data files",
+        elapsed.as_secs_f64(),
+        renewals / elapsed.as_secs().max(1),
+        data_files(&path)
+    );
+    assert!(renewals > 1_000_000, "the soak covers 10^6 renewals");
+    assert!(
+        ops <= 1_048_576,
+        "the live journal stays under the default record cap: {ops} records"
+    );
+    assert!(
+        generation <= 8,
+        "compaction stays rare under the default caps, not one per append: generation {generation}"
+    );
+    assert!(
+        data_files(&path) <= 2,
+        "compaction collects the data files it superseded: {}",
+        data_files(&path)
+    );
+    for token in &tokens {
+        let observed = lifecycle.observe(token.trial_id()).expect("observe");
+        assert_eq!(observed.heartbeat_seq(), RENEWALS_PER_TRIAL + 1);
+    }
+    drop(storage);
+
+    let reopened = JournalStorage::try_new_read_only_with_options(&path, defaults)
+        .expect("the soaked journal reopens under the default caps");
+    let reader = reopened.trial_lifecycle().expect("journal lifecycle");
+    for token in &tokens {
+        assert_eq!(
+            reader
+                .observe(token.trial_id())
+                .expect("observe after reopen")
+                .heartbeat_seq(),
+            RENEWALS_PER_TRIAL + 1
+        );
+    }
 }
 
 #[test]

@@ -1,11 +1,11 @@
+use super::outbox_group::{DrainGroup, keep_first_error};
 use super::{
-    Command, Error, FencedMutation, FinalizationIntent, FrozenTrial, Ordering,
-    OutboxAdvanceRequest, OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent, OutboxKey,
-    OutboxPhase, Outcome, ReplacementOutcome, ReplacementSpec, Result, Scope, Study, StudyEvent,
-    StudyView, TerminalOutcome, TerminalRequest, TrialCtx, TrialId, TrialLifecycleStorage,
-    TrialNumber, TrialOwnerToken, TrialState, TrialTemplate,
+    Error, FencedMutation, FinalizationIntent, FrozenTrial, Ordering, OutboxAdvanceRequest,
+    OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent, OutboxKey, OutboxPhase, Outcome,
+    ReplacementOutcome, ReplacementSpec, Result, Scope, Study, StudyEvent, TerminalOutcome,
+    TerminalRequest, TrialCtx, TrialId, TrialLifecycleStorage, TrialNumber, TrialOwnerToken,
+    TrialState, TrialTemplate,
 };
-use crate::storage::OutboxPageRequest;
 use crate::study::finalization::FinalizationLease;
 use crate::telemetry::OperationId;
 
@@ -79,7 +79,7 @@ impl Study {
     /// The error text and terminal state are committed atomically under the
     /// context's owner/epoch fence. The record, its parameters and the message
     /// all survive; only the sampler's view of the trial does not
-    /// ([`StudyView::visible`] filters failures out).
+    /// ([`StudyView::visible`](crate::study::StudyView::visible) filters failures out).
     ///
     /// # Errors
     ///
@@ -1034,223 +1034,135 @@ impl Study {
         // sampler/scheduler state. This closes the restart window in which an
         // older handle could restore a stale seam while another drainer runs.
         self.restore_seam_state_owned(admission)?;
-        let lifecycle = self.lifecycle()?;
-        let mut request = OutboxPageRequest::new_with_defaults(self.id);
-        let mut horizon = None;
-        loop {
-            let page = lifecycle.list_outbox_page(request.clone())?;
-            if let Some(expected) = horizon {
-                if page.horizon != expected {
-                    return Err(Error::Conflict(
-                        "outbox page horizon changed during recovery traversal".into(),
-                    ));
-                }
-            } else {
-                horizon = Some(page.horizon);
-            }
-
-            let mut previous = request
-                .after()
-                .map(|cursor| (cursor.position(), cursor.key()));
-            let page_last = page.items.last().map(|item| item.cursor);
-            for item in page.items {
-                let cursor = item.cursor;
-                if cursor.study() != self.id || cursor.horizon() != page.horizon {
-                    return Err(Error::Conflict(
-                        "outbox page cursor is not scoped to this recovery".into(),
-                    ));
-                }
-                if item.record.key != cursor.key() {
-                    return Err(Error::Conflict(
-                        "outbox page record key disagrees with its cursor".into(),
-                    ));
-                }
-                let position = (cursor.position(), cursor.key());
-                if previous.is_some_and(|previous| position <= previous) {
-                    return Err(Error::Conflict(
-                        "outbox page records did not advance during recovery".into(),
-                    ));
-                }
-                previous = Some(position);
-                if self.storage.get_trial(item.record.key.trial_id())?.study == self.id {
-                    // Recovery has no live caller operation. NONE is
-                    // intentional: replay identity and telemetry identity
-                    // must not masquerade as worker identity.
-                    self.process_outbox_owned(item.record.key, OperationId::NONE, admission)?;
-                }
-            }
-
-            match (page.more, page.next, page_last) {
-                (false, None, _) => break,
-                (false, Some(_), _) => {
-                    return Err(Error::Conflict(
-                        "outbox page supplied a continuation after recovery ended".into(),
-                    ));
-                }
-                (true, None, _) => {
-                    return Err(Error::Conflict(
-                        "outbox page omitted its recovery continuation".into(),
-                    ));
-                }
-                (true, Some(next), Some(last)) => {
-                    if next != last || next.horizon() != page.horizon {
-                        return Err(Error::Conflict(
-                            "outbox page continuation does not follow recovery order".into(),
-                        ));
-                    }
-                    request = OutboxPageRequest::new_with_defaults(self.id).with_after(next);
-                }
-                (true, Some(_), None) => {
-                    return Err(Error::Conflict(
-                        "outbox page continued recovery without records".into(),
-                    ));
-                }
-            }
-        }
-        Ok(())
+        // Callbacks a traversal error interrupts still commit.
+        let mut group = DrainGroup::default();
+        let walked = self.walk_outbox_pages(&mut group, admission);
+        let finished = self.finish_group(&mut group, admission);
+        keep_first_error(walked, finished, "finalization group commit")
     }
 
     /// Drives one outbox while the caller owns local finalization admission.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the durable outbox phase machine keeps its ordered recovery steps together"
-    )]
-    fn process_outbox_owned(
+    pub(super) fn process_outbox_owned(
         &self,
         key: OutboxKey,
         operation: OperationId,
         admission: &FinalizationLease<'_>,
     ) -> Result<()> {
-        let mut context: Option<(StudyView, FrozenTrial)> = None;
-        // How many phases this drain had to replay. Zero is the healthy steady
-        // state — the record was already `Done` — and anything above it is work
-        // a previous process left behind, which is what "outbox lag" names.
-        let mut replayed = 0_u64;
+        self.drive_outbox(key, operation, admission, 0)
+    }
+
+    /// Drives one outbox from its durable phase to `Done`.
+    ///
+    /// `advanced` counts the phases this drain already advanced for the
+    /// record before the call. Zero phases advanced is the healthy steady
+    /// state — the record was already `Done` — and anything above it is work
+    /// a previous process left behind, which is what "outbox lag" names.
+    pub(super) fn drive_outbox(
+        &self,
+        key: OutboxKey,
+        operation: OperationId,
+        admission: &FinalizationLease<'_>,
+        mut advanced: u64,
+    ) -> Result<()> {
         loop {
             let record = self
                 .lifecycle()?
                 .get_outbox(key)?
                 .ok_or_else(|| Error::NotFound(format!("finalization outbox {key:?}")))?;
-            replayed = replayed.saturating_add(1);
-            match record.phase {
-                OutboxPhase::Initial => {
-                    self.restore_seam_state_owned(admission)?;
-                    if context.is_none() {
-                        context = Some(self.finalization_context(key.trial_id())?);
-                    }
-                    let (view, frozen) = context
-                        .as_ref()
-                        .ok_or_else(|| Error::Storage("missing finalization context".into()))?;
-                    let baseline_present =
-                        self.storage.get_state(Scope::Sampler(self.id))?.is_some();
-                    admission.call_with_baseline(baseline_present, || {
-                        self.sampler.after_trial(view, frozen)
-                    })?;
-                    let mut request = OutboxAdvanceRequest::new(key, OutboxPhase::Initial);
-                    if let Some(state) =
-                        admission.call_with_baseline(baseline_present, || self.sampler.state())?
-                    {
-                        request = request.with_sampler_state(state);
-                    }
-                    self.lifecycle()?.advance_outbox_owned(
-                        admission.token(),
-                        request,
-                        operation,
-                    )?;
-                }
-                OutboxPhase::Sampler => {
-                    self.restore_seam_state_owned(admission)?;
-                    if context.is_none() {
-                        context = Some(self.finalization_context(key.trial_id())?);
-                    }
-                    let (view, frozen) = context
-                        .as_ref()
-                        .ok_or_else(|| Error::Storage("missing finalization context".into()))?;
-                    let baseline_present =
-                        self.storage.get_state(Scope::Scheduler(self.id))?.is_some();
-                    let commands = admission.call_with_baseline(baseline_present, || {
-                        self.scheduler.on_trial_end(view, frozen)
-                    })?;
-                    let mut next_id = record
-                        .intent
-                        .effects
-                        .iter()
-                        .map(OutboxEffectIntent::id)
-                        .max()
-                        .map_or(0, |id| id.saturating_add(1));
-                    let mut effects = Vec::with_capacity(commands.len());
-                    for command in commands {
-                        match command {
-                            Command::ResumeTrial(target) => {
-                                self.validate_resume_command(target)?;
-                                effects.push(OutboxEffectIntent::new_with_resume(next_id, target));
-                                next_id =
-                                    next_id.checked_add(1).ok_or_else(|| Error::OutOfRange {
-                                        param: "scheduler commands".into(),
-                                        detail: "more than u32::MAX finalization effects".into(),
-                                    })?;
-                            }
-                        }
-                    }
-                    let mut request =
-                        OutboxAdvanceRequest::new(key, OutboxPhase::Sampler).with_effects(effects);
-                    if let Some(state) =
-                        admission.call_with_baseline(baseline_present, || self.scheduler.state())?
-                    {
-                        request = request.with_scheduler_state(state);
-                    }
-                    self.lifecycle()?.advance_outbox_owned(
-                        admission.token(),
-                        request,
-                        operation,
-                    )?;
-                }
-                OutboxPhase::Scheduler => {
-                    self.lifecycle()?.advance_outbox_owned(
-                        admission.token(),
-                        OutboxAdvanceRequest::new(key, OutboxPhase::Scheduler),
-                        operation,
-                    )?;
-                }
-                OutboxPhase::Resume => {
-                    self.lifecycle()?.advance_outbox_owned(
-                        admission.token(),
-                        OutboxAdvanceRequest::new(key, OutboxPhase::Resume),
-                        operation,
-                    )?;
-                }
-                OutboxPhase::Effects => {
-                    self.replay_outbox_effects(&record, operation)?;
-                    if self.lifecycle()?.advance_outbox_owned(
-                        admission.token(),
-                        OutboxAdvanceRequest::new(key, OutboxPhase::Effects),
-                        operation,
-                    )? == OutboxPhase::Effects
-                    {
-                        crate::telemetry::record(
-                            crate::telemetry::Metric::OutboxLag,
-                            crate::telemetry::Outcome::Contended,
-                            replayed,
-                            operation,
-                        );
-                        return Ok(());
-                    }
-                }
-                OutboxPhase::Done => {
-                    self.rehydrate_outbox_effects(&record, operation)?;
-                    let lag = replayed.saturating_sub(1);
-                    if lag != 0 {
-                        crate::telemetry::record(
-                            crate::telemetry::Metric::OutboxLag,
-                            crate::telemetry::Outcome::Ok,
-                            lag,
-                            operation,
-                        );
-                    }
-                    return Ok(());
-                }
+            let Some(phases) = self.drive_phase(&record, operation, admission, advanced)? else {
+                return Ok(());
+            };
+            advanced = advanced.saturating_add(phases);
+        }
+    }
+
+    /// Advances `record` past its durable phase, `advanced` phases into this
+    /// drain. Returns how many phases that advanced, or `None` when this
+    /// drain is done with the record: it is `Done`, or another drainer still
+    /// owes an effect acknowledgement.
+    fn drive_phase(
+        &self,
+        record: &crate::storage::OutboxRecord,
+        operation: OperationId,
+        admission: &FinalizationLease<'_>,
+        advanced: u64,
+    ) -> Result<Option<u64>> {
+        match record.phase {
+            OutboxPhase::Initial | OutboxPhase::Sampler => self
+                .drive_callback_phases(record, operation, admission)
+                .map(Some),
+            OutboxPhase::Scheduler | OutboxPhase::Resume => {
+                self.lifecycle()?.advance_outbox_owned(
+                    admission.token(),
+                    OutboxAdvanceRequest::new(record.key, record.phase),
+                    operation,
+                )?;
+                Ok(Some(1))
+            }
+            OutboxPhase::Effects => {
+                self.drive_effects_phase(record, operation, admission, advanced)
+            }
+            OutboxPhase::Done => {
+                self.rehydrate_outbox_effects(record, operation)?;
+                record_outbox_lag(advanced, operation);
+                Ok(None)
             }
         }
+    }
+
+    /// Runs the callbacks of an outbox at `Initial` or `Sampler` and commits
+    /// them with the bookkeeping phases after them in one call.
+    /// Returns how many phases the call advanced.
+    fn drive_callback_phases(
+        &self,
+        record: &crate::storage::OutboxRecord,
+        operation: OperationId,
+        admission: &FinalizationLease<'_>,
+    ) -> Result<u64> {
+        let view = self.view()?;
+        let frozen = self.finalization_trial(record.key.trial_id())?;
+        let mut baseline = self.read_seam_baseline()?;
+        let mut requests = Vec::new();
+        let queued = self.queue_callback_phases(
+            record,
+            (&view, &frozen),
+            &mut baseline,
+            admission,
+            &mut requests,
+        );
+        let advanced = u64::try_from(requests.len()).unwrap_or(u64::MAX);
+        self.commit_queued(requests, queued, operation, admission)?;
+        Ok(advanced)
+    }
+
+    /// Replays an outbox's effects and advances it past `Effects`, `advanced`
+    /// phases into this drain. Returns the one phase that advanced; when
+    /// another drainer's acknowledgement is still pending, records the
+    /// contended lag and returns `None`.
+    fn drive_effects_phase(
+        &self,
+        record: &crate::storage::OutboxRecord,
+        operation: OperationId,
+        admission: &FinalizationLease<'_>,
+        advanced: u64,
+    ) -> Result<Option<u64>> {
+        self.replay_outbox_effects(record, operation)?;
+        let phase = self.lifecycle()?.advance_outbox_owned(
+            admission.token(),
+            OutboxAdvanceRequest::new(record.key, OutboxPhase::Effects),
+            operation,
+        )?;
+        if phase == OutboxPhase::Effects {
+            // The contended lag counts this visit too, as it always has.
+            crate::telemetry::record(
+                crate::telemetry::Metric::OutboxLag,
+                crate::telemetry::Outcome::Contended,
+                advanced.saturating_add(1),
+                operation,
+            );
+            return Ok(None);
+        }
+        Ok(Some(1))
     }
 
     /// Executes pending durable effects and acknowledges only completed work.
@@ -1338,7 +1250,7 @@ impl Study {
     }
 
     /// Validates a scheduler resume effect before making it durable.
-    fn validate_resume_command(&self, target: TrialId) -> Result<()> {
+    pub(super) fn validate_resume_command(&self, target: TrialId) -> Result<()> {
         match self.storage.get_trial(target)?.state {
             TrialState::Paused | TrialState::Running => Ok(()),
             other => Err(Error::Scheduler(format!(
@@ -1347,12 +1259,11 @@ impl Study {
         }
     }
 
-    /// Builds the exact sampler/scheduler callback view of a terminal trial.
-    fn finalization_context(&self, trial: TrialId) -> Result<(StudyView, FrozenTrial)> {
-        // A trial ending is a decision point, so it gets its own single sync —
-        // and it happens after the transition, so the snapshot the sampler and
-        // the scheduler see already contains the finished trial.
-        let view = self.view()?;
+    /// Builds the exact sampler/scheduler callback snapshot of a terminal
+    /// trial. A trial ending is a decision point, so its callbacks see a view
+    /// synced after the transition, which already contains the finished
+    /// trial; a recovery group shares one such view.
+    pub(super) fn finalization_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
         let mut frozen = self.storage.get_trial(trial)?;
         // Fan visibility: for a fanned study, hand the scheduler (and the
         // sampler) the finishing trial's per-seed replicates through the
@@ -1375,17 +1286,24 @@ impl Study {
         if let Some(values) = self.trial_constraints(trial)? {
             frozen.constraints = values;
         }
-        Ok((view, frozen))
+        Ok(frozen)
     }
 
     /// Restores canonical seam state while finalization admission is held.
     fn restore_seam_state_owned(&self, admission: &FinalizationLease<'_>) -> Result<()> {
-        if let Some(blob) = self.storage.get_state(Scope::Sampler(self.id))? {
-            admission.call_with_baseline(true, || self.sampler.restore_state(&blob))?;
-        }
-        if let Some(blob) = self.storage.get_state(Scope::Scheduler(self.id))? {
-            admission.call_with_baseline(true, || self.scheduler.restore_state(&blob))?;
-        }
-        Ok(())
+        self.restore_seam_baseline(&self.read_seam_baseline()?, admission)
+    }
+}
+
+/// Records the outbox lag of a record a drain found `Done` after advancing
+/// `lag` of its phases: zero, the healthy steady state, is not recorded.
+fn record_outbox_lag(lag: u64, operation: OperationId) {
+    if lag != 0 {
+        crate::telemetry::record(
+            crate::telemetry::Metric::OutboxLag,
+            crate::telemetry::Outcome::Ok,
+            lag,
+            operation,
+        );
     }
 }

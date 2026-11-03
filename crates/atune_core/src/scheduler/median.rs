@@ -20,9 +20,10 @@
 
 use super::api::{Decision, FanReportMode, Scheduler, SchedulerState};
 use super::rung;
+use crate::direction::Direction;
 use crate::error::{Error, Result};
-use crate::study::{Direction, StudyView};
 use crate::trial::TrialMeta;
+use crate::view::StudyView;
 
 /// How the variance-aware variant estimates the spread of the competitors at a
 /// step.
@@ -397,9 +398,10 @@ fn dispersion_sorted(sorted: &[f64], measure: Dispersion) -> f64 {
 #[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::{Decision, Dispersion, MedianPruner, Scheduler, percentile_sorted};
+    use crate::direction::Direction;
     use crate::id::{StudyId, TrialId, TrialNumber};
-    use crate::study::{Direction, StudyView};
     use crate::trial::{FrozenTrial, TrialState};
+    use crate::view::StudyView;
 
     const STUDY: StudyId = StudyId::new(1);
 

@@ -2,10 +2,10 @@ use super::{
     MAX_WINDOW, Mabc, ONLINE_BLOB_KIND, ONLINE_BLOB_VERSION, Policy, ROUND_CALLBACK_STREAM, bandit,
     pbt,
 };
+use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::seed::Stream;
 use crate::storage::StateBlob;
-use crate::study::Direction;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 

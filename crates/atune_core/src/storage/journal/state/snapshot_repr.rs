@@ -13,7 +13,7 @@ use crate::storage::journal::admission::{self, JournalLimits};
 use crate::storage::journal::record::{self, AssignmentRepr, JsonF64};
 use crate::storage::lifecycle::{TerminalOutcome, TrialReservation};
 use crate::storage::{OutboxEffect, OutboxEffectKey, OutboxKey, OutboxRecord, Scope, StateBlob};
-use crate::study::StudyConfig;
+use crate::study_data::StudyConfig;
 use crate::trial::{FrozenTrial, TrialState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};

@@ -105,14 +105,23 @@ fn catalog_go_path(path: &Path) -> PathBuf {
 }
 
 fn wait_for_catalog_ready(path: &Path) {
-    let started = Instant::now();
+    // Bounded from the latest worker to become ready, not from spawn.
+    let mut progressed_at = Instant::now();
+    let mut ready = 0;
     loop {
-        if (1..=WORKERS).all(|worker| catalog_ready_path(path, worker).exists()) {
+        let now_ready = (1..=WORKERS)
+            .filter(|&worker| catalog_ready_path(path, worker).exists())
+            .count();
+        if now_ready == WORKERS {
             return;
         }
+        if now_ready > ready {
+            ready = now_ready;
+            progressed_at = Instant::now();
+        }
         assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "catalog workers did not all become ready"
+            progressed_at.elapsed() < STALL,
+            "catalog workers did not all become ready: {ready} of {WORKERS}"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -253,23 +262,81 @@ fn seed_study(path: &Path, name: &str) {
     drop(storage);
 }
 
-fn wait_all(children: Vec<Child>) -> Vec<i32> {
-    children
-        .into_iter()
-        .map(|mut c| {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            loop {
-                if let Some(status) = c.try_wait().expect("poll child") {
-                    break status.code().expect("child exited via a code");
-                }
-                if Instant::now() >= deadline {
-                    let _ = c.kill();
-                    panic!("diagnostic timeout: child did not exit");
-                }
-                std::thread::sleep(Duration::from_millis(5));
+/// How long the parent tolerates no observable progress before it declares a
+/// hang. Every bound below runs from the latest progress, never from
+/// spawn, so a loaded host that merely slows the workers cannot trip it, while
+/// a deadlocked worker or a reader that never converges still fails in bounded
+/// time.
+const STALL: Duration = Duration::from_secs(30);
+
+/// Worker children sharing one journal, watched for progress: a child exiting
+/// or the journal changing length restarts the [`STALL`] clock.
+struct Workers {
+    children: Vec<Child>,
+    codes: Vec<Option<i32>>,
+    journal: PathBuf,
+    journal_len: Option<u64>,
+    progressed_at: Instant,
+}
+
+impl Workers {
+    fn new(children: Vec<Child>, journal: &Path) -> Self {
+        let codes = vec![None; children.len()];
+        Self {
+            children,
+            codes,
+            journal: journal.to_path_buf(),
+            journal_len: None,
+            progressed_at: Instant::now(),
+        }
+    }
+
+    /// Reaps exited children and returns `true` once all have exited; kills the
+    /// rest and panics after [`STALL`] without progress.
+    fn poll(&mut self) -> bool {
+        let now = Instant::now();
+        for (child, code) in self.children.iter_mut().zip(&mut self.codes) {
+            if code.is_none()
+                && let Some(status) = child.try_wait().expect("poll child")
+            {
+                *code = Some(status.code().expect("child exited via a code"));
+                self.progressed_at = now;
             }
-        })
-        .collect()
+        }
+        let len = std::fs::metadata(&self.journal).ok().map(|m| m.len());
+        if len != self.journal_len {
+            self.journal_len = len;
+            self.progressed_at = now;
+        }
+        if self.codes.iter().all(Option::is_some) {
+            return true;
+        }
+        if now.duration_since(self.progressed_at) >= STALL {
+            for (child, code) in self.children.iter_mut().zip(&self.codes) {
+                if code.is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            panic!(
+                "diagnostic timeout: no worker exited and the journal did not grow for {STALL:?}; \
+                 codes {:?}",
+                self.codes
+            );
+        }
+        false
+    }
+
+    fn wait(mut self) -> Vec<i32> {
+        while !self.poll() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.codes.into_iter().flatten().collect()
+    }
+}
+
+fn wait_all(children: Vec<Child>, journal: &Path) -> Vec<i32> {
+    Workers::new(children, journal).wait()
 }
 
 #[test]
@@ -283,7 +350,7 @@ fn processes_race_to_create_the_catalog() {
     wait_for_catalog_ready(&path);
     std::fs::write(catalog_go_path(&path), b"go").unwrap();
 
-    let codes = wait_all(children);
+    let codes = wait_all(children, &path);
     assert_eq!(
         codes.iter().filter(|&&code| code == 0).count(),
         1,
@@ -327,7 +394,7 @@ fn processes_never_gap_or_repeat_a_number() {
     let children: Vec<Child> = (1..=WORKERS)
         .map(|w| spawn_worker("number", &path, w))
         .collect();
-    let codes = wait_all(children);
+    let codes = wait_all(children, &path);
     assert!(
         codes.iter().all(|&c| c == 0),
         "every worker must succeed; got {codes:?}"
@@ -367,7 +434,7 @@ fn process_global_trial_budget_never_overshoots() {
     let children = (1..=WORKERS)
         .map(|worker| spawn_worker("budget", &path, worker))
         .collect();
-    let codes = wait_all(children);
+    let codes = wait_all(children, &path);
     assert!(
         codes.iter().all(|&code| code == 0),
         "every budget contender must finish cleanly; got {codes:?}"
@@ -404,7 +471,7 @@ fn exactly_one_process_wins_a_transition() {
     let children: Vec<Child> = (1..=WORKERS)
         .map(|w| spawn_worker("transition", &path, w))
         .collect();
-    let codes = wait_all(children);
+    let codes = wait_all(children, &path);
 
     let winners = codes.iter().filter(|&&c| c == 0).count();
     let losers = codes.iter().filter(|&&c| c == 1).count();
@@ -442,25 +509,34 @@ fn interleaved_process_writers_lose_nothing_and_become_visible() {
     seed_study(&path, "lifecycle");
     let total = WORKERS * PER_WORKER;
 
-    let children: Vec<Child> = (1..=WORKERS)
-        .map(|w| spawn_worker("lifecycle", &path, w))
-        .collect();
+    let mut workers = Workers::new(
+        (1..=WORKERS)
+            .map(|w| spawn_worker("lifecycle", &path, w))
+            .collect(),
+        &path,
+    );
 
     // A reader handle opened *before* the writers finish — standing in for
     // "worker N observing workers 1..N". It catches up on the tail repeatedly
-    // and must eventually see every trial every other process wrote.
+    // and must eventually see every trial every other process wrote. Its
+    // convergence bound runs from the writers' exit: while they still
+    // write, only the workers' own stall bound applies.
     let reader = JournalStorage::try_new_with_options(&path, worker_options(99)).unwrap();
-    let started = Instant::now();
+    let mut writers_exited_at = None;
     let observed = loop {
+        let exited = workers.poll();
         let (deltas, _) = reader.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
         if deltas.len() >= total {
             break deltas.len();
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "the reader never converged: saw {} of {total}",
-            deltas.len()
-        );
+        if exited {
+            let since = writers_exited_at.get_or_insert_with(Instant::now);
+            assert!(
+                since.elapsed() < STALL,
+                "the reader never converged after the writers exited: saw {} of {total}",
+                deltas.len()
+            );
+        }
         std::thread::sleep(Duration::from_millis(5));
     };
     assert!(
@@ -468,7 +544,7 @@ fn interleaved_process_writers_lose_nothing_and_become_visible() {
         "a live reader must observe every worker's writes"
     );
 
-    let codes = wait_all(children);
+    let codes = workers.wait();
     assert!(
         codes.iter().all(|&c| c == 0),
         "every worker must succeed; got {codes:?}"

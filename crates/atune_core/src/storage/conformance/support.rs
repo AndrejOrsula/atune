@@ -1,10 +1,11 @@
 //! Shared fixtures and failure reporting for storage conformance checks.
 
+use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId};
 use crate::space::{Distribution, ParamValue};
 use crate::storage::Storage;
-use crate::study::{Direction, StudyConfig};
+use crate::study_data::StudyConfig;
 use crate::trial::TrialState;
 
 /// Every state, in a fixed order, for exhaustive matrix checks.
@@ -153,17 +154,7 @@ pub(super) fn trial_in(
     };
     let mut current = TrialState::Waiting;
     for next in path {
-        let won = expect_ok(
-            check,
-            "a legal transition on an uncontended trial must succeed",
-            storage.try_transition(trial, current, *next),
-        );
-        expect_true(
-            check,
-            "a legal transition on an uncontended trial must return Ok(true)",
-            won,
-            &format!("{current:?} -> {next:?} returned Ok(false)"),
-        );
+        advance(check, storage, trial, current, *next);
         current = *next;
     }
     let observed = expect_ok(check, "get_trial must succeed", storage.get_trial(trial)).state;
@@ -174,6 +165,27 @@ pub(super) fn trial_in(
         &format!("wanted {state:?}, storage reports {observed:?}"),
     );
     trial
+}
+
+/// Moves an uncontended trial along one legal transition.
+pub(super) fn advance(
+    check: &str,
+    storage: &dyn Storage,
+    trial: TrialId,
+    from: TrialState,
+    to: TrialState,
+) {
+    let won = expect_ok(
+        check,
+        "a legal transition on an uncontended trial must succeed",
+        storage.try_transition(trial, from, to),
+    );
+    expect_true(
+        check,
+        "a legal transition on an uncontended trial must return Ok(true)",
+        won,
+        &format!("{from:?} -> {to:?} returned Ok(false)"),
+    );
 }
 
 pub(super) fn float_param(
@@ -208,3 +220,46 @@ pub(super) const THREADED: bool = true;
 /// True when the concurrent checks have a thread implementation to use.
 #[cfg(not(all(feature = "system", not(target_family = "wasm"))))]
 pub(super) const THREADED: bool = false;
+
+/// Opens `count` handles with `open` and runs `work` once on each.
+///
+/// With threads the calls start together behind a barrier, so the handles
+/// genuinely contend; without them (see [`THREADED`]) they run one handle after
+/// another, which still proves that each handle sees what the others
+/// committed. A worker's panic is re-raised unchanged, so its report still
+/// names the violated invariant.
+pub(crate) fn on_every_handle<T: Send>(
+    open: &dyn Fn() -> Box<dyn Storage>,
+    count: usize,
+    work: impl Fn(&dyn Storage) -> T + Sync,
+) -> Vec<T> {
+    let handles: Vec<Box<dyn Storage>> = (0..count).map(|_| open()).collect();
+    #[cfg(all(feature = "system", not(target_family = "wasm")))]
+    {
+        let barrier = std::sync::Barrier::new(count);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = handles
+                .iter()
+                .map(|handle| {
+                    let (barrier, work) = (&barrier, &work);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        work(handle.as_ref())
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| {
+                    worker
+                        .join()
+                        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+                })
+                .collect()
+        })
+    }
+    #[cfg(not(all(feature = "system", not(target_family = "wasm"))))]
+    {
+        handles.iter().map(|handle| work(handle.as_ref())).collect()
+    }
+}

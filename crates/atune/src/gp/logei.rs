@@ -28,7 +28,7 @@
 //!   `Φ(u)/φ(u) = √(π/2)·erfcx(-u/√2)` for `u < 0`) turns the catastrophic
 //!   cancellation in `φ(u) + u·Φ(u)` into a `log1mexp` of a well-conditioned
 //!   quantity. This is the branch that needs the in-house
-//!   [`erfcx`](super::erfcx), and the branch that keeps `log_h(-1000) ≈ -500014`
+//!   [`erfcx`], and the branch that keeps `log_h(-1000) ≈ -500014`
 //!   finite where `EI` itself underflows to `0`.
 //! - **asymptote** (`u ≤ -1e6`, [`NEG_INV_SQRT_EPS`]) — `h(u) ~ φ(u)/u²`, so
 //!   `log_h ≈ log φ(u) − 2·ln|u|`; the `erfcx` term has by then rounded to a
@@ -55,11 +55,21 @@
 //! while `log_h` stays finite.
 // Design provenance: the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
 
-use super::erfcx as erfcx_functions;
+use atune_core::special;
 use atune_core::study::Direction;
 
 /// `½·ln(2π)`, the additive constant of `ln φ`.
-pub const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
+pub const HALF_LN_2PI: f64 = special::HALF_LN_2PI;
+
+/// The argument above which [`erfcx`] replaces `exp(x²)·erfc(x)` by its
+/// asymptotic series.
+///
+/// `exp(x²)` overflows `f64` once `x² > 709.78` (`x > 26.64`); `26.0` keeps the
+/// direct product's `exp(x²)` comfortably finite (`x² = 676`) while being large
+/// enough that the asymptotic series is already at full `f64` precision above
+/// it. The two regimes agree to ~1 ULP at the boundary, so it is a
+/// precision-neutral switch, not a seam a value can fall through.
+pub const ASYMPTOTIC_THRESHOLD: f64 = special::ERFCX_ASYMPTOTIC_THRESHOLD;
 /// `½·ln(π/2)`, the additive constant of the middle branch's `erfcx` term.
 pub const HALF_LN_PI_2: f64 = 0.225_791_352_644_727_4;
 /// `√2`.
@@ -75,16 +85,42 @@ const LN2: f64 = std::f64::consts::LN_2;
 /// all precision, while the asymptote `h(u) ~ φ(u)/u²` is already exact to `f64`.
 pub const NEG_INV_SQRT_EPS: f64 = -1e6;
 
+/// The scaled complementary error function `erfcx(x) = exp(x²)·erfc(x)`.
+///
+/// The one special function [`log_h`] needs that neither Rust's `std` nor
+/// `libm` provides: at `x = |u|/√2` for a very negative `u` the naive product
+/// is `∞·0` (`exp(x²)` overflows above `x ≈ 26.6` while `erfc(x)` underflows),
+/// yet `erfcx(x)` is an ordinary number of order `1/(x√π)`. Below
+/// [`ASYMPTOTIC_THRESHOLD`] it is the direct product with `libm`'s sub-ULP
+/// FDLIBM `erfc`; above, the asymptotic series
+/// `1/(x√π)·Σ (−1)^k (2k−1)!! / (2x²)^k`, stopped once a term stops shrinking;
+/// a negative `x` uses the reflection `2·exp(x²) − erfcx(−x)`. Accurate to
+/// ~`1e-12` or better for every finite `x` whose true value is finite. The
+/// implementation is `atune_core`'s shared one.
+///
+/// ```
+/// use atune::gp::erfcx;
+///
+/// // erfcx(0) = exp(0)·erfc(0) = 1.
+/// assert!((erfcx(0.0) - 1.0).abs() < 1e-15);
+/// // Large-x agreement with the asymptote 1/(x√π): erfcx(100) ≈ 0.0056416.
+/// assert!((erfcx(100.0) - 0.005_641_613_782_989_433).abs() < 1e-12);
+/// ```
+#[must_use]
+pub fn erfcx(x: f64) -> f64 {
+    special::erfcx(x)
+}
+
 /// `ln φ(u)`, the log standard-normal density: `-u²/2 - ½·ln(2π)`.
 #[must_use]
 pub fn log_std_normal_pdf(u: f64) -> f64 {
-    (-0.5 * u).mul_add(u, -HALF_LN_2PI)
+    special::ln_norm_pdf(u)
 }
 
 /// `Φ(u)`, the standard-normal cdf, via `libm`'s `erfc`: `½·erfc(-u/√2)`.
 #[must_use]
 pub fn std_normal_cdf(u: f64) -> f64 {
-    0.5 * libm::erfc(-u / SQRT2)
+    special::norm_cdf(u)
 }
 
 /// `ln Φ(z)`, the log standard-normal cdf, finite deep into the lower tail.
@@ -107,19 +143,7 @@ pub fn std_normal_cdf(u: f64) -> f64 {
 /// ```
 #[must_use]
 pub fn log_std_normal_cdf(z: f64) -> f64 {
-    if z.is_nan() {
-        return f64::NAN;
-    }
-    if z == f64::NEG_INFINITY {
-        return f64::NEG_INFINITY;
-    }
-    if z > 0.0 {
-        (-0.5 * libm::erfc(z / SQRT2)).ln_1p()
-    } else if z > -1.0 {
-        (0.5 * libm::erfc(-z / SQRT2)).ln()
-    } else {
-        (0.5 * erfcx_functions::erfcx(-z / SQRT2)).ln() - 0.5 * z * z
-    }
+    special::ln_norm_cdf(z)
 }
 
 /// `ln(1 − eˣ)` for `x < 0` (Mächler 2012).
@@ -177,7 +201,7 @@ pub fn log_h(u: f64) -> f64 {
         // Middle: h(u) = φ(u)·(1 − |u|·√(π/2)·erfcx(|u|/√2)); for u ≤ -1 the
         // parenthesized quantity is in (0, 1), so its log is a valid log1mexp.
         // `-u = |u|` here, so erfcx sees a positive argument ≥ 1/√2.
-        let inner = (erfcx_functions::erfcx(-u / SQRT2) * u.abs()).ln() + HALF_LN_PI_2;
+        let inner = (special::erfcx(-u / SQRT2) * u.abs()).ln() + HALF_LN_PI_2;
         log_std_normal_pdf(u) + log1mexp(inner)
     } else {
         // Asymptote: h(u) ~ φ(u)/u², so log_h ~ log φ(u) − 2·ln|u|.
@@ -222,8 +246,8 @@ pub fn log_ei(mean: f64, sigma: f64, best: f64, direction: Direction) -> f64 {
 #[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::{
-        HALF_LN_2PI, NEG_INV_SQRT_EPS, log_ei, log_h, log_std_normal_cdf, log_std_normal_pdf,
-        log1mexp, std_normal_cdf,
+        HALF_LN_2PI, NEG_INV_SQRT_EPS, erfcx, log_ei, log_h, log_std_normal_cdf,
+        log_std_normal_pdf, log1mexp, std_normal_cdf,
     };
     use atune_core::study::Direction;
 
@@ -412,6 +436,14 @@ mod tests {
         // Φ(0) = 0.5; Φ(∞)→1, Φ(-∞)→0.
         close(std_normal_cdf(0.0), 0.5, 1e-15, "Φ(0)");
         close(std_normal_cdf(6.0), 1.0, 1e-8, "Φ(6)");
+    }
+
+    /// The public `erfcx` is the shared one on both branches (its full golden
+    /// lives in `atune_core::special`); `mpmath` at 50 digits.
+    #[test]
+    fn public_erfcx_matches_the_reference() {
+        close(erfcx(0.5), 0.615_690_344_192_925_87, 1e-15, "erfcx(0.5)");
+        close(erfcx(30.0), 0.018_795_888_861_416_751, 1e-15, "erfcx(30)");
     }
 
     /// `sigma ≤ 0` yields the finite-comparable `-∞` sentinel, not a `NaN`.

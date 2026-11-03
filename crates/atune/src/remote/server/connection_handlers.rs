@@ -18,7 +18,8 @@ use crate::remote::wire::{self, StorageErrorEscapingCapability};
 
 /// Handshakes contain only version and capability metadata; keep unauthenticated
 /// peers from making the server buffer a general request-sized frame.
-const MAX_HANDSHAKE_FRAME_BYTES: usize = 4 * 1024;
+/// The refusal desk drains a turned-away hello under the same cap.
+pub(super) const MAX_HANDSHAKE_FRAME_BYTES: usize = 4 * 1024;
 
 #[cfg(test)]
 pub(super) fn handle_connection(

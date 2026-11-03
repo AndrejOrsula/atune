@@ -1,11 +1,12 @@
 use super::super::{Command, Decision, Scheduler, SchedulerState};
 use super::pow3;
+use crate::direction::Direction;
 use crate::error::Result;
 use crate::id::TrialId;
 use crate::scheduler::rung;
 use crate::storage::StateBlob;
-use crate::study::{Direction, StudyView};
 use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+use crate::view::StudyView;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};

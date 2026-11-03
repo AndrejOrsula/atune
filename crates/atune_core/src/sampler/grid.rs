@@ -3,8 +3,8 @@
 use crate::error::{Error, Result};
 use crate::sampler::random::Random;
 use crate::space::{Assignment, Distribution, MAX_GRID_POINTS, ParamValue, SpaceSchema};
-use crate::study::StudyView;
 use crate::trial::TrialMeta;
+use crate::view::StudyView;
 
 /// One parameter's axis of the grid.
 #[derive(Debug, Clone)]
@@ -384,8 +384,8 @@ mod tests {
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::sampler::{Random, Sampler};
     use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
-    use crate::study::StudyView;
     use crate::trial::TrialMeta;
+    use crate::view::StudyView;
     use std::collections::BTreeSet;
 
     const STUDY: StudyId = StudyId::new(1);

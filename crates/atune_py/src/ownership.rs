@@ -30,7 +30,7 @@ use crate::errors::AtuneError;
 
 mod active_run;
 
-pub(crate) use active_run::{ActiveRunGuard, ActiveRunSlot};
+pub(crate) use active_run::{ActiveRunGuard, ActiveRunSlot, RunStop};
 
 mod parked;
 

@@ -8,7 +8,7 @@
 
 use atune::error::Error as AtuneError;
 use atune::id::StudyId;
-use atune::sampler::{Grid, Qmc, Random, Sampler, Tpe};
+use atune::sampler::{Cmaes, GpEi, Grid, Qmc, Random, Sampler, Tpe};
 use atune::space::{Distribution, ParamValue, SpaceSchema, dsl};
 use atune::storage::{JournalStorage, Storage};
 use atune::study::{Direction, StudyLoadOutcome, StudyLocator, StudyReader};
@@ -272,9 +272,10 @@ pub(crate) fn parse_params(entries: &[String]) -> CliResult<dsl::GrowingSchema> 
 /// Builds the requested sampler.
 ///
 /// [`Grid`](atune::sampler::Grid) needs a declared, finite space; the others do
-/// not. The default for `run` is [`Tpe`] (the headline sampler), and for the
-/// scripted `ask` it is [`Random`] (per-name independent draws, deterministic
-/// per trial number) — each subcommand passes its own default.
+/// not. [`GpEi`] and [`Cmaes`] are built with their defaults. The default for
+/// `run` is [`Tpe`] (the headline sampler), and for the scripted `ask` it is
+/// [`Random`] (per-name independent draws, deterministic per trial number) —
+/// each subcommand passes its own default.
 ///
 /// # Errors
 ///
@@ -289,6 +290,8 @@ pub(crate) fn build_sampler(
         SamplerKind::Random => Arc::new(Random::new()),
         SamplerKind::Tpe => Arc::new(Tpe::new()),
         SamplerKind::Qmc => Arc::new(Qmc::new()),
+        SamplerKind::Gp => Arc::new(GpEi::new()),
+        SamplerKind::Cmaes => Arc::new(Cmaes::new()),
         SamplerKind::Grid => {
             let space = space.ok_or_else(|| {
                 CliError::usage(

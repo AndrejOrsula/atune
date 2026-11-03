@@ -1,39 +1,41 @@
-//! One background heartbeat for a durable claim.
+//! One background heartbeat for a durable claim, and the loss rule every
+//! claim renewal follows.
 //!
-//! A trial lease ([`LeaseGuard`](super::runtime::LeaseGuard)) and a study
-//! finalization claim ([`FinalizationLease`](super::finalization::FinalizationLease))
-//! both keep a backend claim fresh from a worker thread while user code runs.
-//! They share this one implementation so the loss rule and the stop-and-join
-//! discipline cannot drift apart.
+//! A study finalization claim ([`FinalizationLease`](super::finalization::FinalizationLease))
+//! keeps itself fresh from a [`Renewer`] thread of its own while user code
+//! runs. Trial leases ([`LeaseGuard`](super::runtime::LeaseGuard)) are renewed
+//! together by their handle's one [`LeaseRenewals`](super::lease_renewals::LeaseRenewals)
+//! worker. Both apply each attempt through [`GraceWindow::judge`], so
+//! the loss rule cannot drift apart between them.
 //!
 //! # The loss rule
 //!
-//! A renewer marks its claim lost only when
+//! A claim is marked lost only when
 //!
 //! - the backend proves another owner fenced it ([`Renewal::Lost`]);
 //! - renewals kept failing for a whole grace window since the last successful
 //!   renewal (since the claim started when none has succeeded yet), counted
-//!   across a [restart](Renewer::resume) of a stopped renewer; or
+//!   across a restart of a stopped trial lease; or
 //! - the worker panics, in which case an unwind guard marks the claim lost
 //!   without running `on_lost`.
 //!
 //! Any other failed attempt ([`Renewal::Failed`]) is retried on the normal
 //! cadence. A transient storage error therefore never discards finished work
 //! on its own: the fenced terminal compare-and-set remains the arbiter of who
-//! owns the claim. Only the first case is [fenced](Renewer::is_fenced): an
+//! owns the claim. Only the first case is [fenced](Verdict::Fenced): an
 //! expired grace window (or a broken worker) proves nothing about the
 //! backend, so a trial lease still attempts its fenced terminal commit after
-//! one, and the backend's token comparison decides. Stopping is explicit and joins the worker, so no renewal
-//! runs after [`Renewer::stop`] returns.
+//! one, and the backend's token comparison decides. Stopping is explicit and
+//! joins the worker, so no renewal runs after [`Renewer::stop`] returns.
 //!
 //! # Bounded renewals
 //!
 //! Each `renew` call must return in bounded time. [`Renewer::stop`] waits for
-//! an in-flight renewal, and the study stops a trial's renewer before its
-//! fenced terminal commit (and a finalization renewer before releasing the
-//! claim), so a renewal blocked on a stalled backend blocks that commit or
-//! release too. Backends bound renewal I/O with their own timeouts; a timeout
-//! is an ordinary [`Renewal::Failed`] attempt under the loss rule.
+//! an in-flight renewal, and the study stops a finalization renewer before
+//! releasing the claim (and a trial lease before its fenced terminal commit),
+//! so a renewal blocked on a stalled backend blocks that release or commit
+//! too. Backends bound renewal I/O with their own timeouts; a timeout is an
+//! ordinary [`Renewal::Failed`] attempt under the loss rule.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -50,8 +52,19 @@ pub(crate) enum Renewal {
     /// a failure streak that outlasts the grace window marks the claim lost.
     Failed,
     /// The backend proved the claim gone: another owner fenced it. Renewal
-    /// stops and the claim is marked lost and [fenced](Renewer::is_fenced).
+    /// stops and the claim is marked lost and [fenced](Verdict::Fenced).
     Lost,
+}
+
+/// What the [loss rule](self#the-loss-rule) makes of one attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// The claim is still held: renewed, or failed inside the grace window.
+    Live,
+    /// The backend proved the claim gone; it is lost and fenced.
+    Fenced,
+    /// Renewals failed for the whole grace window; the claim is lost.
+    Expired,
 }
 
 struct WorkerLossGuard {
@@ -68,7 +81,7 @@ impl Drop for WorkerLossGuard {
 }
 
 /// When a claim's grace window started and when it last renewed, shared by a
-/// renewer and every [replacement](Renewer::resume) for the same claim.
+/// trial lease and every replacement registration for the same lease.
 ///
 /// The last success is an offset from `started` in an atomic, so neither the
 /// worker nor a later owner ever needs a lock to read or advance it.
@@ -82,7 +95,7 @@ pub(crate) struct GraceWindow {
 
 impl GraceWindow {
     /// A window starting now, for a freshly taken claim.
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         Self {
             started: Instant::now(),
             last_renewed_nanos: Arc::new(AtomicU64::new(0)),
@@ -100,7 +113,44 @@ impl GraceWindow {
         Duration::from_nanos(self.last_renewed_nanos.load(Ordering::SeqCst))
     }
 
-    /// When the window started; a resumed renewer keeps it.
+    /// The time since the window started.
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    /// Applies the [loss rule](self#the-loss-rule) to one attempt's
+    /// `outcome`, made `elapsed` after the window started: a success
+    /// restarts the window, a proven loss fences the claim, and a failure
+    /// expires it once the window since the last success reaches `grace`.
+    /// `renewer` names the claim's renewal in the expiry warning.
+    pub(crate) fn judge(
+        &self,
+        outcome: Renewal,
+        elapsed: Duration,
+        grace: Duration,
+        renewer: &str,
+    ) -> Verdict {
+        match outcome {
+            Renewal::Renewed => {
+                self.record_renewal(elapsed);
+                Verdict::Live
+            }
+            Renewal::Lost => Verdict::Fenced,
+            Renewal::Failed if elapsed.saturating_sub(self.last_renewed()) >= grace => {
+                tracing::warn!(
+                    target: "atune_core::study",
+                    renewer,
+                    grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX),
+                    event = "lease_renewal_grace_expired",
+                    "renewals failed for the whole grace window; claim marked lost"
+                );
+                Verdict::Expired
+            }
+            Renewal::Failed => Verdict::Live,
+        }
+    }
+
+    /// When the window started; a restarted trial lease keeps it.
     #[cfg(test)]
     pub(crate) fn started(&self) -> Instant {
         self.started
@@ -110,8 +160,6 @@ impl GraceWindow {
 /// A stop-and-join background renewal worker.
 pub(crate) struct Renewer {
     lost: Arc<AtomicBool>,
-    fenced: Arc<AtomicBool>,
-    window: GraceWindow,
     stop: Option<SyncSender<()>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -143,31 +191,9 @@ impl Renewer {
         R: FnMut() -> Renewal + Send + 'static,
         L: FnOnce() + Send + 'static,
     {
-        // Grace starts at the lease start: the claim was taken immediately
+        // Grace starts at the claim start: the claim was taken immediately
         // before its renewer is spawned.
-        Self::resume(name, interval, grace, renew, on_lost, GraceWindow::start())
-    }
-
-    /// Spawns a replacement worker for a stopped renewer of the same claim,
-    /// measuring its grace window from `window`, the
-    /// [predecessor's](Self::grace_window) last successful renewal.
-    ///
-    /// A restart therefore does not reset the grace window: a claim whose
-    /// renewals kept failing before the stop is marked lost by the first
-    /// failed attempt after the window expired, exactly as if the worker had
-    /// never stopped.
-    pub(crate) fn resume<R, L>(
-        name: String,
-        interval: Duration,
-        grace: Duration,
-        renew: R,
-        on_lost: L,
-        window: GraceWindow,
-    ) -> std::io::Result<Self>
-    where
-        R: FnMut() -> Renewal + Send + 'static,
-        L: FnOnce() + Send + 'static,
-    {
+        let window = GraceWindow::start();
         let started = window.started;
         Self::spawn_timed(name, interval, grace, renew, on_lost, window, move || {
             started.elapsed()
@@ -192,10 +218,7 @@ impl Renewer {
     {
         let lost = Arc::new(AtomicBool::new(false));
         let thread_lost = Arc::clone(&lost);
-        let fenced = Arc::new(AtomicBool::new(false));
-        let thread_fenced = Arc::clone(&fenced);
         let (stop, wake) = mpsc::sync_channel(1);
-        let thread_window = window.clone();
         let worker = std::thread::Builder::new().name(name).spawn(move || {
             let mut loss_guard = WorkerLossGuard {
                 lost: Arc::clone(&thread_lost),
@@ -204,26 +227,13 @@ impl Renewer {
             let lost = loop {
                 match wake.recv_timeout(interval) {
                     Ok(()) | Err(RecvTimeoutError::Disconnected) => break false,
-                    Err(RecvTimeoutError::Timeout) => match renew() {
-                        Renewal::Renewed => thread_window.record_renewal(elapsed()),
-                        Renewal::Lost => {
-                            thread_fenced.store(true, Ordering::SeqCst);
+                    Err(RecvTimeoutError::Timeout) => {
+                        let renewer = std::thread::current();
+                        let renewer = renewer.name().unwrap_or("");
+                        if window.judge(renew(), elapsed(), grace, renewer) != Verdict::Live {
                             break true;
                         }
-                        Renewal::Failed => {
-                            if elapsed().saturating_sub(thread_window.last_renewed()) >= grace {
-                                tracing::warn!(
-                                    target: "atune_core::study",
-                                    renewer = std::thread::current().name().unwrap_or(""),
-                                    grace_ms = u64::try_from(grace.as_millis())
-                                        .unwrap_or(u64::MAX),
-                                    event = "lease_renewal_grace_expired",
-                                    "renewals failed for the whole grace window; claim marked lost"
-                                );
-                                break true;
-                            }
-                        }
-                    },
+                    }
                 }
             };
             if lost {
@@ -236,17 +246,9 @@ impl Renewer {
         })?;
         Ok(Self {
             lost,
-            fenced,
-            window,
             stop: Some(stop),
             worker: Some(worker),
         })
-    }
-
-    /// The grace window this renewer measures from, for a
-    /// [replacement](Self::resume) after a stop.
-    pub(crate) fn grace_window(&self) -> GraceWindow {
-        self.window.clone()
     }
 
     /// Whether the claim was marked lost.
@@ -254,23 +256,9 @@ impl Renewer {
         self.lost.load(Ordering::SeqCst)
     }
 
-    /// Whether the backend proved the claim fenced by another owner
-    /// ([`Renewal::Lost`]), as opposed to a loss inferred from an expired
-    /// grace window or a broken worker. A fenced claim implies
-    /// [`is_lost`](Self::is_lost).
-    pub(crate) fn is_fenced(&self) -> bool {
-        self.fenced.load(Ordering::SeqCst)
-    }
-
     /// Whether the worker has not been [stopped](Self::stop) yet.
     pub(crate) const fn is_running(&self) -> bool {
         self.worker.is_some()
-    }
-
-    /// Marks the claim lost without a worker, for an owner that cannot start
-    /// the renewer meant to replace this stopped one.
-    pub(crate) fn mark_lost(&self) {
-        self.lost.store(true, Ordering::SeqCst);
     }
 
     /// Stops and joins the worker. Idempotent.
@@ -296,8 +284,6 @@ impl Renewer {
         let (stop, _wake) = mpsc::sync_channel(1);
         Self {
             lost: Arc::new(AtomicBool::new(false)),
-            fenced: Arc::new(AtomicBool::new(false)),
-            window: GraceWindow::start(),
             stop: Some(stop),
             worker: Some(worker),
         }
@@ -444,51 +430,6 @@ mod tests {
         assert_eq!(clock.load(Ordering::SeqCst), 6 * STEP_MS);
     }
 
-    /// a replacement worker keeps its predecessor's last successful
-    /// renewal, so a restart cannot reset an expired grace window. The
-    /// replacement's very first failed attempt marks loss because the window
-    /// expired while no worker ran; a fresh window would have retried it.
-    #[test]
-    fn a_resumed_renewer_keeps_the_predecessors_grace_window() {
-        let grace = Duration::from_millis(50);
-        let (renew, seen) = scripted(vec![Renewal::Renewed]);
-        let mut first =
-            Renewer::spawn("test-resume-first".into(), TICK, NEVER, renew, || {}).unwrap();
-        seen.recv_timeout(DIAGNOSTIC)
-            .expect("diagnostic timeout: the first renewal never ran");
-        first.stop();
-        let window = first.grace_window();
-        let renewed = window.last_renewed();
-        assert!(renewed > Duration::ZERO, "the success is recorded");
-        // The pause between stop and restart outlasts the grace window.
-        std::thread::sleep(grace * 2);
-
-        let (failing, attempts) = scripted(vec![Renewal::Failed; 8]);
-        let (lost_tx, lost_rx) = mpsc::channel();
-        let mut second = Renewer::resume(
-            "test-resume-second".into(),
-            TICK,
-            grace,
-            failing,
-            move || {
-                let _ = lost_tx.send(());
-            },
-            window,
-        )
-        .unwrap();
-        lost_rx
-            .recv_timeout(DIAGNOSTIC)
-            .expect("diagnostic timeout: the resumed renewer never marked loss");
-        second.stop();
-        assert!(second.is_lost() && !second.is_fenced());
-        assert_eq!(
-            attempts.try_iter().collect::<Vec<_>>(),
-            [1],
-            "the first failed attempt after the restart marks loss"
-        );
-        assert_eq!(second.grace_window().last_renewed(), renewed);
-    }
-
     #[test]
     fn a_fenced_renewal_marks_loss_and_stops_renewing() {
         let (lost_tx, lost_rx) = mpsc::channel();
@@ -559,10 +500,6 @@ mod tests {
         );
         assert!(!renewer.is_running(), "joined worker is no longer tracked");
         assert!(renewer.is_lost());
-        assert!(
-            !renewer.is_fenced(),
-            "a worker panic does not prove fencing"
-        );
         assert_eq!(
             lost_calls.load(Ordering::SeqCst),
             0,
@@ -577,5 +514,47 @@ mod tests {
         let mut renewer = Renewer::new_with_worker(worker);
         renewer.stop();
         assert!(renewer.is_lost());
+    }
+
+    /// The loss rule on exact offsets: a failure expires the window exactly
+    /// when the time since the last success reaches the grace, a success
+    /// moves that point, and a proven loss fences at once.
+    #[test]
+    fn judge_expires_a_failure_streak_exactly_at_the_grace() {
+        use super::Verdict;
+        let grace = Duration::from_secs(30);
+        let window = GraceWindow::start();
+        let nanosecond = Duration::from_nanos(1);
+        let just_short = grace.checked_sub(nanosecond).unwrap();
+        assert_eq!(
+            window.judge(Renewal::Failed, just_short, grace, "t"),
+            Verdict::Live
+        );
+        assert_eq!(
+            window.judge(Renewal::Failed, grace, grace, "t"),
+            Verdict::Expired
+        );
+        assert_eq!(
+            window.judge(Renewal::Renewed, grace, grace, "t"),
+            Verdict::Live
+        );
+        assert_eq!(window.last_renewed(), grace);
+        assert_eq!(
+            window.judge(
+                Renewal::Failed,
+                (grace * 2).checked_sub(nanosecond).unwrap(),
+                grace,
+                "t"
+            ),
+            Verdict::Live
+        );
+        assert_eq!(
+            window.judge(Renewal::Failed, grace * 2, grace, "t"),
+            Verdict::Expired
+        );
+        assert_eq!(
+            window.judge(Renewal::Lost, Duration::ZERO, grace, "t"),
+            Verdict::Fenced
+        );
     }
 }

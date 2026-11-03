@@ -66,12 +66,46 @@
 //! `--no-default-features` build — they compile to a no-op, because there are
 //! no threads to race with.
 //!
+//! # Locations: reopening and several handles
+//!
+//! A backend whose handles share a *location* — a file, a database, a server —
+//! also runs [`storage_location_conformance_tests!`](crate::storage_location_conformance_tests).
+//! Its factory returns an **opener** for a fresh, empty location instead of a
+//! backend, and every call of the opener opens one more independent handle on
+//! it, as a restarted process or a second worker would:
+//!
+//! ```
+//! # #[cfg(feature = "system")]
+//! fn fresh_location() -> Box<dyn Fn() -> Box<dyn atune_core::storage::Storage>> {
+//!     use atune_core::storage::{JournalStorage, Storage};
+//!     let path = std::env::temp_dir().join(format!("atune-doc-{}.jsonl", std::process::id()));
+//!     Box::new(move || Box::new(JournalStorage::try_new(&path).unwrap()) as Box<dyn Storage>)
+//! }
+//! ```
+//!
+//! These checks pin what the storage guide promises on top of the trait: an
+//! acknowledged write is observed, unchanged, by a handle opened after the
+//! writer was dropped ([`check_committed_state_survives_reopen`]); a refused
+//! or lost write leaves nothing behind
+//! ([`check_refused_writes_leave_nothing_after_reopen`]); live handles see
+//! each other's commits ([`check_two_handles_see_each_others_commits`]); and
+//! handles racing one another keep numbering, transitions and catalog
+//! creation exact ([`check_handles_number_trials_race_free`],
+//! [`check_exactly_one_handle_wins_a_transition`],
+//! [`check_study_catalog_create_if_empty_is_atomic_across_handles`]). The
+//! suite is opt-in: a backend whose state dies with its handle, such as
+//! [`MemStorage`](crate::storage::MemStorage), has no location to reopen. The
+//! racing checks run their handles one after another where there are no
+//! threads (see the previous section), so they are never inert.
+//!
 //! # What the suite does *not* check
 //!
-//! Durability, cross-process visibility and crash recovery: they are not
-//! expressible through the trait and are backend-specific (the journal backend
-//! brings its own). Nor does it require unique study names — the trait leaves
-//! that to the backend.
+//! Crash recovery — a process killed in the middle of a write — and visibility
+//! between real operating-system processes: a check can drop a handle, but it
+//! cannot kill one, and every handle it opens lives in the test's own process.
+//! Those stay backend-specific (the journal backend brings its own). Nor does
+//! the suite require unique study names — the trait leaves that to the
+//! backend.
 
 #![expect(
     clippy::unwrap_used,
@@ -82,6 +116,7 @@
               so a `# Panics` section on every check would say only what the module docs already do"
 )]
 
+mod location;
 mod runner;
 mod studies;
 mod support;
@@ -92,6 +127,14 @@ mod trials;
 mod typed_state;
 
 mod macros;
+pub(crate) use support::on_every_handle;
+
+pub use location::{
+    check_committed_state_survives_reopen, check_exactly_one_handle_wins_a_transition,
+    check_handles_number_trials_race_free, check_refused_writes_leave_nothing_after_reopen,
+    check_study_catalog_create_if_empty_is_atomic_across_handles,
+    check_two_handles_see_each_others_commits,
+};
 pub use runner::{check_absurd_inputs_do_not_panic, run_all, runs_concurrent_checks};
 
 pub use studies::{
@@ -100,7 +143,7 @@ pub use studies::{
     check_study_creation_and_config_round_trip, check_unknown_ids_are_not_found,
 };
 pub use sync::{
-    check_sync_at_head_is_empty_and_idempotent,
+    check_refused_writes_leave_sync_at_the_head, check_sync_at_head_is_empty_and_idempotent,
     check_sync_coalesces_latest_snapshot_per_changed_trial,
     check_sync_limited_pages_fold_to_one_full_sync, check_sync_returns_deltas_after_the_cursor,
     check_sync_survives_interleaved_writers, check_sync_tolerates_a_cursor_from_the_future,

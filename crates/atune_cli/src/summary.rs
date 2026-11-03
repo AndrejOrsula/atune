@@ -16,7 +16,9 @@ mod observer;
 mod reduction;
 mod study_summary;
 
-pub(crate) use format::{format_f64, norm, objective_cell, param_point, params_inline};
+pub(crate) use format::{
+    format_f64, no_best_reason, norm, objective_cell, param_point, params_inline,
+};
 #[cfg(test)]
 pub(crate) use observer::observer_status_lines;
 pub(crate) use observer::{emit_observer_status, observer_status_text, pending_finalization_text};

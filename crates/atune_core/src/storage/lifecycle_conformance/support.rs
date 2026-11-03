@@ -1,11 +1,12 @@
 //! Shared lifecycle-conformance fixtures and aggregate runners.
 
+use crate::direction::Direction;
 use crate::id::{StudyId, WorkerId};
 use crate::storage::Storage;
 use crate::storage::lifecycle::{
     ClaimRequest, ClaimTarget, ReservationOutcome, ReserveAndCreateRequest, TrialLifecycleStorage,
 };
-use crate::study::{Direction, StudyConfig};
+use crate::study_data::StudyConfig;
 
 pub(super) fn lifecycle(storage: &dyn Storage) -> &dyn TrialLifecycleStorage {
     storage

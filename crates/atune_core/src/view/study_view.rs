@@ -1,9 +1,9 @@
+use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialNumber};
 use crate::pareto::Point;
 use crate::space::SpaceSchema;
 use crate::storage::Cursor;
-use crate::study::Direction;
 use crate::trial::{FrozenTrial, TrialDelta, TrialState};
 use serde::{Deserialize, Serialize};
 

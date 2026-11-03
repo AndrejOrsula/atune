@@ -792,7 +792,8 @@ jobs:
   # ---------------------------------------------------------------- coverage
   #
   # Workspace coverage on every push, report only: the totals go
-  # to the run's step summary, and nothing in this job fails the workflow.
+  # to the run's step summary, and nothing in this job fails the workflow
+  # (a run with no totals fails the job, which `continue-on-error` contains).
   # The owner chose no floor (2026-10-29), so a drop is read, not gated; the
   # tests run here are gated by `release_gate` and `gui`. `GUI_RUST`, because
   # `--workspace` includes the two GUI crates.
@@ -867,8 +868,8 @@ jobs:
           bash .github/release/install_pinned_tool.sh
           "$RUNNER_TEMP/atune-ci-tools" cargo-llvm-cov "$CARGO_LLVM_COV"
 
-      # Exits 0 whatever happens: the totals, or the reason there are none,
-      # are the step's whole output.
+      # Reports the totals, or the reason there are none; fails the job, and
+      # never the run, only when there are none.
       - name: workspace coverage (report only)
         shell: bash
         run: |
@@ -880,6 +881,13 @@ jobs:
           # mold write no profile data.
           export RUSTFLAGS='' CARGO_BUILD_RUSTC_WRAPPER=''
           unset RUSTC_WRAPPER
+          # pyo3 links `-lpython3.10` from the interpreter's sysconfig LIBDIR,
+          # which is the toolcache path the CPython was built for
+          # (`/opt/hostedtoolcache/...`); the ARM64 runner containers install
+          # the toolcache under `_work/_tool`, so that directory does not
+          # exist there and the `atune_py` test link failed. The
+          # linker also searches LIBRARY_PATH, which points at the real copy.
+          export LIBRARY_PATH="${pythonLocation:?}/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
           log="${RUNNER_TEMP}/coverage.log"
           cargo llvm-cov --locked --workspace --all-features --summary-only --no-fail-fast 2>&1 | tee "${log}"
           status="${PIPESTATUS[0]}"
@@ -901,7 +909,9 @@ jobs:
             fi
             printf '\n`cargo llvm-cov` exit status: %s (`release_gate` and `gui` gate the tests).\n' "${status}"
           } >> "${GITHUB_STEP_SUMMARY}"
-          exit 0
+          # No totals means no coverage was measured: show it on the job,
+          # which `continue-on-error` keeps out of the run's conclusion.
+          [ -n "${total}" ]
 
   # ---------------------------------------------------------------- slow tier
   #

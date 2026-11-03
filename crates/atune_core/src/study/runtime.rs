@@ -18,12 +18,12 @@ use crate::space::{Assignment, Distribution, Open, ParamValue, SpaceSchema};
 use crate::storage::{
     FencedMutation, FencedMutationRequest, FinalizationToken, Storage, TrialOwnerToken,
 };
-#[cfg(feature = "system")]
-use crate::storage::{LeaseObservation, RenewRequest};
 use crate::study::StudyView;
 use crate::study::finalization::FinalizationRuntime;
 #[cfg(feature = "system")]
-use crate::study::renewer::{GraceWindow, Renewal, Renewer};
+use crate::study::lease_renewals::{LeaseRenewal, LeaseRenewals};
+#[cfg(feature = "system")]
+use crate::study::renewer::{GraceWindow, Renewal};
 use crate::telemetry::{self, ActiveTrialLeaseGauge, OperationId};
 #[cfg(feature = "system")]
 use crate::telemetry::{Metric, Outcome};
@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 use core::sync::atomic::AtomicBool;
 #[cfg(feature = "system")]
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Independent cadence for renewing an active trial lease.
 ///
@@ -62,35 +62,68 @@ const LEASE_RENEW_INTERVAL: Duration = Duration::from_millis(10);
 #[cfg(feature = "system")]
 const LEASE_LOSS_GRACE: Duration = Duration::from_secs(30);
 
+/// What a handle's trial leases renew through: under `system`, the handle's
+/// one renewal worker, which renews every live lease of the handle with one
+/// batched backend call per tick; nothing without `system`, which has
+/// no worker threads.
+#[cfg(feature = "system")]
+pub(crate) type Renewals = Arc<LeaseRenewals>;
+/// What a handle's trial leases renew through: nothing without `system`.
+#[cfg(not(feature = "system"))]
+#[derive(Debug)]
+pub(crate) struct Renewals;
+
+/// The renewal worker for a handle over `storage`, timed by `clock`.
+pub(crate) fn lease_renewals(storage: &Arc<dyn Storage>, clock: &Arc<dyn Clock>) -> Renewals {
+    #[cfg(feature = "system")]
+    {
+        let storage = Arc::clone(storage);
+        Arc::new(LeaseRenewals::new(
+            Arc::clone(clock),
+            LEASE_RENEW_INTERVAL,
+            LEASE_LOSS_GRACE,
+            Arc::new(move |requests| {
+                storage
+                    .trial_lifecycle()
+                    .ok_or_else(|| {
+                        Error::Unsupported("trial lifecycle capability disappeared".into())
+                    })?
+                    .renew_batch(requests)
+            }),
+            classify_renewal,
+        ))
+    }
+    #[cfg(not(feature = "system"))]
+    {
+        let _ = (storage, clock);
+        Renewals
+    }
+}
+
 /// Keeps one owner token fresh for the lifetime of a live [`TrialCtx`].
 ///
 /// The guard owns no domain state. It only renews the exact owner/epoch token;
 /// every actual mutation still crosses [`TrialLifecycleStorage`](crate::storage::TrialLifecycleStorage)
-/// and is fenced by the backend. Dropping or explicitly stopping the guard
-/// waits for its renewal worker so no detached lease writer survives a trial.
-/// It keeps what its worker runs, so renewal stopped for a fenced commit that
-/// then fails can [restart](Self::restart).
+/// and is fenced by the backend. The handle's renewal worker renews it with
+/// every other live lease of the handle. Dropping or explicitly
+/// stopping the guard waits for a renewal in flight, so no lease write for
+/// this trial outlives it, and renewal stopped for a fenced commit that then
+/// fails can [restart](Self::restart).
 pub(crate) struct LeaseGuard {
     token: TrialOwnerToken,
     active: Arc<ActiveTrialLeaseOwner>,
     #[cfg(feature = "system")]
-    renewer: Renewer,
+    renewer: LeaseRenewal,
     #[cfg(feature = "system")]
-    clock: Arc<dyn Clock>,
+    renewals: Renewals,
     #[cfg(feature = "system")]
     operation: OperationId,
-    #[cfg(feature = "system")]
-    renew: RenewFn,
     /// Set by [`enter_commit`](Self::enter_commit): a fenced pause or
     /// terminal commit is in progress, so a loss the backend did not prove
     /// no longer blocks the token (the commit's fence decides).
     #[cfg(feature = "system")]
     committing: bool,
 }
-
-/// The backend renewal one guard's workers call, shared by each restart.
-#[cfg(feature = "system")]
-type RenewFn = Arc<dyn Fn(RenewRequest) -> Result<LeaseObservation> + Send + Sync>;
 
 /// RAII registration for one live renewal owner.
 ///
@@ -124,31 +157,25 @@ impl Drop for ActiveTrialLeaseOwner {
     }
 }
 
-/// Runs and records one lifecycle lease renewal attempt.
+/// Classifies and records one lease's answer from a batched renewal attempt
+/// that took `latency`.
 ///
-/// The storage call is supplied by the caller so the production renewer and
-/// deterministic tests share exactly the same outcome classification and
-/// metric emission. Only [`Error::LeaseLost`] is [`Renewal::Lost`]; any other
-/// error is [`Renewal::Failed`] and retried under the
+/// Only [`Error::LeaseLost`] is [`Renewal::Lost`]; any other error is
+/// [`Renewal::Failed`] and retried under the
 /// [loss rule](crate::study::renewer#the-loss-rule).
 #[cfg(feature = "system")]
-fn renew_once<F>(
+fn classify_renewal(
     token: TrialOwnerToken,
-    clock: &dyn Clock,
     operation: OperationId,
-    renew: F,
-) -> Renewal
-where
-    F: FnOnce(RenewRequest) -> Result<LeaseObservation>,
-{
-    let started = Instant::now();
-    let renewed = renew(RenewRequest::new(token, clock.now_millis()).with_operation(operation));
+    latency: Duration,
+    answer: core::result::Result<(), &Error>,
+) -> Renewal {
     // Keep the epoch and latency measurements at one event each per renewal
     // attempt, including failures: a lease that stops renewing and a lease
     // that was never renewing look identical in a series that only records the
     // bad case.
-    let outcome = match &renewed {
-        Ok(_) => Outcome::Ok,
+    let outcome = match answer {
+        Ok(()) => Outcome::Ok,
         Err(Error::LeaseLost) => Outcome::Lost,
         Err(_) => Outcome::Failed,
     };
@@ -156,11 +183,11 @@ where
     telemetry::record(
         Metric::LeaseRenewalLatency,
         outcome,
-        telemetry::duration_micros(started.elapsed()),
+        telemetry::duration_micros(latency),
         operation,
     );
-    match renewed {
-        Ok(_) => Renewal::Renewed,
+    match answer {
+        Ok(()) => Renewal::Renewed,
         Err(error @ Error::LeaseLost) => {
             tracing::warn!(
                 target: "atune_core::study",
@@ -197,30 +224,30 @@ impl core::fmt::Debug for LeaseGuard {
 }
 
 impl LeaseGuard {
-    /// Starts independent renewal for `token`.
+    /// Starts renewal for `token` with the handle's other live leases.
     pub(crate) fn start(
         storage: &Arc<dyn Storage>,
-        clock: Arc<dyn Clock>,
+        renewals: &Renewals,
         token: TrialOwnerToken,
         operation: OperationId,
     ) -> Result<Self> {
         Self::start_with_gauge(
             storage,
-            clock,
+            renewals,
             token,
             operation,
             telemetry::active_trial_lease_gauge(),
         )
     }
 
-    /// Starts independent renewal with an explicit gauge.
+    /// Starts renewal with an explicit gauge.
     ///
     /// The production path supplies the process-global gauge. Tests can pass
     /// an isolated gauge so their zero-after-drop assertion is independent of
     /// unrelated trials running in sibling test threads.
     pub(crate) fn start_with_gauge(
         storage: &Arc<dyn Storage>,
-        clock: Arc<dyn Clock>,
+        renewals: &Renewals,
         token: TrialOwnerToken,
         operation: OperationId,
         gauge: &'static ActiveTrialLeaseGauge,
@@ -230,15 +257,23 @@ impl LeaseGuard {
                 "trial lease renewal requires TrialLifecycleStorage".into(),
             ));
         }
+        let active = ActiveTrialLeaseOwner::new(gauge);
 
         #[cfg(feature = "system")]
         {
-            let storage = Arc::clone(storage);
-            Self::start_with_gauge_and_renewer(token, clock, operation, gauge, move |request| {
-                let lifecycle = storage.trial_lifecycle().ok_or_else(|| {
-                    Error::Unsupported("trial lifecycle capability disappeared".into())
-                })?;
-                lifecycle.renew(request)
+            let renewer = register(renewals, token, operation, &active, None).map_err(|error| {
+                Error::Storage(format!("could not start trial lease renewal: {error}"))
+            })?;
+            // The owner was registered before the lease. The returned guard
+            // and the worker share that RAII owner, so stop/loss/drop releases
+            // the gauge exactly once.
+            Ok(Self {
+                token,
+                active,
+                renewer,
+                renewals: Arc::clone(renewals),
+                operation,
+                committing: false,
             })
         }
 
@@ -247,49 +282,9 @@ impl LeaseGuard {
             // wasm/no-system builds have no worker threads and therefore no
             // concurrent process that can fail a lease over. Mutations remain
             // backend-fenced by the token itself.
-            let _ = (storage, clock, operation);
-            let active_owner = ActiveTrialLeaseOwner::new(gauge);
-            let guard = Self {
-                token,
-                active: active_owner,
-            };
-            Ok(guard)
+            let _ = (renewals, operation);
+            Ok(Self { token, active })
         }
-    }
-
-    /// Starts a renewal worker around an injected renewal operation.
-    ///
-    /// Keeping the worker seam separate makes panic handling testable without
-    /// changing the production storage contract.
-    #[cfg(feature = "system")]
-    fn start_with_gauge_and_renewer<F>(
-        token: TrialOwnerToken,
-        clock: Arc<dyn Clock>,
-        operation: OperationId,
-        gauge: &'static ActiveTrialLeaseGauge,
-        renew: F,
-    ) -> Result<Self>
-    where
-        F: Fn(RenewRequest) -> Result<LeaseObservation> + Send + Sync + 'static,
-    {
-        let renew: RenewFn = Arc::new(renew);
-        let active = ActiveTrialLeaseOwner::new(gauge);
-        let renewer =
-            spawn_renewer(token, &clock, operation, &renew, &active, None).map_err(|error| {
-                Error::Storage(format!("could not start trial lease renewal: {error}"))
-            })?;
-        // The owner was registered before the worker started. The returned
-        // guard and worker share that RAII owner, so stop/loss/drop releases
-        // the gauge exactly once.
-        Ok(Self {
-            token,
-            active,
-            renewer,
-            clock,
-            operation,
-            renew,
-            committing: false,
-        })
     }
 
     /// The owner/epoch capability guarded by this renewal worker.
@@ -392,11 +387,10 @@ impl LeaseGuard {
         #[cfg(feature = "system")]
         {
             let active = ActiveTrialLeaseOwner::new(self.active.gauge);
-            match spawn_renewer(
+            match register(
+                &self.renewals,
                 self.token,
-                &self.clock,
                 self.operation,
-                &self.renew,
                 &active,
                 Some(self.renewer.grace_window()),
             ) {
@@ -429,37 +423,21 @@ impl LeaseGuard {
     }
 }
 
-/// Spawns one renewal worker for `token`, registered under `active`.
+/// Registers `token` with the handle's renewal worker under `active`.
 ///
-/// The worker shares `active` with its guard, so stop, loss or drop releases
+/// The lease shares `active` with its guard, so stop, loss or drop releases
 /// the gauge exactly once. A restart passes its stopped predecessor's
 /// `window`, so the grace window continues instead of restarting.
 #[cfg(feature = "system")]
-fn spawn_renewer(
+fn register(
+    renewals: &LeaseRenewals,
     token: TrialOwnerToken,
-    clock: &Arc<dyn Clock>,
     operation: OperationId,
-    renew: &RenewFn,
     active: &Arc<ActiveTrialLeaseOwner>,
     window: Option<GraceWindow>,
-) -> std::io::Result<Renewer> {
-    let clock = Arc::clone(clock);
-    let renew = Arc::clone(renew);
+) -> std::io::Result<LeaseRenewal> {
     let thread_active = Arc::clone(active);
-    let name = format!("atune-trial-lease-{}", token.trial_id().get());
-    let renew = move || renew_once(token, clock.as_ref(), operation, &*renew);
-    let on_lost = move || thread_active.release();
-    match window {
-        Some(window) => Renewer::resume(
-            name,
-            LEASE_RENEW_INTERVAL,
-            LEASE_LOSS_GRACE,
-            renew,
-            on_lost,
-            window,
-        ),
-        None => Renewer::spawn(name, LEASE_RENEW_INTERVAL, LEASE_LOSS_GRACE, renew, on_lost),
-    }
+    renewals.register(token, operation, window, move || thread_active.release())
 }
 
 impl Drop for LeaseGuard {
@@ -819,7 +797,7 @@ mod tests {
     use crate::space::{Distribution, ParamValue};
 
     #[cfg(feature = "system")]
-    use super::{ActiveTrialLeaseOwner, LeaseGuard};
+    use super::LeaseGuard;
     #[cfg(feature = "system")]
     use crate::clock::{Clock, ManualClock};
     #[cfg(feature = "system")]
@@ -829,11 +807,11 @@ mod tests {
     #[cfg(feature = "system")]
     use crate::storage::{LeaseObservation, MemStorage, RenewRequest, Storage, TrialOwnerToken};
     #[cfg(feature = "system")]
-    use crate::study::renewer::{Renewal, Renewer};
+    use crate::study::lease_renewals::LeaseRenewals;
+    #[cfg(feature = "system")]
+    use crate::study::renewer::Renewal;
     #[cfg(feature = "system")]
     use crate::telemetry::{ActiveTrialLeaseGauge, METRICS_TARGET, OperationId};
-    #[cfg(feature = "system")]
-    use crate::trial::TrialState;
     #[cfg(feature = "system")]
     use std::sync::{Arc, Mutex};
     #[cfg(feature = "system")]
@@ -908,40 +886,8 @@ mod tests {
     }
 
     #[cfg(feature = "system")]
-    fn open_global_metrics_gate() {
-        #[derive(Debug)]
-        struct Permissive;
-
-        impl tracing::Subscriber for Permissive {
-            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
-                true
-            }
-
-            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
-            }
-
-            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
-            }
-
-            fn event(&self, _event: &tracing::Event<'_>) {}
-
-            fn enter(&self, _span: &tracing::span::Id) {}
-
-            fn exit(&self, _span: &tracing::span::Id) {}
-        }
-
-        static OPEN: std::sync::Once = std::sync::Once::new();
-        OPEN.call_once(|| {
-            let _ = tracing::subscriber::set_global_default(Permissive);
-        });
-    }
-
-    #[cfg(feature = "system")]
     fn capture_metrics(f: impl FnOnce()) -> Vec<CapturedMetric> {
-        open_global_metrics_gate();
+        crate::telemetry::tests::open_global_gates();
         let events = Arc::new(Mutex::new(Vec::new()));
         tracing::subscriber::with_default(
             MetricCapture {
@@ -1010,14 +956,6 @@ mod tests {
         }
 
         let token = TrialOwnerToken::new(TrialId::new(11), WorkerId::new(7), 3);
-        let observation = LeaseObservation::new(
-            token.trial_id(),
-            TrialState::Running,
-            Some(token.worker()),
-            token.epoch(),
-            Some(0),
-            1,
-        );
 
         for case in [
             RenewalCase::Success,
@@ -1031,28 +969,16 @@ mod tests {
                 RenewalCase::Failure => ("failure", "failed", Renewal::Failed),
             };
             let events = capture_metrics(|| {
-                let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(0));
                 let operation = OperationId::new(101);
-                let renewed = match case {
-                    RenewalCase::Success => {
-                        super::renew_once(token, clock.as_ref(), operation, |request| {
-                            assert_eq!(request.operation, operation);
-                            Ok(observation)
-                        })
-                    }
-                    RenewalCase::Lost => {
-                        super::renew_once(token, clock.as_ref(), operation, |request| {
-                            assert_eq!(request.operation, operation);
-                            Err(Error::LeaseLost)
-                        })
-                    }
-                    RenewalCase::Failure => {
-                        super::renew_once(token, clock.as_ref(), operation, |request| {
-                            assert_eq!(request.operation, operation);
-                            Err(Error::Storage("injected renewal failure".into()))
-                        })
-                    }
+                let lost = Error::LeaseLost;
+                let failed = Error::Storage("injected renewal failure".into());
+                let answer = match case {
+                    RenewalCase::Success => Ok(()),
+                    RenewalCase::Lost => Err(&lost),
+                    RenewalCase::Failure => Err(&failed),
                 };
+                let renewed =
+                    super::classify_renewal(token, operation, Duration::from_micros(7), answer);
                 assert_eq!(renewed, decision, "{label}: renewal decision");
             });
 
@@ -1079,8 +1005,24 @@ mod tests {
                 Some(101),
                 "{label}: latency operation id"
             );
-            assert!(latency[0].value.is_some(), "{label}: latency is numeric");
+            assert_eq!(latency[0].value, Some(7), "{label}: latency in micros");
         }
+    }
+
+    /// A renewal worker whose batches renew request by request through `renew`.
+    #[cfg(feature = "system")]
+    fn renewals_with(
+        renew: impl Fn(RenewRequest) -> crate::error::Result<LeaseObservation> + Send + Sync + 'static,
+    ) -> super::Renewals {
+        Arc::new(LeaseRenewals::new(
+            Arc::new(ManualClock::new(0)),
+            super::LEASE_RENEW_INTERVAL,
+            super::LEASE_LOSS_GRACE,
+            Arc::new(move |requests: &[RenewRequest]| {
+                Ok(requests.iter().map(|request| renew(*request)).collect())
+            }),
+            super::classify_renewal,
+        ))
     }
 
     #[cfg(feature = "system")]
@@ -1090,9 +1032,10 @@ mod tests {
         let events = capture_metrics(|| {
             let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
             let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(0));
+            let renewals = super::lease_renewals(&storage, &clock);
             let token = TrialOwnerToken::new(TrialId::new(12), WorkerId::new(8), 1);
             let guard =
-                LeaseGuard::start_with_gauge(&storage, clock, token, OperationId::NONE, gauge)
+                LeaseGuard::start_with_gauge(&storage, &renewals, token, OperationId::NONE, gauge)
                     .unwrap();
             drop(guard);
         });
@@ -1114,16 +1057,22 @@ mod tests {
     #[cfg(feature = "system")]
     #[test]
     fn startup_subscriber_panic_releases_lease_owner() {
-        open_global_metrics_gate();
+        crate::telemetry::tests::open_global_gates();
         let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
         let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(0));
+        let renewals = super::lease_renewals(&storage, &clock);
         let token = TrialOwnerToken::new(TrialId::new(13), WorkerId::new(9), 1);
         let gauge: &'static ActiveTrialLeaseGauge =
             Box::leak(Box::new(ActiveTrialLeaseGauge::new()));
         let worker = std::thread::spawn(move || {
             tracing::subscriber::with_default(PanicSubscriber, || {
-                let _ =
-                    LeaseGuard::start_with_gauge(&storage, clock, token, OperationId::NONE, gauge);
+                let _ = LeaseGuard::start_with_gauge(
+                    &storage,
+                    &renewals,
+                    token,
+                    OperationId::NONE,
+                    gauge,
+                );
             });
         });
         assert!(
@@ -1136,20 +1085,16 @@ mod tests {
     #[cfg(feature = "system")]
     #[test]
     fn renewal_worker_panic_marks_lost_and_releases_lease_owner() {
-        open_global_metrics_gate();
-        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(0));
+        crate::telemetry::tests::open_global_gates();
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
         let token = TrialOwnerToken::new(TrialId::new(14), WorkerId::new(10), 1);
         let gauge = Box::leak(Box::new(ActiveTrialLeaseGauge::new()));
-        let mut guard = LeaseGuard::start_with_gauge_and_renewer(
-            token,
-            clock,
-            OperationId::NONE,
-            gauge,
-            |_| -> crate::error::Result<LeaseObservation> {
-                panic!("injected renewal worker panic");
-            },
-        )
-        .unwrap();
+        let renewals = renewals_with(|_| -> crate::error::Result<LeaseObservation> {
+            panic!("injected renewal worker panic");
+        });
+        let mut guard =
+            LeaseGuard::start_with_gauge(&storage, &renewals, token, OperationId::NONE, gauge)
+                .unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(30);
         while guard.check().is_ok() {
@@ -1168,64 +1113,28 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "system")]
-    #[test]
-    fn renewal_join_failure_marks_lost_and_releases_lease_owner() {
-        open_global_metrics_gate();
-        let token = TrialOwnerToken::new(TrialId::new(15), WorkerId::new(11), 1);
-        let gauge = Box::leak(Box::new(ActiveTrialLeaseGauge::new()));
-        let active = ActiveTrialLeaseOwner::new(gauge);
-        let renewer = std::thread::spawn(|| panic!("injected renewal join failure"));
-        let mut guard = LeaseGuard {
-            token,
-            active,
-            renewer: Renewer::new_with_worker(renewer),
-            clock: Arc::new(ManualClock::new(0)),
-            operation: OperationId::NONE,
-            renew: Arc::new(
-                |_: RenewRequest| -> crate::error::Result<LeaseObservation> {
-                    Err(Error::LeaseLost)
-                },
-            ),
-            committing: false,
-        };
-
-        guard.stop();
-        assert!(
-            matches!(guard.check(), Err(Error::LeaseLost)),
-            "join failure marks the lease lost"
-        );
-        assert_eq!(gauge.current(), 0, "join failure releases the gauge once");
-        guard.stop();
-        assert_eq!(gauge.current(), 0, "repeated stop does not double release");
-    }
-
     /// A stopped guard restarts renewal and re-registers its gauge owner; a
     /// running one ignores a restart, and a lost lease stays lost.
     #[cfg(feature = "system")]
     #[test]
     fn restart_resumes_a_stopped_lease_and_keeps_a_lost_one_lost() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(0));
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
         let token = TrialOwnerToken::new(TrialId::new(16), WorkerId::new(12), 1);
         let gauge = Box::leak(Box::new(ActiveTrialLeaseGauge::new()));
         let fenced = Arc::new(AtomicBool::new(false));
         let fence = Arc::clone(&fenced);
         let (calls, seen) = std::sync::mpsc::channel();
-        let mut guard = LeaseGuard::start_with_gauge_and_renewer(
-            token,
-            clock,
-            OperationId::NONE,
-            gauge,
-            move |_| -> crate::error::Result<LeaseObservation> {
-                let _ = calls.send(());
-                if fence.load(Ordering::SeqCst) {
-                    return Err(Error::LeaseLost);
-                }
-                Err(Error::Storage("injected transient renewal failure".into()))
-            },
-        )
-        .unwrap();
+        let renewals = renewals_with(move |_| -> crate::error::Result<LeaseObservation> {
+            let _ = calls.send(());
+            if fence.load(Ordering::SeqCst) {
+                return Err(Error::LeaseLost);
+            }
+            Err(Error::Storage("injected transient renewal failure".into()))
+        });
+        let mut guard =
+            LeaseGuard::start_with_gauge(&storage, &renewals, token, OperationId::NONE, gauge)
+                .unwrap();
         let diagnostic = Duration::from_secs(30);
         seen.recv_timeout(diagnostic)
             .expect("diagnostic timeout: the first renewal never ran");
@@ -1259,27 +1168,67 @@ mod tests {
         assert_eq!(gauge.current(), 0, "a lost lease does not re-register");
     }
 
+    /// A renewal worker that cannot start fails the guard's start and marks a
+    /// restarting guard's lease lost, releasing the gauge either way.
+    #[cfg(feature = "system")]
+    #[test]
+    fn a_worker_that_cannot_start_fails_start_and_loses_a_restart() {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
+        let token = TrialOwnerToken::new(TrialId::new(18), WorkerId::new(14), 1);
+        let gauge = Box::leak(Box::new(ActiveTrialLeaseGauge::new()));
+        let (calls, seen) = std::sync::mpsc::channel();
+        let renewals = renewals_with(move |_| -> crate::error::Result<LeaseObservation> {
+            let _ = calls.send(());
+            Err(Error::Storage("injected transient renewal failure".into()))
+        });
+
+        crate::study::lease_renewals::fail_next_spawn();
+        let refused =
+            LeaseGuard::start_with_gauge(&storage, &renewals, token, OperationId::NONE, gauge);
+        assert!(
+            matches!(&refused, Err(Error::Storage(message)) if message.contains("could not start")),
+            "{refused:?}"
+        );
+        assert_eq!(gauge.current(), 0, "a refused start leaks no gauge owner");
+
+        let mut guard =
+            LeaseGuard::start_with_gauge(&storage, &renewals, token, OperationId::NONE, gauge)
+                .unwrap();
+        seen.recv_timeout(Duration::from_secs(30))
+            .expect("diagnostic timeout: the first renewal never ran");
+        guard.stop();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while format!("{renewals:?}").contains("worker_running: true") {
+            assert!(
+                Instant::now() < deadline,
+                "diagnostic timeout: the idle worker did not exit"
+            );
+            std::thread::yield_now();
+        }
+        crate::study::lease_renewals::fail_next_spawn();
+        guard.restart();
+        assert!(matches!(guard.check(), Err(Error::LeaseLost)));
+        assert!(!guard.is_stopped(), "a lost lease does not restart");
+        assert_eq!(gauge.current(), 0, "a failed restart releases its owner");
+    }
+
     /// A restarted guard's renewer continues the stopped renewer's grace
     /// window instead of starting a fresh one, so a restart cannot extend
     /// the loss grace.
     #[cfg(feature = "system")]
     #[test]
     fn restart_continues_the_stopped_renewers_grace_window() {
-        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(0));
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
         let token = TrialOwnerToken::new(TrialId::new(17), WorkerId::new(13), 1);
         let gauge = Box::leak(Box::new(ActiveTrialLeaseGauge::new()));
         let (calls, seen) = std::sync::mpsc::channel();
-        let mut guard = LeaseGuard::start_with_gauge_and_renewer(
-            token,
-            clock,
-            OperationId::NONE,
-            gauge,
-            move |_| -> crate::error::Result<LeaseObservation> {
-                let _ = calls.send(());
-                Err(Error::Storage("injected transient renewal failure".into()))
-            },
-        )
-        .unwrap();
+        let renewals = renewals_with(move |_| -> crate::error::Result<LeaseObservation> {
+            let _ = calls.send(());
+            Err(Error::Storage("injected transient renewal failure".into()))
+        });
+        let mut guard =
+            LeaseGuard::start_with_gauge(&storage, &renewals, token, OperationId::NONE, gauge)
+                .unwrap();
         seen.recv_timeout(Duration::from_secs(30))
             .expect("diagnostic timeout: the first renewal never ran");
         let started = guard.renewer.grace_window().started();

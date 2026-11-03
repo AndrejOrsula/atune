@@ -2,12 +2,13 @@
 //! observation the chart reads, the function heatmap (sampled cell by cell
 //! for a learner), and the worker model map or its sliced inline fallback.
 
+use atune_core::id::TrialNumber;
 use atune_gui::StudyObservation;
 
 use super::paint;
 use super::{
     Colors, LANDSCAPE_SLICE, LEARNER_LANDSCAPE, LandscapeJob, MODEL_SLICE, ModelJob, ModelKey,
-    Session,
+    Observed, Session,
 };
 use crate::belief::Belief;
 use crate::controller::TrialOutcome;
@@ -15,28 +16,46 @@ use crate::heatmap::{self, Field, Ramp, Sampling};
 use crate::model_job::{self, ModelRaster, ModelReply, ModelRequest};
 
 impl Session {
+    /// Keeps the chart's observation on the controller's latest snapshot. A
+    /// revision folds in only the trials its records name (each transaction
+    /// records the one trial it ran), so it costs its delta, not the study
+    /// a new generation is a new study and is observed from scratch.
     pub(super) fn refresh_observation(&mut self) {
-        let key = (self.controller.generation(), self.controller.revision());
-        if self
-            .observation
-            .as_ref()
-            .is_some_and(|(generation, revision, _)| (*generation, *revision) == key)
+        let controller = &self.controller;
+        let (generation, revision) = (controller.generation(), controller.revision());
+        let Some(snapshot) = controller.snapshot() else {
+            self.observation = None;
+            return;
+        };
+        let records = controller.records();
+        if let Some(observed) = &mut self.observation
+            && observed.generation == generation
+            && let Some(new) = records.get(observed.records..)
         {
+            if observed.revision != revision {
+                let changed = new.iter().map(|record| TrialNumber::new(record.number));
+                observed.observation.update(snapshot, changed);
+                observed.revision = revision;
+                observed.records = records.len();
+            }
             return;
         }
-        let config = self.controller.config();
-        self.observation = self.controller.snapshot().map(|snapshot| {
-            let observation = StudyObservation::new(
-                config.problem.name(),
-                format!(
-                    "{} · {} · seed {}",
-                    config.sampler.label(),
-                    config.scheduler.label(),
-                    config.seed
-                ),
-                snapshot,
-            );
-            (key.0, key.1, observation)
+        let config = controller.config();
+        let observation = StudyObservation::new(
+            config.problem.name(),
+            format!(
+                "{} · {} · seed {}",
+                config.sampler.label(),
+                config.scheduler.label(),
+                config.seed
+            ),
+            snapshot,
+        );
+        self.observation = Some(Observed {
+            generation,
+            revision,
+            records: records.len(),
+            observation,
         });
     }
 

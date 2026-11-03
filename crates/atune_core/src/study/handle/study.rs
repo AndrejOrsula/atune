@@ -99,6 +99,8 @@ pub struct Study {
     pub(super) operations: Mutex<BTreeMap<TrialId, OperationId>>,
     /// Local admission for shared sampler/scheduler seams and finalization.
     pub(super) finalization: Arc<FinalizationRuntime>,
+    /// The one worker renewing every live trial lease of this handle.
+    pub(super) renewals: crate::study::runtime::Renewals,
     /// This handle's cooperative stop flag, checked first by every `ask`.
     pub(super) stop: crate::study::StopHandle,
     /// The objective value that ends this handle's search once a feasible

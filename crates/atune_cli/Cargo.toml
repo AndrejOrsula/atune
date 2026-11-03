@@ -37,7 +37,10 @@ doc = false
 # `atune export --optuna-rdb`, the Optuna RDB-sqlite database writer — and
 # `remote` for `atune serve` + the `atune://` storage spec. `importance` powers
 # `atune importance` and the report's importance section.
-# `diagnose` (which implies `importance`) powers `atune doctor`.
+# `diagnose` (which implies `importance`) powers `atune doctor`. `gp` and
+# `cmaes` are the GP-EI and CMA-ES samplers behind `--sampler gp|cmaes`;
+# they pull `faer` into the binary, which is host-only, so `atune_core`'s wasm
+# cleanliness is untouched.
 atune = { workspace = true, features = [
     "system",
     "optuna-compat",
@@ -45,6 +48,8 @@ atune = { workspace = true, features = [
     "remote",
     "importance",
     "diagnose",
+    "gp",
+    "cmaes",
 ] }
 # Argument parsing. `derive` gives the declarative `#[derive(Parser)]` surface;
 # the crate is host-only (a CLI never targets `wasm32`), so it does not touch

@@ -124,6 +124,34 @@ fn a_pruned_trial_is_pruned_whether_or_not_the_objective_propagates_it() {
     }
 }
 
+/// An objective may end its own trial with the prune or pause sentinel when
+/// no scheduler decided anything: the trial is recorded `Pruned` or `Paused`,
+/// not `Failed`.
+#[test]
+fn an_objectives_own_sentinel_prunes_or_pauses_its_trial() {
+    for (sentinel, state) in [
+        (Error::TrialPruned, TrialState::Pruned),
+        (Error::TrialPaused, TrialState::Paused),
+    ] {
+        let study = Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::new_with_trials(1))
+            .create(StudyConfig::new("own-sentinel").with_seed(17))
+            .unwrap();
+        let sentinel = std::sync::Mutex::new(Some(sentinel));
+
+        study
+            .optimize(|_: &mut TrialCtx<'_>| -> Result<Outcome> {
+                Err(sentinel.lock().unwrap().take().expect("one trial"))
+            })
+            .unwrap();
+
+        let trial = study.view().unwrap().all().next().cloned().unwrap();
+        assert_eq!(trial.state, state);
+        assert_eq!(trial.values, None);
+    }
+}
+
 /// A trial pruned before its first report has no objective value — the honest
 /// answer, rather than an invented one.
 #[test]

@@ -9,8 +9,8 @@ use core::cmp::Ordering;
 
 use super::arithmetic::{Scaled, Volume};
 use super::{hypervolume, wfg};
+use crate::direction::Direction;
 use crate::error::{Error, Result};
-use crate::study::Direction;
 
 /// **Hypervolume subset selection**: pick `subset_size` of `points` whose
 /// joint hypervolume against `reference` is as large as possible, greedily.

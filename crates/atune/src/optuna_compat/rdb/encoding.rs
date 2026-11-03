@@ -25,10 +25,10 @@ pub(super) fn direction_name(direction: Direction) -> &'static str {
 /// `Paused → RUNNING` decision atune makes there — is the single source of truth.
 pub(super) fn state_name(state: TrialState) -> &'static str {
     match mapping::state_code(state) {
-        1 => "COMPLETE",
-        2 => "PRUNED",
-        3 => "FAIL",
-        4 => "WAITING",
+        mapping::STATE_COMPLETE => "COMPLETE",
+        mapping::STATE_PRUNED => "PRUNED",
+        mapping::STATE_FAIL => "FAIL",
+        mapping::STATE_WAITING => "WAITING",
         _ => "RUNNING",
     }
 }
@@ -48,10 +48,10 @@ pub(super) fn state_name(state: TrialState) -> &'static str {
 /// has no `NaN` variant, and its loader asserts a `FINITE` value is non-`NULL`
 /// (`TrialValueModel.stored_repr_to_value`) — a `(NULL, 'FINITE')` row makes the
 /// *whole* study unloadable. A `NaN` objective (a diverged atune fan) is
-/// therefore never written by this encoder: `write_trials` detects it via
-/// [`nan_objective_degrade`](super::super::nan_objective_degrade) and exports the trial as `FAIL` with **no**
-/// `trial_values` row, exactly as Optuna's own `tell` does with a `NaN`
-/// objective. This encoder only ever sees finite or `±inf` values.
+/// therefore never written by this encoder: the writer exports such a trial as
+/// `FAIL` ([`mapping::exported_state`]) with **no** `trial_values` row
+/// ([`mapping::exported_objective`]), exactly as Optuna's own `tell` does with a
+/// `NaN` objective. This encoder only ever sees finite or `±inf` values.
 pub(super) fn value_and_type(value: f64) -> (Option<f64>, &'static str) {
     if value.is_infinite() {
         if value.is_sign_positive() {
@@ -81,18 +81,12 @@ pub(super) fn value_and_type(value: f64) -> (Option<f64>, &'static str) {
 /// Mirrors Optuna 5.0.0's
 /// `TrialIntermediateValueModel.intermediate_value_to_stored_repr` (its `NAN`
 /// variant is `4`), which maps `math.isnan(v)` → `(None, NAN)` and reads it back
-/// as `float('nan')`.
+/// as `float('nan')`. Every other value splits as an objective does.
 pub(super) fn intermediate_value_and_type(value: f64) -> (Option<f64>, &'static str) {
     if value.is_nan() {
         (None, "NAN")
-    } else if value.is_infinite() {
-        if value.is_sign_positive() {
-            (None, "INF_POS")
-        } else {
-            (None, "INF_NEG")
-        }
     } else {
-        (Some(value), "FINITE")
+        value_and_type(value)
     }
 }
 

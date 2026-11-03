@@ -77,6 +77,9 @@
 pub mod attrs;
 pub mod checkpoint;
 pub mod clock;
+// Crate-private leaf for `study::Direction`, which nearly every module needs;
+// it imports nothing from this crate, so depending on it creates no cycle.
+mod direction;
 pub mod error;
 // The subprocess executor. Its documentation lives in the module's own inner
 // `//!` doc rather than here: an outer doc comment on a `pub mod` line would
@@ -93,10 +96,22 @@ pub mod scheduler;
 pub mod seed;
 pub mod seed_protocol;
 pub mod space;
+// The shared standard-normal special functions: core's samplers
+// and pruners and the facade's GP, CMA-ES and importance code call this one
+// copy. Hidden because it is a cross-crate seam, not supported API; the
+// facade's `atune::gp` re-exposes the documented subset.
+#[doc(hidden)]
+pub mod special;
 pub mod storage;
 pub mod study;
+// Crate-private home of the study's data model (`study::{StudyConfig, Budget,
+// ResourceUnit}`, `scheduler::ScriptedSchedulerCapability`), below the seams.
+mod study_data;
 pub mod telemetry;
 pub mod trial;
+// Crate-private home of the read snapshot samplers and schedulers see
+// (`study::{StudyView, IncumbentPoint}`), so neither seam imports `study`.
+mod view;
 
 /// The self-cleaning temporary directory the integration tests share,
 /// compiled into the unit tests too so the crate keeps one copy.

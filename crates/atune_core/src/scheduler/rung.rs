@@ -33,10 +33,11 @@
 // the scheduler seam, typed state and the bracket rule —
 // `docs/extending/scheduler.md`.
 
+use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialNumber};
-use crate::study::{Direction, StudyView};
 use crate::trial::{FrozenTrial, TrialState};
+use crate::view::StudyView;
 use serde::{Deserialize, Serialize};
 
 /// The smallest reduction factor that makes a ladder grow.
@@ -418,10 +419,11 @@ mod tests {
         RungLadder, RungTable, bracket_of, competitors_at_rung, crc32_ieee, is_promotable,
         occupies_population, value_at_step,
     };
+    use crate::direction::Direction;
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::storage::StateBlob;
-    use crate::study::{Direction, StudyView};
     use crate::trial::{FrozenTrial, TrialState};
+    use crate::view::StudyView;
 
     const STUDY: StudyId = StudyId::new(1);
 

@@ -2,6 +2,7 @@
 //! heatmap with its hover readout and brush, the model map, the chart, and
 //! the policy replay.
 
+use atune_gui::EguiCharts as _;
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Stroke, pos2};
 
 use super::paint;
@@ -342,11 +343,11 @@ impl Session {
             reference: palette.reference,
         };
         match (self.view.chart, &self.observation) {
-            (ChartKind::Values, Some((_, _, observation))) if pareto => {
-                observation.paint_pareto(ui, chart);
+            (ChartKind::Values, Some(observed)) if pareto => {
+                observed.observation.paint_pareto(ui, chart);
             }
-            (ChartKind::Values, Some((_, _, observation))) => {
-                observation.paint_history(ui, chart);
+            (ChartKind::Values, Some(observed)) => {
+                observed.observation.paint_history(ui, chart);
             }
             (ChartKind::Values, None) => {}
             (ChartKind::Gap, _) => {

@@ -98,7 +98,7 @@ is exported at `atune_core`'s root and `atune::storage_conformance_tests!` does 
 resolve. The facade's own SQLite suite names `atune_core` for that reason.
 
 Pass a factory returning a *fresh, empty* `Box<dyn Storage>` to
-`atune_core::storage_conformance_tests!(factory)`. The macro expands to thirty-four
+`atune_core::storage_conformance_tests!(factory)`. The macro expands to thirty-five
 tests named for their invariants; put it in its own module because it defines
 fixed item names. Each check gets a fresh backend and reports the invariant and
 observed result on failure. `run_all` runs the same checks as one smoke test.
@@ -117,7 +117,7 @@ Every lifecycle check panics at its first call if `trial_lifecycle` returns
 
 | Capability | Suite | Tests |
 |---|---|---|
-| The base trait: CRUD, contiguous numbering, cursor reads, state blobs, and `StudyCatalog` when present | `atune_core::storage_conformance_tests!` | 34 |
+| The base trait: CRUD, contiguous numbering, cursor reads, state blobs, and `StudyCatalog` when present | `atune_core::storage_conformance_tests!` | 35 |
 | Budgeted reservation, claim and heartbeat renewal, abandon, `fail_stale`, fenced mutations, terminal writes, pause and epoch-advancing reclaim, and the state-compatibility matrix | `atune_core::lifecycle_conformance_tests!` | 10 |
 | Pause that atomically replaces both seam states (`FencedMutation::PauseWithState`) | `atune_core::lifecycle_state_conformance_tests!` | 1 |
 | The terminal-finalization outbox: `terminal_with_intent`, `advance_outbox`, outbox reads, `create_replacement`, `put_finalized_state`, and `fail_stale` outbox atomicity | `atune_core::outbox_conformance_tests!` | 4 |
@@ -140,6 +140,27 @@ writes the study loop issues (`terminal_with_intent_owned`, `mutate_owned`,
 `list_outbox_page` reads. A `Study` acquires a finalization claim before it
 finalizes a trial, and recovery needs paging, so cover those methods with your
 backend's own tests, as each built-in backend does.
+
+## A backend with a location runs two more
+
+A backend whose handles share a *location* (a file, a database, a server)
+promises more than the trait: a study survives the process that created it, a
+later handle resumes it where the last one stopped, and several workers
+coordinate through storage alone. Two opt-in macros check that, from the same
+`conformance` feature and exported at `atune_core`'s root:
+
+| Promise | Suite | Tests |
+|---|---|---|
+| An acknowledged write survives a reopen unchanged, a refused one leaves nothing, live handles see each other's commits, and racing handles keep numbering, transitions and catalog creation exact | `atune_core::storage_location_conformance_tests!` | 6 |
+| The trial budget and trial ownership hold across handles | `atune_core::lifecycle_location_conformance_tests!` | 2 |
+
+Their factory returns an *opener* for a fresh, empty location,
+`Box<dyn Fn() -> Box<dyn Storage>>`, and every call of the opener opens one
+more independent handle on it, as a restarted process or a second worker
+would. The journal, SQLite and remote backends run both; the in-memory backend
+has no location, since its study dies with its handle. Where there are no
+threads the racing checks run their handles one after another, so unlike the
+base suite's concurrent checks they are never no-ops.
 
 ## Four backends already run it
 
@@ -165,8 +186,11 @@ where concurrency is part of your release gate.
 
 ## What the suite deliberately does not check
 
-The suite does not cover durability, cross-process visibility or crash recovery;
-those are backend-specific, and the journal backend has separate tests. It also
+The suites do not cover crash recovery (a process killed in the middle of a
+write) or visibility between real operating-system processes: a check can drop
+a handle but not kill one, and every handle it opens lives in the test's own
+process. Those are backend-specific, and the journal backend has separate
+tests. It also
 does not require unique study names. If the backend opts into `StudyCatalog`, it
 must return a typed conflict for duplicates and atomically create into an empty
 catalog. Consumers such as the CLI can then enforce their own one-study-per-file

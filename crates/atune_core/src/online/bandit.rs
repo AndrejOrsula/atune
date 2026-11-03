@@ -37,8 +37,8 @@
 //! `the_hot_path_reallocates_nothing` test pins this: every buffer keeps its
 //! exact address and capacity across 10 000 rounds (a counting global allocator
 //! is impossible under the crate's `#![forbid(unsafe_code)]`).
+use crate::direction::Direction;
 use crate::error::{Error, Result};
-use crate::study::Direction;
 use serde::{Deserialize, Serialize};
 
 /// One arm's windowed statistics: how many of the last `window` rounds pulled

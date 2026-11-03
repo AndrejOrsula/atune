@@ -60,7 +60,11 @@ the scheme last chosen with the header's toggle or the portfolio's switcher
 (`localStorage` key `theme`), else dark; the system preference is not
 consulted. The toggle switches the page and the canvas live, and hides when the
 demo is embedded. The kit's font resolves against the portfolio host the demo is
-served from, the favicon is the portfolio's `/img/favicon.svg`, and the `demo-home` links
+served from; the canvas draws its text in the same Inter (4.000 Regular, the
+portfolio's own `Inter-Regular.otf`, under the SIL Open Font License 1.1 in
+`fonts/OFL-Inter.txt`) through `app::install_fonts`, with egui's bundled fonts
+behind it for the glyphs Inter lacks, and exposes the font its frames used as
+the canvas's `data-canvas-font`. The favicon is the portfolio's `/img/favicon.svg`, and the `demo-home` links
 back to the portfolio hide when the demo is embedded. Refresh the copies from
 the portfolio's `static/demo-kit/v1/` only when the kit changes.
 
@@ -144,7 +148,7 @@ per training run); Pause, Resume, Reset and every setting's effect on the run;
 the custom
 formula's typing, links and brush; the share link and query fallbacks; legacy
 gallery forwarding and the portfolio embed; keyboard reach and the 320 px and
-390 px layouts; the dark, reduced-motion page; and the demo kit (its assets, dark by default over a light system, the header toggle's live, saved switch that drops a fragment, a `#dark` fragment over a saved choice, an embedding page's scheme over both with the toggle hidden, the portfolio links, and the status wording); and the model worker, including
+390 px layouts; the dark, reduced-motion page; and the demo kit (its assets, the canvas's Inter, dark by default over a light system, the header toggle's live, saved switch that drops a fragment, a `#dark` fragment over a saved choice, an embedding page's scheme over both with the toggle hidden, the portfolio links, and the status wording); and the model worker, including
 a copy of the site without the worker's loader whose in-frame fallback must
 finish the map and hover the worker's exact reading. The scenario functions are
 the authority. Chrome may pick a host GPU despite the requested SwiftShader

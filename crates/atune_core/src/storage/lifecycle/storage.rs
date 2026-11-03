@@ -157,6 +157,30 @@ pub trait TrialLifecycleStorage: Send + Sync {
     /// stale token and leaves the trial untouched.
     fn renew(&self, request: RenewRequest) -> Result<LeaseObservation>;
 
+    /// Renews several running owners in one call, answering each request in
+    /// order with exactly what [`renew`](Self::renew) would answer for it
+    /// alone.
+    ///
+    /// A study handle renews every live trial lease it holds through one call
+    /// per renewal tick. A refusal is per request: a stale token is
+    /// [`Error::LeaseLost`] for its own request only, and the others still
+    /// renew. Requests for the same trial apply in order. The default calls
+    /// [`renew`](Self::renew) once per request; a backend that can commit the
+    /// whole batch under one lock, transaction or durable write overrides it.
+    /// Must return in bounded time, as [`renew`](Self::renew) must.
+    ///
+    /// # Errors
+    ///
+    /// An `Err` is a failure of the whole call (a lock, transaction or
+    /// publication fault) that every request shares; as with a failed
+    /// [`renew`](Self::renew), a renewal it covers may still have committed.
+    fn renew_batch(&self, requests: &[RenewRequest]) -> Result<Vec<Result<LeaseObservation>>> {
+        Ok(requests
+            .iter()
+            .map(|request| self.renew(*request))
+            .collect())
+    }
+
     /// Conditionally fails a running trial whose complete observed lease the
     /// caller proved unchanged for the request's grace interval. Backends must
     /// compare the complete observation atomically, but must not compare the
@@ -330,6 +354,39 @@ pub trait TrialLifecycleStorage: Send + Sync {
         Err(Error::Unsupported(
             "owned finalization outbox advancement capability".into(),
         ))
+    }
+
+    /// Advances a sequence of outbox phases, in order, under one study-wide
+    /// finalization owner (group commit).
+    ///
+    /// The result is that of calling [`Self::advance_outbox_owned`] once per
+    /// request, in order, stopping at the first error: the returned phases
+    /// are those calls' results, each request is planned against the effect
+    /// of the requests before it (so several phases of one record and
+    /// records of several outboxes can share one call), and when a request
+    /// fails the requests before it may have committed while it and those
+    /// after it have not. Replaying a committed request is the same no-op as
+    /// for the single-phase call, so a caller recovers from any error by
+    /// replay. A backend may make the committed requests durable under one
+    /// lock or transaction and one sync instead of one each; the default
+    /// loops over [`Self::advance_outbox_owned`], so every implementation of
+    /// the single-phase call already supports this one.
+    ///
+    /// # Errors
+    ///
+    /// The first error [`Self::advance_outbox_owned`] would return for the
+    /// sequence, or a storage error while making the committed prefix
+    /// durable.
+    fn advance_outboxes_owned(
+        &self,
+        owner: FinalizationToken,
+        requests: Vec<OutboxAdvanceRequest>,
+        operation: OperationId,
+    ) -> Result<Vec<OutboxPhase>> {
+        requests
+            .into_iter()
+            .map(|request| self.advance_outbox_owned(owner, request, operation))
+            .collect()
     }
 
     /// Reads one durable outbox record, including its replay cursor and

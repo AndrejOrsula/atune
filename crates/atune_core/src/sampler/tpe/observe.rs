@@ -9,11 +9,12 @@
 
 use super::Tpe;
 use super::model::{self, Draw, Obs, Param, ParamEstimator};
+use crate::direction::Direction;
 use crate::error::Result;
 use crate::sampler::tpe::parzen::Bandwidth;
 use crate::space::{Distribution, ParamValue};
-use crate::study::{Direction, StudyView};
 use crate::trial::TrialMeta;
+use crate::view::StudyView;
 
 impl Tpe {
     /// Gathers modelling observations for `params` from the view.

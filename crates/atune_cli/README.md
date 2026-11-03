@@ -31,7 +31,7 @@ A trial’s exit status maps to its state (0 → complete with the objective par
 from the last non-empty stdout line, either a bare number or a JSON object with
 a `value` or `values` field; the sentinel `42`, changeable with
 `--prune-exit-code`, → pruned; other nonzero → failed). `--seed`,
-`--sampler {random|tpe|qmc|grid}`, `--retry`, `--timeout` and `--maximize` wire
+`--sampler {random|tpe|qmc|grid|gp|cmaes}`, `--retry`, `--timeout` and `--maximize` wire
 the core policies through, and `--seeds`/`--test-seeds`/`--aggregate`/`--pairing`
 wire the multi-seed protocol. A `--param` range may end in the growth grammar —
 `uniform(0, 10, open=up, limit=..=200)` — declaring a bound that grows while

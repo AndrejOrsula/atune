@@ -161,6 +161,30 @@ mod lifecycle_conformance {
     atune_core::outbox_conformance_tests!(fresh);
 }
 
+mod location_conformance {
+    //! The opt-in location suite: each check gets a fresh database file, and
+    //! every call of its opener opens one more connection-owning handle on it,
+    //! the stand-in for a restarted or a second process.
+
+    use super::conformance_root;
+    use atune::storage::SqliteStorage;
+    use atune_core::storage::Storage;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn fresh_location() -> Box<dyn Fn() -> Box<dyn Storage>> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = conformance_root().join(format!("location-{n}.db"));
+        Box::new(move || {
+            Box::new(SqliteStorage::try_new(&path).expect("open a database handle"))
+                as Box<dyn Storage>
+        })
+    }
+
+    atune_core::storage_location_conformance_tests!(fresh_location);
+    atune_core::lifecycle_location_conformance_tests!(fresh_location);
+}
+
 #[test]
 fn the_aggregate_conformance_runner_is_green() {
     let counter = AtomicU64::new(0);

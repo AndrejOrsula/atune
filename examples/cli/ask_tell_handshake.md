@@ -85,12 +85,17 @@ a study seeded with `11` — not because of when it ran, or on which machine, or
 in what order relative to any other worker.
 
 `--sampler tpe` works here too, and reads the study's finished trials the way
-`atune run` does. `tell` runs the same sampler/scheduler terminal callbacks and
+`atune run` does. `--sampler gp` is accepted as well, but GP-EI models only a
+declared search space, so for closed specs like these, which declare none, it
+draws as `random` does. `tell` runs the same sampler/scheduler terminal callbacks and
 durable finalization outbox as the library. The scripted CLI exposes only
 samplers that persist no state between invocations — TPE re-derives everything
 from the study's recorded trials on each `ask` — and no report-driven
 scheduler; stateful or pruning
 composition uses `atune run` or the library rather than silently losing state.
+A standalone `ask --sampler cmaes` is therefore refused. A child of
+`atune run --sampler cmaes` can still `ask` for a parameter the run did not
+declare: CMA-ES draws that one independently, without touching its state.
 
 ### Several workers
 

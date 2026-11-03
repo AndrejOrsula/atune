@@ -5,8 +5,8 @@ use crate::sampler::{Random, Sampler, SamplerState};
 use crate::seed;
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use crate::storage::StateBlob;
-use crate::study::StudyView;
 use crate::trial::{FrozenTrial, TrialMeta};
+use crate::view::StudyView;
 use std::sync::{Mutex, MutexGuard};
 
 /// The default population size — the number of trials in one generation.

@@ -7,7 +7,8 @@ edition.workspace = true
 # egui/eframe 0.37 need Rust 1.95. The published crates keep the workspace's
 # 1.92; the two `publish = false` GUI crates declare their own line.
 rust-version = "1.95"
-license.workspace = true
+# The code is the workspace's; the embedded Inter font (`fonts/`) is OFL-1.1.
+license = "(Apache-2.0 OR MIT) AND OFL-1.1"
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true

@@ -6,12 +6,12 @@ use std::sync::{Arc, OnceLock};
 use atune_facade::clock::{Clock, SystemClock};
 use atune_facade::objective::{Objective, Outcome, TrialCtx};
 use atune_facade::scheduler::{Command, Decision, Scheduler, SchedulerState};
-use atune_facade::study::StopHandle;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyTuple, PyType};
 
 use crate::errors::{AtuneError, Paused, Pruned};
 use crate::frozen::FrozenTrial;
+use crate::ownership::RunStop;
 use crate::study::Study;
 use crate::trial::Trial;
 
@@ -108,11 +108,39 @@ pub(crate) fn validated_callbacks(
 #[derive(Debug, Default)]
 pub(crate) struct ErrSlot {
     err: OnceLock<PyErr>,
+    /// The run whose exceptions land here; empty outside an `optimize` run.
+    run: Option<RunStop>,
 }
 
 impl ErrSlot {
+    /// The slot of one `optimize` run, which an interrupt recorded here stops.
+    pub(crate) fn for_run(run: RunStop) -> Self {
+        Self {
+            err: OnceLock::new(),
+            run: Some(run),
+        }
+    }
+
     pub(crate) fn record(&self, error: PyErr) {
         let _ = self.err.set(error);
+    }
+
+    /// Records an exception an objective or a callback raised. Process-control
+    /// exceptions always escape `optimize`, even when `catch` names
+    /// `BaseException`, and stop the run, whichever of the two raised them
+    /// core still finalizes the trial in flight first. Any other
+    /// exception is recorded unless `catch` matches it, and the run continues.
+    pub(crate) fn record_raised(&self, py: Python<'_>, error: PyErr, catch: Option<&Py<PyTuple>>) {
+        if error.is_instance_of::<pyo3::exceptions::PyKeyboardInterrupt>(py)
+            || error.is_instance_of::<pyo3::exceptions::PySystemExit>(py)
+        {
+            if let Some(run) = &self.run {
+                run.request();
+            }
+        } else if catch.is_some_and(|types| error.is_instance(py, types.bind(py).as_any())) {
+            return;
+        }
+        self.record(error);
     }
 
     pub(crate) fn read(&self, py: Python<'_>) -> Option<PyErr> {
@@ -183,7 +211,7 @@ impl Scheduler for CallbackScheduler {
             };
             for callback in &self.callbacks {
                 if let Err(error) = callback.call1(py, (self.study.clone_ref(py), frozen.clone())) {
-                    self.errors.record(error);
+                    self.errors.record_raised(py, error, None);
                     break;
                 }
             }
@@ -214,12 +242,11 @@ pub(crate) struct PyObjective {
     errors: Arc<ErrSlot>,
     catch: Option<Py<PyTuple>>,
     study: Arc<atune_facade::Study>,
-    stop: Option<StopHandle>,
 }
 
 impl PyObjective {
     pub(crate) fn new(obj: Py<PyAny>, study: Arc<atune_facade::Study>) -> Self {
-        Self::new_with_callbacks(obj, Arc::new(ErrSlot::default()), None, study, None)
+        Self::new_with_callbacks(obj, Arc::new(ErrSlot::default()), None, study)
     }
 
     pub(crate) fn new_with_callbacks(
@@ -227,14 +254,12 @@ impl PyObjective {
         errors: Arc<ErrSlot>,
         catch: Option<Py<PyTuple>>,
         study: Arc<atune_facade::Study>,
-        stop: Option<StopHandle>,
     ) -> Self {
         Self {
             obj,
             errors,
             catch,
             study,
-            stop,
         }
     }
 
@@ -243,25 +268,7 @@ impl PyObjective {
     }
 
     fn record_err(&self, py: Python<'_>, error: PyErr) {
-        // Process-control exceptions always escape `optimize`, even when the
-        // caller catches BaseException. Core still finalizes this trial first.
-        if error.is_instance_of::<pyo3::exceptions::PyKeyboardInterrupt>(py)
-            || error.is_instance_of::<pyo3::exceptions::PySystemExit>(py)
-        {
-            if let Some(stop) = &self.stop {
-                stop.stop();
-            }
-            self.errors.record(error);
-            return;
-        }
-        if self
-            .catch
-            .as_ref()
-            .is_some_and(|types| error.matches(py, types).unwrap_or(false))
-        {
-            return;
-        }
-        self.errors.record(error);
+        self.errors.record_raised(py, error, self.catch.as_ref());
     }
 }
 

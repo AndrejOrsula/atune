@@ -93,6 +93,8 @@ Usage: atune run [OPTIONS] --study <PATH> --trials <N> -- <PROGRAM [ARG]...>...
     - `tpe` — Tree-structured Parzen estimator — the headline sampler
     - `qmc` — Low-discrepancy Sobol coverage
     - `grid` — Every point of a finite space, once each (needs a declared space)
+    - `gp` — Gaussian-process expected improvement (logEI), refitted on the finished trials at every decision
+    - `cmaes` — CMA-ES over the continuous parameters. It keeps state between trials, so a standalone `atune ask` refuses it; a child of `atune run` can still ask for extra parameters
 - `--retry <N>` — Re-run a failed configuration up to this many extra times
 
     Default: `0`.
@@ -179,6 +181,8 @@ Usage: atune ask [OPTIONS] <NAME> <SPEC>
     - `tpe` — Tree-structured Parzen estimator — the headline sampler
     - `qmc` — Low-discrepancy Sobol coverage
     - `grid` — Every point of a finite space, once each (needs a declared space)
+    - `gp` — Gaussian-process expected improvement (logEI), refitted on the finished trials at every decision
+    - `cmaes` — CMA-ES over the continuous parameters. It keeps state between trials, so a standalone `atune ask` refuses it; a child of `atune run` can still ask for extra parameters
 - `--study-name <NAME>` — A name for the study — only used when the study is first created
 - `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions, which also bounds the collection entries of the state it compacts to [default: 1048576]
 - `--journal-max-bytes <BYTES>` — The most bytes a `*.atj` journal holds between compactions [default: 134217728, 128 MiB]
@@ -480,6 +484,8 @@ Usage: atune doctor [OPTIONS] --study <PATH>
     - `qmc` — Low-discrepancy Sobol coverage
     - `grid` — Every point of a finite space, once each
     - `nsga2` — Multi-objective NSGA-II
+    - `gp` — Gaussian-process expected improvement (GP-EI)
+    - `cmaes` — CMA-ES
 - `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions, which also bounds the collection entries of the state it compacts to [default: 1048576]
 - `--journal-max-bytes <BYTES>` — The most bytes a `*.atj` journal holds between compactions [default: 134217728, 128 MiB]
 - `-h, --help` — Print help (see a summary with '-h')

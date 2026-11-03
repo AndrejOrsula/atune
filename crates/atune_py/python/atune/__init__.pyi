@@ -741,6 +741,9 @@ class Study:
         the finished trial recorded. Optuna instead propagates it immediately and
         stops the study; this binding's answer is the one its failure contract
         already gives for the objective, and `catch=` does *not* apply to it.
+        A `KeyboardInterrupt` or `SystemExit` is the exception to both rules:
+        from a callback or an objective, it ends the run after the trial in
+        flight, as `stop` does, and then re-raises.
 
         `callbacks` requires `n_jobs == 1` and raises otherwise. A callback runs
         on the worker thread that finished the trial, and this `Study` handle is

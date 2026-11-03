@@ -2,6 +2,7 @@
 //! finalized state, and stale-owner failure atomicity.
 
 use super::support;
+use crate::direction::Direction;
 use crate::error::Error;
 use crate::id::TrialId;
 use crate::storage::lifecycle::{
@@ -11,7 +12,6 @@ use crate::storage::{
     Cursor, FinalizationIntent, OutboxAdvanceRequest, OutboxEffectIntent, OutboxKey, OutboxPhase,
     ReplacementOutcome, ReplacementSpec, Scope, StateBlob, Storage,
 };
-use crate::study::Direction;
 use crate::trial::TrialState;
 
 /// Checks terminal arity validation, atomicity, and all supported outcomes.

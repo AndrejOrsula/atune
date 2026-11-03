@@ -1,9 +1,10 @@
 //! In-crate goldens and behavioural tests for GP-EI.
 //!
-//! The exact numerical goldens for the pieces — [`erfcx`](super::erfcx),
-//! [`logei`](super::logei), [`kernel`](super::kernel) and the
-//! [`linalg`](super::linalg) Cholesky — live in those submodules, where they can
-//! reach the private items. This file pins the two things only the assembled
+//! The exact numerical goldens for the pieces — [`logei`](super::logei),
+//! [`kernel`](super::kernel) and the [`linalg`](super::linalg) Cholesky — live
+//! in those submodules, where they can reach the private items; the
+//! [`erfcx`](super::erfcx) golden lives with the shared implementation in
+//! `atune_core::special`. This file pins the two things only the assembled
 //! module can show: the **GP posterior** against a hand/`mpmath`-computed
 //! kernel-algebra reference, and the
 //! **sampler behaviour** (determinism, the warmup fallback, define-by-run, and

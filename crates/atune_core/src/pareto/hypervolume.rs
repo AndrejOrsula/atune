@@ -1,7 +1,7 @@
 //! Exact hypervolume for low-dimensional fronts.
 
+use crate::direction::Direction;
 use crate::error::{Error, Result};
-use crate::study::Direction;
 
 /// The highest objective count [`hypervolume`] computes **exactly**.
 ///

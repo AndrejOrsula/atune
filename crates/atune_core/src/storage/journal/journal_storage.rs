@@ -1,5 +1,6 @@
 //! Journal storage constructors, operations, and storage trait implementations.
 
+use super::group_commit::{Job, Queued, Writers};
 use super::lock::FileLock;
 use super::log::Log;
 use super::record::{Op, OpRecord};
@@ -22,23 +23,50 @@ use crate::storage::{
     OutboxPhase, ReplacementOutcome, Scope, StateBlob, Storage, StudyCatalog, StudyCreateOutcome,
     StudyLoadOutcome, StudySummary, SyncPage,
 };
-use crate::study::StudyConfig;
+use crate::study_data::StudyConfig;
 use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 #[cfg(test)]
 std::thread_local! {
-    /// Fails this thread's next apply of a published record, as a state
-    /// invariant its planning missed would.
-    static FAIL_NEXT_APPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Counts down to this thread's apply of a published record that fails,
+    /// as a state invariant its planning missed would; zero is off.
+    static FAIL_NEXT_APPLY: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Makes this thread's next apply of a published record fail.
 #[cfg(test)]
 pub(super) fn fail_next_apply() {
-    FAIL_NEXT_APPLY.set(true);
+    fail_apply_after(0);
+}
+
+/// Makes this thread's apply after the next `applies` ones fail.
+#[cfg(test)]
+pub(super) fn fail_apply_after(applies: u32) {
+    FAIL_NEXT_APPLY.set(applies + 1);
+}
+
+/// Records [`JournalStorage::lead_round`] has planned and applied to memory
+/// but not yet published: their encoded lines, in sequence order.
+#[derive(Default)]
+struct Group {
+    bytes: Vec<u8>,
+    records: u64,
+}
+
+/// What [`JournalStorage::place`] did with one record, and so what
+/// [`JournalStorage::plan_job`] did with a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Planned {
+    /// Joined the group; for a job, it finished with its records grouped.
+    Grouped,
+    /// Did not fit behind an empty group and was published on its own.
+    Alone,
+    /// Did not fit behind the group, so starts the next one.
+    Deferred,
 }
 
 /// The state one journal keeps in memory.
@@ -138,7 +166,14 @@ pub(super) struct Inner {
 /// # Concurrency
 ///
 /// Threads of one process share one journal handle and are serialised by an
-/// in-process mutex; separate processes are serialised by the lock file. Reads
+/// in-process mutex; separate processes are serialised by the lock file.
+/// Concurrent writes of one handle share their publication: the first
+/// writer to reach the append lock leads, takes every write queued behind it,
+/// plans them in arrival order against memory, publishes their records as one
+/// extent with one sync, and hands each writer its own answer, the one it
+/// would get alone. A write the record or byte cap defers is planned by the
+/// next leader. A round whose apply or publication fails fails each write it
+/// planned and marks the handle stale, so the next round re-reads first. Reads
 /// take the in-process mutex but never the file lock: they catch up on the
 /// tail they have not read yet, which is how a worker learns what the other
 /// workers did. (Because a write holds the mutex across acquiring the file
@@ -196,6 +231,8 @@ pub struct JournalStorage {
     failover_policy: FailoverPolicy,
     /// Everything mutable.
     pub(super) inner: Mutex<Inner>,
+    /// This handle's writers, queued for the one that leads.
+    writers: Writers,
 }
 
 impl JournalStorage {
@@ -256,6 +293,7 @@ impl JournalStorage {
             options,
             failover_policy,
             inner: Mutex::new(inner),
+            writers: Writers::default(),
         })
     }
 
@@ -326,6 +364,7 @@ impl JournalStorage {
             options,
             failover_policy,
             inner: Mutex::new(inner),
+            writers: Writers::default(),
         })
     }
 
@@ -571,6 +610,12 @@ impl JournalStorage {
 
     // ------------------------------------------------------------ internals
 
+    /// The mutations queued on this handle and not yet taken by a round.
+    #[cfg(test)]
+    pub(super) fn queued_writers(&self) -> usize {
+        self.writers.queued()
+    }
+
     /// Refuses every durable mutation made through a read-only handle.
     fn ensure_writable(&self) -> Result<()> {
         if self.writable {
@@ -645,9 +690,26 @@ impl JournalStorage {
     /// published record that memory cannot apply returns
     /// [`Error::OutcomeUncertain`] and marks the handle stale, so its next
     /// call re-reads the journal.
-    fn mutate<T>(
+    ///
+    /// Concurrent calls of this handle share one publication: see
+    /// [`mutate_sequence`](Self::mutate_sequence). A plan may run more than
+    /// once, so it must not consume anything.
+    pub(super) fn mutate<T, P>(&self, plan: P) -> Result<T>
+    where
+        T: Send + 'static,
+        P: Fn(&JournalState, u64) -> Result<(Option<Op>, T)> + Send + 'static,
+    {
+        let mut values = self.mutate_sequence([plan])?;
+        values
+            .pop()
+            .ok_or_else(|| Error::Storage("journal: a mutation returned no answer".into()))
+    }
+
+    /// Runs `body` with the in-process mutex and the append lock held, and
+    /// seals the data writer when `body` lost the lease.
+    fn with_append_lock<T>(
         &self,
-        plan: impl FnOnce(&JournalState, u64) -> Result<(Option<Op>, T)>,
+        body: impl FnOnce(&mut Inner, &FileLock, u64) -> Result<T>,
     ) -> Result<T> {
         self.ensure_writable()?;
         let mut guard = self.lock_inner()?;
@@ -661,7 +723,7 @@ impl JournalStorage {
         // Read the clock *after* the lock is held, so the record's timestamp is
         // when the mutation actually happened rather than when the wait began.
         let now = self.options.clock.now_millis();
-        let outcome = self.mutate_locked(&mut guard, &lock, plan, now);
+        let outcome = body(&mut guard, &lock, now);
         if matches!(outcome, Err(Error::LeaseLost)) {
             guard.log.seal_data();
         }
@@ -669,37 +731,34 @@ impl JournalStorage {
         outcome
     }
 
-    /// The body of [`mutate`](Self::mutate), with the append lock held.
-    fn mutate_locked<T>(
-        &self,
-        inner: &mut Inner,
-        lock: &FileLock,
-        plan: impl FnOnce(&JournalState, u64) -> Result<(Option<Op>, T)>,
-        now: u64,
-    ) -> Result<T> {
-        lock.assert_current()?;
-        Self::catch_up(inner)?;
-        let (op, value) = plan(&inner.state, now)?;
-        // Planning may include a slow filesystem replay or a caller-controlled
-        // test hook. A stale generation must fail before it can append under a
-        // successor epoch.
-        lock.assert_current()?;
-        let Some(op) = op else {
-            // A lost race writes nothing at all.
-            return Ok(value);
-        };
+    /// The record that follows the published log and `pending` records not
+    /// yet published.
+    fn next_record(&self, inner: &Inner, pending: u64, op: Op, now: u64) -> Result<OpRecord> {
         let seq = inner
             .log
             .ops()
-            .checked_add(1)
+            .checked_add(pending)
+            .and_then(|ops| ops.checked_add(1))
             .ok_or_else(|| Error::Storage("journal: record sequence overflowed".to_owned()))?;
-        let record = OpRecord {
+        Ok(OpRecord {
             seq,
             worker: self.options.worker,
             at_millis: now,
             op,
-        };
-        let line = inner.log.encode(&record)?;
+        })
+    }
+
+    /// Publishes one encoded record that follows the published log, then
+    /// applies it to memory.
+    fn publish_record(
+        &self,
+        inner: &mut Inner,
+        lock: &FileLock,
+        record: &OpRecord,
+        line: &[u8],
+        now: u64,
+    ) -> Result<()> {
+        let seq = record.seq;
         // The append syncs one immutable extent and a bounded head, then
         // checks the lease and atomically renames the generation-bound ticket.
         // A successor that takes over in the remaining instruction-sized gap
@@ -715,14 +774,14 @@ impl JournalStorage {
                 lock,
                 now,
                 Some(self.options.limits().journal_bytes),
-                Some(&record),
+                Some(record),
             )?;
         if !compacted {
             inner
                 .log
-                .append_encoded(&line, seq, self.options.durability, lock)?;
+                .append_encoded(line, seq, self.options.durability, lock)?;
         }
-        if let Err(error) = Self::apply_published(inner, &record) {
+        if let Err(error) = Self::apply_published(inner, record) {
             // The record is published, so memory is now behind the file and
             // the caller cannot tell what its call did.
             inner.stale = true;
@@ -732,13 +791,223 @@ impl JournalStorage {
             )));
         }
         self.maybe_snapshot(inner, now);
-        Ok(value)
+        Ok(())
     }
 
-    /// Applies a record this handle has just published to its memory.
+    /// Runs several mutations in order and publishes the records they plan
+    /// together, one extent and one sync per group (group commit).
+    ///
+    /// The result is that of [`mutate`](Self::mutate) once per plan, in
+    /// order, stopping at the first error. A plan is run again when its
+    /// record starts the next group, so it must not consume anything.
+    ///
+    /// The plans queue as one job behind the handle's other writers.
+    /// The caller that finds nobody leading leads: it runs
+    /// [`lead_round`](Self::lead_round) until its own job is answered, each
+    /// round planning every job queued at its start into one group. Every
+    /// other caller waits for its answer.
+    fn mutate_sequence<T, P>(&self, plans: impl IntoIterator<Item = P>) -> Result<Vec<T>>
+    where
+        T: Send + 'static,
+        P: Fn(&JournalState, u64) -> Result<(Option<Op>, T)> + Send + 'static,
+    {
+        let plans: VecDeque<P> = plans.into_iter().collect();
+        if plans.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.writers.submit(plans, || self.lead_round())
+    }
+
+    /// Leads one round of group commit: takes every queued job under
+    /// one append lock, plans them in arrival order into one group, the most
+    /// one lock's ticket publishes, and publishes it; then answers each job
+    /// the round finished and queues the rest again, first.
+    ///
+    /// A round that fails before it takes the queue fails every queued job,
+    /// as each would fail alone. One whose planning or publication fails
+    /// fails each job it planned, whose answers depend on records that did
+    /// not publish; the jobs it had not reached stay queued for the next
+    /// round, which re-reads the journal first when the failure left the
+    /// handle stale.
+    fn lead_round(&self) {
+        let mut waiting = VecDeque::new();
+        let mut planned = Vec::new();
+        let outcome = self.with_append_lock(|inner, lock, now| {
+            lock.assert_current()?;
+            Self::catch_up(inner)?;
+            waiting = self.writers.take_all();
+            let mut group = Group::default();
+            self.plan_round(inner, lock, &mut group, (&mut waiting, &mut planned), now)?;
+            self.publish_group(inner, lock, &mut group, now)
+        });
+        let failure = outcome.err();
+        #[cfg(test)]
+        for job in planned.iter_mut().chain(waiting.iter_mut()) {
+            job.carried(failure.is_none());
+        }
+        if failure.is_some() {
+            if planned.is_empty() && waiting.is_empty() {
+                // A failed round always took the queue holding its leader's
+                // job, so empty hands mean it failed before taking it.
+                planned.extend(self.writers.take_all());
+            } else {
+                // The job planning stopped at; its records, if any, were in
+                // the group.
+                planned.extend(waiting.pop_front());
+            }
+        }
+        for job in planned {
+            job.answer(failure.as_ref());
+        }
+        self.writers.put_back(waiting);
+    }
+
+    /// Plans the jobs at the front of `waiting` into `group`, moving each
+    /// that finishes onto `planned`, until a record ends the group. The job
+    /// planning stops at stays first in `waiting`.
+    ///
+    /// Each plan must see the state the records before it leave, so a
+    /// grouped record is applied to memory when it is planned and published
+    /// when the group ends. A record that does not fit behind the group ends
+    /// it unplanned; one that does not fit alone takes
+    /// [`publish_record`](Self::publish_record), which may compact first
+    /// and is a group of its own.
+    ///
+    /// # Errors
+    ///
+    /// A record memory cannot apply, after which memory is partly ahead of
+    /// the file, so the group is dropped and the handle marked stale; or the
+    /// failure publishing a record alone.
+    fn plan_round(
+        &self,
+        inner: &mut Inner,
+        lock: &FileLock,
+        group: &mut Group,
+        (waiting, planned): (&mut VecDeque<Queued>, &mut Vec<Queued>),
+        now: u64,
+    ) -> Result<()> {
+        while let Some(job) = waiting.front_mut() {
+            let placed = self.plan_job(inner, lock, group, job.as_mut(), now)?;
+            if !job.finished() {
+                return Ok(());
+            }
+            planned.extend(waiting.pop_front());
+            if placed == Planned::Alone {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Plans `job`'s mutations into `group` until it finishes or one of its
+    /// records ends the group. A plan's refusal, or a record that cannot be
+    /// sequenced or encoded, ends the job with that error as its answer.
+    fn plan_job(
+        &self,
+        inner: &mut Inner,
+        lock: &FileLock,
+        group: &mut Group,
+        job: &mut dyn Job,
+        now: u64,
+    ) -> Result<Planned> {
+        while !job.finished() {
+            let Some(op) = job.plan(&inner.state, now) else {
+                // A lost race writes nothing at all; a refusal has finished
+                // the job, which keeps nothing more.
+                job.keep();
+                continue;
+            };
+            let encoded = self
+                .next_record(inner, group.records, op, now)
+                .and_then(|record| Ok((inner.log.encode(&record)?, record)));
+            let (line, record) = match encoded {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    job.refuse(error);
+                    continue;
+                }
+            };
+            let placed = self.place(inner, lock, group, &record, &line, now)?;
+            if placed == Planned::Deferred {
+                return Ok(placed);
+            }
+            job.keep();
+            if placed == Planned::Alone {
+                return Ok(placed);
+            }
+        }
+        Ok(Planned::Grouped)
+    }
+
+    /// Adds `record`, encoded as `line`, to `group`, or publishes it alone
+    /// when it does not fit even behind an empty group.
+    fn place(
+        &self,
+        inner: &mut Inner,
+        lock: &FileLock,
+        group: &mut Group,
+        record: &OpRecord,
+        line: &[u8],
+        now: u64,
+    ) -> Result<Planned> {
+        if !inner
+            .log
+            .fits(record.seq, group.bytes.len().saturating_add(line.len()))
+        {
+            if group.records > 0 {
+                return Ok(Planned::Deferred);
+            }
+            // Planning may include a slow filesystem replay or a test hook. A
+            // stale generation must fail before it can append under a
+            // successor epoch.
+            lock.assert_current()?;
+            self.publish_record(inner, lock, record, line, now)?;
+            return Ok(Planned::Alone);
+        }
+        if let Err(error) = Self::apply_published(inner, record) {
+            // Planning missed an invariant, and applying may have changed
+            // memory part way: publish nothing of the group and re-read.
+            *group = Group::default();
+            inner.stale = true;
+            return Err(error);
+        }
+        group.bytes.extend_from_slice(line);
+        group.records += 1;
+        Ok(Planned::Grouped)
+    }
+
+    /// Publishes the records `group` holds, already applied to memory, as one
+    /// extent, and empties it.
+    fn publish_group(
+        &self,
+        inner: &mut Inner,
+        lock: &FileLock,
+        group: &mut Group,
+        now: u64,
+    ) -> Result<()> {
+        if group.records == 0 {
+            return Ok(());
+        }
+        let bytes = std::mem::take(&mut group.bytes);
+        let last = inner.log.ops() + std::mem::take(&mut group.records);
+        let published = lock.assert_current().and_then(|()| {
+            inner
+                .log
+                .append_encoded(&bytes, last, self.options.durability, lock)
+        });
+        if let Err(error) = published {
+            inner.stale = true;
+            return Err(error);
+        }
+        self.maybe_snapshot(inner, now);
+        Ok(())
+    }
+
+    /// Applies a record this handle has just published, or planned into a
+    /// group it is about to publish, to its memory.
     fn apply_published(inner: &mut Inner, record: &OpRecord) -> Result<()> {
         #[cfg(test)]
-        if FAIL_NEXT_APPLY.replace(false) {
+        if FAIL_NEXT_APPLY.replace(FAIL_NEXT_APPLY.get().saturating_sub(1)) == 1 {
             return Err(Error::Storage("injected apply failure".into()));
         }
         inner
@@ -1060,8 +1329,8 @@ impl Storage for JournalStorage {
     }
 
     fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
-        self.mutate(|state, _now| {
-            let (op, study) = state.plan_create_study(cfg)?;
+        self.mutate(move |state, _now| {
+            let (op, study) = state.plan_create_study(cfg.clone())?;
             Ok((Some(op), study))
         })
     }
@@ -1080,20 +1349,24 @@ impl Storage for JournalStorage {
         key: &str,
         value: serde_json::Value,
     ) -> Result<()> {
-        self.mutate(|state, _now| {
-            Ok((Some(state.plan_set_study_user_attr(study, key, value)?), ()))
+        let key = key.to_owned();
+        self.mutate(move |state, _now| {
+            Ok((
+                Some(state.plan_set_study_user_attr(study, &key, value.clone())?),
+                (),
+            ))
         })
     }
 
     fn create_trial(&self, study: StudyId, template: Option<TrialTemplate>) -> Result<TrialRecord> {
-        self.mutate(|state, now| {
+        self.mutate(move |state, now| {
             let (op, record) = state.plan_create_trial(study, template.as_ref(), now)?;
             Ok((Some(op), record))
         })
     }
 
     fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
-        self.mutate(|state, _now| {
+        self.mutate(move |state, _now| {
             let op = state.plan_transition(trial, from, to)?;
             let won = op.is_some();
             Ok((op, won))
@@ -1105,23 +1378,27 @@ impl Storage for JournalStorage {
         trial: TrialId,
         batch: &[(String, Distribution, ParamValue)],
     ) -> Result<()> {
-        self.mutate(|state, _now| Ok((Some(state.plan_params(trial, batch)?), ())))
+        let batch = batch.to_vec();
+        self.mutate(move |state, _now| Ok((Some(state.plan_params(trial, &batch)?), ())))
     }
 
     fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
-        self.mutate(|state, _now| Ok((Some(state.plan_report(trial, step, values)?), ())))
+        let values = values.to_vec();
+        self.mutate(move |state, _now| Ok((Some(state.plan_report(trial, step, &values)?), ())))
     }
 
     fn set_values(&self, trial: TrialId, values: &[f64]) -> Result<()> {
-        self.mutate(|state, _now| Ok((Some(state.plan_set_values(trial, values)?), ())))
+        let values = values.to_vec();
+        self.mutate(move |state, _now| Ok((Some(state.plan_set_values(trial, &values)?), ())))
     }
 
     fn set_error(&self, trial: TrialId, message: &str) -> Result<()> {
-        self.mutate(|state, _now| Ok((Some(state.plan_set_error(trial, message)?), ())))
+        let message = message.to_owned();
+        self.mutate(move |state, _now| Ok((Some(state.plan_set_error(trial, &message)?), ())))
     }
 
     fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()> {
-        self.mutate(|state, _now| Ok((Some(state.plan_heartbeat(trial, now_millis)?), ())))
+        self.mutate(move |state, _now| Ok((Some(state.plan_heartbeat(trial, now_millis)?), ())))
     }
 
     fn set_trial_user_attr(
@@ -1130,13 +1407,19 @@ impl Storage for JournalStorage {
         key: &str,
         value: serde_json::Value,
     ) -> Result<()> {
-        self.mutate(|state, _now| {
-            Ok((Some(state.plan_set_trial_user_attr(trial, key, value)?), ()))
+        let key = key.to_owned();
+        self.mutate(move |state, _now| {
+            Ok((
+                Some(state.plan_set_trial_user_attr(trial, &key, value.clone())?),
+                (),
+            ))
         })
     }
 
     fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
-        self.mutate(|state, _now| Ok((Some(state.plan_put_state(scope, blob)?), ())))
+        self.mutate(move |state, _now| {
+            Ok((Some(state.plan_put_state(scope.clone(), blob.clone())?), ()))
+        })
     }
 
     fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
@@ -1180,7 +1463,7 @@ impl Storage for JournalStorage {
 
 impl StudyCatalog for JournalStorage {
     fn create_if_empty(&self, cfg: StudyConfig) -> Result<StudyCreateOutcome> {
-        self.mutate(|state, _now| state.plan_create_if_empty(cfg))
+        self.mutate(move |state, _now| state.plan_create_if_empty(cfg.clone()))
     }
 
     fn list_studies(&self) -> Result<Vec<StudySummary>> {
@@ -1201,21 +1484,21 @@ impl TrialLifecycleStorage for JournalStorage {
         &self,
         request: FinalizationAcquireRequest,
     ) -> Result<FinalizationToken> {
-        self.mutate(|state, _now| {
+        self.mutate(move |state, _now| {
             let (op, token) = state.plan_finalization_acquire(request)?;
             Ok((Some(op), token))
         })
     }
 
     fn renew_finalization(&self, token: FinalizationToken) -> Result<FinalizationObservation> {
-        self.mutate(|state, _now| {
+        self.mutate(move |state, _now| {
             let (op, observation) = state.plan_finalization_renew(token)?;
             Ok((Some(op), observation))
         })
     }
 
     fn release_finalization(&self, token: FinalizationToken) -> Result<()> {
-        self.mutate(|state, _now| {
+        self.mutate(move |state, _now| {
             let (op, result) = state.plan_finalization_release(token)?;
             Ok((Some(op), result))
         })
@@ -1225,11 +1508,11 @@ impl TrialLifecycleStorage for JournalStorage {
         &self,
         request: crate::storage::lifecycle::ReserveAndCreateRequest,
     ) -> Result<ReservationOutcome> {
-        self.mutate(|state, _now| state.plan_lifecycle_reserve(&request))
+        self.mutate(move |state, _now| state.plan_lifecycle_reserve(&request))
     }
 
     fn abandon(&self, request: AbandonRequest) -> Result<bool> {
-        self.mutate(|state, _now| state.plan_lifecycle_abandon(&request))
+        self.mutate(move |state, _now| state.plan_lifecycle_abandon(&request))
     }
 
     fn observe(&self, trial: TrialId) -> Result<LeaseObservation> {
@@ -1237,30 +1520,49 @@ impl TrialLifecycleStorage for JournalStorage {
     }
 
     fn claim(&self, request: ClaimRequest) -> Result<TrialOwnerToken> {
-        self.mutate(|state, _now| {
-            let (op, token) = state.plan_lifecycle_claim(request)?;
+        self.mutate(move |state, _now| {
+            let (op, token) = state.plan_lifecycle_claim(request.clone())?;
             Ok((Some(op), token))
         })
     }
 
     fn renew(&self, request: RenewRequest) -> Result<LeaseObservation> {
-        self.mutate(|state, _now| {
+        self.mutate(move |state, _now| {
             let (op, observation) = state.plan_lifecycle_renew(request)?;
             Ok((Some(op), observation))
         })
     }
 
+    /// One group commit for the whole batch: each request is
+    /// planned against the renewals before it, so a repeated trial renews
+    /// again, and a refused request plans nothing and answers on its own.
+    fn renew_batch(&self, requests: &[RenewRequest]) -> Result<Vec<Result<LeaseObservation>>> {
+        self.mutate_sequence(requests.iter().copied().map(|request| {
+            move |state: &JournalState, _now: u64| {
+                Ok(match state.plan_lifecycle_renew(request) {
+                    Ok((op, observation)) => (Some(op), Ok(observation)),
+                    Err(refused) => (None, Err(refused)),
+                })
+            }
+        }))
+    }
+
     fn fail_stale(&self, request: FailStaleRequest) -> Result<bool> {
-        self.mutate(|state, _now| state.plan_lifecycle_fail_stale(&request))
+        self.mutate(move |state, _now| state.plan_lifecycle_fail_stale(&request))
     }
 
     fn fenced_mutate(&self, request: FencedMutationRequest) -> Result<()> {
-        self.mutate(|state, _now| Ok((Some(state.plan_lifecycle_fenced(request)?), ())))
+        self.mutate(move |state, _now| {
+            Ok((Some(state.plan_lifecycle_fenced(request.clone())?), ()))
+        })
     }
 
     fn mutate_owned(&self, owner: FinalizationToken, request: FencedMutationRequest) -> Result<()> {
-        self.mutate(|state, _now| {
-            Ok((Some(state.plan_lifecycle_fenced_owned(owner, request)?), ()))
+        self.mutate(move |state, _now| {
+            Ok((
+                Some(state.plan_lifecycle_fenced_owned(owner, request.clone())?),
+                (),
+            ))
         })
     }
 
@@ -1274,8 +1576,9 @@ impl TrialLifecycleStorage for JournalStorage {
         request: TerminalRequest,
         intent: FinalizationIntent,
     ) -> Result<OutboxKey> {
-        self.mutate(|state, _now| {
-            let (op, key) = state.plan_lifecycle_terminal_with_intent(request, intent)?;
+        self.mutate(move |state, _now| {
+            let (op, key) =
+                state.plan_lifecycle_terminal_with_intent(request.clone(), intent.clone())?;
             Ok((Some(op), key))
         })
     }
@@ -1286,15 +1589,18 @@ impl TrialLifecycleStorage for JournalStorage {
         request: TerminalRequest,
         intent: FinalizationIntent,
     ) -> Result<OutboxKey> {
-        self.mutate(|state, _now| {
-            let (op, key) =
-                state.plan_lifecycle_terminal_with_intent_owned(owner, request, intent)?;
+        self.mutate(move |state, _now| {
+            let (op, key) = state.plan_lifecycle_terminal_with_intent_owned(
+                owner,
+                request.clone(),
+                intent.clone(),
+            )?;
             Ok((Some(op), key))
         })
     }
 
     fn advance_outbox(&self, request: OutboxAdvanceRequest) -> Result<OutboxPhase> {
-        self.mutate(|state, _now| state.plan_outbox_advance(request))
+        self.mutate(move |state, _now| state.plan_outbox_advance(request.clone()))
     }
 
     fn advance_outbox_owned(
@@ -1303,7 +1609,20 @@ impl TrialLifecycleStorage for JournalStorage {
         request: OutboxAdvanceRequest,
         _operation: crate::telemetry::OperationId,
     ) -> Result<OutboxPhase> {
-        self.mutate(|state, _now| state.plan_outbox_advance_owned(owner, request))
+        self.mutate(move |state, _now| state.plan_outbox_advance_owned(owner, request.clone()))
+    }
+
+    fn advance_outboxes_owned(
+        &self,
+        owner: FinalizationToken,
+        requests: Vec<OutboxAdvanceRequest>,
+        _operation: crate::telemetry::OperationId,
+    ) -> Result<Vec<OutboxPhase>> {
+        self.mutate_sequence(requests.into_iter().map(|request| {
+            move |state: &JournalState, _now: u64| {
+                state.plan_outbox_advance_owned(owner, request.clone())
+            }
+        }))
     }
 
     fn get_outbox(&self, key: OutboxKey) -> Result<Option<crate::storage::OutboxRecord>> {
@@ -1336,17 +1655,22 @@ impl TrialLifecycleStorage for JournalStorage {
     }
 
     fn complete_outbox_effect(&self, request: OutboxEffectCompletion) -> Result<()> {
-        self.mutate(|state, _now| {
+        self.mutate(move |state, _now| {
             let op = state.plan_outbox_effect_complete(request)?;
             Ok((op, ()))
         })
     }
 
     fn create_replacement(&self, effect: OutboxEffectKey) -> Result<ReplacementOutcome> {
-        self.mutate(|state, _now| state.plan_outbox_replacement(effect))
+        self.mutate(move |state, _now| state.plan_outbox_replacement(effect))
     }
 
     fn put_finalized_state(&self, request: FinalizedStateRequest) -> Result<()> {
-        self.mutate(|state, _now| Ok((Some(state.plan_lifecycle_finalized_state(request)?), ())))
+        self.mutate(move |state, _now| {
+            Ok((
+                Some(state.plan_lifecycle_finalized_state(request.clone())?),
+                (),
+            ))
+        })
     }
 }

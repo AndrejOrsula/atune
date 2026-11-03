@@ -40,7 +40,7 @@ conformance = ["atune_core/conformance"]
 # analytic Log Expected Improvement (Ament et al. 2023). Off by default because
 # `faer`, the linear-algebra dependency it needs, is the heaviest thing in the
 # graph.
-gp = ["dep:faer", "dep:libm", "dep:rand", "dep:rand_chacha", "dep:serde"]
+gp = ["dep:faer", "dep:rand", "dep:rand_chacha", "dep:serde"]
 # In-house PB2 — Population-Based Bandit: a time-varying GP-bandit variant of
 # PBT that replaces PBT's random hyperparameter perturbation with the perturbation
 # that maximizes a time-varying GP-UCB acquisition, and emits `Decision::Fork`. It
@@ -75,13 +75,11 @@ cmaes = ["dep:faer", "dep:rand", "dep:rand_chacha", "dep:serde"]
 sqlite = ["system", "dep:rusqlite", "dep:serde", "dep:serde_json"]
 # In-house PED-ANOVA hyperparameter-importance analysis: the `atune::importance`
 # module, computing closed-form, deterministic importances over completed trials.
-# It lives in the facade, not `atune_core`, only because it wants a high-accuracy
-# `erf`; `libm` supplies it (a Rust port of the same FDLIBM routine C's `math.erf`
-# reduces to, which is what makes the importances match Optuna's
-# `PedAnovaImportanceEvaluator` to floating-point precision). `libm` is pure Rust
-# with no further edges and is pulled in only by this feature, so a default or
-# `--no-default-features` build never compiles it.
-importance = ["dep:libm"]
+# It needs no dependency of its own: its `Φ` is `atune_core`'s shared
+# `special::norm_cdf`, built on `libm`'s port of the same FDLIBM
+# routine C's `erf`/`erfc` reduce to, which is what makes the importances match
+# Optuna's `PedAnovaImportanceEvaluator` to floating-point precision.
+importance = []
 # The `atune doctor` advisory engine for open search spaces: reads a study and
 # reports findings a user can act on (a crowded bound, a parameter that never
 # mattered, a mismatched sampler, ...) — no behaviour change anywhere, no
@@ -146,13 +144,6 @@ tempfile = { version = "3.27.0", optional = true }
 # dependent, and CMA-ES state must be reproducible), `npy`, `sparse-linalg` and
 # `rand`. The `cmaes` (eigendecomposition) and `gp` (Cholesky) features pull it.
 faer = { version = "0.24.4", optional = true, default-features = false }
-# The high-accuracy `erf`/`erfc` behind the in-house PED-ANOVA `importance`
-# feature and the GP-EI `gp` feature (logEI's `Φ`/`erfcx` are built on `erfc`): a
-# pure-Rust port of the FreeBSD/SunPro `s_erf.c` FDLIBM routine (sub-ULP, the
-# same algorithm C's `math.erf` uses), with no dependencies of its own. Already
-# in the lock as a transitive dependency, so this edge adds no new crate to the
-# resolved graph; `importance`/`gp`-gated, so a default build never compiles it.
-libm = { version = "0.2", optional = true }
 # The pinned RNG for the CMA-ES offspring draws and the GP-EI acquisition
 # candidate set (`docs/concepts/determinism.md`). Same workspace pins `atune_core` uses;
 # `cmaes`/`gp`-gated.

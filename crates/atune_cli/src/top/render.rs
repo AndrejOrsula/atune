@@ -154,7 +154,7 @@ fn render_best(buf: &mut Buffer, area: Rect, summary: &StudySummary) {
                 summary.directions.len()
             )
         } else {
-            "no completed trials yet".to_owned()
+            summary::no_best_reason(summary.counts.complete > 0).to_owned()
         }));
         if summary.is_multi_objective() && !summary.pareto_front.is_empty() {
             render_pareto_lines(&mut lines, summary);

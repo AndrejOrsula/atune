@@ -420,7 +420,7 @@ pub fn record(metric: Metric, outcome: Outcome, value: u64, operation: Operation
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! The metric contract is a *string* contract: names and the field set are
     //! what an exporter binds to, so they are pinned here and a change to one
     //! is a visible, deliberate edit rather than a silent break.
@@ -431,11 +431,11 @@ mod tests {
 
     /// Collects the field names of every event on [`METRICS_TARGET`].
     #[derive(Debug, Default)]
-    struct CapturedEvent {
+    pub(crate) struct CapturedEvent {
         /// Field names in emission order.
-        fields: Vec<String>,
+        pub(crate) fields: Vec<String>,
         /// `Debug`-rendered field values, parallel to `fields`.
-        values: Vec<String>,
+        pub(crate) values: Vec<String>,
     }
 
     impl tracing::field::Visit for CapturedEvent {
@@ -453,10 +453,75 @@ mod tests {
     }
 
     /// A subscriber that keeps every metric event and ignores everything else.
+    ///
+    /// Install it through [`capture_metrics`], never bare: see
+    /// [`open_global_gates`].
     #[derive(Debug, Default)]
     struct Capture {
         /// Events seen on the metrics target, in order.
         events: Arc<Mutex<Vec<CapturedEvent>>>,
+    }
+
+    /// Runs `f` under a fresh [`Capture`] scoped to this thread, behind
+    /// [`open_global_gates`], and returns every metric event it saw, in order.
+    pub(crate) fn capture_metrics(f: impl FnOnce()) -> Vec<CapturedEvent> {
+        open_global_gates();
+        let capture = Capture::default();
+        let events = Arc::clone(&capture.events);
+        tracing::subscriber::with_default(capture, f);
+        std::mem::take(&mut *events.lock().expect("capture mutex"))
+    }
+
+    /// Installs a permissive process-global default subscriber once, so a
+    /// subscriber scoped to one thread with `with_default` hears every event
+    /// it enables.
+    ///
+    /// `tracing-core` caches each callsite's `Interest` when the callsite is
+    /// first hit. While at most one dispatcher was alive at the last
+    /// `Dispatch` registration, it computes that interest from the
+    /// *registering thread's* default alone, on the assumption that the one
+    /// dispatcher is the global default. A scoped capture breaks that
+    /// assumption: when it is the only dispatcher and another test's thread,
+    /// with no subscriber of its own, reaches a callsite first, the callsite
+    /// is cached as `Interest::never()` from `NoSubscriber`, and the capture
+    /// misses that callsite's events until some later `Dispatch` registration
+    /// rebuilds the cache. Every metric goes through the single callsite in
+    /// [`super::record`], so the first test to capture in a quiet process lost
+    /// its first measurements. With a global default registered first, every
+    /// later registration sees at least two dispatchers and computes interest
+    /// from all of them, so a live capture is always asked.
+    ///
+    /// `Err` from `set_global_default` means another test installed a global
+    /// default first, which serves the same purpose.
+    pub(crate) fn open_global_gates() {
+        #[derive(Debug)]
+        struct Permissive;
+
+        impl tracing::Subscriber for Permissive {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+
+            fn event(&self, _event: &tracing::Event<'_>) {}
+
+            fn enter(&self, _span: &tracing::span::Id) {}
+
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        static OPEN: std::sync::Once = std::sync::Once::new();
+        OPEN.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(Permissive);
+        });
     }
 
     impl tracing::Subscriber for Capture {
@@ -518,11 +583,7 @@ mod tests {
 
     #[test]
     fn a_metric_event_carries_exactly_the_four_contracted_fields() {
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = Capture {
-            events: Arc::clone(&events),
-        };
-        tracing::subscriber::with_default(subscriber, || {
+        let events = capture_metrics(|| {
             super::record(
                 Metric::ClaimLatency,
                 Outcome::Contended,
@@ -531,7 +592,6 @@ mod tests {
             );
         });
 
-        let events = events.lock().unwrap();
         assert_eq!(events.len(), 1, "one call records exactly one event");
         assert_eq!(
             events[0].fields,
@@ -543,6 +603,29 @@ mod tests {
             ["claim_latency", "contended", "17", "9"],
             "names are rendered, ids and values are rendered raw"
         );
+    }
+
+    /// a metric callsite that another thread reaches first, with no
+    /// subscriber of its own, is still heard by a capture alive on this
+    /// thread. Run alone in its process, this fails without
+    /// [`open_global_gates`]: the capture is then the only dispatcher, and the
+    /// probe's callsite is cached as never interesting.
+    #[test]
+    fn a_capture_hears_a_callsite_another_thread_reached_first() {
+        fn probe() {
+            tracing::debug!(target: METRICS_TARGET, metric = "n134_probe");
+        }
+
+        let events = capture_metrics(|| {
+            std::thread::spawn(probe).join().expect("probe thread");
+            probe();
+        });
+        assert_eq!(
+            events.len(),
+            1,
+            "the capture hears this thread's probe and only that one"
+        );
+        assert_eq!(events[0].values, ["n134_probe"]);
     }
 
     #[test]
@@ -650,6 +733,7 @@ mod tests {
         let outer_registered = AtomicBool::new(false);
         let nested_registered = Arc::new(AtomicBool::new(false));
 
+        open_global_gates();
         tracing::subscriber::with_default(
             ReentrantGaugeSubscriber {
                 gauge,
@@ -704,6 +788,7 @@ mod tests {
 
         let gauge: &'static super::ActiveTrialLeaseGauge =
             Box::leak(Box::new(super::ActiveTrialLeaseGauge::new()));
+        open_global_gates();
         let panicked = std::thread::scope(|scope| {
             scope
                 .spawn(move || {

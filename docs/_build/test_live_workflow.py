@@ -1065,17 +1065,23 @@ def test_coverage_is_report_only_on_every_push() -> None:
         "--no-fail-fast" in run
     )
     assert "fail-under" not in run
-    assert run.rstrip().endswith("exit 0")
 
 
 @pytest.mark.parametrize(
-    ("replay", "status"),
-    [(COVERAGE_TOTAL, 0), (COVERAGE_TOTAL, 101), ("error: could not compile\n", 101)],
+    ("replay", "status", "step_status"),
+    [
+        (COVERAGE_TOTAL, 0, 0),
+        (COVERAGE_TOTAL, 101, 0),
+        ("error: could not compile\n", 101, 1),
+    ],
     ids=["passed", "failed-tests", "no-report"],
 )
-def test_the_coverage_step_reports_its_totals_and_exits_zero(
-    tmp_path: Path, replay: str, status: int
+def test_the_coverage_step_reports_its_totals_and_fails_only_without_them(
+    tmp_path: Path, replay: str, status: int, step_status: int
 ) -> None:
+    # A failed test still yields totals, which are the job's whole point; no
+    # totals means nothing was measured, and the step says so by failing the
+    # job, which `continue-on-error` keeps out of the run's conclusion.
     [report] = [
         step
         for step in _coverage_job()["steps"]
@@ -1102,13 +1108,14 @@ def test_the_coverage_step_reports_its_totals_and_exits_zero(
             "PATH": f"{stub}:{environment['PATH']}",
             "RUNNER_TEMP": str(tmp_path),
             "GITHUB_STEP_SUMMARY": str(summary),
+            "pythonLocation": str(tmp_path / "python"),
         },
         text=True,
         capture_output=True,
         timeout=30,
         check=False,
     )
-    assert completed.returncode == 0, completed.stderr
+    assert completed.returncode == step_status, completed.stderr
     text = summary.read_text(encoding="utf-8")
     assert f"`cargo llvm-cov` exit status: {status} " in text
     if replay == COVERAGE_TOTAL:
@@ -1147,6 +1154,8 @@ def test_the_coverage_step_ignores_the_runners_cargo_configuration(
             "PATH": f"{stub}:{environment['PATH']}",
             "RUNNER_TEMP": str(tmp_path),
             "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
+            "pythonLocation": "/runner/_work/_tool/Python/3.10.22/arm64",
+            "LIBRARY_PATH": "/usr/local/lib",
             "RUSTFLAGS": "-Clink-arg=-fuse-ld=mold -Ctarget-cpu=native",
             "RUSTC_WRAPPER": "sccache",
             "CARGO_BUILD_RUSTC_WRAPPER": "sccache",
@@ -1156,7 +1165,9 @@ def test_the_coverage_step_ignores_the_runners_cargo_configuration(
         timeout=30,
         check=False,
     )
-    assert completed.returncode == 0, completed.stderr
+    # The stub reports no totals, so the step fails by design; the
+    # environment it handed `cargo` is what this test reads.
+    assert completed.returncode == 1, completed.stderr
     variables = dict(
         line.split("=", 1)
         for line in seen.read_text(encoding="utf-8").splitlines()
@@ -1167,3 +1178,29 @@ def test_the_coverage_step_ignores_the_runners_cargo_configuration(
     assert variables.get("RUSTFLAGS") == ""
     assert variables.get("CARGO_BUILD_RUSTC_WRAPPER") == ""
     assert "RUSTC_WRAPPER" not in variables
+    # pyo3 links `-lpython3.10` from the interpreter's build-time LIBDIR,
+    # which a relocated toolcache does not have; the linker's search path
+    # names setup-python's real copy first, and keeps the runner's own.
+    assert variables.get("LIBRARY_PATH") == (
+        "/runner/_work/_tool/Python/3.10.22/arm64/lib:/usr/local/lib"
+    )
+
+
+def test_docs_push_runs_never_share_a_concurrency_slot() -> None:
+    # a workflow-level group holds one running and one pending run, so
+    # with push runs grouped by branch a plan-only push displaced a code
+    # commit's pending Docs run. Push runs never deploy, so keying them
+    # by commit cannot race a deploy, which the job-level group serialises.
+    parsed = yaml.safe_load(DOCS_WORKFLOW.read_text(encoding="utf-8"))
+    group = parsed["concurrency"]["group"]
+    assert "github.event_name == 'push' && github.sha" in group, group
+    assert "github.event.pull_request.head.label" in group, group
+    assert parsed["concurrency"]["cancel-in-progress"] == (
+        "${{ github.event_name == 'pull_request' }}"
+    )
+    deploy = parsed["jobs"]["deploy"]
+    assert "push" not in deploy["if"], deploy["if"]
+    assert deploy["concurrency"] == {
+        "group": "${{ github.workflow }} deploy",
+        "cancel-in-progress": False,
+    }

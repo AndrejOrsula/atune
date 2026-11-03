@@ -236,38 +236,6 @@ fn run(name: &str) -> (usize, Vec<f64>) {
     (study.trial_count().unwrap(), drawn)
 }
 
-/// Raises the process-global `tracing` state once, so a *scoped* subscriber
-/// can be heard at all.
-///
-/// `tracing`'s macros consult the global max-level filter and the cached
-/// per-callsite `Interest` before they consult any subscriber, and both are
-/// derived from the **global** default — which, with only
-/// `with_default` in play, is `NoSubscriber`. A permissive global default
-/// installed once puts those two gates in a state where the scoped
-/// subscribers this module relies on are actually asked.
-fn open_the_global_gates() {
-    struct Permissive;
-    impl tracing::Subscriber for Permissive {
-        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-        fn event(&self, _event: &tracing::Event<'_>) {}
-        fn enter(&self, _span: &tracing::span::Id) {}
-        fn exit(&self, _span: &tracing::span::Id) {}
-    }
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        // Err means another test won the race and set one first, which is
-        // just as good: what matters is that *a* global default exists.
-        let _ = tracing::subscriber::set_global_default(Permissive);
-    });
-}
-
 /// # Why this test opens the global gates first
 ///
 /// The `seen > 0` guard below used to fail intermittently, and the hunt for
@@ -306,7 +274,7 @@ fn open_the_global_gates() {
 ///    own events still do not, which is what recomputing the global max
 ///    level from `NoSubscriber` would look like.
 ///
-/// [`open_the_global_gates`] is what the evidence pointed at instead, and it
+/// [`open_global_gates`](crate::telemetry::tests::open_global_gates) is what the evidence pointed at instead, and it
 /// holds: **0 failures in 80** consecutive `--no-default-features` runs
 /// where about twelve were expected, plus 15 clean default-feature runs.
 /// `asked` stays, because it is the field that turned "sometimes red" into a
@@ -320,7 +288,7 @@ fn open_the_global_gates() {
 /// binaries — so it is written out twice, deliberately.
 #[test]
 fn installing_a_subscriber_changes_nothing_a_caller_can_observe() {
-    open_the_global_gates();
+    crate::telemetry::tests::open_global_gates();
     let dark = run("telemetry-off");
 
     let seen = Arc::new(AtomicUsize::new(0));

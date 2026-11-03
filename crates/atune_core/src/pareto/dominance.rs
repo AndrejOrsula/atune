@@ -1,8 +1,8 @@
 //! Pareto dominance and Deb's fast non-dominated sort.
 
+use crate::direction::Direction;
 use crate::pareto::constraint;
 use crate::pareto::{Point, ViolationRank};
-use crate::study::Direction;
 use core::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -177,7 +177,8 @@ pub fn constrained_dominates(a: Point<'_>, b: Point<'_>, directions: &[Direction
 /// `Ordering::Less` means that `a` is preferred. The comparison is the total
 /// order used by hydrated observers and growth replay:
 ///
-/// 1. a declared constraint vector outranks an undeclared candidate;
+/// 1. a declared constraint vector outranks an undeclared candidate, and a
+///    wider declared vector outranks a narrower one;
 /// 2. feasible declared candidates outrank infeasible ones;
 /// 3. two infeasible declared candidates compare by positive-sum violation
 ///    rank, preserving the order of finite sums if their scalar totals overflow;
@@ -188,6 +189,13 @@ pub fn constrained_dominates(a: Point<'_>, b: Point<'_>, directions: &[Direction
 /// candidates have equal violation. Such candidates tie under the canonical
 /// feasibility relation, so trial number must break that tie before objective
 /// order can make the result depend on an unrelated value.
+///
+/// Only a raw view with ragged constraint rows compares two declared widths
+/// (hydrated snapshots reject them). It treats a constraint the candidate
+/// did not report as one it has not been shown to satisfy, as it treats a
+/// candidate that reported none, and keeps the order total: ordering
+/// across widths by trial number alone made cycles with each width's own
+/// order, on which a sort panics.
 pub(crate) fn quality_cmp(
     a: Point<'_>,
     a_trial: u64,
@@ -208,27 +216,38 @@ pub(crate) fn quality_cmp(
         (None, None) => objective_cmp(a.values, b.values, directions).then(a_trial.cmp(&b_trial)),
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
-        (Some(a_constraints), Some(b_constraints)) => {
-            // Hydrated snapshots reject ragged canonical rows before reaching
-            // this comparator. A raw view can still be assembled by callers;
-            // keep that case deterministic and refuse to infer a schema.
-            if a_constraints.len() != b_constraints.len() {
-                return a_trial.cmp(&b_trial);
-            }
-            match (
-                constraint::is_feasible(a_constraints),
-                constraint::is_feasible(b_constraints),
-            ) {
-                (true, false) => Ordering::Less,
-                (false, true) => Ordering::Greater,
-                (false, false) => ViolationRank::from_constraints(a_constraints)
-                    .cmp(&ViolationRank::from_constraints(b_constraints))
-                    .then(a_trial.cmp(&b_trial)),
-                (true, true) => {
-                    objective_cmp(a.values, b.values, directions).then(a_trial.cmp(&b_trial))
-                }
-            }
-        }
+        // Hydrated snapshots reject ragged canonical rows before reaching
+        // this comparator. A raw view can still be assembled by callers: the
+        // wider declaration ranks first, preserving a total order.
+        (Some(a_constraints), Some(b_constraints)) => b_constraints
+            .len()
+            .cmp(&a_constraints.len())
+            .then_with(|| {
+                declared_cmp(a.values, a_constraints, b.values, b_constraints, directions)
+            })
+            .then(a_trial.cmp(&b_trial)),
+    }
+}
+
+/// [`quality_cmp`]'s rules 2 to 4 for two candidates that declared
+/// constraint vectors of one width; `Equal` leaves the trial number to
+/// decide.
+fn declared_cmp(
+    a_values: &[f64],
+    a_constraints: &[f64],
+    b_values: &[f64],
+    b_constraints: &[f64],
+    directions: &[Direction],
+) -> Ordering {
+    match (
+        constraint::is_feasible(a_constraints),
+        constraint::is_feasible(b_constraints),
+    ) {
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => ViolationRank::from_constraints(a_constraints)
+            .cmp(&ViolationRank::from_constraints(b_constraints)),
+        (true, true) => objective_cmp(a_values, b_values, directions),
     }
 }
 

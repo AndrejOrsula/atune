@@ -26,8 +26,9 @@ use crate::objective::{Outcome, TrialCtx};
 use crate::pareto::ViolationRank;
 use crate::sampler::{Random, Sampler};
 use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
-use crate::study::{Budget, Direction, Study, StudyConfig, StudyView};
+use crate::study::{Budget, Direction, Study, StudyConfig};
 use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+use crate::view::StudyView;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -1132,7 +1133,9 @@ fn trace_digest(map: &BTreeMap<u64, Assignment>) -> u64 {
 /// kind, captured once when the six modelling settings were promoted to
 /// defaults (the 300-trial pin is [`the_sharpened_seeded_trace_is_pinned`]).
 /// A change here changes every default TPE study's seeded output and needs its
-/// own decision; regenerating the digest is not a repair.
+/// own decision; regenerating the digest is not a repair. Reblessed once, by
+/// when TPE's `Φ`, `ln Φ` and `ln φ` moved onto the shared FDLIBM-based
+/// `crate::special` (was `0x3371_e22a_81b1_f12a`).
 ///
 /// Pinned on Linux x86-64 only: the trace runs through the platform's `exp`
 /// and `ln`, which other C libraries may round differently in the last bit.
@@ -1140,7 +1143,7 @@ fn trace_digest(map: &BTreeMap<u64, Assignment>) -> u64 {
 #[test]
 fn the_default_seeded_trace_is_pinned() {
     let digest = trace_digest(&param_map(&mixed_study(Tpe::new(), 7, 40)));
-    assert_eq!(digest, 0x3371_e22a_81b1_f12a, "got {digest:#018x}");
+    assert_eq!(digest, 0x0ba6_4190_d333_14ad, "got {digest:#018x}");
 }
 
 /// THE EARLIER DEFAULT'S PIN. With the six promoted settings turned off, the
@@ -1148,12 +1151,14 @@ fn the_default_seeded_trace_is_pinned() {
 /// existed: the digest was captured from an earlier source revision, before any of them
 /// was written, and pinned the default until the promotion. It proves the
 /// earlier default stays reachable bit for bit; regenerating it is not a
-/// repair.
+/// repair. Reblessed once when TPE's `Φ`, `ln Φ` and `ln φ`
+/// moved onto the shared FDLIBM-based `crate::special` (was
+/// `0xb17c_b523_674f_127b`, the earlier implementation's bits); the settings are unchanged.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn the_earlier_default_seeded_trace_is_pinned() {
     let digest = trace_digest(&param_map(&mixed_study(legacy(), 7, 40)));
-    assert_eq!(digest, 0xb17c_b523_674f_127b, "got {digest:#018x}");
+    assert_eq!(digest, 0x5045_a3ef_a962_9627, "got {digest:#018x}");
 }
 
 /// Longer seeded traces, captured from an earlier source revision before the compact
@@ -1161,7 +1166,10 @@ fn the_earlier_default_seeded_trace_is_pinned() {
 /// view's 128-row block boundary, so these pin that the faster path is the
 /// same sampler for the earlier default (then `Tpe::new()`), every opt-in
 /// then available, and the multivariate model, each spelled from
-/// [`legacy`]. Regenerating a digest is not a repair.
+/// [`legacy`]. Regenerating a digest is not a repair. Reblessed once
+/// when TPE's `Φ`, `ln Φ` and `ln φ` moved onto the shared FDLIBM-based
+/// `crate::special` (were `0xbf06_d310_6936_8505`, `0x4ab5_f75b_775d_b7c3` and
+/// `0x2479_c23b_e868_8fee`).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn seeded_traces_past_the_view_block_boundary_are_pinned() {
@@ -1174,9 +1182,9 @@ fn seeded_traces_past_the_view_block_boundary_are_pinned() {
         .with_linear_split(true)
         .with_optuna_bandwidth(true);
     for (sampler, pinned) in [
-        (legacy(), 0xbf06_d310_6936_8505_u64),
-        (every_opt_in, 0x4ab5_f75b_775d_b7c3),
-        (legacy().with_multivariate(true), 0x2479_c23b_e868_8fee),
+        (legacy(), 0x7755_3e49_6445_1ea3_u64),
+        (every_opt_in, 0x75ac_0f8a_bbe0_ce91),
+        (legacy().with_multivariate(true), 0x011c_f0ae_424d_7641),
     ] {
         let digest = trace_digest(&param_map(&mixed_study(sampler, 7, 300)));
         assert_eq!(digest, pinned, "got {digest:#018x}");
@@ -1187,7 +1195,9 @@ fn seeded_traces_past_the_view_block_boundary_are_pinned() {
 /// captured when sharpening was introduced and benchmarked: 300 trials cross
 /// the 30-observation switch and the view's block boundary. It is the default
 /// configuration since the promotion, so this is also the default's 300-trial
-/// pin. Regenerating the digest is not a repair.
+/// pin. Regenerating the digest is not a repair. Reblessed once
+/// when TPE's `Φ`, `ln Φ` and `ln φ` moved onto the shared FDLIBM-based
+/// `crate::special` (was `0x2a0b_585e_5fe9_28c2`).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn the_sharpened_seeded_trace_is_pinned() {
@@ -1201,7 +1211,7 @@ fn the_sharpened_seeded_trace_is_pinned() {
     assert_eq!(sharpened, Tpe::new());
     for sampler in [sharpened, Tpe::new()] {
         let digest = trace_digest(&param_map(&mixed_study(sampler, 7, 300)));
-        assert_eq!(digest, 0x2a0b_585e_5fe9_28c2, "got {digest:#018x}");
+        assert_eq!(digest, 0x022f_3313_1ab7_ca8b, "got {digest:#018x}");
     }
 }
 

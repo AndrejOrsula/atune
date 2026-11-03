@@ -9,9 +9,13 @@
 
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
+#[cfg(feature = "system")]
+mod ask_retries;
 mod budgets;
 mod cancellation;
 mod checkpoints;
+#[cfg(feature = "system")]
+mod coalescing;
 mod determinism;
 mod entry_points;
 mod fan;

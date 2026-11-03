@@ -11,7 +11,7 @@ use crate::storage::{
     SnapshotRequest, StateBlob, Storage, StorageSnapshot, StudyCatalog, StudyCreateOutcome,
     StudyLoadOutcome, StudySummary, SyncPage, TrialLifecycleStorage, import_batch,
 };
-use crate::study::StudyConfig;
+use crate::study_data::StudyConfig;
 use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
 use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Unbounded};

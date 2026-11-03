@@ -4,13 +4,14 @@
 //! ([`pressure`]). Re-exported through `crate::space`; see the parent
 //! module for the continuous-versus-discrete band rationale.
 
+use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::pareto::{
     Point, constraint_front_indices, crowding_distance, pareto_front_indices, quality_cmp,
 };
 use crate::space::{Distribution, ParamValue};
-use crate::study::{Direction, StudyView};
 use crate::trial::FrozenTrial;
+use crate::view::StudyView;
 use serde::{Deserialize, Serialize};
 
 // ------------------------------------------------------------- vocabulary

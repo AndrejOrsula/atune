@@ -144,18 +144,40 @@ fn pairwise_distances(inputs: &[Vec<f64>], n: usize) -> Vec<f64> {
     dists
 }
 
+/// `entry` applied to each distance of the symmetric row-major `n × n` matrix
+/// `dists`, evaluated once per unordered pair and mirrored.
+///
+/// [`pairwise_distances`] gives `dists[i·n + j]` and `dists[j·n + i]` the same
+/// bits (`(a − b)²` and `(b − a)²` round alike, summed in the same order), so
+/// this equals mapping every entry, bit for bit, at half the kernel
+/// evaluations.
+fn symmetric_map(dists: &[f64], n: usize, entry: impl Fn(f64) -> f64) -> Vec<f64> {
+    let mut out = vec![0.0; dists.len()];
+    for i in 0..n {
+        for j in i..n {
+            if let Some(&r) = dists.get(i * n + j) {
+                let value = entry(r);
+                if let Some(slot) = out.get_mut(i * n + j) {
+                    *slot = value;
+                }
+                if let Some(slot) = out.get_mut(j * n + i) {
+                    *slot = value;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The noise-free kernel matrix `K_f(ℓ, σ_f²)` (row-major) from precomputed
 /// distances.
-fn kernel_matrix(dists: &[f64], l: f64, sf2: f64) -> Vec<f64> {
-    dists.iter().map(|&r| kernel::matern52(r, l, sf2)).collect()
+fn kernel_matrix(dists: &[f64], n: usize, l: f64, sf2: f64) -> Vec<f64> {
+    symmetric_map(dists, n, |r| kernel::matern52(r, l, sf2))
 }
 
 /// The element-wise `∂K/∂ℓ` matrix (row-major) from precomputed distances.
-fn dkernel_dl_matrix(dists: &[f64], l: f64, sf2: f64) -> Vec<f64> {
-    dists
-        .iter()
-        .map(|&r| kernel::matern52_dlengthscale(r, l, sf2))
-        .collect()
+fn dkernel_dl_matrix(dists: &[f64], n: usize, l: f64, sf2: f64) -> Vec<f64> {
+    symmetric_map(dists, n, |r| kernel::matern52_dlengthscale(r, l, sf2))
 }
 
 /// Adds the observation noise `σ_n²` to the diagonal of a row-major `n × n`
@@ -195,6 +217,50 @@ fn trace_identity(alpha: &[f64], kinv: &[f64], n: usize) -> f64 {
     sum
 }
 
+/// One factored LML evaluation at `(ℓ, σ_f², σ_n²)`: the value and what its
+/// gradient reuses, so the point a line search accepts is factored once, not
+/// twice.
+struct Evaluation {
+    /// The log marginal likelihood.
+    lml: f64,
+    /// `K = K_f + σ_n²·I` (row-major), the matrix `chol` factors.
+    k: Vec<f64>,
+    /// The Cholesky factor of `k`.
+    chol: Cholesky,
+    /// `α = K⁻¹y`.
+    alpha: Vec<f64>,
+    /// The hyperparameters `(ℓ, σ_f², σ_n²)` evaluated.
+    theta: [f64; 3],
+}
+
+/// The log marginal likelihood at `(ℓ, σ_f², σ_n²)` from precomputed distances,
+/// with the factorization its gradient needs.
+///
+/// `None` when `K` cannot be factored even after the jitter escalation.
+fn evaluate(
+    dists: &[f64],
+    targets: &[f64],
+    n: usize,
+    l: f64,
+    sf2: f64,
+    sn2: f64,
+) -> Option<Evaluation> {
+    let mut k = kernel_matrix(dists, n, l, sf2);
+    add_noise_diag(&mut k, n, sn2);
+    let chol = Cholesky::factor(&k, n, 0.0)?;
+    let alpha = chol.solve(targets);
+    let quad = linalg::dot(targets, &alpha);
+    let logdet = chol.log_det();
+    let lml = 0.5f64.mul_add(-quad, -0.5 * logdet) - linalg::count_as_f64(n) * HALF_LN_2PI;
+    Some(Evaluation {
+        lml,
+        k,
+        chol,
+        alpha,
+        theta: [l, sf2, sn2],
+    })
+}
+
 /// The log marginal likelihood at `(ℓ, σ_f², σ_n²)` from precomputed distances.
 ///
 /// `None` when `K` cannot be factored even after the jitter escalation.
@@ -206,48 +272,36 @@ fn lml_value_dists(
     sf2: f64,
     sn2: f64,
 ) -> Option<f64> {
-    let mut k = kernel_matrix(dists, l, sf2);
-    add_noise_diag(&mut k, n, sn2);
-    let chol = Cholesky::factor(&k, n, 0.0)?;
-    let alpha = chol.solve(targets);
-    let quad = linalg::dot(targets, &alpha);
-    let logdet = chol.log_det();
-    Some(0.5f64.mul_add(-quad, -0.5 * logdet) - linalg::count_as_f64(n) * HALF_LN_2PI)
+    evaluate(dists, targets, n, l, sf2, sn2).map(|evaluation| evaluation.lml)
 }
 
-/// The log marginal likelihood **and** its gradient in log-hyperparameters, from
-/// precomputed distances.
-///
-/// `None` when `K` cannot be factored even after the jitter escalation.
+/// The LML gradient in log-hyperparameters at an evaluated point.
 #[expect(
     clippy::similar_names,
     reason = "sf2/sn2 mirror the standard GP hyperparameter names σ_f² and σ_n²"
 )]
-fn lml_grad_dists(
-    dists: &[f64],
-    targets: &[f64],
-    n: usize,
-    l: f64,
-    sf2: f64,
-    sn2: f64,
-) -> Option<(f64, [f64; 3])> {
-    let kf = kernel_matrix(dists, l, sf2);
-    let mut k = kf.clone();
-    add_noise_diag(&mut k, n, sn2);
-    let chol = Cholesky::factor(&k, n, 0.0)?;
-    let alpha = chol.solve(targets);
+fn gradient(evaluation: Evaluation, dists: &[f64], n: usize) -> [f64; 3] {
+    let Evaluation {
+        k: mut kf,
+        chol,
+        alpha,
+        theta: [l, sf2, sn2],
+        ..
+    } = evaluation;
+    // `K` differs from `K_f` only on the diagonal: recompute those entries
+    // rather than subtract `σ_n²`, which would not round back exactly.
+    for i in 0..n {
+        if let (Some(slot), Some(&r)) = (kf.get_mut(i * n + i), dists.get(i * n + i)) {
+            *slot = kernel::matern52(r, l, sf2);
+        }
+    }
     let kinv = chol.inverse();
-    let quad = linalg::dot(targets, &alpha);
-    let logdet = chol.log_det();
-    let lml = 0.5f64.mul_add(-quad, -0.5 * logdet) - linalg::count_as_f64(n) * HALF_LN_2PI;
-
-    let dkl = dkernel_dl_matrix(dists, l, sf2);
+    let dkl = dkernel_dl_matrix(dists, n, l, sf2);
     let t_l = trace_term(&alpha, &kinv, &dkl, n);
     let t_sf2 = trace_term(&alpha, &kinv, &kf, n) / sf2;
     let t_sn2 = trace_identity(&alpha, &kinv, n);
     // ½·tr(...) then chain-rule to the log-parameter (∂/∂ln x = x·∂/∂x).
-    let grad = [l * 0.5 * t_l, sf2 * 0.5 * t_sf2, sn2 * 0.5 * t_sn2];
-    Some((lml, grad))
+    [l * 0.5 * t_l, sf2 * 0.5 * t_sf2, sn2 * 0.5 * t_sn2]
 }
 
 /// The log marginal likelihood of `targets` under a GP with the given
@@ -286,7 +340,9 @@ pub(crate) fn lml_and_gradient(
         return None;
     }
     let dists = pairwise_distances(inputs, n);
-    lml_grad_dists(&dists, targets, n, l, sf2, sn2)
+    let evaluation = evaluate(&dists, targets, n, l, sf2, sn2)?;
+    let lml = evaluation.lml;
+    Some((lml, gradient(evaluation, &dists, n)))
 }
 
 /// Clamps a log-hyperparameter point into the search box.
@@ -298,14 +354,9 @@ fn clamp_to_box(t: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-/// The LML at a log-hyperparameter point.
-fn lml_value_log(dists: &[f64], targets: &[f64], n: usize, t: [f64; 3]) -> Option<f64> {
-    lml_value_dists(dists, targets, n, t[0].exp(), t[1].exp(), t[2].exp())
-}
-
-/// The LML and gradient at a log-hyperparameter point.
-fn lml_grad_log(dists: &[f64], targets: &[f64], n: usize, t: [f64; 3]) -> Option<(f64, [f64; 3])> {
-    lml_grad_dists(dists, targets, n, t[0].exp(), t[1].exp(), t[2].exp())
+/// The factored LML evaluation at a log-hyperparameter point.
+fn evaluate_log(dists: &[f64], targets: &[f64], n: usize, t: [f64; 3]) -> Option<Evaluation> {
+    evaluate(dists, targets, n, t[0].exp(), t[1].exp(), t[2].exp())
 }
 
 /// Projected gradient ascent with a backtracking line search from one start.
@@ -315,26 +366,23 @@ fn lml_grad_log(dists: &[f64], targets: &[f64], n: usize, t: [f64; 3]) -> Option
 /// is `≥` the start's — the property the monotonic guarantee rests on.
 fn refine(dists: &[f64], targets: &[f64], n: usize, start: [f64; 3]) -> ([f64; 3], f64) {
     let mut x = clamp_to_box(start);
-    let Some((mut f, mut g)) = lml_grad_log(dists, targets, n, x) else {
+    let Some(evaluation) = evaluate_log(dists, targets, n, x) else {
         return (x, f64::NEG_INFINITY);
     };
+    let mut f = evaluation.lml;
+    let mut g = gradient(evaluation, dists, n);
     for _ in 0..MAX_LOCAL_ITERS {
         let gnorm = g.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
         if gnorm < GRAD_TOL {
             break;
         }
-        let Some((candidate, fc)) = line_search(dists, targets, n, x, g, f) else {
+        let Some((candidate, evaluation)) = line_search(dists, targets, n, x, g, f) else {
             break;
         };
+        // The accepted point's factorization serves its gradient too.
         x = candidate;
-        f = fc;
-        match lml_grad_log(dists, targets, n, x) {
-            Some((nf, ng)) => {
-                f = nf;
-                g = ng;
-            }
-            None => break,
-        }
+        f = evaluation.lml;
+        g = gradient(evaluation, dists, n);
     }
     (x, f)
 }
@@ -342,7 +390,7 @@ fn refine(dists: &[f64], targets: &[f64], n: usize, start: [f64; 3]) -> ([f64; 3
 /// The projected line search along `+g` from `x` (current value `f`): the best
 /// strictly-improving step found by first **doubling** the stride while the ray
 /// keeps rising, then **halving** if the initial stride overshot. Returns the new
-/// point and its value, or `None` if no step improves (a converged/boundary
+/// point and its evaluation, or `None` if no step improves (a converged/boundary
 /// iterate).
 fn line_search(
     dists: &[f64],
@@ -351,44 +399,55 @@ fn line_search(
     x: [f64; 3],
     g: [f64; 3],
     f: f64,
-) -> Option<([f64; 3], f64)> {
-    let eval = |step: f64| -> Option<([f64; 3], f64)> {
-        let candidate = clamp_to_box([
+) -> Option<([f64; 3], Evaluation)> {
+    let point = |step: f64| {
+        clamp_to_box([
             step.mul_add(g[0], x[0]),
             step.mul_add(g[1], x[1]),
             step.mul_add(g[2], x[2]),
-        ]);
-        lml_value_log(dists, targets, n, candidate).map(|fc| (candidate, fc))
+        ])
+    };
+    // The evaluation is a pure function of the point, so a stride that clamps
+    // to the point just evaluated would score it again: `fresh` skips that
+    // factoring (4–9% of a 2-D fit's evaluations, all on the box
+    // boundary) and reports it as no improvement, which it is.
+    let fresh = |candidate: [f64; 3], last: [f64; 3]| {
+        if candidate.map(f64::to_bits) == last.map(f64::to_bits) {
+            None
+        } else {
+            evaluate_log(dists, targets, n, candidate)
+        }
     };
 
-    let mut best: Option<([f64; 3], f64)> = None;
     let mut step = INITIAL_STEP;
+    let mut previous = point(step);
     // Phase 1: does the initial stride improve? If so, keep doubling while it
     // keeps improving (bracket the ridge); if not, halve until something does.
-    if let Some((cand, fc)) = eval(step)
-        && fc > f
+    if let Some(evaluation) = evaluate_log(dists, targets, n, previous)
+        && evaluation.lml > f
     {
-        best = Some((cand, fc));
+        let mut best = (previous, evaluation);
         for _ in 0..MAX_LINE_SEARCH {
             step *= 2.0;
-            match eval(step) {
-                Some((cand, fc)) if fc > best.map_or(f, |(_, bf)| bf) => {
-                    best = Some((cand, fc));
-                }
+            let candidate = point(step);
+            match fresh(candidate, best.0) {
+                Some(evaluation) if evaluation.lml > best.1.lml => best = (candidate, evaluation),
                 _ => break,
             }
         }
-        return best;
+        return Some(best);
     }
     for _ in 0..MAX_LINE_SEARCH {
         step *= 0.5;
-        if let Some((cand, fc)) = eval(step)
-            && fc > f
+        let candidate = point(step);
+        if let Some(evaluation) = fresh(candidate, previous)
+            && evaluation.lml > f
         {
-            return Some((cand, fc));
+            return Some((candidate, evaluation));
         }
+        previous = candidate;
     }
-    best
+    None
 }
 
 /// Fits `(ℓ, σ_f², σ_n²)` by maximizing the log marginal likelihood over the
@@ -667,6 +726,85 @@ mod tests {
         assert_eq!(a.lengthscale.to_bits(), b.lengthscale.to_bits());
         assert_eq!(a.signal_variance.to_bits(), b.signal_variance.to_bits());
         assert_eq!(a.noise_variance.to_bits(), b.noise_variance.to_bits());
+    }
+
+    /// THE FIT PIN: the exact fitted bits on deterministic data, so a
+    /// refactor of the optimizer's plumbing cannot move seeded GP-EI
+    /// output unnoticed. The cases cover 1-, 2- and 5-dimensional inputs and
+    /// starts that clamp to the box. The bits are `x86_64` Linux libm results,
+    /// like the other digest pins.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn the_fit_is_pinned_bit_for_bit() {
+        let cases: [(usize, usize, u64, [u64; 3]); 4] = [
+            (
+                24,
+                1,
+                3,
+                [
+                    0x4002_13a5_a9e9_8b7a,
+                    0x3fe7_d727_77a5_9f4b,
+                    0x3e45_798e_e230_8c2f,
+                ],
+            ),
+            (
+                40,
+                2,
+                7,
+                [
+                    0x400e_7730_224e_3cf1,
+                    0x4004_6267_4187_5d14,
+                    0x3e62_3554_bc10_07ae,
+                ],
+            ),
+            (
+                40,
+                2,
+                11,
+                [
+                    0x401f_0e50_9089_7240,
+                    0x4042_e1f1_d4df_710d,
+                    0x3e45_798e_e230_8c2f,
+                ],
+            ),
+            (
+                32,
+                5,
+                5,
+                [
+                    0x4028_45b8_d112_0c2d,
+                    0x4069_19e3_c7b3_88b3,
+                    0x3ea7_305c_9420_f400,
+                ],
+            ),
+        ];
+        for (n, d, seed, want) in cases {
+            // A golden-ratio lattice with a shifted sphere: closed form, no RNG.
+            let x: Vec<Vec<f64>> = (1..=n)
+                .map(|i| {
+                    (1..=d)
+                        .map(|j| {
+                            (f64::from(u32::try_from(i * j).unwrap()) * 0.618_033_988_749_895)
+                                .fract()
+                        })
+                        .collect()
+                })
+                .collect();
+            let raw: Vec<f64> = x
+                .iter()
+                .map(|row| row.iter().map(|v| (v - 0.3) * (v - 0.3)).sum())
+                .collect();
+            let mean = raw.iter().sum::<f64>() / f64::from(u32::try_from(n).unwrap());
+            let y: Vec<f64> = raw.iter().map(|v| v - mean).collect();
+            let median_l = super::super::heuristic_lengthscale(&x);
+            let fit = fit_hyperparameters(&x, &y, median_l, seed);
+            let got = [
+                fit.lengthscale.to_bits(),
+                fit.signal_variance.to_bits(),
+                fit.noise_variance.to_bits(),
+            ];
+            assert_eq!(got, want, "n={n} d={d} seed={seed}: got {got:#018x?}");
+        }
     }
 
     /// `HyperFit` defaults to `Mle`.

@@ -17,6 +17,7 @@ pub fn run_outbox_all(new_storage: &dyn Fn() -> Box<dyn Storage>) {
 pub fn run_all(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     ownership::check_budget_concurrency(new_storage);
     ownership::check_claim_and_heartbeat(new_storage);
+    ownership::check_batched_renewal(new_storage);
     ownership::check_abandon(new_storage);
     ownership::check_raw_mutators_reject_lifecycle_records(new_storage);
     ownership::check_renew_vs_stale_fail_race(new_storage);

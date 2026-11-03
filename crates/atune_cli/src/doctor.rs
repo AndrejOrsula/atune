@@ -95,6 +95,8 @@ const fn sampler_choice(kind: SamplerChoiceKind) -> SamplerChoice {
         SamplerChoiceKind::Qmc => SamplerChoice::Qmc,
         SamplerChoiceKind::Grid => SamplerChoice::Grid,
         SamplerChoiceKind::Nsga2 => SamplerChoice::Nsga2,
+        SamplerChoiceKind::Gp => SamplerChoice::GpEi,
+        SamplerChoiceKind::Cmaes => SamplerChoice::Cmaes,
     }
 }
 

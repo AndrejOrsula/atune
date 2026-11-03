@@ -2,8 +2,8 @@
 
 use super::api::PopulationReport;
 use crate::error::{Error, Result};
-use crate::study::StudyView;
 use crate::trial::TrialState;
+use crate::view::StudyView;
 use std::collections::BTreeSet;
 
 /// Validates a population boundary and adds its reports to a private snapshot.

@@ -232,15 +232,15 @@ fn temp_path(path: &Path, snapshot: &Snapshot) -> PathBuf {
     PathBuf::from(name)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 std::thread_local! {
     /// The nonce this thread's next snapshot write stages under, so a test
-    /// can plant an entry at that name.
+    /// can plant an entry at that name (the Unix symlink test).
     static NEXT_STAGING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Makes this thread's next snapshot write stage under `nonce`.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn stage_next_snapshot_under(nonce: u64) {
     NEXT_STAGING.set(Some(nonce));
 }
@@ -248,7 +248,7 @@ pub(super) fn stage_next_snapshot_under(nonce: u64) {
 /// The nonce one snapshot write stages under: the lease's random-seeded
 /// source, unique across handles and processes.
 fn staging_nonce() -> u64 {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     if let Some(nonce) = NEXT_STAGING.take() {
         return nonce;
     }

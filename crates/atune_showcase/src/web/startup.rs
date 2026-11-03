@@ -81,6 +81,8 @@ async fn run() -> Result<(), String> {
                     .style_mut_of(egui::Theme::Dark, |style| app::apply_kit(style, true));
                 cc.egui_ctx
                     .style_mut_of(egui::Theme::Light, |style| app::apply_kit(style, false));
+                // The kit's Inter, as on the page's chrome.
+                app::install_fonts(&cc.egui_ctx);
                 super::frame::follow_kit_theme(&cc.egui_ctx);
                 app_ctx.replace(Some(cc.egui_ctx.clone()));
                 Ok(Box::new(super::ShowcaseApp {
@@ -95,11 +97,16 @@ async fn run() -> Result<(), String> {
     super::frame::release_keyboard(&window, &canvas)?;
     let ready_dom = Rc::clone(&dom);
     let ready_document = document.clone();
+    let ready_ctx = Rc::clone(&egui_ctx);
     after_two_frames(&window, move || {
         if !ready_dom.borrow().controls_enabled {
             return;
         }
         super::frame::release_focus(&ready_document, &canvas);
+        // The font the drawn frames' text used, for the browser check.
+        if let Some(font) = ready_ctx.borrow().as_ref().and_then(app::canvas_font) {
+            let _ = canvas.set_attribute("data-canvas-font", &font);
+        }
         let _ = canvas.set_attribute("data-atune-ready", "true");
         super::status::post_to_parent(&[
             ("type", "wasm-demo-ready"),

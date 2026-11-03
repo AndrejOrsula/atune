@@ -1,4 +1,4 @@
-use crate::study::Direction;
+use crate::direction::Direction;
 
 /// The default sliding window for [`Mabc::new_with_ucb`], in rounds.
 pub const DEFAULT_WINDOW: u32 = 32;

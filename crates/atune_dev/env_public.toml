@@ -70,6 +70,10 @@ internal = [
     "ATUNE_OPTUNA_PYTHON",
     "ATUNE_PY_PARKED_CLOSE_CHILD",
     "ATUNE_PY_PARKED_UNWIND_CHILD",
+    # The lease-renewal throughput check's window in seconds, not study configuration.
+    "ATUNE_RENEWAL_SECS",
+    # The concurrency soak's duration in seconds, not study configuration.
+    "ATUNE_SOAK_SECS",
     "ATUNE_SQLITE_BUDGET_PATH",
     "ATUNE_SQLITE_BUDGET_WORKER",
     "ATUNE_SQLITE_CATALOG_PATH",
@@ -78,7 +82,9 @@ internal = [
     "ATUNE_SQLITE_CATALOG_START",
     "ATUNE_TOP_BIN",
     "ATUNE_TOP_STUDY",
+    # The CLI's debug-only scripted-handshake fault hooks.
     "ATUNE_HANDOFF_TOKEN_FAIL",
+    "ATUNE_SESSION_NO_HARD_LINK",
     "ATUNE_SESSION_WRITE_FAIL",
     "CARGO",
     "CARGO_NET_OFFLINE",

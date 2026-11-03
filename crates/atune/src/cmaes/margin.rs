@@ -43,7 +43,10 @@
 //! transform layer.
 
 use atune_core::space::{Distribution, ParamValue};
-use core::f64::consts::SQRT_2;
+// `Φ` is the workspace's shared FDLIBM-based one: relative
+// accuracy in the tails, which is what the margin's tail probabilities need.
+pub(super) use atune_core::special::norm_cdf;
+use atune_core::special::norm_ppf;
 
 /// Bisection steps per threshold. 64 halvings of `[0, 1]` reach `2⁻⁶⁴`, far
 /// below any cell width a validated distribution can have; the loop also stops
@@ -232,90 +235,12 @@ pub(super) fn correct(
     }
 }
 
-/// The complementary error function, by the Chebyshev fit of Press et al.,
-/// *Numerical Recipes*: fractional error below `1.2e-7`
-/// everywhere, which keeps the **tail** probabilities the margin works with
-/// accurate in relative terms (an absolute-error `erf` would not).
-fn erfc(x: f64) -> f64 {
-    let z = x.abs();
-    let t = 1.0 / 0.5f64.mul_add(z, 1.0);
-    let poly = 0.170_872_77f64
-        .mul_add(t, -0.822_152_23)
-        .mul_add(t, 1.488_515_87)
-        .mul_add(t, -1.135_203_98)
-        .mul_add(t, 0.278_868_07)
-        .mul_add(t, -0.186_288_06)
-        .mul_add(t, 0.096_784_18)
-        .mul_add(t, 0.374_091_96)
-        .mul_add(t, 1.000_023_68)
-        .mul_add(t, -1.265_512_23);
-    let tail = t * (-z).mul_add(z, poly).exp();
-    if x >= 0.0 { tail } else { 2.0 - tail }
-}
-
-/// The standard-normal CDF `Φ(x)`.
-pub(super) fn norm_cdf(x: f64) -> f64 {
-    0.5 * erfc(-x / SQRT_2)
-}
-
-/// The upper-tail standard-normal quantile `Φ⁻¹(1 − p)`, by Acklam's rational
-/// approximation (relative error about `1.15e-9`).
+/// The upper-tail standard-normal quantile `Φ⁻¹(1 − p) = −Φ⁻¹(p)`, through the
+/// shared Acklam `Φ⁻¹` (relative error about `1.15e-9`).
 ///
 /// `p` is clamped into `[1e-15, 1 − 1e-15]`, so the function is total and
 /// finite. `√(χ²₁ quantile at 1 − 2p)`, the reference's spelling, is the same
 /// number.
-#[expect(
-    clippy::unreadable_literal,
-    clippy::excessive_precision,
-    reason = "these are the published Acklam coefficients, verbatim"
-)]
 pub(super) fn norm_upper_quantile(p: f64) -> f64 {
-    const A: [f64; 6] = [
-        -3.969683028665376e+01,
-        2.209460984245205e+02,
-        -2.759285104469687e+02,
-        1.383577518672690e+02,
-        -3.066479806614716e+01,
-        2.506628277459239e+00,
-    ];
-    const B: [f64; 5] = [
-        -5.447609879822406e+01,
-        1.615858368580409e+02,
-        -1.556989798598866e+02,
-        6.680131188771972e+01,
-        -1.328068155288572e+01,
-    ];
-    const C: [f64; 6] = [
-        -7.784894002430293e-03,
-        -3.223964580411365e-01,
-        -2.400758277161838e+00,
-        -2.549732539343734e+00,
-        4.374664141464968e+00,
-        2.938163982698783e+00,
-    ];
-    const D: [f64; 4] = [
-        7.784695709041462e-03,
-        3.224671290700398e-01,
-        2.445134137142996e+00,
-        3.754408661907416e+00,
-    ];
-    const P_LOW: f64 = 0.02425;
-
-    // Φ⁻¹(1 − p) = −Φ⁻¹(p): evaluate the lower quantile at p and negate.
-    let p = p.clamp(1e-15, 1.0 - 1e-15);
-    let lower = if p < P_LOW {
-        let q = (-2.0 * p.ln()).sqrt();
-        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    } else if p <= 1.0 - P_LOW {
-        let q = p - 0.5;
-        let r = q * q;
-        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
-            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
-    } else {
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    };
-    -lower
+    -norm_ppf(p)
 }

@@ -2,9 +2,9 @@
 //! observations, with HSSP choosing the boundary front's survivors.
 
 use super::model::Obs;
+use crate::direction::Direction;
 use crate::error::Result;
 use crate::pareto::Point;
-use crate::study::Direction;
 use std::borrow::Borrow;
 
 /// Splits a multi-objective observation set by nondomination rank, with HSSP

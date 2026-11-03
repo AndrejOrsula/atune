@@ -6,8 +6,8 @@
 use crate::error::Result;
 use crate::seed;
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
-use crate::study::StudyView;
 use crate::trial::TrialMeta;
+use crate::view::StudyView;
 use rand_chacha::ChaCha8Rng;
 #[cfg(test)]
 use std::collections::BTreeMap;
@@ -355,8 +355,8 @@ mod tests {
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::sampler::Sampler;
     use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
-    use crate::study::StudyView;
     use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+    use crate::view::StudyView;
     use std::collections::BTreeMap;
 
     const STUDY: StudyId = StudyId::new(1);

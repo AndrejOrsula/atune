@@ -1,9 +1,9 @@
 use super::api::Params;
+use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::pareto::{self, Point};
 use crate::sampler::genetic::{self, FitnessCache, Individual, RestoredPopulation};
 use crate::space::SpaceSchema;
-use crate::study::Direction;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
