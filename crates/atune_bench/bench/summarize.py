@@ -41,6 +41,15 @@ failure mode, so a claim that survives all three is not a normalization artifact
   paired; ties count as half a win. Insensitive to scale and to outliers, but
   blind to the *size* of a win.
 
+Beside the win rates, each arm's aggregate entry carries `paired_tests` — per
+opponent (the baseline and the reference arm) and per problem, the seed-paired
+counts, median difference and a two-sided Wilcoxon signed-rank test ported
+from the multi-objective suite (`src/bin/atune_mo_suite/stats.rs`) — and
+`promotion`, the benchmark's verdict per opponent: promoted only if the arm loses no
+problem (significantly worse at α = 0.05) and wins at least half (a paired win
+rate above one half). The page shows the verdicts; `problem_outcome` documents
+how the promotion rule is interpreted.
+
 Three things this file gets deliberately right, each of which was wrong in an
 earlier draft and silently moved the published table:
 
@@ -210,37 +219,10 @@ def collect_provenance(
     if python_executable is None:
         python_executable = environment.get("PYTHON")
     python_executable = _text_or_none(python_executable)
-
-    if platform_info is None:
-        platform_info = {
-            "os": platform.system(),
-            "arch": platform.machine(),
-            "kernel": platform.release(),
-        }
-    else:
-        platform_info = dict(platform_info)
-
-    if now is None:
-        now = datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
-    timestamp_utc = now.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-
-    raw_sha = (
-        _text_or_none(run_command(["git", "-C", str(repo_root), "rev-parse", "HEAD"]))
-        if git_sha is _UNSET
-        else _text_or_none(git_sha)
-    )
-    git_sha = (
-        raw_sha.lower()
-        if raw_sha and re.fullmatch(r"[0-9a-fA-F]{40}", raw_sha)
-        else None
-    )
-    if git_dirty is _UNSET:
-        raw_status = run_command(["git", "-C", str(repo_root), "status", "--porcelain"])
-        git_dirty = None if raw_status is None else bool(raw_status.strip())
-    elif not isinstance(git_dirty, bool) and git_dirty is not None:
-        git_dirty = None
+    platform_info = _platform_facts(platform_info)
+    timestamp_utc = _utc_timestamp(now)
+    git_sha = _provenance_git_sha(run_command, repo_root, git_sha)
+    git_dirty = _provenance_git_dirty(run_command, repo_root, git_dirty)
 
     raw_rust = run_command(["rustc", "--version", "--verbose"])
     rust_toolchain = _text_or_none(raw_rust)
@@ -250,29 +232,10 @@ def collect_provenance(
         raw_kurobako = kurobako_version
     kuroba_binary = _version_from_output(raw_kurobako)
 
-    python = {"executable": None, "version": None}
-    packages = {name: None for name in PROVENANCE_PACKAGES}
-    if python_executable is not None:
-        raw_python = run_command([python_executable, "-c", PYTHON_PROVENANCE_PROBE])
-        if raw_python is not None:
-            try:
-                python_data = json.loads(raw_python)
-            except (TypeError, ValueError):
-                python_data = {}
-            if not isinstance(python_data, dict):
-                python_data = {}
-            python["executable"] = _text_or_none(python_data.get("executable"))
-            python["version"] = _text_or_none(python_data.get("version"))
-            for name in PROVENANCE_PACKAGES:
-                packages[name] = _text_or_none(python_data.get(name))
-
-    actual_cpu_count = os.cpu_count() if cpu_count is _UNSET else cpu_count
-    if (
-        not isinstance(actual_cpu_count, int)
-        or isinstance(actual_cpu_count, bool)
-        or actual_cpu_count <= 0
-    ):
-        actual_cpu_count = None
+    python, packages = _python_provenance(run_command, python_executable)
+    actual_cpu_count = _positive_cpu_count(
+        os.cpu_count() if cpu_count is _UNSET else cpu_count
+    )
 
     return {
         "schema": PROVENANCE_SCHEMA,
@@ -289,6 +252,85 @@ def collect_provenance(
         "packages": packages,
         "kurobako_binary": kuroba_binary,
     }
+
+
+def _platform_facts(platform_info):
+    """The host's OS facts, or a copy of the injected ones."""
+    if platform_info is None:
+        return {
+            "os": platform.system(),
+            "arch": platform.machine(),
+            "kernel": platform.release(),
+        }
+    return dict(platform_info)
+
+
+def _utc_timestamp(now):
+    """An ISO UTC timestamp with a `Z` suffix; a naive time is taken as UTC."""
+    if now is None:
+        now = datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return now.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _provenance_git_sha(run_command, repo_root, git_sha):
+    """A lower-case full SHA from the snapshot or `git rev-parse`, else `None`."""
+    raw_sha = (
+        _text_or_none(run_command(["git", "-C", str(repo_root), "rev-parse", "HEAD"]))
+        if git_sha is _UNSET
+        else _text_or_none(git_sha)
+    )
+    return (
+        raw_sha.lower()
+        if raw_sha and re.fullmatch(r"[0-9a-fA-F]{40}", raw_sha)
+        else None
+    )
+
+
+def _provenance_git_dirty(run_command, repo_root, git_dirty):
+    """The snapshot's dirty flag, or `git status`'s; anything else is `None`."""
+    if git_dirty is _UNSET:
+        raw_status = run_command(["git", "-C", str(repo_root), "status", "--porcelain"])
+        return None if raw_status is None else bool(raw_status.strip())
+    if not isinstance(git_dirty, bool) and git_dirty is not None:
+        return None
+    return git_dirty
+
+
+def _python_provenance(run_command, python_executable):
+    """The Optuna arm's interpreter and package versions, probed in a child."""
+    python = {"executable": None, "version": None}
+    packages = {name: None for name in PROVENANCE_PACKAGES}
+    if python_executable is None:
+        return python, packages
+    raw_python = run_command([python_executable, "-c", PYTHON_PROVENANCE_PROBE])
+    if raw_python is None:
+        return python, packages
+    python_data = _json_object_or_empty(raw_python)
+    python["executable"] = _text_or_none(python_data.get("executable"))
+    python["version"] = _text_or_none(python_data.get("version"))
+    for name in PROVENANCE_PACKAGES:
+        packages[name] = _text_or_none(python_data.get(name))
+    return python, packages
+
+
+def _json_object_or_empty(text):
+    """Parse a JSON object, treating malformed or non-object output as empty."""
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    return data
+
+
+def _positive_cpu_count(count):
+    """A positive integer CPU count (booleans excluded), else `None`."""
+    if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
+        return None
+    return count
 
 
 def read_studies(path: Path):
@@ -337,17 +379,22 @@ def best_so_far(study):
     curve = []
     best = None
     for trial in study["trials"]:
-        evaluations = trial.get("evaluations") or []
-        if evaluations:
-            values = evaluations[-1].get("values") or []
-            if (
-                values
-                and math.isfinite(values[0])
-                and (best is None or values[0] < best)
-            ):
-                best = values[0]
+        value = _finite_trial_value(trial)
+        if value is not None and (best is None or value < best):
+            best = value
         curve.append(best)
     return curve
+
+
+def _finite_trial_value(trial):
+    """The last evaluation's first value when it is finite, else `None`."""
+    evaluations = trial.get("evaluations") or []
+    if not evaluations:
+        return None
+    values = evaluations[-1].get("values") or []
+    if values and math.isfinite(values[0]):
+        return values[0]
+    return None
 
 
 def elapsed_seconds(study):
@@ -374,6 +421,44 @@ def distil(result_path: Path) -> dict:
     the records arrive in completion order, which is a function of machine
     timing, and the pairing across arms is only meaningful by seed.
     """
+    (
+        runs,
+        duplicate_seeds,
+        budgets,
+        problems,
+        solvers,
+        solver_versions,
+        problem_versions,
+    ) = _collect_runs(result_path)
+
+    cells, short_studies, empty_studies = {}, 0, 0
+    for (solver, problem), by_seed in sorted(runs.items()):
+        cell, short, empty = _distil_cell(solver, problem, by_seed)
+        short_studies += short
+        empty_studies += empty
+        if cell is not None:
+            cells[f"{solver}\t{problem}"] = cell
+
+    summary = {
+        "budget": sorted(budgets),
+        "solvers": sorted(solvers),
+        "problems": problems,
+        "cells": cells,
+        "provenance": {
+            "solver_versions": solver_versions,
+            "problem_versions": sorted(v for v in problem_versions if v),
+            "seeds": sorted({s for by_seed in runs.values() for s in by_seed}),
+            "duplicate_seed_studies": duplicate_seeds,
+            "short_studies": short_studies,
+            "studies_without_a_finite_value": empty_studies,
+        },
+    }
+    mark_reparameterizations(summary)
+    return summary
+
+
+def _collect_runs(result_path: Path):
+    """Group a raw run's studies by (solver, problem) and seed, first one wins."""
     runs = defaultdict(dict)  # (solver, problem) -> {seed: (curve, elapsed)}
     duplicate_seeds = []
     budgets, problems, solvers = set(), {}, set()
@@ -406,58 +491,59 @@ def distil(result_path: Path) -> dict:
                 "recipe": study["problem"]["recipe"],
             },
         )
+    return (
+        runs,
+        duplicate_seeds,
+        budgets,
+        problems,
+        solvers,
+        solver_versions,
+        problem_versions,
+    )
 
-    cells, short_studies, empty_studies = {}, 0, 0
-    for (solver, problem), by_seed in sorted(runs.items()):
-        seeds = sorted(by_seed)
-        curves = [by_seed[s][0] for s in seeds]
-        width = min(len(c) for c in curves)
-        short_studies += sum(1 for c in curves if len(c) != width)
-        finals = [c[-1] for c in curves]
-        empty_studies += sum(1 for f in finals if f is None)
-        # A study that never produced a finite value has no final to compare;
-        # drop it from the statistics and count it, rather than inventing one.
-        paired = [(s, f) for s, f in zip(seeds, finals) if f is not None]
-        if not paired:
-            continue
-        kept_seeds = [s for s, _ in paired]
-        kept_finals = [f for _, f in paired]
-        mean_curve = [
-            (
-                statistics.fmean(v for v in (c[i] for c in curves) if v is not None)
-                if any(c[i] is not None for c in curves)
-                else None
-            )
-            for i in range(width)
-        ]
-        cells[f"{solver}\t{problem}"] = {
-            "solver": solver,
-            "problem": problem,
-            "repeats": len(kept_finals),
-            "mean_curve": mean_curve,
-            "seeds": kept_seeds,
-            "finals": kept_finals,
-            "mean_final": statistics.fmean(kept_finals),
-            "sd_final": statistics.stdev(kept_finals) if len(kept_finals) > 1 else 0.0,
-            "mean_solver_seconds": statistics.fmean(by_seed[s][1] for s in seeds),
-        }
 
-    summary = {
-        "budget": sorted(budgets),
-        "solvers": sorted(solvers),
-        "problems": problems,
-        "cells": cells,
-        "provenance": {
-            "solver_versions": solver_versions,
-            "problem_versions": sorted(v for v in problem_versions if v),
-            "seeds": sorted({s for by_seed in runs.values() for s in by_seed}),
-            "duplicate_seed_studies": duplicate_seeds,
-            "short_studies": short_studies,
-            "studies_without_a_finite_value": empty_studies,
-        },
+def _distil_cell(solver, problem, by_seed):
+    """One (solver, problem) cell plus its short and finite-less study counts.
+
+    The cell is `None` when no study in it produced a finite value.
+    """
+    seeds = sorted(by_seed)
+    curves = [by_seed[s][0] for s in seeds]
+    width = min(len(c) for c in curves)
+    short_studies = sum(1 for c in curves if len(c) != width)
+    finals = [c[-1] for c in curves]
+    empty_studies = sum(1 for f in finals if f is None)
+    # A study that never produced a finite value has no final to compare;
+    # drop it from the statistics and count it, rather than inventing one.
+    paired = [(s, f) for s, f in zip(seeds, finals) if f is not None]
+    if not paired:
+        return None, short_studies, empty_studies
+    kept_seeds = [s for s, _ in paired]
+    kept_finals = [f for _, f in paired]
+    cell = {
+        "solver": solver,
+        "problem": problem,
+        "repeats": len(kept_finals),
+        "mean_curve": _mean_curve(curves, width),
+        "seeds": kept_seeds,
+        "finals": kept_finals,
+        "mean_final": statistics.fmean(kept_finals),
+        "sd_final": statistics.stdev(kept_finals) if len(kept_finals) > 1 else 0.0,
+        "mean_solver_seconds": statistics.fmean(by_seed[s][1] for s in seeds),
     }
-    mark_reparameterizations(summary)
-    return summary
+    return cell, short_studies, empty_studies
+
+
+def _mean_curve(curves, width):
+    """The per-trial mean over the curves that have a best there, else `None`."""
+    return [
+        (
+            statistics.fmean(v for v in (c[i] for c in curves) if v is not None)
+            if any(c[i] is not None for c in curves)
+            else None
+        )
+        for i in range(width)
+    ]
 
 
 def mark_reparameterizations(summary) -> None:
@@ -479,10 +565,8 @@ def mark_reparameterizations(summary) -> None:
     """
     for label, meta in summary["problems"].items():
         meta.setdefault("aggregate", True)
-        if not (label.startswith("ln(") and label.endswith(")")):
-            continue
-        base = label[3:-1]
-        if base not in summary["problems"]:
+        base = _reparameterized_base(label, summary["problems"])
+        if base is None:
             continue
         matched = compared = 0
         for solver in summary["solvers"]:
@@ -490,12 +574,9 @@ def mark_reparameterizations(summary) -> None:
             there = summary["cells"].get(f"{solver}\t{base}")
             if not here or not there:
                 continue
-            pairs = dict(zip(there["seeds"], there["finals"]))
-            for seed, value in zip(here["seeds"], here["finals"]):
-                if seed not in pairs:
-                    continue
-                compared += 1
-                matched += math.isclose(value, pairs[seed], rel_tol=1e-9, abs_tol=1e-12)
+            cell_matched, cell_compared = _matching_finals(here, there)
+            matched += cell_matched
+            compared += cell_compared
         meta["aggregate"] = False
         meta["aggregate_excluded_because"] = (
             f"a log reparameterization of {base} — kurobako's `ln` wrapper evaluates the same "
@@ -505,109 +586,389 @@ def mark_reparameterizations(summary) -> None:
         )
 
 
-def aggregate(summary):
-    """Cross-problem aggregates per solver, over the problems every arm ran.
+def _reparameterized_base(label, problems):
+    """The problem an `ln(...)` label wraps, when that problem is present too."""
+    if not (label.startswith("ln(") and label.endswith(")")):
+        return None
+    base = label[3:-1]
+    if base not in problems:
+        return None
+    return base
 
-    Returns `(per-solver stats, the problem set used, the problems left out)`.
+
+def _matching_finals(here, there):
+    """Count seed-paired finals of two cells, and how many of them agree."""
+    matched = compared = 0
+    pairs = dict(zip(there["seeds"], there["finals"]))
+    for seed, value in zip(here["seeds"], here["finals"]):
+        if seed not in pairs:
+            continue
+        compared += 1
+        matched += math.isclose(value, pairs[seed], rel_tol=1e-9, abs_tol=1e-12)
+    return matched, compared
+
+
+# --- seed-paired significance and the verdict --------------------
+#
+# A port of `src/bin/atune_mo_suite/stats.rs` (`wilcoxon`, `exact_p`,
+# `normal_p`, `median`, `paired`), which matches
+# `scipy.stats.wilcoxon(d, zero_method="wilcox", correction=True,
+# alternative="two-sided")`. The unit tests pin it to numbers printed by that
+# Rust code, so change the two together.
+
+# The significance level for the promotion criterion's "loses no problem".
+ALPHA = 0.05
+# The largest non-zero-difference count the exact null distribution is used
+# for (`stats.rs` `EXACT_MAX_N`).
+EXACT_MAX_N = 25
+
+
+def exact_p(n, w_plus):
+    """Two-sided exact p-value of `W⁺ = w_plus` over `n` untied ranks.
+
+    `min(1, 2·min(P(W⁺ ≤ w), P(W⁺ ≥ w)))` under the null that every sign
+    pattern is equally likely; the subset-sum counts are exact integers.
     """
+    top = n * (n + 1) // 2
+    counts = [1] + [0] * top
+    for rank in range(1, n + 1):
+        for total in range(top, rank - 1, -1):
+            counts[total] += counts[total - rank]
+    lower = sum(counts[: w_plus + 1])
+    upper = sum(counts[w_plus:])
+    return min(2.0 * min(lower, upper) / 2**n, 1.0)
+
+
+def normal_p(n, w_plus, tie_term):
+    """Two-sided normal-approximation p-value with tie and continuity correction.
+
+    The correction is scipy's `0.5·sign(deviation)` with `sign(0) = 0`, so `W⁺`
+    at its null mean gives `p = 1`.
+    """
+    mean = n * (n + 1) / 4.0
+    variance = n * (n + 1) * (2 * n + 1) / 24.0 - tie_term / 48.0
+    deviation = w_plus - mean
+    corrected = deviation - math.copysign(0.5, deviation) * (deviation != 0.0)
+    z = abs(corrected / math.sqrt(variance))
+    return min(math.erfc(z / math.sqrt(2.0)), 1.0)
+
+
+def signed_rank_sums(kept):
+    """`(W⁺, W⁻, Σ(t³ − t))` for non-zero `kept` sorted by `|d|`.
+
+    Each run of exactly equal `|d|` shares its average rank; a run of one adds
+    nothing to the tie term.
+    """
+    n = len(kept)
+    w_plus = w_minus = tie_term = 0.0
+    start = 0
+    while start < n:
+        end = start + 1
+        while end < n and abs(kept[end]) == abs(kept[start]):
+            end += 1
+        run = end - start
+        tie_term += run**3 - run
+        rank = (start + 1 + end) / 2.0
+        for d in kept[start:end]:
+            if d > 0.0:
+                w_plus += rank
+            else:
+                w_minus += rank
+        start = end
+    return w_plus, w_minus, tie_term
+
+
+def wilcoxon(diffs):
+    """The two-sided Wilcoxon signed-rank test on paired differences `diffs`.
+
+    Zero and non-finite differences are dropped first (scipy's
+    `zero_method="wilcox"`); `|d|` gets average ranks over exact ties. With at
+    most `EXACT_MAX_N` non-zero differences and no tie the p-value is exact,
+    otherwise it is the normal approximation; with none left, `p = 1`.
+    """
+    kept = sorted((d for d in diffs if math.isfinite(d) and d != 0.0), key=abs)
+    n = len(kept)
+    w_plus, w_minus, tie_term = signed_rank_sums(kept)
+    if n == 0:
+        method, p_value = "none", 1.0
+    elif n <= EXACT_MAX_N and tie_term == 0.0:
+        # Untied ranks are 1..=n, so W⁺ is an integer.
+        method, p_value = "exact", exact_p(n, int(w_plus))
+    else:
+        method, p_value = "normal", normal_p(n, w_plus, tie_term)
+    return {
+        "n_nonzero": n,
+        "w_plus": w_plus,
+        "w_minus": w_minus,
+        "p_value": p_value,
+        "method": method,
+    }
+
+
+def problem_outcome(paired):
+    """Whether one problem's seed-paired comparison is `won`, `lost` or neither.
+
+    The promotion rule ("loses no problem to the current default (paired Wilcoxon, α = 0.05)
+    and wins at least half") names the test for a loss but not for a win, and
+    the Rust MO suite reports the same two numbers per comparison (win rate,
+    Wilcoxon) without a verdict. Read here as: a problem is **lost** when the
+    two-sided test rejects at `p < ALPHA` and the arm's rank sum is the smaller
+    one (`W⁺ < W⁻`, the arm is worse); it is **won** otherwise when the
+    suite's paired win rate, ties counting half, is above one half. A win
+    cannot require significance: the two-seed suite has exact `p ≥ 0.5`.
+    """
+    test = paired["wilcoxon"]
+    if test["p_value"] < ALPHA and test["w_plus"] < test["w_minus"]:
+        return "lost"
+    if paired["win_rate"] is not None and paired["win_rate"] > 0.5:
+        return "won"
+    return "neither"
+
+
+def paired_comparison(arm, opponent):
+    """`stats.rs` `paired` for finals `arm[i]`, `opponent[i]` sharing seed `i`.
+
+    kurobako minimizes, so the difference is `opponent − arm` (positive when
+    the arm is better), the role Rust's larger-is-better `a − b` plays. An
+    empty comparison reports `None` where Rust has `NaN`, keeping JSON valid.
+    """
+    diffs = [b - a for a, b in zip(arm, opponent)]
+    seeds = len(diffs)
+    wins = sum(d > 0.0 for d in diffs)
+    losses = sum(d < 0.0 for d in diffs)
+    ties = seeds - wins - losses
+    ordered = sorted(diffs, key=lambda d: (math.isnan(d), d))
+    result = {
+        "seeds": seeds,
+        "wins": wins,
+        "losses": losses,
+        "ties": ties,
+        "win_rate": (wins + 0.5 * ties) / seeds if seeds else None,
+        "median_difference": (
+            (ordered[(seeds - 1) // 2] + ordered[seeds // 2]) / 2.0 if seeds else None
+        ),
+        "wilcoxon": wilcoxon(diffs),
+    }
+    result["outcome"] = problem_outcome(result)
+    return result
+
+
+def promotion_verdict(per_problem):
+    """The benchmark promotion verdict over `{problem: paired_comparison(...)}`.
+
+    Promoted only when the arm loses no problem and wins at least half of the
+    problems compared; with no problem compared there is nothing to promote.
+    """
+    won = sorted(p for p, paired in per_problem.items() if paired["outcome"] == "won")
+    lost = sorted(p for p, paired in per_problem.items() if paired["outcome"] == "lost")
+    problems = len(per_problem)
+    return {
+        "problems": problems,
+        "won": won,
+        "lost": lost,
+        "promoted": problems > 0 and not lost and 2 * len(won) >= problems,
+    }
+
+
+def record_paired_tests(paired_tests, problem, by_solver, seeds):
+    """Store each arm's `paired_comparison` against every opponent present.
+
+    The opponents and seeds are the paired win rates' own, so the test and the
+    verdict sit beside those win rates.
+    """
+    if not seeds:
+        return
+    for opponent in (BASELINE, BASELINE_FALLBACK, REFERENCE):
+        if opponent not in by_solver:
+            continue
+        theirs = [by_solver[opponent][seed] for seed in seeds]
+        for solver, values in by_solver.items():
+            if solver != opponent:
+                ours = [values[seed] for seed in seeds]
+                paired_tests[solver][opponent][problem] = paired_comparison(
+                    ours, theirs
+                )
+
+
+def _solvers_by_problem(summary, problems):
+    """The set of arms that ran each of `problems`."""
+    return {
+        p: {c["solver"] for c in summary["cells"].values() if c["problem"] == p}
+        for p in problems
+    }
+
+
+def _excluded_problems(summary):
+    """Problems kept out of the aggregate on purpose, with the recorded reason."""
+    return {
+        label: meta.get("aggregate_excluded_because", "reparameterization")
+        for label, meta in summary["problems"].items()
+        if not meta.get("aggregate", True)
+    }
+
+
+def _problem_sets(summary):
+    """The scored problems every arm ran, and why each other problem is left out."""
     scored = [
         p for p, meta in summary["problems"].items() if meta.get("aggregate", True)
     ]
-    present = {
-        p: {c["solver"] for c in summary["cells"].values() if c["problem"] == p}
-        for p in scored
-    }
+    present = _solvers_by_problem(summary, scored)
     everyone = set(summary["solvers"])
     common = sorted(p for p in scored if present[p] == everyone)
     omitted = {
         p: sorted(everyone - present[p]) for p in scored if present[p] != everyone
     }
-    for label, meta in summary["problems"].items():
-        if not meta.get("aggregate", True):
-            omitted[label] = meta.get(
-                "aggregate_excluded_because", "reparameterization"
-            )
+    omitted.update(_excluded_problems(summary))
+    return common, omitted
+
+
+def _paired_cells(summary, problem):
+    """Each arm's final value by seed on one problem, and the seeds all arms share."""
+    by_solver = {
+        c["solver"]: dict(zip(c["seeds"], c["finals"]))
+        for c in summary["cells"].values()
+        if c["problem"] == problem
+    }
+    seeds = sorted(set.intersection(*(set(v) for v in by_solver.values())))
+    return by_solver, seeds
+
+
+def _normalize_cell(cell, normalized) -> bool:
+    """Append each arm's place in one cell (0 best, 1 worst); True if all tied."""
+    low, high = min(cell.values()), max(cell.values())
+    if high == low:
+        # Every arm tied: the cell orders nothing. Scoring it would hand
+        # each arm a free best (0.0) or worst (1.0) place.
+        return True
+    for solver, value in cell.items():
+        normalized[solver].append((value - low) / (high - low))
+    return False
+
+
+def _count_wins(cell, wins, counts) -> None:
+    """Tally one cell's paired wins against each opponent, a tie counting half."""
+    for opponent in (BASELINE, BASELINE_FALLBACK, REFERENCE):
+        if opponent not in cell:
+            continue
+        for solver, value in cell.items():
+            if solver == opponent:
+                continue
+            counts[solver][opponent] += 1
+            if value < cell[opponent]:
+                wins[solver][opponent] += 1.0
+            elif value == cell[opponent]:
+                wins[solver][opponent] += 0.5
+
+
+def _score_seeds(by_solver, seeds, normalized, wins, counts) -> int:
+    """Score every seed-paired cell of one problem; return how many were tied."""
+    tied_cells = 0
+    for seed in seeds:
+        cell = {s: v[seed] for s, v in by_solver.items() if seed in v}
+        if not cell:
+            continue
+        if _normalize_cell(cell, normalized):
+            tied_cells += 1
+        _count_wins(cell, wins, counts)
+    return tied_cells
+
+
+def _mean_finals(by_solver, seeds):
+    """Each arm's mean final value over the shared seeds, none without seeds."""
+    if not seeds:
+        return {}
+    return {
+        solver: statistics.fmean(values[seed] for seed in seeds)
+        for solver, values in by_solver.items()
+    }
+
+
+def _append_average_ranks(means, ranks) -> None:
+    """Append each arm's rank by mean, tied arms sharing their average rank."""
+    # Average ranks, so an exact tie cannot be broken by solver name — two
+    # arms that are bit-identical on a problem (two unscrambled Sobol
+    # sequences are) must share a rank, not be ordered alphabetically.
+    order = sorted(means.items(), key=lambda kv: kv[1])
+    index = 0
+    while index < len(order):
+        stop = index
+        while stop + 1 < len(order) and order[stop + 1][1] == order[index][1]:
+            stop += 1
+        shared = statistics.fmean(range(index + 1, stop + 2))
+        for solver, _ in order[index : stop + 1]:
+            ranks[solver].append(shared)
+        index = stop + 1
+
+
+def _win_rates(wins, counts):
+    """One arm's paired win rate against each opponent it met."""
+    return {
+        opponent: wins[opponent] / counts[opponent]
+        for opponent in counts
+        if counts[opponent]
+    }
+
+
+def _is_deterministic(summary, solver) -> bool:
+    """Whether every repeat of the arm landed on the same final value."""
+    finals_sd = [
+        c["sd_final"] for c in summary["cells"].values() if c["solver"] == solver
+    ]
+    return bool(finals_sd) and all(sd == 0.0 for sd in finals_sd)
+
+
+def _solver_stats(summary, solver, normalized, ranks, wins, counts, paired_tests):
+    """One arm's cross-problem aggregate from its per-cell tallies."""
+    return {
+        "normalized": statistics.fmean(normalized) if normalized else None,
+        "mean_rank": statistics.fmean(ranks) if ranks else None,
+        "win_rate": _win_rates(wins, counts),
+        # An arm whose every repeat lands on the same value is not "reliable";
+        # it is unseeded (an unscrambled QMC sequence ignores the seed), so
+        # its repeats are one sample shown n times.
+        "deterministic": _is_deterministic(summary, solver),
+        # Per-opponent, per-problem seed-paired test and benchmark promotion verdict.
+        "paired_tests": {
+            opponent: dict(by_problem) for opponent, by_problem in paired_tests.items()
+        },
+        "promotion": {
+            opponent: promotion_verdict(by_problem)
+            for opponent, by_problem in paired_tests.items()
+        },
+    }
+
+
+def aggregate(summary):
+    """Cross-problem aggregates per solver, over the problems every arm ran.
+
+    Returns `(per-solver stats, the problem set used, the problems left out)`.
+    """
+    common, omitted = _problem_sets(summary)
 
     normalized = defaultdict(list)
     ranks = defaultdict(list)
     wins = defaultdict(lambda: defaultdict(float))
     counts = defaultdict(lambda: defaultdict(int))
+    paired_tests = defaultdict(lambda: defaultdict(dict))
     tied_cells = 0
 
     for problem in common:
-        by_solver = {
-            c["solver"]: dict(zip(c["seeds"], c["finals"]))
-            for c in summary["cells"].values()
-            if c["problem"] == problem
-        }
-        seeds = sorted(set.intersection(*(set(v) for v in by_solver.values())))
-
-        for seed in seeds:
-            cell = {s: v[seed] for s, v in by_solver.items() if seed in v}
-            if not cell:
-                continue
-            low, high = min(cell.values()), max(cell.values())
-            if high == low:
-                # Every arm tied: the cell orders nothing. Scoring it would hand
-                # each arm a free best (0.0) or worst (1.0) place.
-                tied_cells += 1
-            else:
-                for solver, value in cell.items():
-                    normalized[solver].append((value - low) / (high - low))
-            for opponent in (BASELINE, BASELINE_FALLBACK, REFERENCE):
-                if opponent not in cell:
-                    continue
-                for solver, value in cell.items():
-                    if solver == opponent:
-                        continue
-                    counts[solver][opponent] += 1
-                    if value < cell[opponent]:
-                        wins[solver][opponent] += 1.0
-                    elif value == cell[opponent]:
-                        wins[solver][opponent] += 0.5
-
-        # Average ranks, so an exact tie cannot be broken by solver name — two
-        # arms that are bit-identical on a problem (two unscrambled Sobol
-        # sequences are) must share a rank, not be ordered alphabetically.
-        means = (
-            {
-                solver: statistics.fmean(values[seed] for seed in seeds)
-                for solver, values in by_solver.items()
-            }
-            if seeds
-            else {}
-        )
-        order = sorted(means.items(), key=lambda kv: kv[1])
-        index = 0
-        while index < len(order):
-            stop = index
-            while stop + 1 < len(order) and order[stop + 1][1] == order[index][1]:
-                stop += 1
-            shared = statistics.fmean(range(index + 1, stop + 2))
-            for solver, _ in order[index : stop + 1]:
-                ranks[solver].append(shared)
-            index = stop + 1
+        by_solver, seeds = _paired_cells(summary, problem)
+        record_paired_tests(paired_tests, problem, by_solver, seeds)
+        tied_cells += _score_seeds(by_solver, seeds, normalized, wins, counts)
+        _append_average_ranks(_mean_finals(by_solver, seeds), ranks)
 
     out = {}
     for solver in summary["solvers"]:
-        finals_sd = [
-            c["sd_final"] for c in summary["cells"].values() if c["solver"] == solver
-        ]
-        out[solver] = {
-            "normalized": (
-                statistics.fmean(normalized[solver]) if normalized[solver] else None
-            ),
-            "mean_rank": statistics.fmean(ranks[solver]) if ranks[solver] else None,
-            "win_rate": {
-                opponent: wins[solver][opponent] / counts[solver][opponent]
-                for opponent in counts[solver]
-                if counts[solver][opponent]
-            },
-            # An arm whose every repeat lands on the same value is not "reliable";
-            # it is unseeded (an unscrambled QMC sequence ignores the seed), so
-            # its repeats are one sample shown n times.
-            "deterministic": bool(finals_sd) and all(sd == 0.0 for sd in finals_sd),
-        }
+        out[solver] = _solver_stats(
+            summary,
+            solver,
+            normalized[solver],
+            ranks[solver],
+            wins[solver],
+            counts[solver],
+            paired_tests[solver],
+        )
     return out, common, omitted, tied_cells
 
 
@@ -658,8 +1019,9 @@ CAVEATS = [
     "Solver time is ask+tell only, and the arms pay different harness costs: kurobako's own "
     "random solver runs in-process, atune's arms are a subprocess exchanging JSON lines, and "
     "the Optuna arms add a Python round-trip per message. It is reported, never ranked on.",
-    "No confidence intervals and no significance tests: the aggregates are point estimates over "
-    "the repeats shown.",
+    "No confidence intervals: the aggregates are point estimates over the repeats shown. The "
+    "only significance test is the per-problem Wilcoxon signed-rank test behind the "
+    "promotion verdict, run against the baseline and the reference arm only.",
 ]
 
 
@@ -673,61 +1035,27 @@ def svg_curve(summary, problem, colors, width=520, height=260):
     negative optima) would distort the very shape the plot is there to show, so
     the scale is chosen per problem and named in the corner instead.
     """
-    series = {
-        cell["solver"]: [v for v in cell["mean_curve"]]
-        for cell in summary["cells"].values()
-        if cell["problem"] == problem
-    }
+    series = _curve_series(summary, problem)
     if not series:
         return ""
     span = max(len(c) for c in series.values())
-    flat = [v for c in series.values() for v in c if v is not None and math.isfinite(v)]
+    flat = [v for c in series.values() for v in c if _plottable(v)]
     if not flat:
         return ""
     low, high = min(flat), max(flat)
     logarithmic = low > 0 and high / low > 100
-
-    def transform(value):
-        return math.log10(max(value, 1e-300)) if logarithmic else value
-
-    def invert(position):
-        return 10**position if logarithmic else position
-
-    top, bottom = transform(high), transform(low)
-    if top == bottom:
-        top, bottom = bottom + 1.0, bottom - 1.0
+    top, bottom = _axis_extent(low, high, logarithmic)
     pad_l, pad_r, pad_t, pad_b = 46, 8, 12, 26
     plot_w, plot_h = width - pad_l - pad_r, height - pad_t - pad_b
-
-    def point(index, value):
-        x = pad_l + (plot_w * index / max(span - 1, 1))
-        y = pad_t + plot_h * (1 - (transform(value) - bottom) / (top - bottom))
-        return f"{x:.1f},{y:.1f}"
+    frame = (pad_l, pad_t, plot_w, plot_h, top, bottom, logarithmic)
 
     parts = [
         f'<svg viewBox="0 0 {width} {height}" role="img" '
         f'aria-label="mean best value over repeats vs trial number for {problem}">',
         f'<rect x="{pad_l}" y="{pad_t}" width="{plot_w}" height="{plot_h}" class="frame"/>',
     ]
-    for fraction in (0.0, 0.5, 1.0):
-        y = pad_t + plot_h * fraction
-        value = invert(top - (top - bottom) * fraction)
-        parts.append(
-            f'<line x1="{pad_l}" y1="{y:.1f}" x2="{pad_l + plot_w}" y2="{y:.1f}" class="grid"/>'
-        )
-        parts.append(
-            f'<text x="{pad_l - 5}" y="{y + 3:.1f}" class="tick" text-anchor="end">{value:.3g}</text>'
-        )
-    for solver, curve in sorted(series.items()):
-        path = " ".join(
-            point(i, v)
-            for i, v in enumerate(curve)
-            if v is not None and math.isfinite(v)
-        )
-        if path:
-            parts.append(
-                f'<polyline points="{path}" fill="none" stroke="{colors[solver]}" stroke-width="1.6"/>'
-            )
+    parts.extend(_svg_grid(frame))
+    parts.extend(_svg_polylines(series, colors, frame, span))
     parts.append(
         f'<text x="{pad_l + plot_w / 2:.0f}" y="{height - 6}" class="tick" '
         f'text-anchor="middle">trial</text>'
@@ -740,6 +1068,74 @@ def svg_curve(summary, problem, colors, width=520, height=260):
     return "".join(parts)
 
 
+def _curve_series(summary, problem):
+    """Each arm's mean best-so-far curve on one problem."""
+    return {
+        cell["solver"]: [v for v in cell["mean_curve"]]
+        for cell in summary["cells"].values()
+        if cell["problem"] == problem
+    }
+
+
+def _plottable(value):
+    return value is not None and math.isfinite(value)
+
+
+def _axis_transform(value, logarithmic):
+    return math.log10(max(value, 1e-300)) if logarithmic else value
+
+
+def _axis_invert(position, logarithmic):
+    return 10**position if logarithmic else position
+
+
+def _axis_extent(low, high, logarithmic):
+    """The transformed (top, bottom) of the y axis, widened when degenerate."""
+    top, bottom = _axis_transform(high, logarithmic), _axis_transform(low, logarithmic)
+    if top == bottom:
+        top, bottom = bottom + 1.0, bottom - 1.0
+    return top, bottom
+
+
+def _svg_grid(frame):
+    """Three horizontal grid lines with their tick labels."""
+    pad_l, pad_t, plot_w, plot_h, top, bottom, logarithmic = frame
+    parts = []
+    for fraction in (0.0, 0.5, 1.0):
+        y = pad_t + plot_h * fraction
+        value = _axis_invert(top - (top - bottom) * fraction, logarithmic)
+        parts.append(
+            f'<line x1="{pad_l}" y1="{y:.1f}" x2="{pad_l + plot_w}" y2="{y:.1f}" class="grid"/>'
+        )
+        parts.append(
+            f'<text x="{pad_l - 5}" y="{y + 3:.1f}" class="tick" text-anchor="end">{value:.3g}</text>'
+        )
+    return parts
+
+
+def _svg_point(index, value, frame, span):
+    pad_l, pad_t, plot_w, plot_h, top, bottom, logarithmic = frame
+    x = pad_l + (plot_w * index / max(span - 1, 1))
+    y = pad_t + plot_h * (
+        1 - (_axis_transform(value, logarithmic) - bottom) / (top - bottom)
+    )
+    return f"{x:.1f},{y:.1f}"
+
+
+def _svg_polylines(series, colors, frame, span):
+    """One polyline per arm with at least one plottable point, sorted by arm."""
+    parts = []
+    for solver, curve in sorted(series.items()):
+        path = " ".join(
+            _svg_point(i, v, frame, span) for i, v in enumerate(curve) if _plottable(v)
+        )
+        if path:
+            parts.append(
+                f'<polyline points="{path}" fill="none" stroke="{colors[solver]}" stroke-width="1.6"/>'
+            )
+    return parts
+
+
 def ordered_solvers(summary, agg):
     return sorted(
         summary["solvers"],
@@ -748,10 +1144,8 @@ def ordered_solvers(summary, agg):
 
 
 def _public_provenance_lines(summary, source_digest, source_path):
-    provenance = summary.get("provenance", {})
-    provenance = provenance if isinstance(provenance, dict) else {}
-    run = provenance.get("run", {})
-    run = run if isinstance(run, dict) else {}
+    provenance = _dict_or_empty(summary.get("provenance", {}))
+    run = _dict_or_empty(provenance.get("run", {}))
     run_parts = [part for part in (run.get("date"), run.get("commit")) if part]
     run_stamp = " at commit ".join(run_parts) if run_parts else "unknown"
     provenance_json = json.dumps(
@@ -759,44 +1153,8 @@ def _public_provenance_lines(summary, source_digest, source_path):
         sort_keys=True,
         separators=(",", ":"),
     )
-    environment = provenance.get("environment")
-    environment = environment if isinstance(environment, dict) else {}
-    python_environment = environment.get("python")
-    python_environment = (
-        python_environment if isinstance(python_environment, dict) else {}
-    )
-    package_environment = environment.get("packages")
-    package_environment = (
-        package_environment if isinstance(package_environment, dict) else {}
-    )
-
-    def available(value):
-        return value if value is not None and value != "" else "unavailable"
-
-    environment_json = json.dumps(
-        {
-            "schema": available(environment.get("schema")),
-            "timestamp_utc": available(environment.get("timestamp_utc")),
-            "git_sha": available(environment.get("git_sha")),
-            "git_dirty": available(environment.get("git_dirty")),
-            "os": available(environment.get("os")),
-            "arch": available(environment.get("arch")),
-            "kernel": available(environment.get("kernel")),
-            "cpu_model": available(environment.get("cpu_model")),
-            "cpu_count": available(environment.get("cpu_count")),
-            "rust_toolchain": available(environment.get("rust_toolchain")),
-            "python": {
-                "executable": available(python_environment.get("executable")),
-                "version": available(python_environment.get("version")),
-            },
-            "packages": {
-                name: available(package_environment.get(name))
-                for name in PROVENANCE_PACKAGES
-            },
-            "kurobako_binary": available(environment.get("kurobako_binary")),
-        },
-        sort_keys=True,
-        separators=(",", ":"),
+    environment_json = _public_environment_json(
+        _dict_or_empty(provenance.get("environment"))
     )
     return [
         f"<!-- Source artifact: `{source_path}` -->",
@@ -805,6 +1163,45 @@ def _public_provenance_lines(summary, source_digest, source_path):
         f"<!-- Artifact provenance: {provenance_json} -->",
         f"<!-- Environment provenance: {environment_json} -->",
     ]
+
+
+def _dict_or_empty(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _available(value):
+    return value if value is not None and value != "" else "unavailable"
+
+
+def _public_environment_json(environment):
+    """The environment provenance with every missing fact labelled unavailable."""
+    python_environment = _dict_or_empty(environment.get("python"))
+    package_environment = _dict_or_empty(environment.get("packages"))
+    return json.dumps(
+        {
+            "schema": _available(environment.get("schema")),
+            "timestamp_utc": _available(environment.get("timestamp_utc")),
+            "git_sha": _available(environment.get("git_sha")),
+            "git_dirty": _available(environment.get("git_dirty")),
+            "os": _available(environment.get("os")),
+            "arch": _available(environment.get("arch")),
+            "kernel": _available(environment.get("kernel")),
+            "cpu_model": _available(environment.get("cpu_model")),
+            "cpu_count": _available(environment.get("cpu_count")),
+            "rust_toolchain": _available(environment.get("rust_toolchain")),
+            "python": {
+                "executable": _available(python_environment.get("executable")),
+                "version": _available(python_environment.get("version")),
+            },
+            "packages": {
+                name: _available(package_environment.get(name))
+                for name in PROVENANCE_PACKAGES
+            },
+            "kurobako_binary": _available(environment.get("kurobako_binary")),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
 
 
 def _render_public_table(
@@ -923,13 +1320,22 @@ def _replace_public_block(document, generated, begin, end, header, headings):
     if begin_count or end_count:
         if begin_count != 1 or end_count != 1:
             raise ValueError("benchmark table markers must occur exactly once")
-        start = document.index(begin)
-        end_marker = document.find(end, start)
-        if end_marker < 0:
-            raise ValueError("benchmark table markers are out of order")
-        finish = end_marker + len(end)
-        return document[:start] + generated + document[finish:]
+        return _replace_marked_block(document, generated, begin, end)
+    return _replace_unmarked_table(document, generated, header, headings)
 
+
+def _replace_marked_block(document, generated, begin, end):
+    """Swap the text from `begin` through `end` for the rendered block."""
+    start = document.index(begin)
+    end_marker = document.find(end, start)
+    if end_marker < 0:
+        raise ValueError("benchmark table markers are out of order")
+    finish = end_marker + len(end)
+    return document[:start] + generated + document[finish:]
+
+
+def _replace_unmarked_table(document, generated, header, headings):
+    """Bootstrap: swap the first `header` table after the last heading found."""
     heading_end = max(
         (
             document.find(heading) + len(heading)
@@ -942,16 +1348,22 @@ def _replace_public_block(document, generated, begin, end, header, headings):
     if table_start < 0:
         raise ValueError(f"documentation has no table for {header!r}")
 
-    table_end = table_start
-    for line in document[table_start:].splitlines(keepends=True):
-        if not line.startswith("|"):
-            break
-        table_end += len(line)
+    table_end = _table_end(document, table_start)
     suffix = document[table_end:]
     separator = (
         "\n" if suffix.startswith("\n") and not suffix.startswith("\n\n") else ""
     )
     return document[:table_start] + generated + separator + suffix
+
+
+def _table_end(document, table_start):
+    """The offset just past the run of `|` lines starting at `table_start`."""
+    table_end = table_start
+    for line in document[table_start:].splitlines(keepends=True):
+        if not line.startswith("|"):
+            break
+        table_end += len(line)
+    return table_end
 
 
 def public_benchmark_tables_match(document: str, generated_blocks: dict) -> bool:
@@ -1205,31 +1617,68 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:.9em; 
 """
 
 
-def render_html(summary, agg, common, omitted, tied, meta) -> str:
-    colors = {
-        s: PALETTE[i % len(PALETTE)] for i, s in enumerate(sorted(summary["solvers"]))
-    }
-    base = baseline_arm(summary)
-    atune_arms = sum(1 for s in summary["solvers"] if s.startswith("atune-"))
-    optuna_arms = sorted(s for s in summary["solvers"] if s.startswith("optuna-"))
+def _verdict_cell(verdict):
+    """One verdict as a table cell: `promote` or `no`, with its counts."""
+    if verdict is None:
+        return "—"
+    return "{word} (won {won}/{problems}, lost {lost})".format(
+        word="promote" if verdict["promoted"] else "no",
+        won=len(verdict["won"]),
+        problems=verdict["problems"],
+        lost=len(verdict["lost"]),
+    )
 
-    rows = []
-    for solver in ordered_solvers(summary, agg):
-        a = agg[solver]
-        vs_base = a["win_rate"].get(base)
-        vs_ref = a["win_rate"].get(REFERENCE)
-        rows.append(
-            "<tr><td><code>{s}</code></td><td>{n}</td><td>{r}</td><td>{b}</td><td>{f}</td>"
-            "<td>{note}</td></tr>".format(
-                s=solver,
-                n="—" if a["normalized"] is None else f"{a['normalized']:.3f}",
-                r="—" if a["mean_rank"] is None else f"{a['mean_rank']:.2f}",
-                b="—" if vs_base is None else f"{vs_base:.0%}",
-                f="—" if vs_ref is None else f"{vs_ref:.0%}",
-                note="deterministic — ignores the seed" if a["deterministic"] else "",
-            )
+
+def _aggregate_row(solver, stats, base):
+    """One arm's cross-problem aggregate as a table row."""
+    vs_base = stats["win_rate"].get(base)
+    vs_ref = stats["win_rate"].get(REFERENCE)
+    return (
+        "<tr><td><code>{s}</code></td><td>{n}</td><td>{r}</td><td>{b}</td><td>{f}</td>"
+        "<td>{note}</td></tr>".format(
+            s=solver,
+            n="—" if stats["normalized"] is None else f"{stats['normalized']:.3f}",
+            r="—" if stats["mean_rank"] is None else f"{stats['mean_rank']:.2f}",
+            b="—" if vs_base is None else f"{vs_base:.0%}",
+            f="—" if vs_ref is None else f"{vs_ref:.0%}",
+            note="deterministic — ignores the seed" if stats["deterministic"] else "",
         )
+    )
 
+
+def _verdict_rows(summary, agg, base):
+    """The verdict table body, one row per arm."""
+    return "".join(
+        "<tr><td><code>{s}</code></td><td>{b}</td><td>{f}</td></tr>".format(
+            s=solver,
+            b=_verdict_cell(agg[solver]["promotion"].get(base)),
+            f=_verdict_cell(agg[solver]["promotion"].get(REFERENCE)),
+        )
+        for solver in ordered_solvers(summary, agg)
+    )
+
+
+def _plot_card(summary, problem, cells, colors):
+    """One problem's convergence card: its plot and its top four arms."""
+    aggregated = summary["problems"][problem].get("aggregate", True)
+    table = "".join(
+        f"<tr><td><code>{c['solver']}</code></td>"
+        f"<td>{c['mean_final']:.5g} ± {c['sd_final']:.2g}</td></tr>"
+        for c in cells[:4]
+    )
+    sub = f"mean of {cells[0]['repeats']} repeats" + (
+        "" if aggregated else " — reparameterization, not in the aggregate"
+    )
+    return (
+        f'<div class="card"><h3>{problem}</h3><p class="sub">{sub}</p>'
+        f"{svg_curve(summary, problem, colors)}"
+        f'<div class="scroll"><table><thead><tr><th>top arms</th><th>best (mean ± sd)</th></tr>'
+        f"</thead><tbody>{table}</tbody></table></div></div>"
+    )
+
+
+def _plot_cards(summary, colors):
+    """The convergence card of every problem that has a cell, by problem name."""
     plots = []
     for problem in sorted(summary["problems"]):
         cells = sorted(
@@ -1238,27 +1687,13 @@ def render_html(summary, agg, common, omitted, tied, meta) -> str:
         )
         if not cells:
             continue
-        aggregated = summary["problems"][problem].get("aggregate", True)
-        table = "".join(
-            f"<tr><td><code>{c['solver']}</code></td>"
-            f"<td>{c['mean_final']:.5g} ± {c['sd_final']:.2g}</td></tr>"
-            for c in cells[:4]
-        )
-        sub = f"mean of {cells[0]['repeats']} repeats" + (
-            "" if aggregated else " — reparameterization, not in the aggregate"
-        )
-        plots.append(
-            f'<div class="card"><h3>{problem}</h3><p class="sub">{sub}</p>'
-            f"{svg_curve(summary, problem, colors)}"
-            f'<div class="scroll"><table><thead><tr><th>top arms</th><th>best (mean ± sd)</th></tr>'
-            f"</thead><tbody>{table}</tbody></table></div></div>"
-        )
+        plots.append(_plot_card(summary, problem, cells, colors))
+    return "".join(plots)
 
-    legend = "".join(
-        f'<span><i class="swatch" style="background:{colors[s]}"></i><code>{s}</code></span>'
-        for s in sorted(summary["solvers"])
-    )
-    left_out = "".join(
+
+def _left_out_items(omitted):
+    """Each problem left out of the aggregate as a list item, with the reason."""
+    return "".join(
         "<li><code>{p}</code> — {why}</li>".format(
             p=problem,
             why=(
@@ -1269,12 +1704,51 @@ def render_html(summary, agg, common, omitted, tied, meta) -> str:
         )
         for problem, why in sorted(omitted.items())
     )
-    caveats = "".join(f"<li>{c}</li>" for c in CAVEATS)
-    reference = (
+
+
+def _reference_arms(summary):
+    """The Optuna reference arms the lede cites, or why the run has none."""
+    optuna_arms = sorted(s for s in summary["solvers"] if s.startswith("optuna-"))
+    return (
         ", ".join(f"<code>{s}</code>" for s in optuna_arms)
         if optuna_arms
         else "no Optuna reference arm (this run had no Python environment)"
     )
+
+
+def _run_stamp(meta):
+    """The lede's closing run date and commit, when the run recorded them."""
+    return (
+        (f" Run {meta['run_date']}" if meta["run_date"] else "")
+        + (
+            f" at commit <code>{meta['run_commit']}</code>"
+            if meta["run_commit"]
+            else ""
+        )
+        + ("." if meta["run_date"] or meta["run_commit"] else "")
+    )
+
+
+def render_html(summary, agg, common, omitted, tied, meta) -> str:
+    colors = {
+        s: PALETTE[i % len(PALETTE)] for i, s in enumerate(sorted(summary["solvers"]))
+    }
+    base = baseline_arm(summary)
+    atune_arms = sum(1 for s in summary["solvers"] if s.startswith("atune-"))
+    rows = "".join(
+        _aggregate_row(solver, agg[solver], base)
+        for solver in ordered_solvers(summary, agg)
+    )
+    verdicts = _verdict_rows(summary, agg, base)
+    plots = _plot_cards(summary, colors)
+    legend = "".join(
+        f'<span><i class="swatch" style="background:{colors[s]}"></i><code>{s}</code></span>'
+        for s in sorted(summary["solvers"])
+    )
+    left_out = _left_out_items(omitted)
+    caveats = "".join(f"<li>{c}</li>" for c in CAVEATS)
+    reference = _reference_arms(summary)
+    stamp = _run_stamp(meta)
 
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -1287,10 +1761,7 @@ def render_html(summary, agg, common, omitted, tied, meta) -> str:
 (Optuna {meta['optuna_version']}), run through Optuna's own benchmark harness
 (<code>kurobako {meta['kurobako_version']}</code>) on {len(summary['problems'])} problems &times;
 {meta['repeats']} repeats at a budget of {meta['budget']} trials. Lower is better everywhere;
-every arm of a given (problem, repeat) sees the same seed, so the comparisons are paired.{
-    f" Run {meta['run_date']}" if meta['run_date'] else ""}{
-    f" at commit <code>{meta['run_commit']}</code>" if meta['run_commit'] else ""}{
-    "." if meta['run_date'] or meta['run_commit'] else ""}</p>
+every arm of a given (problem, repeat) sees the same seed, so the comparisons are paired.{stamp}</p>
 
 <h2>Cross-problem aggregate</h2>
 <p class="lede">Over the {len(common)} problems every arm ran. <code>normalized</code> is 0 for the
@@ -1300,12 +1771,22 @@ ordering them by name; win rates are paired by seed, a tie counting as half.</p>
 <thead><tr><th>Arm</th><th>normalized (0 = best)</th><th>mean rank</th>
 <th>win rate vs <code>{base}</code></th><th>win rate vs <code>{REFERENCE}</code></th>
 <th></th></tr></thead>
-<tbody>{''.join(rows)}</tbody></table></div>
+<tbody>{rows}</tbody></table></div>
 <div class="note">Left out of the aggregate:<ul>{left_out or '<li>nothing</li>'}</ul></div>
+
+<h2>Promotion verdict</h2>
+<p class="lede">Per problem, a two-sided Wilcoxon signed-rank test on the seed-paired
+differences: a problem is lost when the arm is worse at <code>p &lt; {ALPHA}</code> and won
+when its paired win rate is above one half. An arm is promoted over an opponent only if it
+loses no problem and wins at least half of them.</p>
+<div class="scroll"><table>
+<thead><tr><th>Arm</th><th>vs <code>{base}</code></th><th>vs <code>{REFERENCE}</code></th>
+</tr></thead>
+<tbody>{verdicts}</tbody></table></div>
 
 <h2>Convergence</h2>
 <div class="legend">{legend}</div>
-<div class="grid-plots">{''.join(plots)}</div>
+<div class="grid-plots">{plots}</div>
 
 <h2>How to read this</h2>
 <div class="note"><ul>{caveats}</ul></div>
@@ -1328,37 +1809,45 @@ def build_meta(summary, args) -> dict:
     """
     provenance = summary.get("provenance", {})
     seeds = provenance.get("seeds") or []
-    optuna = ""
-    for solver, version in provenance.get("solver_versions", {}).items():
-        if solver.startswith("optuna-") and "optuna=" in version:
-            optuna = version.split("optuna=")[1].split(",")[0].strip()
-            break
+    optuna = _optuna_version(provenance.get("solver_versions", {}))
     repeats = max((c["repeats"] for c in summary["cells"].values()), default=0)
     # The run stamp persisted by main() at distil time wins over the command
     # line, so a `--summary` replay keeps the original run's identity.
     run = provenance.get("run", {})
-    environment = provenance.get("environment")
-    if isinstance(environment, dict):
-        kuroba_version = environment.get("kurobako_binary") or "(unavailable)"
-    else:
-        # Historical summaries predate environment provenance. Preserve their
-        # measured values, but do not recover a harness version from a CLI
-        # default that was never persisted in the artifact.
-        kuroba_version = "(unavailable)"
     return {
         "repeats": repeats,
-        "seed_range": (
-            f"{seeds[0]}–{seeds[-1]}"
-            if len(seeds) > 1
-            else (str(seeds[0]) if seeds else "?")
-        ),
+        "seed_range": _seed_range(seeds),
         "budget": ", ".join(str(b) for b in summary["budget"]),
-        "kurobako_version": kuroba_version,
+        "kurobako_version": _harness_version(provenance.get("environment")),
         "problem_versions": ", ".join(provenance.get("problem_versions") or ["?"]),
         "optuna_version": optuna or "(absent)",
         "run_date": run.get("date") or args.run_date,
         "run_commit": run.get("commit") or args.commit,
     }
+
+
+def _optuna_version(solver_versions):
+    """The Optuna version the first Optuna arm's bridge reported, else `""`."""
+    for solver, version in solver_versions.items():
+        if solver.startswith("optuna-") and "optuna=" in version:
+            return version.split("optuna=")[1].split(",")[0].strip()
+    return ""
+
+
+def _harness_version(environment):
+    """The measured kurobako version, or `(unavailable)`."""
+    if isinstance(environment, dict):
+        return environment.get("kurobako_binary") or "(unavailable)"
+    # Historical summaries predate environment provenance. Preserve their
+    # measured values, but do not recover a harness version from a CLI
+    # default that was never persisted in the artifact.
+    return "(unavailable)"
+
+
+def _seed_range(seeds):
+    if len(seeds) > 1:
+        return f"{seeds[0]}–{seeds[-1]}"
+    return str(seeds[0]) if seeds else "?"
 
 
 def distil_studies(result_path: Path, out: Path) -> dict:
@@ -1375,7 +1864,7 @@ def distil_studies(result_path: Path, out: Path) -> dict:
     return summary
 
 
-def main() -> None:
+def _argument_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--result", type=Path, help="raw kurobako run output")
     parser.add_argument(
@@ -1436,34 +1925,15 @@ def main() -> None:
         help="the measured tree's commit (append `+dirty` when the worktree "
         "was not clean), stamped for the same reason as --run-date",
     )
+    return parser
+
+
+def main() -> None:
+    parser = _argument_parser()
     args = parser.parse_args()
 
     if args.check or args.write:
-        if args.result or not args.summary:
-            parser.error("--check/--write require --summary and do not accept --result")
-        artifact_dir = args.out or args.summary.parent
-        if args.write:
-            write_generated_outputs(
-                args.summary,
-                artifact_dir,
-                args.public_doc,
-            )
-            mismatches = []
-        else:
-            mismatches = generated_output_mismatches(
-                args.summary,
-                artifact_dir,
-                args.public_doc,
-            )
-        if mismatches:
-            raise SystemExit(
-                f"generated benchmark output drift: {', '.join(mismatches)}; "
-                f"run --write with --summary {args.summary}"
-            )
-        print(
-            f"{'updated' if args.write else 'checked'} generated benchmark outputs "
-            f"in {artifact_dir} and {args.public_doc} from {args.summary}"
-        )
+        _run_generated_outputs_mode(parser, args)
         return
 
     if not args.out:
@@ -1473,43 +1943,12 @@ def main() -> None:
 
     written = ["benchmark.html"]
     if args.result:
-        summary = distil_studies(args.result, args.out)
-        source_git_dirty = _UNSET
-        if args.source_git_dirty is not None:
-            source_git_dirty = {
-                "true": True,
-                "false": False,
-                "unknown": None,
-            }[args.source_git_dirty]
-        summary.setdefault("provenance", {})["environment"] = collect_provenance(
-            repo_root=args.repo_root,
-            environment=os.environ,
-            python_executable=args.python_executable,
-            kurobako_version=args.kurobako_version,
-            git_sha=(_UNSET if args.source_git_sha is None else args.source_git_sha),
-            git_dirty=source_git_dirty,
-        )
-        args.out.mkdir(parents=True, exist_ok=True)
-        # Persist the run stamp inside the summary, so a later `--summary`
-        # replay re-renders the pages with the ORIGINAL run's date and commit
-        # rather than the replay's.
-        if args.run_date or args.commit:
-            summary.setdefault("provenance", {})["run"] = {
-                "date": args.run_date,
-                "commit": args.commit,
-            }
-        (args.out / "summary.json").write_text(
-            json.dumps(summary, indent=1, sort_keys=True)
-        )
-        written.insert(0, "summary.json")
+        summary = _distil_with_provenance(args)
     elif args.summary:
-        source_bytes = args.summary.read_bytes()
-        summary = json.loads(source_bytes)
-        args.out.mkdir(parents=True, exist_ok=True)
-        (args.out / "summary.json").write_bytes(source_bytes)
-        written.insert(0, "summary.json")
+        summary = _copy_summary(args)
     else:
         raise AssertionError("validated --result/--summary above")
+    written.insert(0, "summary.json")
 
     agg, common, omitted, tied = aggregate(summary)
     meta = build_meta(summary, args)
@@ -1517,7 +1956,82 @@ def main() -> None:
         render_html(summary, agg, common, omitted, tied, meta)
     )
 
-    provenance = summary.get("provenance", {})
+    _warn_about_dropped_studies(summary.get("provenance", {}))
+    print(f"wrote {', '.join(str(args.out / name) for name in written)}")
+
+
+def _run_generated_outputs_mode(parser, args):
+    """`--check` or `--write`: every generated output against `--summary`."""
+    if args.result or not args.summary:
+        parser.error("--check/--write require --summary and do not accept --result")
+    artifact_dir = args.out or args.summary.parent
+    if args.write:
+        write_generated_outputs(
+            args.summary,
+            artifact_dir,
+            args.public_doc,
+        )
+        mismatches = []
+    else:
+        mismatches = generated_output_mismatches(
+            args.summary,
+            artifact_dir,
+            args.public_doc,
+        )
+    if mismatches:
+        raise SystemExit(
+            f"generated benchmark output drift: {', '.join(mismatches)}; "
+            f"run --write with --summary {args.summary}"
+        )
+    print(
+        f"{'updated' if args.write else 'checked'} generated benchmark outputs "
+        f"in {artifact_dir} and {args.public_doc} from {args.summary}"
+    )
+
+
+def _distil_with_provenance(args):
+    """Distil `--result`, stamp its provenance, and write `summary.json`."""
+    summary = distil_studies(args.result, args.out)
+    source_git_dirty = _UNSET
+    if args.source_git_dirty is not None:
+        source_git_dirty = {
+            "true": True,
+            "false": False,
+            "unknown": None,
+        }[args.source_git_dirty]
+    summary.setdefault("provenance", {})["environment"] = collect_provenance(
+        repo_root=args.repo_root,
+        environment=os.environ,
+        python_executable=args.python_executable,
+        kurobako_version=args.kurobako_version,
+        git_sha=(_UNSET if args.source_git_sha is None else args.source_git_sha),
+        git_dirty=source_git_dirty,
+    )
+    args.out.mkdir(parents=True, exist_ok=True)
+    # Persist the run stamp inside the summary, so a later `--summary`
+    # replay re-renders the pages with the ORIGINAL run's date and commit
+    # rather than the replay's.
+    if args.run_date or args.commit:
+        summary.setdefault("provenance", {})["run"] = {
+            "date": args.run_date,
+            "commit": args.commit,
+        }
+    (args.out / "summary.json").write_text(
+        json.dumps(summary, indent=1, sort_keys=True)
+    )
+    return summary
+
+
+def _copy_summary(args):
+    """Load `--summary` and copy its bytes unchanged into `--out`."""
+    source_bytes = args.summary.read_bytes()
+    summary = json.loads(source_bytes)
+    args.out.mkdir(parents=True, exist_ok=True)
+    (args.out / "summary.json").write_bytes(source_bytes)
+    return summary
+
+
+def _warn_about_dropped_studies(provenance):
     for label, count in (
         (
             "studies with a duplicate seed",
@@ -1531,7 +2045,6 @@ def main() -> None:
     ):
         if count:
             print(f"warning: {count} {label}")
-    print(f"wrote {', '.join(str(args.out / name) for name in written)}")
 
 
 if __name__ == "__main__":

@@ -51,6 +51,20 @@ pub(super) fn after_next_refresh(hook: impl FnOnce() + 'static) {
 
 #[cfg(test)]
 std::thread_local! {
+    /// Runs once immediately before a head rename, so a test can race the
+    /// publication with a takeover or an unlinked ticket.
+    static BEFORE_HEAD_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `hook` immediately before this thread's next head rename.
+#[cfg(test)]
+pub(super) fn before_next_head_rename(hook: impl FnOnce() + 'static) {
+    BEFORE_HEAD_RENAME.set(Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+std::thread_local! {
     /// Fails this thread's next post-compaction directory sync. No
     /// real filesystem fault fails that sync alone: the same directory is
     /// opened and synced before the rename, when its first data file is
@@ -68,6 +82,17 @@ pub(super) fn fail_next_compaction_dir_sync() {
 std::thread_local! {
     /// Heads this thread renamed into place: one per durable publication.
     static PUBLICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Reports `NotFound` after this thread's next head rename took effect.
+    static REPORT_RENAMED_HEAD_MISSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn report_next_head_rename_missing() {
+    REPORT_RENAMED_HEAD_MISSING.set(true);
 }
 
 /// The durable publications this thread made since the last call.
@@ -259,7 +284,7 @@ impl Log {
             bytes.extend(extent::json_line(&head)?);
             log.stage_head(&bytes, 0, lock)?;
             lock.assert_current()?;
-            log.publish_staged(lock, durability)?;
+            log.publish_staged(lock, durability, Some(&head))?;
         }
         log.read_header()?;
         limits.check_u64_journal_bytes(log.len()?)?;
@@ -652,7 +677,7 @@ impl Log {
         self.format = FORMAT_VERSION;
         self.applied = as_u64(self.header_line.len());
         self.ops = 0;
-        if last == 0 {
+        let committed = if last == 0 {
             self.limits.check_u64_journal_bytes(self.applied)?;
             let head = Head {
                 tip: None,
@@ -662,11 +687,12 @@ impl Log {
             let mut publication = self.header_line.as_bytes().to_vec();
             publication.extend(extent::json_line(&head)?);
             self.stage_head(&publication, 0, lock)?;
+            head
         } else {
-            self.stage_extent(&stream[old_header_len..], last, lock)?;
-        }
+            self.stage_extent(&stream[old_header_len..], last, lock)?
+        };
         lock.assert_current()?;
-        self.publish_staged(lock, durability)?;
+        self.publish_staged(lock, durability, Some(&committed))?;
         self.partial = 0;
         Ok(())
     }
@@ -1062,7 +1088,7 @@ impl Log {
             // Takeover unlinks this generation's pre-created ticket. Only the
             // bounded head is renamed; orphan data is never reader-visible.
             lock.assert_current()?;
-            self.publish_staged(lock, durability)?;
+            self.publish_staged(lock, durability, Some(&committed))?;
             self.adopt_committed(committed);
             Ok(())
         })();
@@ -1097,7 +1123,7 @@ impl Log {
     /// stale generation's ticket.
     #[cfg(test)]
     pub(super) fn publish_append(&mut self, lock: &FileLock) -> Result<()> {
-        self.publish_staged(lock, Durability::Record)
+        self.publish_staged(lock, Durability::Record, None)
     }
 
     /// Publishes a staged append while injecting the canonical-size lookup.
@@ -1130,7 +1156,7 @@ impl Log {
         Reconcile: FnOnce(&mut Self) -> Result<()>,
         Size: FnOnce(&Self) -> Result<u64>,
     {
-        self.publish_staged_with_observers(lock, Durability::Record, refresh, reconcile, size)
+        self.publish_staged_with_observers(lock, Durability::Record, None, refresh, reconcile, size)
     }
 
     /// Stages just the bounded head into the generation-bound ticket.
@@ -1309,7 +1335,7 @@ impl Log {
         let result = (|| {
             let committed = self.stage_extent_after(Some(&header_line), &payload, last, lock)?;
             lock.assert_current()?;
-            self.publish_staged(lock, durability)?;
+            self.publish_staged(lock, durability, Some(&committed))?;
             self.adopt_committed(committed);
             Ok(())
         })();
@@ -1396,10 +1422,16 @@ impl Log {
     }
 
     /// Atomically replaces the canonical journal with the staged image.
-    fn publish_staged(&mut self, lock: &FileLock, durability: Durability) -> Result<()> {
+    fn publish_staged(
+        &mut self,
+        lock: &FileLock,
+        durability: Durability,
+        committed: Option<&Head>,
+    ) -> Result<()> {
         self.publish_staged_with_observers(
             lock,
             durability,
+            committed,
             Self::refresh,
             Self::reconcile,
             Self::canonical_size,
@@ -1460,7 +1492,7 @@ impl Log {
             }
             let committed = self.stage_extent(suffix, image.ops, lock)?;
             lock.assert_current()?;
-            self.publish_staged(lock, durability)?;
+            self.publish_staged(lock, durability, Some(&committed))?;
             self.adopt_committed(committed);
             Ok(())
         })();
@@ -1481,6 +1513,7 @@ impl Log {
         self.publish_staged_with_observers(
             lock,
             Durability::Record,
+            None,
             Self::refresh,
             Self::reconcile,
             size,
@@ -1497,6 +1530,7 @@ impl Log {
         &mut self,
         lock: &FileLock,
         durability: Durability,
+        committed: Option<&Head>,
         refresh: Refresh,
         reconcile: Reconcile,
         size: Size,
@@ -1506,13 +1540,7 @@ impl Log {
         Reconcile: FnOnce(&mut Self) -> Result<()>,
         Size: FnOnce(&Self) -> Result<u64>,
     {
-        if let Err(error) = std::fs::rename(lock.append_ticket_path(), &self.path).map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
-                Error::LeaseLost
-            } else {
-                self.io("publishing the staged journal", &err)
-            }
-        }) {
+        if let Err(error) = self.rename_staged_head(lock, committed) {
             self.data = None;
             return Err(error);
         }
@@ -1564,6 +1592,59 @@ impl Log {
             );
         }
         Ok(())
+    }
+
+    /// Publishes the staged head, reconciling a missing-ticket response.
+    fn rename_staged_head(&mut self, lock: &FileLock, committed: Option<&Head>) -> Result<()> {
+        #[cfg(test)]
+        let report_missing = REPORT_RENAMED_HEAD_MISSING.replace(false);
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_HEAD_RENAME.take() {
+            hook();
+        }
+        let rename = std::fs::rename(lock.append_ticket_path(), &self.path);
+        #[cfg(test)]
+        let rename = if rename.is_ok() && report_missing {
+            Err(std::io::Error::from(ErrorKind::NotFound))
+        } else {
+            rename
+        };
+        match rename {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                self.reconcile_missing_head(lock, committed)
+            }
+            Err(error) => Err(self.io("publishing the staged journal", &error)),
+        }
+    }
+
+    /// Checks whether a missing-ticket response followed our own rename.
+    ///
+    /// A canonical head equal to the staged one means the rename committed
+    /// and only its reply was lost. Otherwise a lease that is no longer
+    /// current means a successor unlinked the ticket before the rename, so
+    /// nothing committed. With the lease still current, or its state
+    /// unreadable, the outcome is unknown.
+    fn reconcile_missing_head(&mut self, lock: &FileLock, committed: Option<&Head>) -> Result<()> {
+        let Some(expected) = committed else {
+            return Err(Error::LeaseLost);
+        };
+        let verified = Self::refresh(self).is_ok()
+            && self.head.as_ref().is_some_and(|observed| {
+                observed.tip == expected.tip
+                    && observed.ops == expected.ops
+                    && observed.bytes == expected.bytes
+            });
+        if verified {
+            Ok(())
+        } else if matches!(lock.assert_current(), Err(Error::LeaseLost)) {
+            Err(Error::LeaseLost)
+        } else {
+            Err(Error::OutcomeUncertain(format!(
+                "journal {}: head rename reported NotFound and the staged publication could not be verified; reopen before retrying",
+                self.path.display()
+            )))
+        }
     }
 
     /// Reopens the canonical path after a post-publication observer failure.

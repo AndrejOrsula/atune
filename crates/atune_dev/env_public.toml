@@ -96,7 +96,9 @@ internal = [
     "CHILD_RUN_ROOT",
     "CHILD_SLEEP_MS",
     "CHILD_STDERR",
+    "CHILD_STDERR_BYTES",
     "CHILD_STDOUT",
+    "CHILD_STDOUT_BYTES",
     "CHILD_SURVIVED",
     # The marker CI runners set; golden tests refuse to bless under it.
     "CI",

@@ -1305,6 +1305,66 @@ impl Study {
         Ok(dict)
     }
 
+    /// `atune doctor`'s advisory findings for this study, as the parsed
+    /// `atune doctor --format json` object.
+    ///
+    /// The dict has `completed`, `insufficient_data` and `findings` (each
+    /// `{parameter, message, fix, rule}`, with the rule's measurements tagged
+    /// by `rule["kind"]`), plus `unchecked` (`{kind, reason}`) when a rule did
+    /// not run. Below 8 completed trials `insufficient_data` is `True` and no
+    /// rule runs. Nothing is sampled, written or changed.
+    ///
+    /// `sampler` names the sampler the study runs with, spelled as `atune
+    /// doctor --sampler` spells it: `"random"`, `"tpe"`, `"qmc"`, `"grid"`,
+    /// `"nsga2"`, `"gp"` or `"cmaes"`. A study does not record its sampler, so
+    /// with `None` the sampler-mismatch and budget-starved rules are listed in
+    /// `unchecked` instead of guessed. Any other name raises `AtuneError`.
+    #[pyo3(signature = (sampler=None))]
+    fn diagnose<'py>(&self, py: Python<'py>, sampler: Option<&str>) -> PyResult<Bound<'py, PyAny>> {
+        self.ensure_owner()?;
+        let sampler = sampler.map(convert::sampler_choice_from_str).transpose()?;
+        let diagnosis = self.detached(py, |inner| {
+            atune_facade::diagnose::Diagnosis::compute_study(inner, sampler)
+        })?;
+        let json = serde_json::to_string(&diagnosis).map_err(|error| {
+            AtuneError::new_err(format!("the diagnosis did not serialize: {error}"))
+        })?;
+        py.import("json")?.call_method1("loads", (json,))
+    }
+
+    /// Writes this study as an Optuna journal file at `path`, the file
+    /// `atune export --optuna PATH` writes.
+    ///
+    /// `optuna.load_study(storage=JournalStorage(JournalFileBackend(path)))`
+    /// and `optuna-dashboard` open it. Trials keep their numbers, states,
+    /// values, per-trial distributions, typed categorical choices (`32` stays
+    /// the integer `32`), intermediate values, user attributes and
+    /// constraints; a paused trial becomes RUNNING. The file is written to a
+    /// temporary sibling and published only once complete, and a `path` that
+    /// is one of this study's own files raises `AtuneError`. Needs no Optuna
+    /// install.
+    fn export_optuna_journal(&self, py: Python<'_>, path: std::path::PathBuf) -> PyResult<()> {
+        self.ensure_owner()?;
+        self.detached(py, move |inner| {
+            crate::optuna_interop::export_journal(inner, &path)
+        })
+    }
+
+    /// Writes this study as an Optuna RDB-sqlite database at `path`, the file
+    /// `atune export --optuna-rdb PATH` writes.
+    ///
+    /// `optuna.load_study(storage="sqlite:///PATH")` and `optuna-dashboard
+    /// sqlite:///PATH` open it; the trials map as
+    /// [`export_optuna_journal`](Self::export_optuna_journal) maps them. An
+    /// existing file at `path` is replaced once the new database is complete,
+    /// and a `path` that is one of this study's own files raises `AtuneError`.
+    fn export_optuna_rdb(&self, py: Python<'_>, path: std::path::PathBuf) -> PyResult<()> {
+        self.ensure_owner()?;
+        self.detached(py, move |inner| {
+            atune_facade::optuna_compat::export_study_rdb(inner, path)
+        })
+    }
+
     /// The fork genealogy as a `list[LineageNode]`, in trial-number order.
     ///
     /// Each node exposes its `number`, its `parent` (the donor trial's

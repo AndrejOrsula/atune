@@ -59,6 +59,13 @@ journal goes to stdout. Both may be given at once, each naming its own output â€
 the [CLI reference](../reference/cli.md) for the exact surface, which is generated
 from the binary and therefore cannot drift from it.
 
+From Python, {{ api("atune.Study.export_optuna_journal") }} and
+{{ api("atune.Study.export_optuna_rdb") }} are the same two writers on an open
+study: `study.export_optuna_journal(path)` is `--optuna PATH`, and
+`study.export_optuna_rdb(path)` is `--optuna-rdb PATH`. Both refuse a path that
+is one of the study's own files and publish the output only once it is
+complete. They need no Optuna install.
+
 The RDB output is the one to reach for if the goal is the dashboard:
 `optuna-dashboard sqlite:///PATH` opens it, as does
 `optuna.load_study(storage="sqlite:///PATH")`. Nothing atune-specific is needed on
@@ -96,6 +103,14 @@ categorical choices kept as their JSON type and labelled as Python's `str()`
 labels them (`32`, `True`, `1e-05`, the labels `suggest_categorical` records),
 non-finite values decoded from Optuna's string tokens. It reports what it did as counts, which is how you find out that something
 was skipped rather than discovering it later.
+
+From Python, {{ api("atune.import_optuna_journal") }} is the same import:
+`atune.import_optuna_journal(path, storage)` takes `storage` as a spec as `create_study(storage=...)` takes it, and the
+returned {{ api("atune.OptunaImportReport") }} carries the counts and the
+skip notes `atune import` prints. Its keyword-only `max_source_bytes`,
+`max_line_bytes`, `max_operations` and `max_model_entries` set the importer's
+finite admission limits (`None` keeps each default). Open the result with
+`atune.load_study(storage)`.
 
 The importer also reads **rustuna 0.1.1** journals. Its `user_attr_str` values
 remain strings; `system_attr_str` constraint values parse as decimal numbers.
@@ -151,7 +166,8 @@ that environment's interpreter and run the [interop gate](../project/contributin
 The tests fail if Optuna is missing or its version differs from `5.0.0`; they
 verify both constrained exports and warning-free NSGA-II/TPE continuation.
 The Python snapshot is exercised by the executable migration example and
-`crates/atune_py/tests/test_optuna_adapter.py`. The Rust workflow builds an
+`crates/atune_py/tests/test_optuna_adapter.py`, which also round-trips the
+Python export and import methods through real Optuna 5.0.0. The Rust workflow builds an
 installed wheel, requires Optuna 5.0.0, and runs that suite plus all three CPU
 callbacks with hash-pinned inputs.
 

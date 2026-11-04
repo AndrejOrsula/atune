@@ -18,17 +18,19 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-/// How many bytes of a child's stdout/stderr are retained (the most recent).
+/// How many bytes of each of a child's streams are retained by default (the
+/// most recent).
 ///
 /// A bound on memory for a runaway child; the objective sits on the last line
 /// of stdout, so keeping the tail preserves it.
 pub(super) const OUTPUT_CAPTURE_LIMIT: usize = 64 * 1024;
 
-/// The largest [`capture_limit`](Subprocess::capture_limit) an executor accepts.
+/// The largest [`capture_limit`](Subprocess::capture_limit) or
+/// [`stderr_limit`](Subprocess::stderr_limit) an executor accepts.
 ///
-/// The capture buffer is resident for a child's whole life and there is one per
-/// stream, so a study evaluating `p` trials at once holds up to
-/// `2 * p * capture_limit` bytes of child output. 64 MiB is 1024x the 64-KiB
+/// The capture buffers are resident for a child's whole life and there is one
+/// per stream, so a study evaluating `p` trials at once holds up to
+/// `p * (capture_limit + stderr_limit)` bytes of child output. 64 MiB is 1024x the 64-KiB
 /// default — which is itself already far past the single
 /// last line the [result protocol](crate::exec#the-result-protocol) reads — and matches
 /// the ceiling the facade's remote protocol puts on one frame, so the two
@@ -106,8 +108,10 @@ pub struct Subprocess {
     deadline_env: Option<OsString>,
     /// The child's working directory; `None` inherits the parent's.
     working_dir: Option<PathBuf>,
-    /// How many bytes of stdout/stderr to retain.
+    /// How many bytes of stdout to retain.
     capture_limit: usize,
+    /// How many bytes of stderr to retain.
+    stderr_limit: usize,
 }
 
 impl Subprocess {
@@ -165,6 +169,7 @@ impl Subprocess {
             deadline_env: None,
             working_dir: None,
             capture_limit: OUTPUT_CAPTURE_LIMIT,
+            stderr_limit: OUTPUT_CAPTURE_LIMIT,
         })
     }
 
@@ -253,7 +258,11 @@ impl Subprocess {
         self
     }
 
-    /// Retains at most `bytes` of each stream (default 64 KiB).
+    /// Retains at most the last `bytes` of the child's stdout (default 64 KiB).
+    ///
+    /// Bounds stdout only; stderr has its own bound,
+    /// [`stderr_limit`](Self::stderr_limit), so raising this one to read a
+    /// long objective line does not also raise the stderr retained per child.
     ///
     /// `bytes` must lie in <code>1..=[MAX_OUTPUT_CAPTURE_LIMIT]</code>. Like
     /// [`prune_exit_code`](Self::prune_exit_code) the value is checked when the
@@ -264,6 +273,24 @@ impl Subprocess {
     #[must_use]
     pub const fn capture_limit(mut self, bytes: usize) -> Self {
         self.capture_limit = bytes;
+        self
+    }
+
+    /// Retains at most the last `bytes` of the child's stderr (default 64 KiB).
+    ///
+    /// The retained stderr is what a failed or timed-out trial's message
+    /// quotes the tail of; it is held in memory for the child's whole life,
+    /// independently of [`capture_limit`](Self::capture_limit)'s stdout bound.
+    ///
+    /// `bytes` must lie in <code>1..=[MAX_OUTPUT_CAPTURE_LIMIT]</code>. Like
+    /// [`capture_limit`](Self::capture_limit) the value is checked when the
+    /// executor is used rather than here, so the builder stays infallible and
+    /// `const`; [`run`](Self::run) and [`evaluate`](Objective::evaluate) return
+    /// [`Error::InvalidSpace`] for an out-of-range bound instead of quietly
+    /// capturing without a limit.
+    #[must_use]
+    pub const fn stderr_limit(mut self, bytes: usize) -> Self {
+        self.stderr_limit = bytes;
         self
     }
 
@@ -293,14 +320,7 @@ impl Subprocess {
     /// not an error here — it is recorded as a failed trial and the run
     /// continues.
     pub fn run(&self, study: &Study) -> Result<()> {
-        environment::validate_prune_exit_code(self.prune_exit_code)?;
-        environment::validate_capture_limit(self.capture_limit)?;
-        environment::validate_param_exports(&self.names, self.param_prefix.as_deref())?;
-        if self.timeout.is_some()
-            && let Some(key) = self.deadline_env.as_deref()
-        {
-            environment::validate_deadline_env(key, &self.names, self.param_prefix.as_deref())?;
-        }
+        self.validate_settings()?;
         let view = study.view()?;
         let space = view.space();
         for name in &self.names {
@@ -315,6 +335,22 @@ impl Subprocess {
         let study_id = study.id();
         let objective = move |ctx: &mut TrialCtx<'_>| self.evaluate_trial(Some(study_id), ctx);
         study.optimize_with(&objective)
+    }
+
+    /// Checks the builder settings that are validated at use rather than when
+    /// set: the prune code, both output bounds, the parameter exports and the
+    /// deadline variable.
+    fn validate_settings(&self) -> Result<()> {
+        environment::validate_prune_exit_code(self.prune_exit_code)?;
+        environment::validate_capture_limit("capture limit", self.capture_limit)?;
+        environment::validate_capture_limit("stderr limit", self.stderr_limit)?;
+        environment::validate_param_exports(&self.names, self.param_prefix.as_deref())?;
+        if self.timeout.is_some()
+            && let Some(key) = self.deadline_env.as_deref()
+        {
+            environment::validate_deadline_env(key, &self.names, self.param_prefix.as_deref())?;
+        }
+        Ok(())
     }
 
     /// Samples one trial, runs the child, and maps its result to an [`Outcome`].
@@ -338,14 +374,7 @@ impl Subprocess {
     /// [`NONE`](OperationId::NONE) rather than a freshly minted id that would
     /// claim a correlation nothing shares.
     fn evaluate_trial(&self, study_id: Option<StudyId>, ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
-        environment::validate_prune_exit_code(self.prune_exit_code)?;
-        environment::validate_capture_limit(self.capture_limit)?;
-        environment::validate_param_exports(&self.names, self.param_prefix.as_deref())?;
-        if self.timeout.is_some()
-            && let Some(key) = self.deadline_env.as_deref()
-        {
-            environment::validate_deadline_env(key, &self.names, self.param_prefix.as_deref())?;
-        }
+        self.validate_settings()?;
         let started = Instant::now();
         let meta = *ctx.meta();
         let raw_program = self.template.program();
@@ -437,7 +466,7 @@ impl Subprocess {
             &mut child,
             remaining_timeout,
             self.capture_limit,
-            self.capture_limit,
+            self.stderr_limit,
             true,
         ) {
             Ok(waited) => waited,
@@ -878,18 +907,23 @@ mod tests {
         // Zero is the reader's "retain everything" sentinel. Accepting it would
         // leave a runaway child's output unbounded while the builder's own
         // documentation promised a limit.
-        let _ = super::environment::validate_capture_limit(0)
+        let _ = super::environment::validate_capture_limit("capture limit", 0)
             .expect_err("zero capture limit must be rejected");
-        let _ = super::environment::validate_capture_limit(super::MAX_OUTPUT_CAPTURE_LIMIT + 1)
-            .expect_err("capture limit above maximum must be rejected");
+        let _ = super::environment::validate_capture_limit(
+            "capture limit",
+            super::MAX_OUTPUT_CAPTURE_LIMIT + 1,
+        )
+        .expect_err("capture limit above maximum must be rejected");
         for bytes in [
             1,
             super::OUTPUT_CAPTURE_LIMIT,
             super::MAX_OUTPUT_CAPTURE_LIMIT,
         ] {
-            super::environment::validate_capture_limit(bytes).unwrap_or_else(|error| {
-                panic!("{bytes} must be accepted: {error}");
-            });
+            super::environment::validate_capture_limit("capture limit", bytes).unwrap_or_else(
+                |error| {
+                    panic!("{bytes} must be accepted: {error}");
+                },
+            );
         }
     }
 

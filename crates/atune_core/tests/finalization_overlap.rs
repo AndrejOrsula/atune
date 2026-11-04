@@ -42,8 +42,6 @@ const STATE_VERSION: u32 = 1;
 const GATE_TIMEOUT: Duration = Duration::from_secs(2);
 const ACTIVE_RECOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 const CALLBACK_HOLD_TIMEOUT: Duration = Duration::from_secs(12);
-#[cfg(feature = "system")]
-const HELD_RECOVERY_BACKPRESSURE_REASON: &str = "ownership changed during recovery grace";
 #[cfg(not(feature = "system"))]
 const HELD_RECOVERY_BACKPRESSURE_REASON: &str =
     "automatic recovery reclaim requires the system feature";
@@ -916,6 +914,59 @@ impl RescanRaceGate {
 /// `StudyBuilder::load` normally enumerates every outbox. Filtering the listing
 /// lets the different-outbox case assign one record to each writable handle;
 /// all actual lifecycle writes still delegate to one shared `MemStorage`.
+/// Pins another handle's claim acquisition between a recovery's observation
+/// and its compare-and-acquire: the first armed recovery acquisition
+/// starts that handle's `tell` and waits until its finalization callback holds
+/// the study-wide claim, then proceeds with its now stale observation.
+struct AcquireHandoff {
+    armed: AtomicBool,
+    start: std::sync::mpsc::SyncSender<()>,
+    start_result: Mutex<std::sync::mpsc::Receiver<()>>,
+    holder: Arc<CallbackHold>,
+}
+
+impl AcquireHandoff {
+    fn new(holder: Arc<CallbackHold>) -> Arc<Self> {
+        let (start, start_result) = std::sync::mpsc::sync_channel(1);
+        Arc::new(Self {
+            armed: AtomicBool::new(false),
+            start,
+            start_result: Mutex::new(start_result),
+            holder,
+        })
+    }
+
+    fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    fn fired(&self) -> bool {
+        !self.armed.load(Ordering::SeqCst)
+    }
+
+    /// Runs inside the recovery acquisition: hands the claim to the holder.
+    fn hand_over(&self) -> Result<()> {
+        if !self.armed.swap(false, Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.start
+            .send(())
+            .map_err(|error| Error::Storage(format!("holder start signal failed: {error}")))?;
+        self.holder
+            .wait_for_entry()
+            .map_err(|error| Error::Storage(format!("holder never took the claim: {error}")))
+    }
+
+    /// Runs on the holder's thread before its `tell`.
+    fn wait_for_start(&self) -> Result<()> {
+        self.start_result
+            .lock()
+            .expect("handoff start receiver lock")
+            .recv_timeout(ACTIVE_RECOVERY_TIMEOUT)
+            .map_err(|error| Error::Storage(format!("recovery never reached acquisition: {error}")))
+    }
+}
+
 struct ScopedStorage {
     inner: Arc<MemStorage>,
     lifecycle: ScopedLifecycle,
@@ -932,41 +983,31 @@ impl ScopedStorage {
                 rescan_gate: None,
                 page_spy: None,
                 page_failure: None,
+                acquire_handoff: None,
             },
             inner,
         }
+    }
+
+    /// A wrapper that sees every outbox, with the injections `configure` sets.
+    fn all_outboxes(inner: Arc<MemStorage>, configure: impl FnOnce(&mut ScopedLifecycle)) -> Self {
+        let key = OutboxKey::new(TrialId::new(u64::MAX), WorkerId::new(u64::MAX), u64::MAX);
+        let mut storage = Self::new(inner, key, Arc::new(Probe::new(false, false)));
+        storage.lifecycle.all_outboxes = true;
+        configure(&mut storage.lifecycle);
+        storage
     }
 
     fn new_with_rescan(inner: Arc<MemStorage>, gate: Arc<RescanRaceGate>) -> Self {
-        let key = OutboxKey::new(TrialId::new(u64::MAX), WorkerId::new(u64::MAX), u64::MAX);
-        Self {
-            lifecycle: ScopedLifecycle {
-                inner: Arc::clone(&inner),
-                key,
-                probe: Arc::new(Probe::new(false, false)),
-                all_outboxes: true,
-                rescan_gate: Some(gate),
-                page_spy: None,
-                page_failure: None,
-            },
-            inner,
-        }
+        Self::all_outboxes(inner, |lifecycle| lifecycle.rescan_gate = Some(gate))
+    }
+
+    fn new_with_acquire_handoff(inner: Arc<MemStorage>, handoff: Arc<AcquireHandoff>) -> Self {
+        Self::all_outboxes(inner, |lifecycle| lifecycle.acquire_handoff = Some(handoff))
     }
 
     fn new_with_paged(inner: Arc<MemStorage>, page_spy: Arc<PageSpy>) -> Self {
-        let key = OutboxKey::new(TrialId::new(u64::MAX), WorkerId::new(u64::MAX), u64::MAX);
-        Self {
-            lifecycle: ScopedLifecycle {
-                inner: Arc::clone(&inner),
-                key,
-                probe: Arc::new(Probe::new(false, false)),
-                all_outboxes: true,
-                rescan_gate: None,
-                page_spy: Some(page_spy),
-                page_failure: None,
-            },
-            inner,
-        }
+        Self::all_outboxes(inner, |lifecycle| lifecycle.page_spy = Some(page_spy))
     }
 
     fn new_with_page_failure(
@@ -974,19 +1015,10 @@ impl ScopedStorage {
         page_spy: Arc<PageSpy>,
         page_failure: PageFailure,
     ) -> Self {
-        let key = OutboxKey::new(TrialId::new(u64::MAX), WorkerId::new(u64::MAX), u64::MAX);
-        Self {
-            lifecycle: ScopedLifecycle {
-                inner: Arc::clone(&inner),
-                key,
-                probe: Arc::new(Probe::new(false, false)),
-                all_outboxes: true,
-                rescan_gate: None,
-                page_spy: Some(page_spy),
-                page_failure: Some(page_failure),
-            },
-            inner,
-        }
+        Self::all_outboxes(inner, |lifecycle| {
+            lifecycle.page_spy = Some(page_spy);
+            lifecycle.page_failure = Some(page_failure);
+        })
     }
 }
 
@@ -1064,6 +1096,7 @@ struct ScopedLifecycle {
     rescan_gate: Option<Arc<RescanRaceGate>>,
     page_spy: Option<Arc<PageSpy>>,
     page_failure: Option<PageFailure>,
+    acquire_handoff: Option<Arc<AcquireHandoff>>,
 }
 
 impl ScopedLifecycle {
@@ -1115,6 +1148,11 @@ impl TrialLifecycleStorage for ScopedLifecycle {
         &self,
         request: FinalizationAcquireRequest,
     ) -> Result<FinalizationToken> {
+        if let Some(handoff) = &self.acquire_handoff
+            && request.stale_observation().is_some()
+        {
+            handoff.hand_over()?;
+        }
         self.delegate().acquire_finalization(request)
     }
 
@@ -1540,6 +1578,35 @@ fn load_recoverers_with_live_owner(
     vec![owner_result, competitor_result]
 }
 
+/// Checks the owner-then-contender results of
+/// [`load_recoverers_with_live_owner`]. With `system` the owner's renewal
+/// during the recovery grace proves it live, so the contending load opens and
+/// leaves the drain to it; without `system` a claim held at the first
+/// observation stays immediate backpressure.
+fn assert_contender_result(results: &[Result<Study>]) {
+    assert!(
+        results[0].is_ok(),
+        "the first recoverer owns the study finalization claim: {:?}",
+        results[0].as_ref().err()
+    );
+    let contender = &results[1];
+    #[cfg(feature = "system")]
+    assert!(
+        contender.is_ok(),
+        "a live claim owner must not fail the contending load: {:?}",
+        contender.as_ref().err()
+    );
+    #[cfg(not(feature = "system"))]
+    assert!(
+        matches!(
+            contender,
+            Err(Error::Backpressure(message)) if message.contains(HELD_RECOVERY_BACKPRESSURE_REASON)
+        ),
+        "the contending recoverer gets typed backpressure: {:?}",
+        contender.as_ref().err()
+    );
+}
+
 fn load_one_recoverer(
     storage: &Arc<MemStorage>,
     study: StudyId,
@@ -1687,117 +1754,58 @@ fn assert_done(storage: &MemStorage, expected: usize) {
     );
 }
 
-#[test]
-fn same_study_different_outboxes_serialize_stateful_callbacks() {
+/// Runs a live recovery owner and a contender, both on the first outbox when
+/// `same_key`, then retries the contender's outbox once the owner released
+/// its study-wide claim.
+fn contend_then_retry(
+    outboxes: usize,
+    same_key: bool,
+) -> (Arc<MemStorage>, StudyId, Vec<OutboxKey>, Arc<Probe>) {
     let (storage, study) = new_study();
-    let keys = add_outboxes(&storage, study, 2);
+    let keys = add_outboxes(&storage, study, outboxes);
     let probe = Arc::new(Probe::new_with_callback_hold(
         false,
         false,
         CallbackHold::new(),
     ));
+    let contended = if same_key { keys[0] } else { keys[1] };
 
-    let results = load_recoverers_with_live_owner(&storage, study, &keys, &probe);
-    assert_eq!(
-        results.iter().filter(|result| result.is_ok()).count(),
-        1,
-        "one recoverer owns the study finalization claim"
-    );
-    assert_eq!(
-        results
-            .iter()
-            .filter(|result| {
-                matches!(
-                    result,
-                    Err(Error::Backpressure(message))
-                        if message.contains(HELD_RECOVERY_BACKPRESSURE_REASON)
-                )
-            })
-            .count(),
-        1,
-        "the competing recoverer gets typed backpressure; errors: {:?}",
-        results
-            .iter()
-            .filter_map(|result| result.as_ref().err())
-            .collect::<Vec<_>>()
-    );
-    let failed_index = results
-        .iter()
-        .position(|result| matches!(result, Err(Error::Backpressure(_))))
-        .expect("one recoverer contended");
+    let results = load_recoverers_with_live_owner(&storage, study, &[keys[0], contended], &probe);
+    assert_contender_result(&results);
     drop(results);
 
     // The contending outbox remains durable and is recovered after the first
     // owner releases its study-wide claim.
-    load_one_recoverer(&storage, study, keys[failed_index], &probe, 300)
+    load_one_recoverer(&storage, study, contended, &probe, 300)
         .expect("retry the contended outbox after release");
-
     assert_serialized_order(&probe, &keys);
-    assert_done(&storage, 2);
+    assert_done(&storage, outboxes);
+    (storage, study, keys, probe)
+}
+
+fn assert_seam_state_counts(storage: &MemStorage, study: StudyId, expected: u64) {
     assert_eq!(
-        state_count(&storage, Scope::Sampler(study), SAMPLER_KIND),
-        2,
-        "distinct outboxes preserve serialized sampler state"
+        state_count(storage, Scope::Sampler(study), SAMPLER_KIND),
+        expected,
+        "one serialized sampler state snapshot per outbox"
     );
     assert_eq!(
-        state_count(&storage, Scope::Scheduler(study), SCHEDULER_KIND),
-        2,
-        "distinct outboxes preserve serialized scheduler state"
+        state_count(storage, Scope::Scheduler(study), SCHEDULER_KIND),
+        expected,
+        "one serialized scheduler state snapshot per outbox"
     );
 }
 
 #[test]
+fn same_study_different_outboxes_serialize_stateful_callbacks() {
+    let (storage, study, _, _) = contend_then_retry(2, false);
+    assert_seam_state_counts(&storage, study, 2);
+}
+
+#[test]
 fn same_study_same_outbox_serializes_callbacks_and_replays_idempotently() {
-    let (storage, study) = new_study();
-    let keys = add_outboxes(&storage, study, 1);
-    let probe = Arc::new(Probe::new_with_callback_hold(
-        false,
-        false,
-        CallbackHold::new(),
-    ));
-
-    let results = load_recoverers_with_live_owner(&storage, study, &[keys[0], keys[0]], &probe);
-    assert_eq!(
-        results.iter().filter(|result| result.is_ok()).count(),
-        1,
-        "one recoverer owns the study finalization claim"
-    );
-    assert_eq!(
-        results
-            .iter()
-            .filter(|result| {
-                matches!(
-                    result,
-                    Err(Error::Backpressure(message))
-                        if message.contains(HELD_RECOVERY_BACKPRESSURE_REASON)
-                )
-            })
-            .count(),
-        1,
-        "the competing recoverer gets typed backpressure; errors: {:?}",
-        results
-            .iter()
-            .filter_map(|result| result.as_ref().err())
-            .collect::<Vec<_>>()
-    );
-    drop(results);
-
-    // Retry the contender only after the owner has released its durable claim.
-    load_one_recoverer(&storage, study, keys[0], &probe, 302)
-        .expect("retry same-outbox recovery after release");
-
-    assert_serialized_order(&probe, &keys);
-    assert_done(&storage, 1);
-    assert_eq!(
-        state_count(&storage, Scope::Sampler(study), SAMPLER_KIND),
-        1,
-        "same-outbox replay leaves one callback state snapshot"
-    );
-    assert_eq!(
-        state_count(&storage, Scope::Scheduler(study), SCHEDULER_KIND),
-        1,
-        "same-outbox replay leaves one scheduler state snapshot"
-    );
+    let (storage, study, keys, probe) = contend_then_retry(1, true);
+    assert_seam_state_counts(&storage, study, 1);
 
     // Reopening after completion must not replay callbacks merely because a
     // second recoverer had previously contended for the same key.
@@ -3516,4 +3524,274 @@ fn the_next_finalization_drains_an_outbox_a_seam_call_deferred() {
             .all(|record| record.phase == OutboxPhase::Done),
         "no outbox is left for the round-end recovery"
     );
+}
+
+/// Loads a handle with `sampler` while another handle's `tell` takes the
+/// study-wide claim between the load's claim observation and its acquisition
+///; `while_held` runs on the loaded handle before the holder's
+/// callback returns; the holder's `tell` has finished when this returns.
+fn load_beside_tell_holder(
+    sampler: Option<Arc<dyn Sampler>>,
+    while_held: impl FnOnce(&Study),
+) -> (Arc<MemStorage>, StudyId, Study) {
+    let (storage, study) = new_study();
+    let hold = CallbackHold::new();
+    let probe = Arc::new(Probe::new_with_callback_hold(
+        false,
+        false,
+        Arc::clone(&hold),
+    ));
+    let handoff = AcquireHandoff::new(Arc::clone(&hold));
+    let shared: Arc<dyn Storage> = Arc::new(ScopedStorage::new_with_acquire_handoff(
+        Arc::clone(&storage),
+        Arc::clone(&handoff),
+    ));
+    let holder = Study::builder()
+        .storage(Arc::clone(&shared))
+        .sampler(Arc::new(ProbeSampler::new(Arc::clone(&probe), None)))
+        .worker(WorkerId::new(600))
+        .load(study)
+        .expect("load the claim holder");
+    let ctx = holder
+        .ask()
+        .expect("holder asks")
+        .expect("the study has trial budget");
+    handoff.arm();
+
+    let (loaded, told) = thread::scope(|scope| {
+        let teller = scope.spawn(|| {
+            handoff.wait_for_start()?;
+            holder.tell(ctx, 1.0.into())
+        });
+        let mut builder = Study::builder()
+            .storage(Arc::clone(&shared))
+            .worker(WorkerId::new(601));
+        if let Some(sampler) = sampler {
+            builder = builder.sampler(sampler);
+        }
+        let loaded = builder.load(study);
+        if let Ok(loaded) = &loaded {
+            while_held(loaded);
+        }
+        hold.release();
+        (loaded, teller.join().expect("holder thread"))
+    });
+
+    assert!(
+        handoff.fired(),
+        "the load's recovery acquisition must meet the holder's claim"
+    );
+    let loaded = loaded.expect("a live claim holder must not fail the load");
+    told.expect("the holder's tell finishes");
+    (storage, study, loaded)
+}
+
+/// The load opens the study and leaves the drain to the live
+/// owner, which finishes its outbox once its callback returns.
+#[test]
+fn load_opens_when_a_tell_takes_the_claim_inside_its_acquisition_window() {
+    let (storage, study, loaded) = load_beside_tell_holder(None, |_| {});
+    assert_eq!(loaded.trial_count().expect("loaded trial count"), 1);
+    assert_done(&storage, 1);
+    assert!(
+        !storage
+            .trial_lifecycle()
+            .expect("memory lifecycle capability")
+            .observe_finalization(study)
+            .expect("observe the claim")
+            .held(),
+        "the holder releases the study-wide claim after its drain"
+    );
+}
+
+/// Records the order of seam state restores and samples.
+#[derive(Default)]
+struct RestoreOrderSampler {
+    calls: Mutex<Vec<String>>,
+}
+
+impl RestoreOrderSampler {
+    fn record(&self, call: String) {
+        self.calls.lock().expect("call log lock").push(call);
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("call log lock").clone()
+    }
+}
+
+impl Sampler for RestoreOrderSampler {
+    fn infer_relative_space(&self, _study: &StudyView) -> Result<SpaceSchema> {
+        self.record("infer".into());
+        Ok(SpaceSchema::new())
+    }
+
+    fn sample_relative(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _space: &SpaceSchema,
+    ) -> Result<Assignment> {
+        self.record("sample".into());
+        Ok(Assignment::new())
+    }
+
+    fn sample_independent(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _name: &str,
+        _dist: &Distribution,
+    ) -> Result<ParamValue> {
+        self.record("sample".into());
+        Ok(ParamValue::F64(0.0))
+    }
+
+    fn state(&self) -> Result<Option<StateBlob>> {
+        self.record("state".into());
+        Ok(None)
+    }
+
+    fn restore_state(&self, blob: &StateBlob) -> Result<()> {
+        let count = blob.data.get("count").and_then(serde_json::Value::as_u64);
+        self.record(format!("restore {}/{count:?}", blob.kind));
+        Ok(())
+    }
+
+    fn reseed(&self, _seed: u64) {}
+}
+
+/// a load that left the drain to a live owner restores the stored seam
+/// state on its first `ask`, before sampling, and only once. While the owner
+/// still holds the claim, that `ask` is backpressure and samples nothing.
+#[test]
+fn first_ask_after_a_hand_off_load_restores_the_stored_seam_state() {
+    let sampler = Arc::new(RestoreOrderSampler::default());
+    let (_storage, _study, loaded) =
+        load_beside_tell_holder(Some(Arc::clone(&sampler) as Arc<dyn Sampler>), |loaded| {
+            assert!(
+                matches!(loaded.ask(), Err(Error::Backpressure(_))),
+                "an ask while the live owner holds the claim is backpressure"
+            );
+        });
+    assert!(
+        sampler.calls().is_empty(),
+        "neither the hand-off load nor a refused ask touches the seams: {:?}",
+        sampler.calls()
+    );
+
+    let first = loaded.ask().expect("first ask").expect("trial budget");
+    let restored = format!("restore {SAMPLER_KIND}/Some(1)");
+    assert_eq!(
+        sampler.calls(),
+        [restored.as_str(), "infer", "sample"],
+        "the holder's committed sampler state is restored before sampling"
+    );
+    let second = loaded.ask().expect("second ask").expect("trial budget");
+    assert_eq!(
+        sampler.calls(),
+        [restored.as_str(), "infer", "sample", "infer", "sample"],
+        "a later ask does not restore again"
+    );
+    drop((first, second));
+}
+
+/// Same-handle admission remains backpressured: a load that shares a
+/// runtime whose finalizer is inside a callback is refused before it touches
+/// the durable claim.
+#[test]
+fn load_sharing_a_finalizing_runtime_keeps_admission_backpressure() {
+    let (storage, study) = new_study();
+    let hold = CallbackHold::new();
+    let probe = Arc::new(Probe::new_with_callback_hold(
+        false,
+        false,
+        Arc::clone(&hold),
+    ));
+    let source = Study::builder()
+        .storage(Arc::clone(&storage) as Arc<dyn Storage>)
+        .sampler(Arc::new(ProbeSampler::new(Arc::clone(&probe), None)))
+        .worker(WorkerId::new(610))
+        .load(study)
+        .expect("load the source handle");
+    let ctx = source
+        .ask()
+        .expect("source asks")
+        .expect("the study has trial budget");
+
+    let (loaded, told) = thread::scope(|scope| {
+        let teller = scope.spawn(|| source.tell(ctx, 1.0.into()));
+        let entered = hold.wait_for_entry();
+        let loaded = Study::builder()
+            .worker(WorkerId::new(611))
+            .share_finalization_runtime_from(&source)
+            .load(study);
+        hold.release();
+        entered.expect("the source's tell enters its callback");
+        (loaded, teller.join().expect("source thread"))
+    });
+
+    assert!(
+        matches!(
+            &loaded,
+            Err(Error::Backpressure(message)) if message.contains("already active on this handle")
+        ),
+        "same-handle admission must stay backpressure, got {:?}",
+        loaded.as_ref().err()
+    );
+    told.expect("the source's tell finishes");
+    assert_done(&storage, 1);
+}
+
+/// a hand-off handle that finalizes before it ever asks (here an
+/// external `finalize_owned` of a trial another handle asked) restores the
+/// stored seam state before it captures the sampler state into the terminal
+/// intent, and a later `ask` does not restore again.
+#[test]
+fn hand_off_handle_restores_seam_state_before_finalization_captures_it() {
+    let sampler = Arc::new(RestoreOrderSampler::default());
+    let (storage, study, loaded) =
+        load_beside_tell_holder(Some(Arc::clone(&sampler) as Arc<dyn Sampler>), |_| {});
+    let asker = Study::builder()
+        .storage(Arc::clone(&storage) as Arc<dyn Storage>)
+        .sampler(Arc::new(ProbeSampler::new(
+            Arc::new(Probe::new(false, false)),
+            None,
+        )))
+        .worker(WorkerId::new(620))
+        .load(study)
+        .expect("load the asking handle");
+    let ctx = asker
+        .ask()
+        .expect("asker asks")
+        .expect("the study has trial budget");
+    let token = ctx.handoff_token().expect("read handoff token");
+    drop(ctx);
+    assert!(
+        sampler.calls().is_empty(),
+        "nothing touched the hand-off seams"
+    );
+
+    loaded
+        .finalize_owned(token, TerminalOutcome::Complete(vec![0.0]))
+        .expect("the hand-off handle finalizes the external trial");
+    let restored = format!("restore {SAMPLER_KIND}/Some(1)");
+    let calls = sampler.calls();
+    assert_eq!(
+        calls.get(..2),
+        Some([restored, "state".to_owned()].as_slice()),
+        "the stored state is restored before the terminal intent captures it: {calls:?}"
+    );
+
+    let before = sampler.calls().len();
+    let next = loaded
+        .ask()
+        .expect("ask after finalizing")
+        .expect("trial budget");
+    assert_eq!(
+        sampler.calls()[before..],
+        ["infer", "sample"],
+        "the finalization cleared the pending restore"
+    );
+    drop(next);
 }

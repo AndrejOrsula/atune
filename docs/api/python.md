@@ -66,7 +66,7 @@ install `atune[dataframe]` for this operation. Import and optimization do not lo
     compiled module for its runtime reference.
 
     `Scheduler`, `Median`, `Percentile`, `Asha`, `Hyperband`, `Patient`,
-    `Wilcoxon`, `Pbt`, `Pb2` — each returns an opaque handle for
+    `Wilcoxon`, `Pbt`, `Pb2`, `FreezeThaw` — each returns an opaque handle for
     `create_study(scheduler=...)`.
 
 ## `atune.pb2`
@@ -95,5 +95,12 @@ the host protocol and snapshot timing.
 An optional, pure-Python adapter. Its inline annotations ship in the wheel;
 the generator validates its public export and generates its API link. Calling
 it requires `atune[optuna]`; importing the module does not load Optuna.
+
+The adapter copies a study into an in-memory Optuna study. Optuna's on-disk
+formats are handled by the compiled converters in `atune` itself instead, and
+those need no Python dependency: `Study.export_optuna_journal(path)`,
+`Study.export_optuna_rdb(path)` and `atune.import_optuna_journal(path,
+storage)`, the bindings of `atune export --optuna`, `atune export --optuna-rdb`
+and `atune import` ([Optuna interop](../howto/optuna-interop.md)).
 
 ::: atune.optuna.to_optuna_study

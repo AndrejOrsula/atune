@@ -123,17 +123,15 @@ every open, so atune does not.
 
 ## Naming one
 
-The Rust facade and CLI name each backend with a single string. Python's
-`create_study(storage=…)` and `load_study(…)` accept the in-memory, journal and
-SQLite forms below; the Python wheel does not enable the facade's `remote`
-feature, so `atune://` is not a Python locator:
+The Rust facade, the CLI and Python's `create_study(storage=…)` and
+`load_study(…)` name each backend with a single string:
 
 | Spec | Backend |
 |---|---|
 | `:memory:` | In memory. This is the default when you say nothing. |
 | `study.atj` | A journal file — the extension is what selects it |
 | `study.db`, `study.sqlite`, `study.sqlite3` | SQLite |
-| `atune://host:port` | A remote server (Rust and CLI only) |
+| `atune://host:port` | A remote server started with `atune serve` |
 
 Naming a backend your build does not have is a clear error saying which cargo
 feature is missing, not a mysterious failure — and never a silent fallback.

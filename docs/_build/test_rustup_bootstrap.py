@@ -21,14 +21,14 @@ WORKFLOWS = (
     ROOT / ".github/workflows/wheels.yml",
 )
 HELPER = ROOT / ".github/release/bootstrap_rustup_path.sh"
-PINNED_URL = re.search(
-    r"^    rustup_init_url=(\S+)$", HELPER.read_text(encoding="utf-8"), re.MULTILINE
-)
-PINNED_SHA256 = re.search(
-    r"^    rustup_init_sha256=([0-9a-f]{64})$",
-    HELPER.read_text(encoding="utf-8"),
-    re.MULTILINE,
-)
+RUSTUP_PINS = {
+    arch: (url, digest)
+    for arch, url, digest in re.findall(
+        r"Linux-(x86_64|aarch64)\)\s+rustup_init_url=(\S+)"
+        r"\s+rustup_init_sha256=([0-9a-f]{64})",
+        HELPER.read_text(encoding="utf-8"),
+    )
+}
 
 
 def workflow(path: Path) -> dict[str, Any]:
@@ -216,19 +216,26 @@ def _unusable_shared_proxy(tmp_path: Path) -> Path:
     return cargo_home
 
 
-def test_the_pinned_rustup_init_is_an_x86_64_linux_archive_url_and_digest() -> None:
-    assert PINNED_URL is not None
-    assert PINNED_SHA256 is not None
-    assert re.fullmatch(
-        r"https://static\.rust-lang\.org/rustup/archive/\d+\.\d+\.\d+/"
-        r"x86_64-unknown-linux-gnu/rustup-init",
-        PINNED_URL.group(1),
-    )
+def test_rustup_init_pins_cover_both_linux_runner_architectures() -> None:
+    assert RUSTUP_PINS == {
+        "x86_64": (
+            "https://static.rust-lang.org/rustup/archive/1.29.2/"
+            "x86_64-unknown-linux-gnu/rustup-init",
+            "5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4",
+        ),
+        "aarch64": (
+            "https://static.rust-lang.org/rustup/archive/1.29.2/"
+            "aarch64-unknown-linux-gnu/rustup-init",
+            "a9c168dbea81a84671c6b7a5c1795cb0eb699020110d107ddfca427bd797e697",
+        ),
+    }
     assert "sh.rustup.rs" not in HELPER.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("machine", ["x86_64", "aarch64"])
 def test_unusable_cargo_proxy_on_a_runner_gets_a_job_local_rustup(
     tmp_path: Path,
+    machine: str,
 ) -> None:
     cargo_home = tmp_path / "shared cargo home"
     candidate_bin = cargo_home / "bin"
@@ -240,6 +247,7 @@ def test_unusable_cargo_proxy_on_a_runner_gets_a_job_local_rustup(
     home.mkdir()
     runner_temp = tmp_path / "runner temp"
     runner_temp.mkdir()
+    (runner_temp / "fake-machine").write_text(machine + "\n", encoding="utf-8")
     github_path = tmp_path / "github path"
     github_env = tmp_path / "github env"
     fake_bin = _fake_rustup_installer(tmp_path)
@@ -267,14 +275,11 @@ def test_unusable_cargo_proxy_on_a_runner_gets_a_job_local_rustup(
     assert (runner_temp / "installer-env").read_text(encoding="utf-8") == (
         f"{local_cargo}\n{local_rustup}\n"
     )
-    assert PINNED_URL is not None
-    assert PINNED_SHA256 is not None
-    assert (runner_temp / "curl-url").read_text(encoding="utf-8") == (
-        f"{PINNED_URL.group(1)}\n"
-    )
+    pinned_url, pinned_sha256 = RUSTUP_PINS[machine]
+    assert (runner_temp / "curl-url").read_text(encoding="utf-8") == (f"{pinned_url}\n")
     downloaded = runner_temp / "atune-rustup-init" / "rustup-init"
     assert (runner_temp / "sha256-check").read_text(encoding="utf-8") == (
-        f"{PINNED_SHA256.group(1)}  {downloaded}\n"
+        f"{pinned_sha256}  {downloaded}\n"
     )
     assert (runner_temp / "sha256-args").read_text(encoding="utf-8").split() == [
         "--check",
@@ -309,10 +314,10 @@ def test_a_digest_mismatch_runs_and_publishes_nothing(tmp_path: Path) -> None:
     assert not github_env.exists()
 
 
-def test_a_runner_that_is_not_x86_64_linux_downloads_nothing(tmp_path: Path) -> None:
+def test_an_unsupported_runner_downloads_nothing(tmp_path: Path) -> None:
     runner_temp = tmp_path / "runner temp"
     runner_temp.mkdir()
-    (runner_temp / "fake-machine").write_text("aarch64\n", encoding="utf-8")
+    (runner_temp / "fake-machine").write_text("riscv64\n", encoding="utf-8")
     github_path = tmp_path / "github path"
 
     result = _run_helper(
@@ -325,7 +330,7 @@ def test_a_runner_that_is_not_x86_64_linux_downloads_nothing(tmp_path: Path) -> 
     )
 
     assert result.returncode != 0
-    assert "x86_64 Linux only, not Linux-aarch64" in result.stderr
+    assert "no pinned rustup-init for Linux-riscv64" in result.stderr
     assert not (runner_temp / "curl-url").exists()
     assert not github_path.exists()
 

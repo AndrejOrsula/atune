@@ -87,6 +87,15 @@ pub use rung::{
     MIN_REDUCTION_FACTOR, RungLadder, RungOccupancy, RungTable, bracket_of, crc32_ieee,
     is_promotable,
 };
+// The scheduler helpers PBT and the facade's PB2 share, following
+// `atune_core::special`: one copy, so their populations and quantiles
+// agree bit for bit. Hidden because it is a cross-crate seam, not supported API.
+#[doc(hidden)]
+pub mod shared {
+    //! Scheduler helpers shared with the facade's PB2; not supported API.
+    pub use super::pbt::quantile_count;
+    pub use super::rung::{occupies_population, value_at_step};
+}
 pub use wrappers::{
     DEFAULT_ALPHA, DEFAULT_MIN_PAIRS, Patient, WilcoxonPruner, WilcoxonReport,
     wilcoxon_signed_rank, wilcoxon_worse,

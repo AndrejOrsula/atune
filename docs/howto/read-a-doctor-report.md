@@ -125,6 +125,10 @@ in an `unchecked` array as `{kind, reason}`, with `kind` spelled like
 `.rule.kind`. The array is omitted when every check ran. The Rust types
 [`Finding`, `Fix` and `Rule`](../api/rust.md) are the shape's definition.
 
+From Python, `study.diagnose(sampler="tpe")` returns this same object as a
+dict, computed by the same engine, so `study.diagnose()["findings"]` is the
+list above; `sampler=` takes the `--sampler` spellings.
+
 ## Naming the sampler
 
 Sampler mismatch and budget starved only mean anything relative to the sampler

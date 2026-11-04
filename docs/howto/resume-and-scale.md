@@ -67,7 +67,9 @@ The CLI does this natively — several `atune run` invocations against one `--st
 path are one study.
 
 **Machines.** One process runs `atune serve --storage <spec>`, and the others use
-an `atune://host:port` storage spec. The wire protocol mirrors the `Storage` trait
+an `atune://host:port` storage spec — in Python,
+`atune.create_study(storage="atune://host:port", load_if_exists=True)` or
+`atune.load_study("atune://host:port")`. The wire protocol mirrors the `Storage` trait
 operation for operation, and the proof it does is that the same conformance suite
 that tests the local backends passes over TCP unchanged.
 
@@ -94,6 +96,18 @@ held claim. An unchanged or vacant claim, or a failed read-back, preserves
 `LeaseLost`; other acquisition errors remain unchanged. In builds without `system`,
 including browser builds, recovery leaves a held claim in place and fails
 closed.
+
+A writable `load` treats that confirmed live owner differently: when the claim
+changes during the grace, or another handle acquires it between the load's
+observation and its acquisition, `load` returns the opened study and leaves the
+outbox drain to that owner instead of reporting `Backpressure`. The owner
+drains the outboxes it committed; other pending outboxes wait for a later
+recovery, such as the next `load`. The new handle's first `ask` then takes the
+claim through the same recovery acquisition and restores the stored sampler
+and scheduler state before it samples; while the owner still holds the claim,
+that `ask` returns `Backpressure` without sampling, and `optimize` retries it.
+A claim already held at the first observation in a build without `system`
+still fails the `load`.
 
 Finalization callback effects may run more than once across a crash or claim
 takeover. Give external effects stable identities and make them idempotent;

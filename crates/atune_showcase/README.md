@@ -148,7 +148,7 @@ per training run); Pause, Resume, Reset and every setting's effect on the run;
 the custom
 formula's typing, links and brush; the share link and query fallbacks; legacy
 gallery forwarding and the portfolio embed; keyboard reach and the 320 px and
-390 px layouts; the dark, reduced-motion page; and the demo kit (its assets, the canvas's Inter, dark by default over a light system, the header toggle's live, saved switch that drops a fragment, a `#dark` fragment over a saved choice, an embedding page's scheme over both with the toggle hidden, the portfolio links, and the status wording); and the model worker, including
+390 px layouts; the dark, reduced-motion page; and the demo kit (its assets, the canvas's Inter, dark by default over a light system, the header toggle's live, saved switch that drops a fragment, a `#dark` fragment over a saved choice, an embedding page's scheme over both with the toggle hidden, the portfolio links, the status wording, and the page's description and Open Graph tags); a startup whose WebGL2 renderer, wasm-bindgen glue or WebAssembly module fails, which must end in the kit's failure wording with the app's controls disabled and, embedded, post the startup error; and the model worker, including
 a copy of the site without the worker's loader whose in-frame fallback must
 finish the map and hover the worker's exact reading. The scenario functions are
 the authority. Chrome may pick a host GPU despite the requested SwiftShader

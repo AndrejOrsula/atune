@@ -60,9 +60,9 @@ crate, which is not at the repository root.
 
 - The [Python API reference](../api/python.md) documents sampler seed behavior
   and the package's compiled modules and generated typing files.
-- **Remote storage is not part of the Python wheel.** Python storage accepts
-  `:memory:`, journal paths and SQLite paths. Use Rust or the CLI for an
-  `atune://host:port` endpoint.
+- **Remote storage is client-only in the Python wheel.** Python storage
+  accepts `:memory:`, journal paths, SQLite paths and an `atune://host:port`
+  endpoint; the server itself is the CLI's `atune serve`.
 
 ## The command-line tool
 

@@ -481,14 +481,27 @@ impl StudyBuilder {
     /// returns. If another owner holds the study-wide finalization claim, a
     /// `system` build reclaims it only after the complete claim observation
     /// stays unchanged for three seconds of local monotonic time, using
-    /// nominal 100 ms polling. Without `system`, held ownership fails immediately
-    /// with backpressure. This recovery grace is independent of the Journal's
-    /// append-lock policy.
+    /// nominal 100 ms polling. Without `system`, a claim already held when load
+    /// first observes it fails immediately with backpressure. This recovery
+    /// grace is independent of the Journal's append-lock policy.
+    ///
+    /// An owner that renews its claim during that grace, or acquires it
+    /// between load's observation and its acquisition, is live: load then
+    /// returns the opened study without recovering and leaves the outbox drain
+    /// to that owner. The owner drains the outboxes it committed; any other
+    /// pending outbox waits for a later recovery. The handle's first
+    /// [`ask`](Study::ask) then takes the claim through the same recovery
+    /// acquisition and restores the stored sampler and scheduler state before
+    /// it samples; while the owner still holds the claim, that `ask` returns
+    /// [`Error::Backpressure`] without sampling, and [`optimize`](Study::optimize)
+    /// retries it.
     ///
     /// # Errors
     ///
     /// [`Error::NotFound`] if the study does not exist; [`Error::Backpressure`]
-    /// for same-handle admission or an active durable finalization owner;
+    /// if this handle's shared finalization runtime is busy, or, without
+    /// `system`, if the durable finalization claim is held when load first
+    /// observes it;
     /// [`Error::Unsupported`] if the backend lacks finalization ownership or
     /// bounded outbox paging;
     /// [`Error::ResourceLimit`] if recovery cannot traverse its outbox within
@@ -543,7 +556,7 @@ impl StudyBuilder {
         view.apply(deltas, cursor)?;
         let existing = u64::try_from(view.len()).unwrap_or(u64::MAX);
         let study = self.assemble(id, cfg, view, existing);
-        study.recover_finalizations()?;
+        study.recover_finalizations_for_load()?;
         study.emit(StudyEvent::StudyLoaded {
             study: study.id,
             worker: study.worker,
@@ -629,6 +642,7 @@ impl StudyBuilder {
                 || Arc::new(FinalizationRuntime::new()),
                 |shared| shared.runtime,
             ),
+            seams_unrestored: std::sync::atomic::AtomicBool::new(false),
             stop: crate::study::StopHandle::new(),
             target: self.target,
             fan_sync: self.fan_sync,

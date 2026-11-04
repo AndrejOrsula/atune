@@ -420,6 +420,27 @@ fn require_backpressure(result: &Result<()>, context: &str) {
     );
 }
 
+/// an actively renewing owner is live, so a writable load opens the
+/// study and leaves that owner's claim and outbox to it.
+fn require_load_beside_live_owner(path: &str, study_id: StudyId) -> Result<()> {
+    let opened = Study::builder()
+        .storage(Arc::new(open_journal(path, 3)?) as Arc<dyn Storage>)
+        .sampler(Arc::new(BlockingSampler::default()))
+        .worker(WorkerId::new(3))
+        .load(study_id);
+    assert!(
+        opened.is_ok(),
+        "writable load must open beside the actively renewing owner; got {:?}",
+        opened.as_ref().err()
+    );
+    let current = JournalStorage::try_new_read_only(path)?
+        .trial_lifecycle()
+        .ok_or_else(|| Error::Unsupported("lifecycle".into()))?
+        .observe_finalization(study_id)?;
+    assert!(current.held(), "the load must not take the live claim");
+    Ok(())
+}
+
 fn exercise_abandoned_claim(load_after_crash: bool) -> Result<()> {
     let directory = support::TempDir::new("finalization-recovery");
     let path = directory.join("study.atj").to_string_lossy().into_owned();
@@ -469,15 +490,7 @@ fn exercise_abandoned_claim(load_after_crash: bool) -> Result<()> {
     }
 
     if load_after_crash {
-        require_backpressure(
-            &Study::builder()
-                .storage(Arc::new(open_journal(&path, 3)?) as Arc<dyn Storage>)
-                .sampler(Arc::new(BlockingSampler::default()))
-                .worker(WorkerId::new(3))
-                .load(study_id)
-                .map(|_| ()),
-            "writable load",
-        );
+        require_load_beside_live_owner(&path, study_id)?;
     } else {
         require_backpressure(&study.recover_finalizations(), "recovery");
     }
@@ -542,8 +555,10 @@ fn public_recovery_maps_heartbeat_cas_race_to_backpressure() -> Result<()> {
     Ok(())
 }
 
+/// An owner that renews between the load's observation and its
+/// compare-and-acquire is live; the load opens and leaves the claim to it.
 #[test]
-fn writable_load_maps_heartbeat_cas_race_to_backpressure() -> Result<()> {
+fn writable_load_opens_beside_a_heartbeat_cas_race() -> Result<()> {
     let directory = support::TempDir::new("finalization-load-cas-race");
     let path = directory.join("study.atj").to_string_lossy().into_owned();
     let base = Arc::new(open_journal(&path, 20)?);
@@ -560,10 +575,19 @@ fn writable_load_maps_heartbeat_cas_race_to_backpressure() -> Result<()> {
         .sampler(Arc::new(BlockingSampler::default()))
         .worker(WorkerId::new(21))
         .load(study_id);
-    let load_error = loaded.as_ref().err();
     assert!(
-        matches!(load_error, Some(Error::Backpressure(_))),
-        "writable load must report active-owner backpressure, got {load_error:?}"
+        loaded.is_ok(),
+        "writable load must open beside a live owner, got {:?}",
+        loaded.as_ref().err()
+    );
+    assert!(
+        !race.lifecycle.armed.load(Ordering::SeqCst),
+        "the renewal must land inside the load's acquisition"
+    );
+    let current = lifecycle.observe_finalization(study_id)?;
+    assert!(
+        current.held() && current.fence() == owner.fence(),
+        "the live owner keeps its claim: {current:?}"
     );
     lifecycle.release_finalization(owner)?;
     Ok(())

@@ -12,7 +12,7 @@
 # --no-modify-path so no shell profile changes, and published through
 # GITHUB_ENV and GITHUB_PATH. The installer is a pinned rustup-init whose
 # SHA-256 is checked before it runs, never a piped script; the pin is
-# x86_64 Linux, the only runner shape that takes this branch. To move it,
+# Linux X64 or ARM64, matching the runner. To move either pin,
 # take the version from static.rust-lang.org/rustup/release-stable.toml and
 # the digest from that version's rustup-init.sha256. The shared install
 # stays untouched. Outside a
@@ -53,12 +53,20 @@ if [[ -e "${candidate}" || -L "${candidate}" ]]; then
     export RUSTUP_HOME="${RUNNER_TEMP}/atune-rustup-home"
     rm -rf -- "${CARGO_HOME}" "${RUSTUP_HOME}"
     mkdir -p "${CARGO_HOME}" "${RUSTUP_HOME}"
-    if [[ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]]; then
-        printf 'error: the pinned rustup-init is x86_64 Linux only, not %s-%s\n' "$(uname -s)" "$(uname -m)" >&2
-        exit 1
-    fi
-    rustup_init_url=https://static.rust-lang.org/rustup/archive/1.29.2/x86_64-unknown-linux-gnu/rustup-init
-    rustup_init_sha256=5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4
+    case "$(uname -s)-$(uname -m)" in
+        Linux-x86_64)
+            rustup_init_url=https://static.rust-lang.org/rustup/archive/1.29.2/x86_64-unknown-linux-gnu/rustup-init
+            rustup_init_sha256=5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4
+            ;;
+        Linux-aarch64)
+            rustup_init_url=https://static.rust-lang.org/rustup/archive/1.29.2/aarch64-unknown-linux-gnu/rustup-init
+            rustup_init_sha256=a9c168dbea81a84671c6b7a5c1795cb0eb699020110d107ddfca427bd797e697
+            ;;
+        *)
+            printf 'error: no pinned rustup-init for %s-%s\n' "$(uname -s)" "$(uname -m)" >&2
+            exit 1
+            ;;
+    esac
     # rustup picks its role from the file name: keep `rustup-init`.
     rustup_init_dir="${RUNNER_TEMP}/atune-rustup-init"
     rm -rf -- "${rustup_init_dir}"

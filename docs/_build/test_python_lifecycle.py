@@ -279,7 +279,7 @@ def test_lifecycle_asan_map_parser_deduplicates_real_runtimes() -> None:
     runtime_loaded = namespace["_asan_runtime_loaded"]
     maps = "\n".join(
         (
-            "7f00-7f01 r-xp 0000 00:00 1 " "<temporary path>",
+            "7f00-7f01 r-xp 0000 00:00 1 " "/tmp/sample-wheel/libatune-asan.so",
             "7f02-7f03 r-xp 0000 00:00 2 "
             "/opt/llvm/lib/clang/22/lib/linux/libclang_rt.asan-x86_64.so",
             "7f03-7f04 r--p 0000 00:00 2 "
@@ -345,55 +345,82 @@ def test_lifecycle_rejects_growth_control_without_observer(tmp_path: Path) -> No
     )
 
 
+# Runs on the installed-wheel interpreter, not the pytest one: `run` imports
+# atune, and the runner may resolve it from the source checkout or not at all.
+_NONE_OBSERVER_DRIVER = """
+import json, runpy, sys
+
+probe, output = sys.argv[1], sys.argv[2]
+namespace = runpy.run_path(probe, run_name="lifecycle_fixture")
+
+
+class TracemallocForbidden:
+    def start(self, *args, **kwargs):
+        raise AssertionError("none observer must not start tracemalloc")
+
+    def stop(self):
+        raise AssertionError("none observer must not stop tracemalloc")
+
+    def get_traced_memory(self):
+        raise AssertionError("none observer must not read tracemalloc")
+
+
+fake_allocator = {
+    "requested": "sanitizer",
+    "pythonmalloc_environment": None,
+    "pymalloc": False,
+    "runtime_pymalloc": False,
+    "with_pymalloc": 0,
+    "asan_configured": True,
+    "asan_runtime_loaded": True,
+    "asan_runtime_paths": ["/fixture/libclang_rt.asan-x86_64.so"],
+    "asan_runtime_count": 1,
+    "without_pymalloc_configured": True,
+    "config_args": "--without-pymalloc -fsanitize=address",
+    "tracemalloc_frames": 25,
+}
+module_globals = namespace["run"].__globals__
+module_globals["tracemalloc"] = TracemallocForbidden()
+module_globals["_allocator_info"] = lambda _: fake_allocator
+args = namespace["_parser"]().parse_args(
+    [
+        "--cycles", "2",
+        "--warmup", "1",
+        "--allocator", "sanitizer",
+        "--memory-observer", "none",
+        "--output", output,
+    ]
+)
+report = namespace["run"](args)
+with open(output + ".report", "w", encoding="utf-8") as handle:
+    json.dump(report, handle)
+"""
+
+
 def test_lifecycle_none_observer_runs_all_cases_without_tracemalloc(
-    monkeypatch: Any,
     tmp_path: Path,
 ) -> None:
-    namespace = runpy.run_path(str(PROBE), run_name="lifecycle_fixture")
-
-    class TracemallocForbidden:
-        def start(self, *args: Any, **kwargs: Any) -> None:
-            raise AssertionError("none observer must not start tracemalloc")
-
-        def stop(self) -> None:
-            raise AssertionError("none observer must not stop tracemalloc")
-
-        def get_traced_memory(self) -> tuple[int, int]:
-            raise AssertionError("none observer must not read tracemalloc")
-
-    fake_allocator = {
-        "requested": "sanitizer",
-        "pythonmalloc_environment": None,
-        "pymalloc": False,
-        "runtime_pymalloc": False,
-        "with_pymalloc": 0,
-        "asan_configured": True,
-        "asan_runtime_loaded": True,
-        "asan_runtime_paths": ["/fixture/libclang_rt.asan-x86_64.so"],
-        "asan_runtime_count": 1,
-        "without_pymalloc_configured": True,
-        "config_args": "--without-pymalloc -fsanitize=address",
-        "tracemalloc_frames": 25,
+    output = tmp_path / "none.json"
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"PYTHONHOME", "PYTHONPATH", "LD_PRELOAD"}
     }
-    module_globals = namespace["run"].__globals__
-    monkeypatch.setitem(module_globals, "tracemalloc", TracemallocForbidden())
-    monkeypatch.setitem(module_globals, "_allocator_info", lambda _: fake_allocator)
-    args = namespace["_parser"]().parse_args(
-        [
-            "--cycles",
-            "2",
-            "--warmup",
-            "1",
-            "--allocator",
-            "sanitizer",
-            "--memory-observer",
-            "none",
-            "--output",
-            str(tmp_path / "none.json"),
-        ]
+    env["PYTHONNOUSERSITE"] = "1"
+    completed = subprocess.run(
+        [_test_python(), "-s", "-c", _NONE_OBSERVER_DRIVER, str(PROBE), str(output)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT_SECONDS,
+        check=False,
     )
-
-    report = namespace["run"](args)
+    assert completed.returncode == 0, (
+        f"driver returned {completed.returncode}\n"
+        f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
+    )
+    report = json.loads(Path(f"{output}.report").read_text(encoding="utf-8"))
 
     assert report["passed"] is True
     assert report["acceptance_scope"] == "ownership_only"
@@ -411,6 +438,29 @@ def test_lifecycle_none_observer_runs_all_cases_without_tracemalloc(
         metric["tracemalloc_current_bytes"] is None
         for metric in report["cycle_metrics"]
     )
+
+
+def test_lifecycle_none_observer_check_ignores_the_runner_interpreters_atune(
+    monkeypatch: Any,
+    tmp_path: Path,
+) -> None:
+    """The none-observer check runs on ``ATUNE_TEST_PYTHON``, not this runner.
+
+    The pytest interpreter may resolve ``atune`` from the source checkout (an
+    editable install) or not at all; neither may decide this check.
+    """
+
+    class AtuneImportForbidden:
+        def find_spec(self, name: str, *args: Any, **kwargs: Any) -> None:
+            if name == "atune" or name.startswith("atune."):
+                raise ModuleNotFoundError(f"runner atune import: {name}")
+            return None
+
+    for name in [n for n in sys.modules if n == "atune" or n.startswith("atune.")]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(sys, "meta_path", [AtuneImportForbidden(), *sys.meta_path])
+
+    test_lifecycle_none_observer_runs_all_cases_without_tracemalloc(tmp_path)
 
 
 def test_lifecycle_growth_control_fails_memory_bound_without_object_retention(

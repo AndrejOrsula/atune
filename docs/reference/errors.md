@@ -138,7 +138,7 @@ An ownership-fenced operation was attempted with a stale owner/epoch token or st
 
 A mutation was submitted, but whether it committed is unknown.
 
-The call failed where the change may or may not have become durable: `SQLite` reported an error from an atomic import's `COMMIT`, or a remote lifecycle mutation lost its response and the reconnect reached a restarted server, whose replay ledger is gone. Do not retry blindly with a fresh operation id, which can apply the change twice. Replay the same operation id where the backend still offers it, or observe the durable state first and resubmit only what is missing.
+The call failed where the change may or may not have become durable: `SQLite` reported an error from an atomic import's `COMMIT`, a remote lifecycle mutation lost its response and the reconnect reached a restarted server, whose replay ledger is gone, or a journal head publication's rename reported the staged file missing while this writer still held its lock and the result could not be verified against the canonical journal. Do not retry blindly with a fresh operation id, which can apply the change twice. Replay the same operation id where the backend still offers it, or observe the durable state first and resubmit only what is missing.
 
 `is_retryable` is `false` for this variant.
 

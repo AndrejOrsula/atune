@@ -357,3 +357,160 @@ def test_bad_numbering_fails_instead_of_renumbering() -> None:
     study = SimpleNamespace(trials=[SimpleNamespace(number=7)])
     with pytest.raises(ValueError, match="zero-based"):
         to_optuna_study(study)
+
+
+# --- Optuna journal/RDB file interop -------------------------------------
+
+
+def _typed(params: dict[str, object]) -> dict[str, tuple[str, object]]:
+    """Pair each parameter value with its Python type name."""
+    return {name: (type(value).__name__, value) for name, value in params.items()}
+
+
+def _exported_source(tmp_path: Path) -> atune.Study:
+    study = atune.create_study(
+        name="interop",
+        direction="maximize",
+        storage=str(tmp_path / "source.atj"),
+        seed=7,
+    )
+    study.set_user_attr("owner", {"team": "rl"})
+
+    def objective(trial: atune.Trial) -> float:
+        x = trial.suggest_float("x", -2.0, 2.0)
+        layers = trial.suggest_int("layers", 1, 32, log=True)
+        width = trial.suggest_categorical("width", [32, 64])
+        mode = trial.suggest_categorical("mode", [True, "auto", 0.5])
+        trial.suggest_bool("bias")
+        trial.report(x, 1)
+        if trial.number == 3:
+            raise atune.Pruned()
+        return -(x * x) + layers / 32 + width / 64 + (1.0 if mode == "auto" else 0.0)
+
+    study.optimize(objective, n_trials=6)
+    return study
+
+
+def _assert_same_study(study: atune.Study, loaded: optuna.Study) -> None:
+    assert loaded.study_name == study.name
+    assert loaded.direction == optuna.study.StudyDirection.MAXIMIZE
+    assert loaded.user_attrs["owner"] == {"team": "rl"}
+    states = {"complete": "COMPLETE", "pruned": "PRUNED"}
+    source = study.trials
+    assert [trial.number for trial in loaded.trials] == [t.number for t in source]
+    for expected, trial in zip(source, loaded.trials, strict=True):
+        assert trial.state.name == states[expected.state]
+        assert trial.values == expected.values
+        assert _typed(trial.params) == _typed(expected.params)
+        assert trial.intermediate_values == expected.intermediate_values
+        assert trial.distributions["width"].choices == (32, 64)
+        assert trial.distributions["mode"].choices == (True, "auto", 0.5)
+        assert trial.distributions["bias"].choices == (False, True)
+        assert trial.distributions["layers"] == optuna.distributions.IntDistribution(
+            1, 32, log=True
+        )
+
+
+def test_export_optuna_journal_reads_back_in_optuna(tmp_path: Path) -> None:
+    study = _exported_source(tmp_path)
+    journal = tmp_path / "export.optuna.log"
+    assert study.export_optuna_journal(journal) is None
+    storage = optuna.storages.JournalStorage(
+        optuna.storages.journal.JournalFileBackend(str(journal))
+    )
+    _assert_same_study(study, optuna.load_study(study_name="interop", storage=storage))
+
+
+def test_export_optuna_rdb_reads_back_in_optuna(tmp_path: Path) -> None:
+    study = _exported_source(tmp_path)
+    database = tmp_path / "export.db"
+    assert study.export_optuna_rdb(str(database)) is None
+    loaded = optuna.load_study(study_name="interop", storage=f"sqlite:///{database}")
+    _assert_same_study(study, loaded)
+
+
+def test_export_refuses_to_replace_the_study_file(tmp_path: Path) -> None:
+    study = _exported_source(tmp_path)
+    source = tmp_path / "source.atj"
+    before = source.read_bytes()
+    for export in (study.export_optuna_journal, study.export_optuna_rdb):
+        with pytest.raises(atune.AtuneError):
+            export(source)
+    assert source.read_bytes() == before
+
+
+def _optuna_journal(path: Path) -> optuna.Study:
+    storage = optuna.storages.JournalStorage(
+        optuna.storages.journal.JournalFileBackend(str(path))
+    )
+    source = optuna.create_study(
+        study_name="from-optuna",
+        storage=storage,
+        direction="minimize",
+        sampler=optuna.samplers.RandomSampler(seed=3),
+    )
+    source.set_user_attr("origin", "optuna")
+
+    def objective(trial: optuna.Trial) -> float:
+        x = trial.suggest_float("x", -1.0, 1.0)
+        k = trial.suggest_int("k", 0, 8, step=2)
+        width = trial.suggest_categorical("width", [32, 64, "auto"])
+        flag = trial.suggest_categorical("flag", [False, True])
+        trial.report(x * x, 1)
+        if trial.number == 2:
+            raise optuna.TrialPruned()
+        return x * x + k + (0.5 if width == "auto" else 0.0) + float(flag)
+
+    source.optimize(objective, n_trials=5)
+    return source
+
+
+def test_import_optuna_journal_matches_optuna(tmp_path: Path) -> None:
+    path = tmp_path / "optuna.log"
+    source = _optuna_journal(path)
+    destination = str(tmp_path / "imported.atj")
+    report = atune.import_optuna_journal(path, destination)
+    assert isinstance(report, atune.OptunaImportReport)
+    assert (report.studies, report.trials) == (1, 5)
+    assert (report.parsed, report.attempted, report.committed) == (5, 5, 5)
+    assert (report.incompatible, report.skipped_total) == (0, 0)
+    assert report.skipped == []
+
+    imported = atune.load_study(destination)
+    assert imported.name == "from-optuna"
+    assert imported.directions == ["minimize"]
+    assert imported.user_attrs["origin"] == "optuna"
+    states = {"COMPLETE": "complete", "PRUNED": "pruned"}
+    trials = imported.trials
+    assert [trial.number for trial in trials] == [t.number for t in source.trials]
+    for expected, trial in zip(source.trials, trials, strict=True):
+        assert trial.state == states[expected.state.name]
+        assert _typed(trial.params) == _typed(expected.params)
+        assert trial.intermediate_values == expected.intermediate_values
+        if expected.state == optuna.trial.TrialState.COMPLETE:
+            assert trial.values == expected.values
+        assert trial.distributions["flag"] == {"kind": "bool"}
+        assert trial.distributions["width"]["choices"] == [32, 64, "auto"]
+
+
+def test_import_optuna_journal_limits_and_errors(tmp_path: Path) -> None:
+    path = tmp_path / "optuna.log"
+    _optuna_journal(path)
+    with pytest.raises(atune.AtuneError, match="Optuna import operations"):
+        atune.import_optuna_journal(path, ":memory:", max_operations=1)
+    with pytest.raises(atune.AtuneError, match="Optuna import source bytes"):
+        atune.import_optuna_journal(path, ":memory:", max_source_bytes=0)
+    report = atune.import_optuna_journal(
+        str(path),
+        ":memory:",
+        max_source_bytes=1 << 20,
+        max_line_bytes=1 << 16,
+        max_operations=1 << 10,
+        max_model_entries=1 << 10,
+    )
+    assert report.committed == 5
+    assert "committed=5" in repr(report)
+    garbage = tmp_path / "garbage.log"
+    garbage.write_text("not json\n")
+    with pytest.raises(atune.AtuneError):
+        atune.import_optuna_journal(garbage, str(tmp_path / "unused.atj"))

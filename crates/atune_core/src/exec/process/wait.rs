@@ -45,11 +45,9 @@ pub(in crate::exec) enum Wait {
     Exited {
         /// The exit status.
         status: ExitStatus,
-        /// Captured stdout (the last
-        /// [`OUTPUT_CAPTURE_LIMIT`](crate::exec::subprocess::OUTPUT_CAPTURE_LIMIT) bytes).
+        /// Captured stdout (the last `stdout_cap` bytes).
         stdout: Vec<u8>,
-        /// Captured stderr (the last
-        /// [`OUTPUT_CAPTURE_LIMIT`](crate::exec::subprocess::OUTPUT_CAPTURE_LIMIT) bytes).
+        /// Captured stderr (the last `stderr_cap` bytes).
         stderr: Vec<u8>,
     },
     /// The child overran its deadline and was killed; its captured stderr.

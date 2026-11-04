@@ -5,6 +5,7 @@ use super::{
     OperationId, PendingReplacement, Queued, Result, Study, StudyEvent, TrialId,
     TrialLifecycleStorage, TrialNumber, TrialOwnerToken, TrialReservation, TrialState, VecDeque,
 };
+use crate::study::finalization::RecoveryClaim;
 use std::sync::Arc;
 
 /// Keeps both the operation's cause and its recovery failure visible.
@@ -98,7 +99,11 @@ impl Study {
     /// [`ask`](Self::ask). This prevents a finalizer from starting between an
     /// ask's reservation and its sampler callback; callback-spawned workers
     /// still receive immediate typed backpressure before reserving work.
+    ///
+    /// Seams a hand-off load left unrestored are restored first, so the ask
+    /// never samples from constructed state.
     pub(super) fn enter_seam_scope(&self) -> Result<crate::study::finalization::SeamCall<'_>> {
+        self.restore_seams_after_hand_off()?;
         self.finalization.enter_seam_wait()
     }
 
@@ -133,6 +138,21 @@ impl Study {
     pub(super) fn enter_finalization_for_recovery(&self) -> Result<FinalizationLease<'_>> {
         let local = self.finalization.enter_finalization()?;
         self.start_finalization_recovery(local)
+    }
+
+    /// Starts a writable load's recovery admission. `None` means another
+    /// live owner holds the durable claim: it drains the outboxes it
+    /// committed, so the load leaves the drain to it. Local admission
+    /// backpressure and every other acquisition failure stay errors.
+    pub(super) fn enter_finalization_for_load(&self) -> Result<Option<FinalizationLease<'_>>> {
+        let local = self.finalization.enter_finalization()?;
+        let lifecycle = self.lifecycle()?;
+        match crate::study::finalization::claim_finalization_for_recovery(lifecycle, self.id)? {
+            RecoveryClaim::Acquired(token) => {
+                FinalizationLease::start(local, Arc::clone(&self.storage), token).map(Some)
+            }
+            RecoveryClaim::LiveOwner(_) => Ok(None),
+        }
     }
 
     fn start_finalization_recovery<'a>(

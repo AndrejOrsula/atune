@@ -949,6 +949,7 @@ impl Study {
         &self,
         admission: &FinalizationLease<'_>,
     ) -> Result<Option<crate::storage::StateBlob>> {
+        self.restore_unrestored_seams_owned(admission)?;
         let baseline_present = self.storage.get_state(Scope::Sampler(self.id))?.is_some();
         admission.call_with_baseline(baseline_present, || self.sampler.state())
     }
@@ -959,6 +960,7 @@ impl Study {
         &self,
         admission: &FinalizationLease<'_>,
     ) -> Result<Option<crate::storage::StateBlob>> {
+        self.restore_unrestored_seams_owned(admission)?;
         let baseline_present = self.storage.get_state(Scope::Scheduler(self.id))?.is_some();
         admission.call_with_baseline(baseline_present, || self.scheduler.state())
     }
@@ -1020,6 +1022,42 @@ impl Study {
     pub fn recover_finalizations(&self) -> Result<()> {
         let admission = self.enter_finalization_for_recovery()?;
         self.recover_finalizations_owned(admission)
+    }
+
+    /// A writable load's recovery: as [`recover_finalizations`], except that
+    /// a live owner of the durable claim is left to drain instead of failing
+    /// the load. The seams then keep their constructed state until
+    /// [`restore_seams_after_hand_off`](Self::restore_seams_after_hand_off).
+    ///
+    /// [`recover_finalizations`]: Self::recover_finalizations
+    pub(super) fn recover_finalizations_for_load(&self) -> Result<()> {
+        if let Some(admission) = self.enter_finalization_for_load()? {
+            return self.recover_finalizations_owned(admission);
+        }
+        self.seams_unrestored.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Restores the stored seam state a hand-off load skipped, under the
+    /// durable claim taken through recovery's acquisition. A live owner that
+    /// still holds the claim is [`Error::Backpressure`]; the seams stay
+    /// unrestored for the next call.
+    pub(super) fn restore_seams_after_hand_off(&self) -> Result<()> {
+        if !self.seams_unrestored.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let admission = self.enter_finalization_for_recovery()?;
+        let result = self.restore_seam_state_owned(&admission);
+        self.complete_finalization_owned(admission, result)
+    }
+
+    /// Restores seams a hand-off load skipped before a finalization reads
+    /// their state.
+    fn restore_unrestored_seams_owned(&self, admission: &FinalizationLease<'_>) -> Result<()> {
+        if self.seams_unrestored.load(Ordering::SeqCst) {
+            self.restore_seam_state_owned(admission)?;
+        }
+        Ok(())
     }
 
     /// Replays outboxes while the caller owns both local and durable

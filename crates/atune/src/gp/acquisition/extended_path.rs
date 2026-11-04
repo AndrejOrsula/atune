@@ -2,7 +2,6 @@
 
 use super::search as search_impl;
 use crate::gp::ehvi::{self, NonDominatedBoxes};
-use crate::gp::sampler;
 use crate::gp::{
     ACQ_STREAM, DEPTH_ARD, DEPTH_CONSTRAINTS, DEPTH_MIXED, DEPTH_MULTI, DEPTH_OPTUNA_SEARCH,
     DEPTH_PENDING, Gp, GpEi, GpKernel, HyperFit, INITIAL_REFINE_STEP, MAX_TRAIN,
@@ -743,7 +742,7 @@ impl GpEi {
         let directions = study.directions();
         let n_objectives = directions.len();
         if n_objectives == 0 || (n_objectives > 1 && !self.config.has(DEPTH_MULTI)) {
-            return sampler::warmup_draw(study, trial, space);
+            return crate::sampler_utils::warmup_draw(study, trial, space);
         }
         let dim = space.len();
         let mut axes = if self.config.has(DEPTH_OPTUNA_SEARCH) {
@@ -753,12 +752,12 @@ impl GpEi {
         };
         let obs = observations(study, space, &axes, n_objectives);
         if !self.config.has(DEPTH_OPTUNA_SEARCH) && obs.inputs.len() < self.warmup(dim).max(2) {
-            return sampler::warmup_draw(study, trial, space);
+            return crate::sampler_utils::warmup_draw(study, trial, space);
         }
         let seed = trial.sampler_seed;
 
         let Some(mut objectives) = self.fit_objectives(&obs, &axes, n_objectives, seed) else {
-            return sampler::warmup_draw(study, trial, space);
+            return crate::sampler_utils::warmup_draw(study, trial, space);
         };
         let feasible: Vec<bool> = obs
             .constraints
@@ -766,7 +765,7 @@ impl GpEi {
             .map(|c| !self.config.has(DEPTH_CONSTRAINTS) || pareto::is_feasible(c))
             .collect();
         let Some(mut constraints) = self.fit_constraints(&obs, &axes, seed) else {
-            return sampler::warmup_draw(study, trial, space);
+            return crate::sampler_utils::warmup_draw(study, trial, space);
         };
         if self.config.has(DEPTH_PENDING) {
             let pending = pending_points(study, space, &axes, trial);
@@ -796,14 +795,14 @@ impl GpEi {
                 seed,
                 &mut starts,
             ) else {
-                return sampler::warmup_draw(study, trial, space);
+                return crate::sampler_utils::warmup_draw(study, trial, space);
             };
             target
         };
         if matches!(target, Target::FeasibilityOnly) {
             if constraints.is_empty() {
                 // A constant acquisition carries no information.
-                return sampler::warmup_draw(study, trial, space);
+                return crate::sampler_utils::warmup_draw(study, trial, space);
             }
             if !self.config.has(DEPTH_OPTUNA_SEARCH)
                 && let Some(input) = least_violating(&obs)

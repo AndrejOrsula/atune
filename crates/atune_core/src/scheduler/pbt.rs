@@ -954,13 +954,14 @@ impl<'view> Population<'view> {
 ///
 /// `fraction` is clamped to `[0, 1]`, so the product lies in `[0, n]`: it is
 /// non-negative and never exceeds `n`, so the floored cast to `usize` is total.
+#[must_use]
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "a population count is tiny (exact in f64); the product lies in [0, n], so the floored cast is non-negative and within usize"
 )]
-fn quantile_count(fraction: f64, n: usize) -> usize {
+pub fn quantile_count(fraction: f64, n: usize) -> usize {
     (fraction.clamp(0.0, 1.0) * n as f64).floor() as usize
 }
 
@@ -973,7 +974,7 @@ fn quantile_count(fraction: f64, n: usize) -> usize {
 mod tests {
     use super::{
         DEFAULT_PERTURB_DOWN, DEFAULT_PERTURB_UP, I64_MAX_EXCLUSIVE_F64, I64_MIN_F64, Pbt, Perturb,
-        TieBreak,
+        TieBreak, quantile_count,
     };
     use crate::direction::Direction;
     use crate::error::Error;
@@ -1604,6 +1605,24 @@ mod tests {
     fn a_zero_interval_is_rejected() {
         let _ = Pbt::try_new(0).expect_err("an interval of 0 gates before any run");
         Pbt::try_new(1).expect("an interval of 1 is valid");
+    }
+
+    /// `quantile_count` is `floor(clamp(fraction, 0, 1) · n)`.
+    #[test]
+    fn quantile_count_floors_the_clamped_fraction_of_n() {
+        for (fraction, n, count) in [
+            (0.2, 10, 2),
+            (0.2, 9, 1),
+            (0.25, 3, 0),
+            (0.5, 5, 2),
+            (1.0, 7, 7),
+            (2.0, 7, 7),
+            (-1.0, 7, 0),
+            (0.0, 7, 0),
+            (0.999, 0, 0),
+        ] {
+            assert_eq!(quantile_count(fraction, n), count, "{fraction} of {n}");
+        }
     }
 
     #[test]

@@ -18,6 +18,7 @@ reinforcement learning. Start with `create_study`; the samplers live in
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from enum import Enum
+from os import PathLike
 from typing import Any, Literal, TypeAlias, TypeVar
 
 import datetime
@@ -357,6 +358,43 @@ class OnlineTuner:
     def suggest(self) -> dict[str, float]:
         """Returns an owned dictionary of the next round's values in cluster order."""
 
+class OptunaImportReport:
+    """What `import_optuna_journal` imported and skipped (`atune import`'s
+    summary).
+    """
+
+    @property
+    def attempted(self) -> int:
+        """Compatible source trials included in the imported batch."""
+
+    @property
+    def committed(self) -> int:
+        """Trials durably committed to the destination."""
+
+    @property
+    def incompatible(self) -> int:
+        """Entries skipped because of a typed incompatibility."""
+
+    @property
+    def parsed(self) -> int:
+        """Complete source trial records decoded from the journal."""
+
+    @property
+    def skipped(self) -> list[str]:
+        """One note per skip reason, prefixed with its count (`"3× reason"`)."""
+
+    @property
+    def skipped_total(self) -> int:
+        """The number of skipped entries, across all reasons."""
+
+    @property
+    def studies(self) -> int:
+        """Studies created in the destination."""
+
+    @property
+    def trials(self) -> int:
+        """Trials reconstructed across all studies."""
+
 class OutcomeUncertainError(AtuneError):
     """Raised when a mutation was submitted but whether it committed is unknown. Do not retry it blindly, which can apply it twice: read the study's durable state first and resubmit only what is missing."""
 
@@ -506,6 +544,23 @@ class Study:
         the `ValueError` Optuna raises.
         """
 
+    def diagnose(self, sampler: Literal["random", "tpe", "qmc", "grid", "nsga2", "gp", "cmaes"] | None = None) -> dict[str, JSONValue]:
+        """`atune doctor`'s advisory findings for this study, as the parsed
+        `atune doctor --format json` object.
+
+        The dict has `completed`, `insufficient_data` and `findings` (each
+        `{parameter, message, fix, rule}`, with the rule's measurements tagged
+        by `rule["kind"]`), plus `unchecked` (`{kind, reason}`) when a rule did
+        not run. Below 8 completed trials `insufficient_data` is `True` and no
+        rule runs. Nothing is sampled, written or changed.
+
+        `sampler` names the sampler the study runs with, spelled as `atune
+        doctor --sampler` spells it: `"random"`, `"tpe"`, `"qmc"`, `"grid"`,
+        `"nsga2"`, `"gp"` or `"cmaes"`. A study does not record its sampler, so
+        with `None` the sampler-mismatch and budget-starved rules are listed in
+        `unchecked` instead of guessed. Any other name raises `AtuneError`.
+        """
+
     @property
     def direction(self) -> StudyDirection:
         """The study's single objective direction, `"minimize"` or `"maximize"`, as
@@ -585,6 +640,31 @@ class Study:
         the same report as `reevaluate`, and needs the same single-objective
         study with test seeds. Results are stored beside the trial and reused
         for the same checkpoint; the trial's own values are untouched.
+        """
+
+    def export_optuna_journal(self, path: str | PathLike[str]) -> None:
+        """Writes this study as an Optuna journal file at `path`, the file
+        `atune export --optuna PATH` writes.
+
+        `optuna.load_study(storage=JournalStorage(JournalFileBackend(path)))`
+        and `optuna-dashboard` open it. Trials keep their numbers, states,
+        values, per-trial distributions, typed categorical choices (`32` stays
+        the integer `32`), intermediate values, user attributes and
+        constraints; a paused trial becomes RUNNING. The file is written to a
+        temporary sibling and published only once complete, and a `path` that
+        is one of this study's own files raises `AtuneError`. Needs no Optuna
+        install.
+        """
+
+    def export_optuna_rdb(self, path: str | PathLike[str]) -> None:
+        """Writes this study as an Optuna RDB-sqlite database at `path`, the file
+        `atune export --optuna-rdb PATH` writes.
+
+        `optuna.load_study(storage="sqlite:///PATH")` and `optuna-dashboard
+        sqlite:///PATH` open it; the trials map as
+        `export_optuna_journal` maps them. An
+        existing file at `path` is replaced once the new database is complete,
+        and a `path` that is one of this study's own files raises `AtuneError`.
         """
 
     def get_trials(self, states: Sequence[str | TrialState] | None = None) -> list[FrozenTrial]:
@@ -1262,8 +1342,9 @@ def create_study(direction: str | Sequence[str] | None = None, *, directions: st
     `sampler` is an opaque handle from `atune.samplers` (default: uniform
     `Random`); `scheduler` an opaque handle from `atune.schedulers` (default:
     prune nothing). `storage` is a spec string opened through the facade's
-    `open_storage` (`":memory:"` by default, a `*.atj` journal or a `*.db`
-    `SQLite` file otherwise). `journal_max_records` and `journal_max_bytes` set
+    `open_storage` (`":memory:"` by default, a `*.atj` journal, a `*.db`
+    `SQLite` file, or `atune://host:port` for a study served by `atune serve`
+    over plaintext TCP with no authentication or TLS). `journal_max_records` and `journal_max_bytes` set
     a `*.atj` journal's caps between compactions (positive integers; `None` keeps
     the defaults, 1,048,576 records and 128 MiB), raise for any other spec, and
     are not recorded, so a reopen of a journal grown past the defaults passes
@@ -1330,12 +1411,33 @@ def create_trial(*, state: str | TrialState = "complete", value: float | None = 
     destination numbers and timestamps. The returned object stays immutable.
     """
 
+def import_optuna_journal(path: str | PathLike[str], storage: str, *, max_source_bytes: int | None = None, max_line_bytes: int | None = None, max_operations: int | None = None, max_model_entries: int | None = None) -> OptunaImportReport:
+    """Replays the Optuna journal file at `path` into the atune storage `storage`.
+
+    The binding of `atune import`: `storage` is a spec string as
+    `create_study(storage=...)` takes it (`":memory:"`, a `*.atj` journal, a
+    `*.db` `SQLite` file or an `atune://host:port` server); a `*.atj` destination opens with the default journal
+    caps. Every study in the journal is imported, each with
+    contiguous zero-based trial numbers, in one atomic batch: an error leaves
+    the destination without any of them. Categorical choices keep their JSON
+    scalar type and are labelled as Python's `str()` labels them; `[False,
+    True]` imports as a boolean parameter. Imported trials carry import-time
+    timestamps, and Optuna RUNNING trials import unfinished.
+
+    `max_source_bytes`, `max_line_bytes`, `max_operations` and
+    `max_model_entries` are the finite admission limits of the source (`None`
+    keeps each default: 64 MiB, 64 MiB, 1,048,576 and 1,048,576); zero is
+    refused. Raises `AtuneError` when the file cannot be opened, a limit is
+    invalid or exceeded, the source is malformed, or the destination refuses
+    the batch. Returns an `OptunaImportReport`.
+    """
+
 def load_study(storage: str, *, name: str | None = None, study_name: str | None = None, sampler: samplers.Sampler | None = None, scheduler: schedulers.Scheduler | None = None, pruner: schedulers.Scheduler | None = None, fan_sync_steps: Sequence[int] | None = None, target_value: float | None = None, journal_max_records: int | None = None, journal_max_bytes: int | None = None) -> Study:
     """Loads the one study `storage` holds.
 
     The reopen half of the one-study-per-storage-spec model: `storage` is a spec
-    string `create_study` would accept (a `*.atj` journal or a `*.db` `SQLite`
-    file), it holds exactly one study, and this
+    string `create_study` would accept (a `*.atj` journal, a `*.db` `SQLite`
+    file or an `atune://host:port` server), it holds exactly one study, and this
     returns a handle over it. The trial numbering, the seed, the direction, the
     metric names and the multi-seed protocol all come back **out of storage**, so
     a resumed study cannot silently disagree with the one it continues:

@@ -84,13 +84,13 @@ jobs:
       EXPECTED_TOOLCHAIN: "1.98.0"
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-1.98
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: bootstrap rustup PATH
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # upstream commit of 2026-08-05
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
         with:
           toolchain: "1.98.0"
           components: clippy, rustfmt
@@ -116,7 +116,7 @@ jobs:
           rustc --version
           cargo --version
 
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.10.22"
 
@@ -139,20 +139,155 @@ jobs:
 
   release_gate:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    # The self-hosted runners. `runs-on: ubuntu-latest` alone resolves to
-    # a GitHub-hosted runner even when a self-hosted one carries that label, so
-    # naming `self-hosted` is what routes here. No job here needs the
-    # docker-build label.
-    # X64, not ARM64: the parity goldens are Linux x86_64 libm
-    # results (see the parity step), and the TPE and CMA-ES trace-digest tests
-    # compile only for Linux x86_64, so an ARM64 run would skip them.
+    # Keep the existing check name. Broad release suites run in parallel in
+    # release_portable; no needs edge serializes the two jobs.
+    # X64 is required by the Linux libm parity goldens and the cfg-gated TPE,
+    # CMA-ES and GP bit pins (including CMA-ES's assertion inside a shared test).
     runs-on: [self-hosted, Linux, X64]
-    # A bound, because the default is GitHub's six hours: a hung job holds a
-    # runner and reports nothing until then. Generous against the observed cost,
-    # so it fires on a hang rather than on a slow runner: 42 to 47 minutes on
-    # 2026-10-19, but the 60-minute bound it had then cut off a run whose
-    # `cargo test` step alone took 55 minutes on a busy runner.
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "8"
+      RUST_TEST_THREADS: "8"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-release-x64
+      RUSTFLAGS: ""
+      CARGO_BUILD_RUSTC_WRAPPER: ""
+      RUSTC_WRAPPER: ""
+      LD_PRELOAD: ""
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: bootstrap rustup PATH
+        shell: bash
+        run: bash .github/release/bootstrap_rustup_path.sh
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
+        with:
+          toolchain: ${{ env.MSRV }}
+
+      # The pinned action only updates GITHUB_PATH on its fresh-install branch.
+      # A self-hosted runner can therefore leave an older cargo/rustc earlier on
+      # PATH when the requested toolchain is already installed. Make the
+      # rustup proxies authoritative before cache keys or any build command are
+      # evaluated, and refuse to continue if they do not select the requested
+      # toolchain (including a nightly selector in a job that uses one).
+      - name: enforce the selected Rust toolchain
+        shell: bash
+        env:
+          EXPECTED_TOOLCHAIN: ${{ env.MSRV }}
+        run: |
+          set -euo pipefail
+          : "${EXPECTED_TOOLCHAIN:?}" "${GITHUB_PATH:?}" "${GITHUB_ENV:?}"
+          rustup_path="$(command -v rustup)"
+          rustc_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" rustc)" cargo_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" cargo)"
+          test -x "${rustup_path}" && test -x "${rustc_path}" && test -x "${cargo_path}"
+          rustup_bin="${rustup_path%/*}" rustc_bin="${rustc_path%/*}" cargo_bin="${cargo_path%/*}"
+          cargo_tools_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
+          printf '%s\n' "${rustc_bin}" "${cargo_bin}" "${rustup_bin}" "${cargo_tools_bin}" >> "${GITHUB_PATH}"
+          export PATH="${rustc_bin}:${cargo_bin}:${rustup_bin}:${cargo_tools_bin}:${PATH}"
+          export RUSTUP_TOOLCHAIN="${EXPECTED_TOOLCHAIN}"
+          printf 'RUSTUP_TOOLCHAIN=%s\n' "${EXPECTED_TOOLCHAIN}" >> "${GITHUB_ENV}"
+          hash -r
+          test "$(command -v rustup)" = "${rustup_path}"
+          test "$(command -v rustc)" = "${rustc_path}"
+          test "$(command -v cargo)" = "${cargo_path}"
+          test "$(rustc --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" rustc --version)"
+          test "$(cargo --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" cargo --version)"
+          printf 'rustup=%s\nrustc=%s\ncargo=%s\n' "$(command -v rustup)" "$(command -v rustc)" "$(command -v cargo)"
+          rustc --version
+          cargo --version
+
+      # The parity command uses atune_dev, which embeds atune_py and links
+      # libpython even for Rust-only goldens. Install the reference shared
+      # CPython and its hash-locked runtime dependencies before building it.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.10.22"
+
+      - name: Python deps for the embedded atune_py gate
+        run: >-
+          python -m pip install --disable-pip-version-check --require-hashes
+          --only-binary=:all:
+          -r .github/release/python-runtime-requirements.txt
+
+      # setup-python's sysconfig can name its build-time toolcache
+      # rather than the runner's actual install path. Supply the real libdir
+      # to the linker for every embedded-Python build in this job.
+      - name: locate the shared Python library
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "${pythonLocation:?}/lib/libpython3.10.so"
+          printf 'LIBRARY_PATH=%s/lib%s\n' "$pythonLocation" "${LIBRARY_PATH:+:$LIBRARY_PATH}" >> "$GITHUB_ENV"
+
+      # These tests disappear (or lose the digest assertion) on ARM64.
+      # Preserve the TPE default and no-default-feature configurations; the
+      # facade pins also run with their own feature enabled on X64.
+      # An exact filter must report one passed test, never a zero-test success.
+      - name: Linux x86_64 pinned sampler tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -s)-$(uname -m)" = Linux-x86_64
+          log="$(mktemp "$RUNNER_TEMP/atune-x64-pins.XXXXXXXX")"
+          trap 'rm -f -- "$log"; test ! -e "$log"' EXIT
+          pinned_test() {
+            crate="$1" test_name="$2"
+            shift 2
+            cargo test --locked -p "$crate" "$@" --lib "$test_name" -- --exact --color never 2>&1 | tee "$log"
+            grep -Eq '^test result: ok[.] 1 passed; 0 failed;' "$log"
+          }
+          for name in \
+            the_default_seeded_trace_is_pinned \
+            the_earlier_default_seeded_trace_is_pinned \
+            seeded_traces_past_the_view_block_boundary_are_pinned \
+            the_sharpened_seeded_trace_is_pinned \
+            motpe_seeded_proposals_are_pinned
+          do
+            pinned_test atune_core "sampler::tpe::model::tests::$name"
+            pinned_test atune_core "sampler::tpe::model::tests::$name" --no-default-features
+          done
+          pinned_test atune cmaes::optin_tests::the_default_is_optuna_initialization_bit_for_bit --features cmaes
+          pinned_test atune gp::mle::tests::the_fit_is_pinned_bit_for_bit --features gp
+
+      # Gate 13, Rust half. Each Rust arm's parity block against a committed golden,
+      # which needs no wheel — so a change in optimiser behaviour reddens this
+      # gate on the push that causes it rather than waiting for the docs job.
+      # The cross-language comparison itself needs both arms and lives in
+      # `docs.yml`. The goldens carry float bits from the platform libm, so they
+      # are pinned to the Linux/X64 runner; each file's header names the **libm**, not
+      # just `linux/x86_64` — a developer blesses on whatever glibc they have and
+      # the runner has another, and glibc selects `__cos_fma`/`__exp_fma` by CPU
+      # ifunc, so even one version can differ by a ULP across machines.
+      # `ATUNE_BLESS_PARITY=1` regenerates them deliberately, on a machine
+      # whose libm matches the runner's; blessing refuses to run under `CI`.
+      #
+      # A float-bit failure here after a runner image change is the libm
+      # moving, not a regression: compare the header's `Blessed on:` line with
+      # the runner's. `docs.yml`'s plain `check-parity` is unaffected — it
+      # compares two arms on one machine.
+      #
+      # If this job ever gains a second OS the choice is per-platform goldens or
+      # dropping the value line — not an approximate comparison.
+      - name: gate 13 — parity, Rust arms against their goldens
+        run: cargo dev check-parity --rust-golden
+
+  release_portable:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # All architecture-independent release gates. Windows/macOS targets below
+    # are check-only: rustup supplies their stdlibs on either Linux host CPU.
+    # The seven Linux x86_64 bit pins and parity goldens run in release_gate.
+    runs-on: [self-hosted, Linux]
+    # Fresh ARM64 runner containers have eight CPUs and no warm target tree.
     timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "8"
+      RUST_TEST_THREADS: "8"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-release-portable
+      RUSTFLAGS: ""
+      CARGO_BUILD_RUSTC_WRAPPER: ""
+      RUSTC_WRAPPER: ""
+      LD_PRELOAD: ""
 
     steps:
       # This job exhausted the runner's disk on 2026-09-06: the log carried
@@ -186,13 +321,13 @@ jobs:
           fi
           df -h /
 
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: bootstrap rustup PATH
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # upstream commit of 2026-08-05
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
         with:
           toolchain: ${{ env.MSRV }}
           components: clippy, rustfmt
@@ -240,7 +375,7 @@ jobs:
       # dependency that `atune_py`'s `trials_dataframe` tests exercise
       # (under `CI` a missing numpy fails them; elsewhere they skip with a
       # notice). 3.10 is the abi3 floor.
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.10.22"
 
@@ -249,6 +384,16 @@ jobs:
           python -m pip install --disable-pip-version-check --require-hashes
           --only-binary=:all:
           -r .github/release/python-runtime-requirements.txt
+
+      # setup-python's sysconfig can name its build-time toolcache
+      # rather than the runner's actual install path. Supply the real libdir
+      # to the linker for every embedded-Python build in this job.
+      - name: locate the shared Python library
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "${pythonLocation:?}/lib/libpython3.10.so"
+          printf 'LIBRARY_PATH=%s/lib%s\n' "$pythonLocation" "${LIBRARY_PATH:+:$LIBRARY_PATH}" >> "$GITHUB_ENV"
 
       # The CLI-documentation test below exercises this same program through
       # atune, but a child failure there is reported only as a failed trial.
@@ -535,28 +680,6 @@ jobs:
       - name: gate 10 — every Rust example runs
         run: cargo dev run-examples
 
-      # Gate 13, Rust half. Each Rust arm's parity block against a committed golden,
-      # which needs no wheel — so a change in optimiser behaviour reddens this
-      # gate on the push that causes it rather than waiting for the docs job.
-      # The cross-language comparison itself needs both arms and lives in
-      # `docs.yml`. The goldens carry float bits from the platform libm, so they
-      # are pinned to the Linux/X64 runner; each file's header names the **libm**, not
-      # just `linux/x86_64` — a developer blesses on whatever glibc they have and
-      # the runner has another, and glibc selects `__cos_fma`/`__exp_fma` by CPU
-      # ifunc, so even one version can differ by a ULP across machines.
-      # `ATUNE_BLESS_PARITY=1` regenerates them deliberately, on a machine
-      # whose libm matches the runner's; blessing refuses to run under `CI`.
-      #
-      # A float-bit failure here after a runner image change is the libm
-      # moving, not a regression: compare the header's `Blessed on:` line with
-      # the runner's. `docs.yml`'s plain `check-parity` is unaffected — it
-      # compares two arms on one machine.
-      #
-      # If this job ever gains a second OS the choice is per-platform goldens or
-      # dropping the value line — not an approximate comparison.
-      - name: gate 13 — parity, Rust arms against their goldens
-        run: cargo dev check-parity --rust-golden
-
       # Every de-internalised guide link in the published rustdoc names a page
       # that exists, and the `blob/main` form cannot come back. Nothing else in
       # the tree notices when a doc comment links to a guide page that has been
@@ -651,13 +774,13 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: bootstrap rustup PATH
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # upstream commit of 2026-08-05
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
         with:
           toolchain: ${{ env.MSRV }}
           targets: wasm32-unknown-unknown
@@ -714,13 +837,13 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: bootstrap rustup PATH
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # upstream commit of 2026-08-05
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
         with:
           toolchain: ${{ env.GUI_RUST }}
           targets: wasm32-unknown-unknown
@@ -795,8 +918,8 @@ jobs:
   # to the run's step summary, and nothing in this job fails the workflow
   # (a run with no totals fails the job, which `continue-on-error` contains).
   # The owner chose no floor (2026-10-29), so a drop is read, not gated; the
-  # tests run here are gated by `release_gate` and `gui`. `GUI_RUST`, because
-  # `--workspace` includes the two GUI crates.
+  # Tests run here are gated by release_portable, release_gate and gui.
+  # GUI_RUST, because --workspace includes the two GUI crates.
   coverage:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # The self-hosted runners; see the `wasm` job.
@@ -804,20 +927,20 @@ jobs:
     # A failed setup step or a timeout is reported on the job and leaves the
     # run's conclusion alone.
     continue-on-error: true
-    # A bound against a hung job, generous against `release_gate`'s observed
+    # A bound against a hung job, generous against the portable gate's observed
     # cost: this builds the same workspace instrumented, GUI crates included.
     timeout-minutes: 120
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-coverage
 
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: bootstrap rustup PATH
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # upstream commit of 2026-08-05
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
         with:
           toolchain: ${{ env.GUI_RUST }}
           components: llvm-tools-preview
@@ -848,9 +971,9 @@ jobs:
           rustc --version
           cargo --version
 
-      # The same interpreter and runtime lock as `release_gate`: `atune_py`
+      # The same interpreter and runtime lock as `release_portable`: `atune_py`
       # links a shared libpython, and its `trials_dataframe` tests need numpy.
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.10.22"
 
@@ -893,6 +1016,8 @@ jobs:
           status="${PIPESTATUS[0]}"
           header="$(grep -E '^Filename[[:space:]]' "${log}" | tail -n 1)"
           total="$(grep -E '^TOTAL[[:space:]]' "${log}" | tail -n 1)"
+          # Markdown code spans below contain literal backticks.
+          # shellcheck disable=SC2016
           {
             printf '### Workspace coverage (report only, no floor)\n\n'
             if [ -n "${total}" ]; then
@@ -907,7 +1032,7 @@ jobs:
             else
               printf 'No totals: `cargo llvm-cov` reported none.\n'
             fi
-            printf '\n`cargo llvm-cov` exit status: %s (`release_gate` and `gui` gate the tests).\n' "${status}"
+            printf '\n`cargo llvm-cov` exit status: %s (`release_portable`, `release_gate` and `gui` gate the tests).\n' "${status}"
           } >> "${GITHUB_STEP_SUMMARY}"
           # No totals means no coverage was measured: show it on the job,
           # which `continue-on-error` keeps out of the run's conclusion.
@@ -929,13 +1054,13 @@ jobs:
     timeout-minutes: 90
 
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: bootstrap rustup PATH
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # upstream commit of 2026-08-05
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
         with:
           toolchain: ${{ env.MSRV }}
 
@@ -992,13 +1117,13 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: bootstrap rustup PATH
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # upstream commit of 2026-08-05
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
         with:
           toolchain: ${{ env.MSRV }}
 
@@ -1092,13 +1217,13 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: bootstrap rustup PATH
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # upstream commit of 2026-08-05
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
         with:
           toolchain: ${{ env.MSRV }}
 
@@ -1176,7 +1301,7 @@ jobs:
       # GHSA-8mx5-7m5m-r77g and GHSA-69hj-f68j-2879, needs Python 3.11
       # exports no `LD_LIBRARY_PATH` either, and its `--enable-shared` CPython
       # cannot load `libpython` without one, so this step sets its own.
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: audit-python
         with:
           python-version: ${{ env.PIP_AUDIT_PYTHON }}
@@ -1233,7 +1358,7 @@ jobs:
     timeout-minutes: 15
 
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 

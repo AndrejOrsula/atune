@@ -28,7 +28,12 @@ doc = false
 # `system`+`sqlite` give `open_storage` its `.atj`/`.db` arms; `cmaes` supplies
 # the exported `CmaEs` sampler; `importance` powers `Study.param_importance`
 # (in-house PED-ANOVA); `gp` and `carbs` supply their Python sampler factories; `pb2` supplies
-# the storage-free in-run population controllers.
+# the storage-free in-run population controllers; `diagnose` powers
+# `Study.diagnose` (the `atune doctor` engine); `optuna-rdb` (which implies
+# `optuna-compat`) powers the Optuna journal import and the journal and
+# RDB-sqlite exports; `remote` lets `open_storage` reach an `atune serve`
+# server named `atune://host:port` (client side only; the binding starts no
+# server).
 atune_facade = { package = "atune", path = "../atune", version = "0.1.0", features = [
     "system",
     "cmaes",
@@ -37,6 +42,9 @@ atune_facade = { package = "atune", path = "../atune", version = "0.1.0", featur
     "gp",
     "carbs",
     "pb2",
+    "diagnose",
+    "optuna-rdb",
+    "remote",
 ] }
 # abi3-py310: one wheel for GIL-enabled CPython ≥ 3.10; free-threaded
 # builds such as `cp314t` are not shipped. Maturin sets

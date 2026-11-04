@@ -139,6 +139,7 @@ mod tests {
 
         for factory in [
             "Asha",
+            "FreezeThaw",
             "Hyperband",
             "Median",
             "Patient",

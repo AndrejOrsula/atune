@@ -46,17 +46,44 @@ const RECOVERY_FINALIZATION_POLL: Duration = Duration::from_millis(100);
 #[cfg(all(feature = "system", test))]
 const RECOVERY_FINALIZATION_POLL: Duration = Duration::from_millis(1);
 
+/// How a recovery's attempt on the durable claim ended.
+pub(super) enum RecoveryClaim {
+    /// Recovery owns the claim.
+    Acquired(FinalizationToken),
+    /// Another owner holds the claim and changed it after recovery's
+    /// observation, by renewing it or by acquiring it, so it is live and will
+    /// drain the outboxes it committed. The reason names where recovery saw it.
+    LiveOwner(&'static str),
+}
+
 /// Acquires the durable claim for recovery after locally proving that any
 /// existing held observation stayed unchanged for the recovery grace period.
 ///
-/// Ordinary finalization intentionally uses an immediate acquire. Recovery
-/// alone is permitted to establish stale-owner proof. Every acquisition below
-/// is a single exact-observation compare-and-acquire; an ambiguous backend
-/// response is returned without retry.
+/// A live owner is typed backpressure here; see
+/// [`claim_finalization_for_recovery`].
 pub(super) fn acquire_finalization_for_recovery(
     lifecycle: &dyn TrialLifecycleStorage,
     study: StudyId,
 ) -> Result<FinalizationToken> {
+    match claim_finalization_for_recovery(lifecycle, study)? {
+        RecoveryClaim::Acquired(token) => Ok(token),
+        RecoveryClaim::LiveOwner(reason) => Err(Error::Backpressure(reason.into())),
+    }
+}
+
+/// Attempts the durable claim for recovery, reporting a live owner apart from
+/// every other failure.
+///
+/// Ordinary finalization intentionally uses an immediate acquire. Recovery
+/// alone is permitted to establish stale-owner proof. Every acquisition below
+/// is a single exact-observation compare-and-acquire; an ambiguous backend
+/// response is returned without retry. A claim already held at the first
+/// observation is backpressure without `system`, which cannot prove an owner
+/// stale or live.
+pub(super) fn claim_finalization_for_recovery(
+    lifecycle: &dyn TrialLifecycleStorage,
+    study: StudyId,
+) -> Result<RecoveryClaim> {
     let observed = lifecycle.observe_finalization(study)?;
     if !observed.held() {
         return acquire_for_observation(lifecycle, study, observed);
@@ -85,8 +112,8 @@ pub(super) fn acquire_finalization_for_recovery(
             let current = lifecycle.observe_finalization(study)?;
             if current != observed {
                 if current.held() {
-                    return Err(Error::Backpressure(
-                        "study finalization ownership changed during recovery grace".into(),
+                    return Ok(RecoveryClaim::LiveOwner(
+                        "study finalization ownership changed during recovery grace",
                     ));
                 }
                 return acquire_for_observation(lifecycle, study, current);
@@ -102,21 +129,22 @@ fn acquire_for_observation(
     lifecycle: &dyn TrialLifecycleStorage,
     study: StudyId,
     observed: FinalizationObservation,
-) -> Result<FinalizationToken> {
+) -> Result<RecoveryClaim> {
     match lifecycle.acquire_finalization(
         FinalizationAcquireRequest::new(study).with_stale_observation(observed),
     ) {
-        // LeaseLost is shared with backend lock/ticket failures. Convert it
-        // only when a read confirms that finalization ownership changed to a
-        // held claim after our exact observation. This read is diagnostic;
-        // never retry an acquisition whose result may be uncertain.
+        Ok(token) => Ok(RecoveryClaim::Acquired(token)),
+        // LeaseLost is shared with backend lock/ticket failures. Report a live
+        // owner only when a read confirms that finalization ownership changed
+        // to a held claim after our exact observation. This read is
+        // diagnostic; never retry an acquisition whose result may be uncertain.
         Err(Error::LeaseLost) => match lifecycle.observe_finalization(study) {
-            Ok(current) if current.held() && current != observed => Err(Error::Backpressure(
-                "study finalization ownership changed during recovery acquisition".into(),
+            Ok(current) if current.held() && current != observed => Ok(RecoveryClaim::LiveOwner(
+                "study finalization ownership changed during recovery acquisition",
             )),
             _ => Err(Error::LeaseLost),
         },
-        result => result,
+        Err(error) => Err(error),
     }
 }
 

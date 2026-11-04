@@ -2253,3 +2253,218 @@ fn motpe_hssp_cuts_a_four_objective_front_through_the_sampler() {
     );
     assert_ne!(hssp, off, "the flag must route the study through HSSP");
 }
+
+/// A seeded MOTPE history: `n` completed rows with `m` objectives on a
+/// coarse grid (so fronts hold ties and exact duplicates), every seventh row
+/// infeasible, and two pending liar rows that must never enter the good set.
+fn motpe_seeded_rows(n: u64, m: usize) -> Vec<Obs> {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ (m as u64);
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        f64::from(u32::try_from(state >> 60).unwrap()) / 4.0
+    };
+    (0..n + 2)
+        .map(|number| {
+            let losses: Vec<f64> = (0..m).map(|_| next()).collect();
+            let violation = if number % 7 == 3 {
+                ViolationRank::from_constraints(&[
+                    f64::from(u32::try_from(number % 5).unwrap()) + 1.0
+                ])
+            } else {
+                ViolationRank::ZERO
+            };
+            Obs {
+                number,
+                loss: losses[0],
+                losses,
+                violation,
+                coords: BTreeMap::new(),
+                pending: number >= n,
+                moved: false,
+            }
+        })
+        .collect()
+}
+
+/// the MOTPE good set on seeded histories, pinned on the full-ranking
+/// implementation before the ranking learned to stop at the fronts the split
+/// needs. The two-objective fronts end at 4, 8, 13, 20, 24, … rows and the
+/// three-objective ones at 10, 21, 30, …, so the sizes cut inside a front
+/// (HSSP), land on a front boundary (8), take every one of the 51 feasible
+/// rows, and spill into the infeasible rows.
+/// Each case lists the good set, or (`true`) the completed rows it leaves out.
+#[test]
+fn motpe_seeded_good_sets_are_pinned() {
+    let cases: [(usize, usize, bool, &[u64]); 24] = [
+        (2, 1, false, &[14]),
+        (2, 2, false, &[14, 21]),
+        (2, 3, false, &[2, 14, 21]),
+        (2, 5, false, &[2, 8, 13, 14, 21]),
+        (2, 8, false, &[2, 7, 8, 13, 14, 21, 35, 56]),
+        (2, 12, false, &[2, 7, 8, 13, 14, 21, 29, 33, 35, 37, 54, 56]),
+        (
+            2,
+            25,
+            true,
+            &[
+                0, 1, 3, 4, 9, 10, 11, 15, 16, 17, 18, 20, 22, 24, 25, 26, 27, 30, 31, 32, 38, 39,
+                40, 43, 44, 45, 46, 47, 50, 51, 52, 55, 57, 58, 59,
+            ],
+        ),
+        (
+            2,
+            40,
+            true,
+            &[
+                0, 1, 3, 10, 11, 16, 17, 18, 22, 24, 26, 30, 31, 32, 38, 45, 50, 52, 57, 59,
+            ],
+        ),
+        (2, 51, true, &[3, 10, 17, 24, 31, 38, 45, 52, 59]),
+        (2, 52, true, &[3, 17, 24, 31, 38, 45, 52, 59]),
+        (2, 55, true, &[3, 24, 38, 52, 59]),
+        (2, 59, true, &[59]),
+        (3, 1, false, &[57]),
+        (3, 2, false, &[47, 57]),
+        (3, 3, false, &[34, 47, 57]),
+        (3, 5, false, &[16, 34, 37, 47, 57]),
+        (3, 8, false, &[7, 16, 18, 32, 34, 37, 47, 57]),
+        (
+            3,
+            12,
+            false,
+            &[4, 7, 16, 18, 19, 28, 32, 34, 37, 47, 49, 57],
+        ),
+        (
+            3,
+            25,
+            true,
+            &[
+                0, 1, 2, 3, 5, 6, 8, 9, 10, 12, 13, 14, 15, 17, 20, 21, 24, 25, 27, 30, 31, 33, 35,
+                36, 38, 42, 43, 45, 48, 50, 51, 52, 53, 58, 59,
+            ],
+        ),
+        (
+            3,
+            40,
+            true,
+            &[
+                2, 3, 9, 10, 12, 14, 17, 24, 27, 30, 31, 33, 35, 36, 38, 45, 48, 52, 53, 59,
+            ],
+        ),
+        (3, 51, true, &[3, 10, 17, 24, 31, 38, 45, 52, 59]),
+        (3, 52, true, &[3, 17, 24, 31, 38, 45, 52, 59]),
+        (3, 55, true, &[3, 24, 38, 52, 59]),
+        (3, 59, true, &[59]),
+    ];
+    for (m, n_good, complement, expected) in cases {
+        let (good, bad) = motpe::split_multi_objective(motpe_seeded_rows(60, m), n_good).unwrap();
+        assert_eq!((good.len(), bad.len()), (n_good, 62 - n_good));
+        assert!(bad.iter().rev().take(2).all(|obs| obs.pending));
+        let numbers: Vec<u64> = if complement {
+            (0..60)
+                .filter(|number| good.iter().all(|obs| obs.number != *number))
+                .collect()
+        } else {
+            good.iter().map(|obs| obs.number).collect()
+        };
+        assert_eq!(numbers, expected, "m={m} n_good={n_good}");
+    }
+}
+
+/// seeded MOTPE proposals over a 300-trial two- and three-objective
+/// history, joint and independent, pinned bit for bit on the full-ranking
+/// implementation. x86_64-gated like the other TPE digests (libm results).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn motpe_seeded_proposals_are_pinned() {
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new("x", dist.clone()).unwrap()]).unwrap();
+    let mut bits = Vec::new();
+    for m in [2, 3] {
+        let mut view = StudyView::new(STUDY, vec![Direction::Minimize; m], Some(space.clone()));
+        for row in motpe_seeded_rows(300, m)
+            .into_iter()
+            .filter(|row| !row.pending)
+        {
+            let number = row.number;
+            let mut trial =
+                FrozenTrial::new(TrialId::new(number + 1), TrialNumber::new(number), STUDY, 0);
+            trial.state = TrialState::Complete;
+            trial.values = Some(row.losses);
+            let x = f64::from(u32::try_from((number * 37) % 101).unwrap()) / 100.0;
+            trial.params.insert("x", ParamValue::F64(x));
+            trial.distributions.insert("x".to_owned(), dist.clone());
+            view.upsert(trial);
+        }
+        for seed in [0, 7] {
+            let probe = meta(300, seed);
+            let joint = Tpe::new()
+                .with_hssp(true)
+                .sample_relative(&view, &probe, &space)
+                .unwrap();
+            let independent = Tpe::new()
+                .with_hssp(true)
+                .with_multivariate(false)
+                .sample_independent(&view, &probe, "x", &dist)
+                .unwrap();
+            for value in [joint.get("x").copied().unwrap(), independent] {
+                bits.push(value.as_f64().unwrap().to_bits());
+            }
+        }
+    }
+    assert_eq!(
+        bits,
+        [
+            0x3fe8_1aa6_5f78_eb07,
+            0x3fe8_1aa6_5f78_eb07,
+            0x3fe7_ffb3_1746_075a,
+            0x3fe9_85e5_a0e3_5592,
+            0x3f53_590a_d30b_af44,
+            0x3f78_d7fb_d8b3_8ae7,
+            0x3f52_f996_49ec_fbcf,
+            0x3f97_f231_0840_38cc,
+        ],
+        "got {bits:#x?}"
+    );
+}
+
+/// the MOTPE ranking stops at the fewest leading fronts that hold the
+/// requested count, and gives every covered point exactly its full
+/// nondomination rank, for one to four objectives, ties, duplicates and
+/// incomparable (`NaN`) rows.
+#[test]
+fn motpe_leading_ranks_match_the_full_sort_on_the_fronts_they_cover() {
+    use crate::pareto::{Point, non_domination_ranks};
+    for m in 1..=4 {
+        let mut rows: Vec<Vec<f64>> = motpe_seeded_rows(40, m)
+            .into_iter()
+            .map(|row| row.losses)
+            .collect();
+        rows[5][0] = f64::NAN;
+        rows[17] = rows[9].clone();
+        let points: Vec<Point<'_>> = rows
+            .iter()
+            .map(|row| Point::new_with_unconstrained(row))
+            .collect();
+        let directions = vec![Direction::Minimize; m];
+        let full = non_domination_ranks(&points, &directions);
+        let last = *full.iter().max().unwrap();
+        assert_eq!(full[5], last, "NaN ranks last");
+        for needed in 0..=points.len() + 1 {
+            let fronts = (0..=last)
+                .find(|&k| needed <= full.iter().filter(|&&rank| rank < k).count())
+                .unwrap_or(last + 1);
+            let expected: Vec<usize> = full
+                .iter()
+                .map(|&rank| if rank < fronts { rank } else { usize::MAX })
+                .collect();
+            assert_eq!(
+                motpe::leading_ranks(&points, &directions, needed),
+                expected,
+                "m={m} needed={needed}"
+            );
+        }
+    }
+}

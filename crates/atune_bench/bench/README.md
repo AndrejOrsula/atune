@@ -101,6 +101,15 @@ log-transformed problem stays in per-problem results but counts once in the
 aggregate. The summarizer reads seeds and versions from run records, not CLI
 flags. See `summarize.py` for the executable calculation.
 
+Beside the paired win rates, `summarize.py` runs a two-sided seed-paired
+Wilcoxon signed-rank test per problem against the baseline and `optuna-tpe`
+(a port of `atune-mo-suite`'s test) and reports the promotion verdict
+verdict in `benchmark.html`: an arm is promoted over an opponent only if it
+loses no problem (worse at p \< 0.05) and wins at least half of them (paired
+win rate above one half). The opponents are the page's fixed arms, not each
+setting's current default, so the page is evidence for a benchmark promotion decision rather
+than the decision itself.
+
 Before changing the run matrix, preserve these harness constraints:
 
 - Several evalset functions require canonical dimensions (Rastrigin 8,

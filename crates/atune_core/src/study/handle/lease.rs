@@ -72,8 +72,10 @@ impl Study {
     /// it was discovered on keeps its number, becomes durably `Failed` with the
     /// reason recorded, and is invisible to samplers;
     /// [`Error::LostRace`] if another worker claimed the freshly created trial
-    /// before this handle could start it; plus anything storage or the sampler
-    /// reports.
+    /// before this handle could start it; [`Error::Backpressure`], with
+    /// nothing sampled, while a live owner still holds the finalization claim
+    /// a [`load`](crate::study::StudyBuilder::load) left recovery to (retry
+    /// later); plus anything storage or the sampler reports.
     ///
     /// **A failed `ask` does not consume a queued template.** Every error path
     /// below returns the template to the front of the queue, so an
@@ -93,7 +95,9 @@ impl Study {
         // Keep finalization from starting between a durable reservation and
         // the sampler seam. Callback-spawned workers are rejected here while
         // ordinary optimize workers wait through non-callback bookkeeping;
-        // this retry is therefore still before any objective has run.
+        // this retry is therefore still before any objective has run. A load
+        // that left recovery to a live claim owner restores the stored seam
+        // state first; a still-live owner is backpressure before reservation.
         let _seam_scope = self.enter_seam_scope()?;
         // ---- 1a‴. an opt-in target value, met by a feasible best -----------
         // After admission, so an ask refused with backpressure (and retried by

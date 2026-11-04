@@ -168,13 +168,8 @@ impl GpEi {
     /// the default Optuna-style search uses [`crate::gp::OPTUNA_CANDIDATES`].
     #[must_use]
     pub const fn with_candidates(mut self, candidates: usize) -> Self {
-        self.config.candidates = if candidates < 1 {
-            1
-        } else if candidates > MAX_CANDIDATES {
-            MAX_CANDIDATES
-        } else {
-            candidates
-        };
+        self.config.candidates =
+            crate::sampler_utils::clamp_candidate_count(candidates, MAX_CANDIDATES);
         self
     }
 

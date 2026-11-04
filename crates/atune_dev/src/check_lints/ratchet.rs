@@ -9,7 +9,7 @@ use syn::visit::{self, Visit};
 use syn::{Attribute, Item, Meta, Token};
 
 /// Maximum number of `#[expect(...)]` attributes.
-const EXPECT_CEILING: usize = 428;
+const EXPECT_CEILING: usize = 427;
 /// Maximum number of `too_many_lines` expectations.
 const TOO_MANY_LINES_CEILING: usize = 59;
 /// Maximum production `too_many_lines` expectations.

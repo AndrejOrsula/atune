@@ -42,6 +42,27 @@ def Asha(min_resource: int, max_resource: int, *, reduction_factor: int = 3) -> 
     existing ASHA study prunes. Pass `reduction_factor=4` for Optuna's ladder.
     """
 
+def FreezeThaw(interval: int, *, min_points: int = 4, reduction_factor: int = 2, kappa: float = 1.0, objective: int = 0) -> Scheduler:
+    """Freeze-thaw (`atune.schedulers.FreezeThaw`).
+
+    At every `interval` resource units, fits a three-parameter power law to the
+    trial's reported curve and **pauses** (raises `atune.Paused` from
+    `Trial.report`) a trial whose extrapolated asymptote is not in the top
+    `1/reduction_factor` of the field. When a work slot frees, it **resumes**
+    the paused trial with the best acquisition `asymptote + kappa * sigma`,
+    provided that optimistic asymptote could still beat the best completed
+    trial. A resumed trial reads its own last checkpoint from
+    `Trial.parent_checkpoint`/`Trial.parent_step` and should continue from it.
+
+    `min_points` is the curve length before a trial is modelled (at least 3;
+    smaller values are raised to 3), `reduction_factor` the promotion factor
+    (at least 2; smaller values are raised to 2), `kappa` the exploration coefficient
+    (negative values become 0, as does a non-finite one), and `objective` the
+    objective index modelled (an index the study lacks pauses nothing: the
+    study logs the scheduler's refusal and continues the trial). A
+    multi-objective study is never paused. A zero interval raises. The defaults are the Rust `FreezeThaw::try_new` defaults.
+    """
+
 def Hyperband(min_resource: int, max_resource: int, *, reduction_factor: int = 3) -> Scheduler:
     """Hyperband (`atune.schedulers.Hyperband`).
 

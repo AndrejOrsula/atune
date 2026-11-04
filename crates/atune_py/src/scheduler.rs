@@ -4,12 +4,14 @@
 //! handle carrying an `Arc<dyn Scheduler>` that `create_study(scheduler=...)`
 //! consumes. A scheduler is the superset of a pruner — the pruners
 //! (`Median`/`Percentile`/`Asha`/`Hyperband`/`Wilcoxon`), the `Patient`
-//! decorator that wraps another handle, and the fork-capable population scheduler
-//! `Pbt` (see [Samplers and
+//! decorator that wraps another handle, the fork-capable population schedulers
+//! `Pbt` and `Pb2`, and the pause-and-resume `FreezeThaw` (see [Samplers and
 //! schedulers](https://andrejorsula.github.io/atune/latest/concepts/samplers-and-schedulers/)).
 //!
-//! Every built-in scheduler decides from the ask-time study view and persists no
-//! state of its own, so — like the samplers — determinism is the study seed:
+//! Every built-in scheduler except `FreezeThaw` decides from the ask-time study
+//! view and persists no state of its own; `FreezeThaw` persists its partial
+//! curves through the study's scheduler-state seam. Either way — like the
+//! samplers — determinism is the study seed:
 //! single-worker with a fixed seed is reproducible, and under parallelism a
 //! scheduled study is *replayable*, not *pre-determined*.
 //! (see [Determinism](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
@@ -477,6 +479,54 @@ pub(crate) fn pb2(
     if let Some(mode) = restart_mode(restart, shrink, noise)? {
         scheduler = scheduler.with_restart(mode);
     }
+    Ok(Scheduler {
+        inner: Arc::new(scheduler),
+    })
+}
+
+/// Freeze-thaw (`atune.schedulers.FreezeThaw`).
+///
+/// At every `interval` resource units, fits a three-parameter power law to the
+/// trial's reported curve and **pauses** (raises `atune.Paused` from
+/// `Trial.report`) a trial whose extrapolated asymptote is not in the top
+/// `1/reduction_factor` of the field. When a work slot frees, it **resumes**
+/// the paused trial with the best acquisition `asymptote + kappa * sigma`,
+/// provided that optimistic asymptote could still beat the best completed
+/// trial. A resumed trial reads its own last checkpoint from
+/// `Trial.parent_checkpoint`/`Trial.parent_step` and should continue from it.
+///
+/// `min_points` is the curve length before a trial is modelled (at least 3;
+/// smaller values are raised to 3), `reduction_factor` the promotion factor
+/// (at least 2; smaller values are raised to 2), `kappa` the exploration coefficient
+/// (negative values become 0, as does a non-finite one), and `objective` the
+/// objective index modelled (an index the study lacks pauses nothing: the
+/// study logs the scheduler's refusal and continues the trial). A
+/// multi-objective study is never paused. A zero interval raises. The defaults are the Rust `FreezeThaw::try_new` defaults.
+#[pyfunction]
+#[pyo3(
+    name = "FreezeThaw",
+    signature = (
+        interval,
+        *,
+        min_points=4,
+        reduction_factor=2,
+        kappa=1.0,
+        objective=0,
+    )
+)]
+pub(crate) fn freeze_thaw(
+    interval: u64,
+    min_points: usize,
+    reduction_factor: u32,
+    kappa: f64,
+    objective: usize,
+) -> PyResult<Scheduler> {
+    let scheduler = atune_facade::scheduler::FreezeThaw::try_new(interval)
+        .map_err(errors::err_to_py)?
+        .with_min_points(min_points)
+        .with_reduction_factor(reduction_factor)
+        .with_kappa(kappa)
+        .with_objective(objective);
     Ok(Scheduler {
         inner: Arc::new(scheduler),
     })

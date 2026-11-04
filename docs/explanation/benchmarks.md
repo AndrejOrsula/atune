@@ -34,7 +34,10 @@ owns the reproduction recipe and candidate-review process.
 ### Cross-problem aggregate
 
 The aggregate uses normalized scores, tied mean ranks and seed-paired win
-rates; see the benchmark README for the calculation rules.
+rates; see the benchmark README for the calculation rules. The interactive
+page adds a per-problem seed-paired Wilcoxon signed-rank test and a promotion
+verdict (no problem lost at p < 0.05, at least half won) against
+`kurobako-random` and `optuna-tpe`.
 
 <!-- BEGIN GENERATED BENCHMARK TABLE: cross-problem-aggregate -->
 <!-- Source artifact: `crates/atune_bench/bench/summary.json` -->

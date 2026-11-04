@@ -51,6 +51,7 @@ mod frozen;
 mod history;
 mod objective;
 mod online;
+mod optuna_interop;
 mod ownership;
 mod pb2;
 mod report;
@@ -154,10 +155,15 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<online::Mabc>()?;
     module.add_class::<online::PbtLite>()?;
     module.add_class::<online::OnlineTuner>()?;
+    module.add_class::<optuna_interop::OptunaImportReport>()?;
     module.add_function(wrap_pyfunction!(callback::max_trials_callback, module)?)?;
     module.add_function(wrap_pyfunction!(history::create_trial, module)?)?;
     module.add_function(wrap_pyfunction!(create_study, module)?)?;
     module.add_function(wrap_pyfunction!(load_study, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        optuna_interop::import_optuna_journal,
+        module
+    )?)?;
 
     let samplers = add_registered_submodule(
         module,
@@ -199,6 +205,7 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
     schedulers.add_function(wrap_pyfunction!(scheduler::wilcoxon, &schedulers)?)?;
     schedulers.add_function(wrap_pyfunction!(scheduler::pbt, &schedulers)?)?;
     schedulers.add_function(wrap_pyfunction!(scheduler::pb2, &schedulers)?)?;
+    schedulers.add_function(wrap_pyfunction!(scheduler::freeze_thaw, &schedulers)?)?;
 
     let pb2 = add_registered_submodule(
         module,

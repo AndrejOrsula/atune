@@ -191,7 +191,7 @@ impl RungLadder {
 /// makes every trial's rung value the value *at that resource* rather than
 /// whatever it last happened to report.
 #[must_use]
-pub(crate) fn value_at_step(trial: &FrozenTrial, step: u64, obj: usize) -> Option<f64> {
+pub fn value_at_step(trial: &FrozenTrial, step: u64, obj: usize) -> Option<f64> {
     trial
         .intermediates
         .iter()
@@ -210,10 +210,11 @@ pub(crate) fn value_at_step(trial: &FrozenTrial, step: u64, obj: usize) -> Optio
 /// reported at the rung is a legitimate occupant, including a trial that was
 /// itself pruned *at* that rung and a still-running trial that has passed it
 /// (the asynchronous part of ASHA). The same admission makes a pruned trial an
-/// eligible [`Pbt`](super::Pbt) exploit donor, and the facade's PB2 mirrors
+/// eligible [`Pbt`](super::Pbt) exploit donor, and the facade's PB2 calls
 /// this predicate, so a pruned trial is also PB2 model data. Both are intended
 /// and documented on [`Pbt`](super::Pbt#pruned-members-and-small-populations).
-pub(super) const fn occupies_population(state: TrialState) -> bool {
+#[must_use]
+pub const fn occupies_population(state: TrialState) -> bool {
     matches!(
         state,
         TrialState::Complete | TrialState::Pruned | TrialState::Running | TrialState::Paused
@@ -453,6 +454,19 @@ mod tests {
         ] {
             assert_eq!(occupies_population(state), occupies, "{state:?}");
         }
+    }
+
+    /// `value_at_step` matches the step exactly, takes the first report at a
+    /// repeated step, and selects the objective column.
+    #[test]
+    fn value_at_step_reads_the_first_exact_report_of_one_objective() {
+        let mut t = trial(0, TrialState::Running, &[]);
+        t.intermediates = vec![(2, vec![0.5, 7.0]), (4, vec![0.25]), (2, vec![0.9, 8.0])];
+        assert_eq!(value_at_step(&t, 2, 0), Some(0.5));
+        assert_eq!(value_at_step(&t, 2, 1), Some(7.0));
+        assert_eq!(value_at_step(&t, 4, 0), Some(0.25));
+        assert_eq!(value_at_step(&t, 4, 1), None, "missing objective column");
+        assert_eq!(value_at_step(&t, 3, 0), None, "no report at step 3");
     }
 
     // ---- the ladder --------------------------------------------------------

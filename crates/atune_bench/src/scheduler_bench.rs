@@ -229,7 +229,10 @@ pub fn run(
 
 /// The scenario entry for a trial number, or a clean error if it is out of range
 /// (which the fixed `budget = curves.len()` guarantees never happens).
-fn curve_at(curves: &[LabeledCurve], number: u64) -> Result<&LabeledCurve> {
+///
+/// `pub(crate)` so the freeze/thaw driver ([`crate::freeze_thaw_bench`]) binds
+/// trials to curves the same way.
+pub(crate) fn curve_at(curves: &[LabeledCurve], number: u64) -> Result<&LabeledCurve> {
     usize::try_from(number)
         .ok()
         .and_then(|index| curves.get(index))

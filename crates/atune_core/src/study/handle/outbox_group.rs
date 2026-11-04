@@ -69,6 +69,8 @@ impl Study {
         if let Some(blob) = &baseline.scheduler {
             admission.call_with_baseline(true, || self.scheduler.restore_state(blob))?;
         }
+        self.seams_unrestored
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 

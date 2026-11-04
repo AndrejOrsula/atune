@@ -86,7 +86,7 @@ n_trials = len(study.trials)
 }
 
 /// The top-level `atune.__all__`, sorted.
-const TOP_LEVEL_NAMES: [&str; 27] = [
+const TOP_LEVEL_NAMES: [&str; 29] = [
     "AtuneError",
     "FrozenTrial",
     "LedgerEntry",
@@ -94,6 +94,7 @@ const TOP_LEVEL_NAMES: [&str; 27] = [
     "Mabc",
     "MaxTrialsCallback",
     "OnlineTuner",
+    "OptunaImportReport",
     "OutcomeUncertainError",
     "Paused",
     "PbtLite",
@@ -110,6 +111,7 @@ const TOP_LEVEL_NAMES: [&str; 27] = [
     "__version__",
     "create_study",
     "create_trial",
+    "import_optuna_journal",
     "load_study",
     "pb2",
     "samplers",
@@ -172,6 +174,7 @@ optimize_doc_starts = atune.Study.optimize.__doc__.startswith("Optimizes")
             schedulers,
             [
                 "Asha",
+                "FreezeThaw",
                 "Hyperband",
                 "Median",
                 "Patient",

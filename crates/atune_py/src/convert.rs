@@ -46,6 +46,43 @@ pub(crate) fn direction_from_str(direction: &str) -> PyResult<Direction> {
     }
 }
 
+/// `atune doctor --sampler`'s spellings and the facade's
+/// [`SamplerChoice`](atune_facade::auto_sampler::SamplerChoice) each names.
+const SAMPLER_CHOICES: [(&str, atune_facade::auto_sampler::SamplerChoice); 7] = {
+    use atune_facade::auto_sampler::SamplerChoice;
+    [
+        ("random", SamplerChoice::Random),
+        ("tpe", SamplerChoice::Tpe),
+        ("qmc", SamplerChoice::Qmc),
+        ("grid", SamplerChoice::Grid),
+        ("nsga2", SamplerChoice::Nsga2),
+        ("gp", SamplerChoice::GpEi),
+        ("cmaes", SamplerChoice::Cmaes),
+    ]
+};
+
+/// Parses `Study.diagnose(sampler=...)`, spelled as `atune doctor --sampler`
+/// spells it, into the facade's [`SamplerChoice`](atune_facade::auto_sampler::SamplerChoice).
+///
+/// # Errors
+///
+/// [`AtuneError`] naming the offending string and the accepted names when it
+/// is none of them.
+pub(crate) fn sampler_choice_from_str(
+    sampler: &str,
+) -> PyResult<atune_facade::auto_sampler::SamplerChoice> {
+    SAMPLER_CHOICES
+        .iter()
+        .find(|(name, _)| *name == sampler)
+        .map(|(_, choice)| *choice)
+        .ok_or_else(|| {
+            let names: Vec<&str> = SAMPLER_CHOICES.iter().map(|(name, _)| *name).collect();
+            AtuneError::new_err(format!(
+                "unknown sampler {sampler:?}: expected one of {names:?}"
+            ))
+        })
+}
+
 /// Parses the study direction value shared by both keyword spellings.
 /// A string is tried before the sequence because strings are themselves iterable.
 pub(crate) fn directions_from_py(direction: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Direction>> {

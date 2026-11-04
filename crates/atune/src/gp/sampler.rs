@@ -1,24 +1,10 @@
 //! GP-EI's scalar sampling path and training-data collection.
 
 use super::{DEPTH_CONSTRAINTS, Gp, GpEi, HyperFit, MAX_TRAIN, Result};
-use atune_core::sampler::{Qmc, Random, Sampler, SamplerState};
+use atune_core::sampler::{Sampler, SamplerState};
 use atune_core::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use atune_core::study::StudyView;
 use atune_core::trial::{FrozenTrial, TrialMeta};
-
-/// The space-filling fallback used below the warmup floor and for any study
-/// GP-EI does not model (multi-objective, define-by-run): the deterministic
-/// [`Qmc`] draw, in sorted-name dimension order. That order is GP-EI's own
-/// established fallback, kept when `Qmc`'s default became declaration order.
-pub(super) fn warmup_draw(
-    study: &StudyView,
-    trial: &TrialMeta,
-    space: &SpaceSchema,
-) -> Result<Assignment> {
-    Qmc::new()
-        .with_schema_order(false)
-        .sample_relative(study, trial, space)
-}
 
 /// Collects the completed trials as `(unit-space input, objective)` training
 /// pairs, keeping only trials that recorded every declared parameter with a
@@ -72,7 +58,7 @@ impl Sampler for GpEi {
     }
 
     /// Proposes the logEI-maximizing point of the refitted GP posterior, or the
-    /// space-filling [`Qmc`] draw below the warmup floor (or for a study GP-EI
+    /// space-filling [`Qmc`](atune_core::sampler::Qmc) draw below the warmup floor (or for a study GP-EI
     /// does not model).
     ///
     /// Every returned value lies in its declared support: the acquisition winner
@@ -85,7 +71,7 @@ impl Sampler for GpEi {
     ///
     /// [`atune_core::error::Error::InvalidSpace`] if a declared distribution is
     /// malformed; [`atune_core::error::Error::Sampler`] propagated from the
-    /// [`Qmc`] fallback.
+    /// [`Qmc`](atune_core::sampler::Qmc) fallback.
     fn sample_relative(
         &self,
         study: &StudyView,
@@ -101,14 +87,14 @@ impl Sampler for GpEi {
         // Expected Improvement is a scalar acquisition: a multi-objective study
         // is not modeled, and falls back to the space-filling draw.
         let [direction] = study.directions() else {
-            return warmup_draw(study, trial, space);
+            return crate::sampler_utils::warmup_draw(study, trial, space);
         };
         let direction = *direction;
         let dim = space.len();
 
         let (inputs, targets) = training_data(study, space);
         if inputs.len() < self.warmup(dim).max(2) {
-            return warmup_draw(study, trial, space);
+            return crate::sampler_utils::warmup_draw(study, trial, space);
         }
 
         let fit = match self.config.hyper_fit {
@@ -119,7 +105,7 @@ impl Sampler for GpEi {
         };
         let Ok(gp) = fit else {
             // A pathological covariance: fall back rather than fail the trial.
-            return warmup_draw(study, trial, space);
+            return crate::sampler_utils::warmup_draw(study, trial, space);
         };
 
         let winner = self.maximize_acquisition(&gp, dim, direction, trial.sampler_seed);
@@ -132,7 +118,7 @@ impl Sampler for GpEi {
         Ok(assignment)
     }
 
-    /// The uniform [`Random`] draw for a parameter the relative space did not
+    /// The uniform [`Random`](atune_core::sampler::Random) draw for a parameter the relative space did not
     /// cover — keyed on `(sampler seed, name)`.
     ///
     /// # Errors
@@ -145,7 +131,7 @@ impl Sampler for GpEi {
         name: &str,
         dist: &Distribution,
     ) -> Result<ParamValue> {
-        Random::new().draw(trial.sampler_seed, name, dist)
+        crate::sampler_utils::sample_independent(trial, name, dist)
     }
 
     /// A no-op: GP-EI recomputes the whole model from the [`StudyView`] each

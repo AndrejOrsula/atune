@@ -27,6 +27,7 @@
 //! paused and resumed sets — is reproducible
 //! (`docs/concepts/determinism.md`).
 
+use crate::scheduler_bench::curve_at;
 use crate::synthetic::LabeledCurve;
 use atune_core::id::TrialId;
 use atune_core::objective::{Outcome, TrialCtx};
@@ -332,15 +333,6 @@ pub fn run(
         best_value: best.as_ref().and_then(FrozenTrial::single_objective_value),
         log,
     })
-}
-
-/// The scenario entry for a trial number, or a clean error if it is out of range
-/// (which the fixed `budget = curves.len()` guarantees never happens).
-fn curve_at(curves: &[LabeledCurve], number: u64) -> Result<&LabeledCurve> {
-    usize::try_from(number)
-        .ok()
-        .and_then(|index| curves.get(index))
-        .ok_or_else(|| Error::Sampler(format!("scenario has no curve for trial {number}")))
 }
 
 #[cfg(test)]

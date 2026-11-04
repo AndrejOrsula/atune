@@ -90,7 +90,11 @@ limits.
   `restart="shrink_perturb", shrink=..., noise=...`; the child reads
   `Trial.restart`), and `Pb2`, the same exploit with a time-varying GP-UCB
   explore step and six opt-in model fixes (`estimated_noise`, `round_time`,
-  `segments`, `start_fitness`, `sibling_diversity`, `trust_region`).
+  `segments`, `start_fitness`, `sibling_diversity`, `trust_region`), and
+  `FreezeThaw(interval, *, min_points=4, reduction_factor=2, kappa=1.0, objective=0)`,
+  which pauses a trial whose extrapolated learning-curve asymptote is not
+  competitive (`Trial.report` raises `atune.Paused`) and later resumes the most
+  promising paused trial, which continues from `Trial.parent_step`.
 - **In-run populations** (`atune.pb2`): `InRunPopulation(search_space, members, seed=...)` schedules learners sharing one run, using `explore="pb2"` (default)
   or `explore="perturb"`. `Ipbt(search_space, members, budget, initial_step, seed=...)` adds oversampling, stagnation restarts and archived winners.
   Both take float/int distribution description dicts, default to maximizing
@@ -131,8 +135,11 @@ limits.
   Unlike Optuna, infinities are refused because canonical JSON state requires
   finite values.
 - **Durable studies**: `create_study(storage=...)` takes a spec string —
-  `":memory:"` (the default), a `*.atj` journal file, or a `*.db` SQLite
-  database. One storage spec holds exactly one study: `create_study` refuses to
+  `":memory:"` (the default), a `*.atj` journal file, a `*.db` SQLite
+  database, or `atune://host:port` for a study served by the CLI's
+  `atune serve --storage <spec>` on another process or machine (the binding is
+  a client only and starts no server; the protocol is plaintext TCP with no
+  authentication and no TLS). One storage spec holds exactly one study: `create_study` refuses to
   create a second one in a non-empty storage, `atune.load_study(spec)` reopens the
   one that is there, and `create_study(..., load_if_exists=True)` does either as
   needed — so rerunning the same script against the same file is a resume.
@@ -186,7 +193,9 @@ limits.
   and fork step), `Study.recipe(trial_number)` (the trial's root-to-leaf
   population-training schedule as an `atune.recipe` dict),
   `Study.resource_ledger()` (each trial's trained, lineage, and age resource
-  and its stored evaluation replicates),
+  and its stored evaluation replicates), `Study.diagnose(sampler=None)` (the
+  `atune doctor` engine: the same dict `atune doctor --format json` prints,
+  with `sampler` spelled as the CLI's `--sampler`),
   `FrozenTrial.intermediates`, and manual
   `tell(..., state="pruned"/"failed")`.
   NumPy is optional: install `atune[dataframe]` for dataframe export. Importing
@@ -201,10 +210,15 @@ limits.
   run against hash-pinned dependencies in private CI.
   `FrozenTrial.categorical_labels` exposes the exact stored choice labels and
   selected label used by the adapter, including custom Rust labels.
-
-The Rust library carries more than this — the trial-level `FreezeThaw`
-scheduler, the Optuna journal/RDB interop, the network
-storage backend and the `diagnose` study doctor have no Python binding yet.
+- **Optuna files** (no Optuna install needed): `Study.export_optuna_journal(path)`
+  and `Study.export_optuna_rdb(path)` write the Optuna journal file and
+  RDB-sqlite database `atune export --optuna` and `--optuna-rdb` write, and
+  `atune.import_optuna_journal(path, storage, *, max_source_bytes=None, max_line_bytes=None, max_operations=None, max_model_entries=None)` is
+  `atune import`: it
+  replays an Optuna journal into a storage spec in one atomic batch and returns
+  an `OptunaImportReport` (`parsed`, `attempted`, `committed`, `incompatible`,
+  `studies`, `trials`, `skipped_total`, `skipped`). Categorical choices keep
+  their scalar type both ways.
 
 Every script in the repository's `examples/python/` runs as a test, and each
 with a Rust twin is compared against it bit for bit.

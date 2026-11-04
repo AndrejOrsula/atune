@@ -58,7 +58,7 @@
 
 use atune_core::clock::ManualClock;
 use atune_core::objective::{Outcome, TrialCtx};
-use atune_core::scheduler::{Pbt, Perturb};
+use atune_core::scheduler::{Pbt, Perturb, Scheduler};
 use atune_core::space::{Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
 use atune_core::study::{Budget, Direction, Study, StudyConfig};
 use atune_core::{Error, Result};
@@ -217,17 +217,32 @@ pub const LR: &str = "lr";
 /// string (`docs/extending/objective-and-executor.md`); this driver keeps the referenced state
 /// in an in-process [`CheckpointStore`], exactly as oniro keeps it in a run
 /// directory the reference names.
+///
+/// `pub(crate)` because the PB2 driver ([`crate::pb2_bench`]) runs the same
+/// checkpointed loop ([`run_checkpointed`]) over the same carried state.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Carried {
+pub(crate) struct Carried {
     /// How many segments the lineage has already trained (the next segment index).
-    segment: u32,
+    pub(crate) segment: u32,
     /// The reward accumulated across those segments.
-    progress: f64,
+    pub(crate) progress: f64,
 }
 
 /// The out-of-band store a checkpoint reference resolves to — the stand-in for
 /// oniro's run directory.
-type CheckpointStore = Arc<Mutex<HashMap<String, Carried>>>;
+pub(crate) type CheckpointStore = Arc<Mutex<HashMap<String, Carried>>>;
+
+/// What a population driver passes to [`run_checkpointed`] besides its scheduler:
+/// the study name and the checkpoint-store accessors, each of which keeps its
+/// driver's own poisoned-lock message.
+pub(crate) struct CheckpointedRun {
+    /// The study's name.
+    pub(crate) study: &'static str,
+    /// Reads the carried state a checkpoint reference points at.
+    pub(crate) resolve: fn(&CheckpointStore, &str) -> Result<Carried>,
+    /// Writes the carried state a checkpoint reference points at.
+    pub(crate) store: fn(&CheckpointStore, &str, Carried) -> Result<()>,
+}
 
 /// One trial's place in the population, recovered from storage after the run.
 #[derive(Debug, Clone, PartialEq)]
@@ -296,59 +311,87 @@ impl PbtReport {
 /// Anything the study loop, storage or the objective reports. A fork is not an
 /// error — the loop records it and carries on.
 pub fn run_pbt(problem: &ScheduleProblem, pbt: &Pbt, budget: u64, seed: u64) -> Result<PbtReport> {
+    run_checkpointed(problem, Arc::new(pbt.clone()), &RUN, budget, seed)
+}
+
+/// The single-worker checkpointed population loop both [`run_pbt`] and
+/// [`run_pb2`](crate::pb2_bench::run_pb2) drive; only `scheduler` and `run`
+/// differ between them, so the two schedulers are compared like with like.
+///
+/// # Errors
+///
+/// Anything the study loop, storage or the objective reports.
+pub(crate) fn run_checkpointed(
+    problem: &ScheduleProblem,
+    scheduler: Arc<dyn Scheduler>,
+    run: &CheckpointedRun,
+    budget: u64,
+    seed: u64,
+) -> Result<PbtReport> {
     let store: CheckpointStore = Arc::new(Mutex::new(HashMap::new()));
-    let config = StudyConfig::new("pbt-oracle")
+    let config = StudyConfig::new(run.study)
         .with_seed(seed)
         .with_directions([Direction::Maximize])?
         .with_space(problem.space()?);
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
-        .scheduler(Arc::new(pbt.clone()))
+        .scheduler(scheduler)
         .budget(Budget::new_with_trials(budget))
         .create(config)?;
 
     let objective_store = Arc::clone(&store);
     study.optimize(move |ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
-        let lr = ctx.suggest_f64(LR, problem.lr_low..=problem.lr_high, Scale::Log)?;
-
-        // Resume the carried progress the parent left in its checkpoint (a fork
-        // child receives the parent's reference through `parent_checkpoint`); a
-        // root starts fresh.
-        let carried = match ctx.parent_checkpoint() {
-            Some(reference) => resolve(&objective_store, reference)?,
-            None => Carried {
-                segment: 0,
-                progress: 0.0,
-            },
-        };
-
-        // Train one segment with this lr, from the carried state.
-        let reward = problem.segment_reward(carried.segment, lr, ctx.replicate_seed());
-        let advanced = if carried.segment >= problem.segments {
-            carried.segment
-        } else {
-            carried.segment + 1
-        };
-        let progress = carried.progress + reward;
-
-        // Record this lineage's new checkpoint so a later exploit can copy it,
-        // then report at a step equal to the depth so PBT ranks like against like
-        // (only lineages that reached the same segment compete).
-        let reference = format!("ckpt/{}", ctx.meta().id.get());
-        store_checkpoint(
-            &objective_store,
-            &reference,
-            Carried {
-                segment: advanced,
-                progress,
-            },
-        )?;
-        ctx.record_checkpoint(u64::from(advanced), reference)?;
-        ctx.report(u64::from(advanced), &[progress])?;
-        Ok(progress.into())
+        train_segment(ctx, problem, &objective_store, run)
     })?;
 
     report_from_study(problem, &study)
+}
+
+/// One trial of [`run_checkpointed`]: trains one segment from the parent's carried
+/// checkpoint and records its own.
+fn train_segment(
+    ctx: &mut TrialCtx<'_>,
+    problem: &ScheduleProblem,
+    store: &CheckpointStore,
+    run: &CheckpointedRun,
+) -> Result<Outcome> {
+    let lr = ctx.suggest_f64(LR, problem.lr_low..=problem.lr_high, Scale::Log)?;
+
+    // Resume the carried progress the parent left in its checkpoint (a fork
+    // child receives the parent's reference through `parent_checkpoint`); a
+    // root starts fresh.
+    let carried = match ctx.parent_checkpoint() {
+        Some(reference) => (run.resolve)(store, reference)?,
+        None => Carried {
+            segment: 0,
+            progress: 0.0,
+        },
+    };
+
+    // Train one segment with this lr, from the carried state.
+    let reward = problem.segment_reward(carried.segment, lr, ctx.replicate_seed());
+    let advanced = if carried.segment >= problem.segments {
+        carried.segment
+    } else {
+        carried.segment + 1
+    };
+    let progress = carried.progress + reward;
+
+    // Record this lineage's new checkpoint so a later exploit can copy it,
+    // then report at a step equal to the depth so PBT ranks like against like
+    // (only lineages that reached the same segment compete).
+    let reference = format!("ckpt/{}", ctx.meta().id.get());
+    (run.store)(
+        store,
+        &reference,
+        Carried {
+            segment: advanced,
+            progress,
+        },
+    )?;
+    ctx.record_checkpoint(u64::from(advanced), reference)?;
+    ctx.report(u64::from(advanced), &[progress])?;
+    Ok(progress.into())
 }
 
 /// Reads the population back from storage and assembles the [`PbtReport`].
@@ -481,12 +524,37 @@ pub fn random_search_best(problem: &ScheduleProblem, pbt_budget: u64, seed: u64)
 
 // ============================================================ store helpers
 
+/// The PBT driver's study name and checkpoint-store accessors.
+const RUN: CheckpointedRun = CheckpointedRun {
+    study: "pbt-oracle",
+    resolve,
+    store: store_checkpoint,
+};
+
+/// The message the PBT driver's checkpoint store reports when its lock is poisoned.
+const POISONED: &str = "PBT checkpoint store mutex poisoned";
+
 /// Reads the carried state a checkpoint reference points at; a missing reference
 /// (never happens in a well-formed run) resolves to a fresh start.
 fn resolve(store: &CheckpointStore, reference: &str) -> Result<Carried> {
+    resolve_in(store, reference, POISONED)
+}
+
+/// Writes the carried state a checkpoint reference points at.
+fn store_checkpoint(store: &CheckpointStore, reference: &str, carried: Carried) -> Result<()> {
+    store_in(store, reference, carried, POISONED)
+}
+
+/// [`resolve`] with the caller's poisoned-lock message, shared with the PB2
+/// driver.
+pub(crate) fn resolve_in(
+    store: &CheckpointStore,
+    reference: &str,
+    poisoned: &str,
+) -> Result<Carried> {
     Ok(store
         .lock()
-        .map_err(|_| Error::Storage("PBT checkpoint store mutex poisoned".into()))?
+        .map_err(|_| Error::Storage(poisoned.into()))?
         .get(reference)
         .copied()
         .unwrap_or(Carried {
@@ -495,11 +563,17 @@ fn resolve(store: &CheckpointStore, reference: &str) -> Result<Carried> {
         }))
 }
 
-/// Writes the carried state a checkpoint reference points at.
-fn store_checkpoint(store: &CheckpointStore, reference: &str, carried: Carried) -> Result<()> {
+/// [`store_checkpoint`] with the caller's poisoned-lock message, shared with the
+/// PB2 driver.
+pub(crate) fn store_in(
+    store: &CheckpointStore,
+    reference: &str,
+    carried: Carried,
+    poisoned: &str,
+) -> Result<()> {
     store
         .lock()
-        .map_err(|_| Error::Storage("PBT checkpoint store mutex poisoned".into()))?
+        .map_err(|_| Error::Storage(poisoned.into()))?
         .insert(reference.to_owned(), carried);
     Ok(())
 }
@@ -647,6 +721,47 @@ mod tests {
         for s in 1..problem.segments {
             assert!(problem.x_opt(s) < problem.x_opt(s - 1));
         }
+    }
+
+    /// The deepest segment any checkpoint of
+    /// `a_lineage_stops_advancing_at_the_last_segment` stored.
+    static DEEPEST_STORED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// [`super::store_checkpoint`] that also records the deepest stored segment.
+    fn store_recording_depth(
+        store: &super::CheckpointStore,
+        reference: &str,
+        carried: super::Carried,
+    ) -> super::Result<()> {
+        DEEPEST_STORED.fetch_max(carried.segment, std::sync::atomic::Ordering::Relaxed);
+        super::store_checkpoint(store, reference, carried)
+    }
+
+    /// A lineage that trains past the schedule keeps its segment at
+    /// `problem.segments` rather than counting on, so PBT keeps ranking it at
+    /// the final step.
+    #[test]
+    fn a_lineage_stops_advancing_at_the_last_segment() {
+        let problem = ScheduleProblem {
+            segments: 2,
+            ..ScheduleProblem::default()
+        };
+        let run = super::CheckpointedRun {
+            study: "pbt-oracle",
+            resolve: super::resolve,
+            store: store_recording_depth,
+        };
+        let pbt = std::sync::Arc::new(super::tuned_pbt().unwrap());
+        let report = super::run_checkpointed(&problem, pbt, &run, 90, 7).unwrap();
+        assert!(
+            report.max_depth > problem.segments,
+            "some lineage must train past the schedule (max depth {})",
+            report.max_depth
+        );
+        assert_eq!(
+            DEEPEST_STORED.load(std::sync::atomic::Ordering::Relaxed),
+            problem.segments
+        );
     }
 
     /// A smoke run so the driver is exercised in the unit suite too; the real

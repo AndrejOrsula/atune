@@ -30,8 +30,9 @@ use crate::study::{HandleSettings, Study};
 /// `sampler` is an opaque handle from `atune.samplers` (default: uniform
 /// `Random`); `scheduler` an opaque handle from `atune.schedulers` (default:
 /// prune nothing). `storage` is a spec string opened through the facade's
-/// `open_storage` (`":memory:"` by default, a `*.atj` journal or a `*.db`
-/// `SQLite` file otherwise). `journal_max_records` and `journal_max_bytes` set
+/// `open_storage` (`":memory:"` by default, a `*.atj` journal, a `*.db`
+/// `SQLite` file, or `atune://host:port` for a study served by `atune serve`
+/// over plaintext TCP with no authentication or TLS). `journal_max_records` and `journal_max_bytes` set
 /// a `*.atj` journal's caps between compactions (positive integers; `None` keeps
 /// the defaults, 1,048,576 records and 128 MiB), raise for any other spec, and
 /// are not recorded, so a reopen of a journal grown past the defaults passes
@@ -278,8 +279,8 @@ fn resource_unit_from_py(unit: &str) -> PyResult<atune_facade::study::ResourceUn
 /// Loads the one study `storage` holds.
 ///
 /// The reopen half of the one-study-per-storage-spec model: `storage` is a spec
-/// string [`create_study`] would accept (a `*.atj` journal or a `*.db` `SQLite`
-/// file), it holds exactly one study, and this
+/// string [`create_study`] would accept (a `*.atj` journal, a `*.db` `SQLite`
+/// file or an `atune://host:port` server), it holds exactly one study, and this
 /// returns a handle over it. The trial numbering, the seed, the direction, the
 /// metric names and the multi-seed protocol all come back **out of storage**, so
 /// a resumed study cannot silently disagree with the one it continues:
@@ -369,14 +370,14 @@ pub(crate) fn load_study(
 
 /// Opens `spec` through the facade with the journal caps [`create_study`] and
 /// [`load_study`] take: neither keeps the defaults, and either needs a
-/// `*.atj` spec.
+/// `*.atj` spec. `import_optuna_journal` opens with both `None`.
 ///
 /// The open runs with the GIL released: a journal open waits for the
 /// append lease, up to the lock timeout, and other Python threads keep running
 /// meanwhile. Only the spec string and Rust options cross into the closure,
 /// and the facade's open runs no Python. Recovery stays attached: it happens
 /// in the later `load`, which `Study::detached` explains.
-fn open_backend(
+pub(crate) fn open_backend(
     spec: &str,
     max_records: Option<NonZeroUsize>,
     max_bytes: Option<NonZeroUsize>,

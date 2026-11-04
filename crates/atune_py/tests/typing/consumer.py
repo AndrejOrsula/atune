@@ -8,6 +8,7 @@ file fails the same way for users.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import numpy.typing
@@ -27,6 +28,7 @@ from atune.samplers import (
 )
 from atune.schedulers import (
     Asha,
+    FreezeThaw,
     Hyperband,
     Median,
     Patient,
@@ -37,7 +39,7 @@ from atune.schedulers import (
 )
 
 import atune
-from atune import Mabc, OnlineTuner, PbtLite, Study
+from atune import Mabc, OnlineTuner, OptunaImportReport, PbtLite, Study
 
 samplers: tuple[Sampler, ...] = (
     CmaEs(),
@@ -54,6 +56,7 @@ samplers: tuple[Sampler, ...] = (
 
 schedulers: tuple[Scheduler, ...] = (
     Asha(1, 8),
+    FreezeThaw(1, min_points=4, reduction_factor=2, kappa=1.0, objective=0),
     Hyperband(1, 8),
     Median(),
     Patient(1, Median()),
@@ -78,6 +81,7 @@ def build_study() -> Study:
 study = build_study()
 study.optimize(objective, n_trials=1)
 
+diagnosis: dict[str, Any] = study.diagnose(sampler="tpe")
 frozen_trial: atune.FrozenTrial = study.trials[0]
 categorical_labels: dict[str, tuple[list[str], str]] = frozen_trial.categorical_labels
 constraints: list[float] | None = frozen_trial.constraints
@@ -94,6 +98,29 @@ multi = atune.create_study(
     sampler=Nsga2(),
     search_space={"x": {"kind": "float", "low": -1.0, "high": 1.0}},
 )
+
+
+def optuna_files(directory: Path) -> OptunaImportReport:
+    study.export_optuna_journal(directory / "study.log")
+    study.export_optuna_rdb(str(directory / "study.db"))
+    report = atune.import_optuna_journal(
+        directory / "study.log",
+        str(directory / "imported.atj"),
+        max_source_bytes=1 << 20,
+        max_operations=1024,
+    )
+    skipped: list[str] = report.skipped
+    counts: tuple[int, ...] = (
+        report.parsed,
+        report.attempted,
+        report.committed,
+        report.incompatible,
+        report.studies,
+        report.trials,
+        report.skipped_total,
+    )
+    assert len(counts) == 7 and isinstance(skipped, list)
+    return report
 
 
 population_space: dict[str, dict[str, Any]] = {

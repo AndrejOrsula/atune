@@ -28,21 +28,22 @@ pub(super) fn validate_prune_exit_code(code: i32) -> Result<()> {
     }
 }
 
-/// Validates the retained-output bound.
+/// Validates a retained-output bound; `what` names it in the error.
 ///
 /// Zero is rejected rather than silently reinterpreted. The reader treats a cap
 /// of `0` as "retain everything" ([`crate::exec::run_capped`] documents that sentinel for a
 /// caller that genuinely wants unbounded capture), so accepting it here would
 /// remove the only memory bound a runaway child faces while
-/// [`capture_limit`](crate::exec::Subprocess::capture_limit) still promised one — a silent
-/// clamp in the dangerous direction.
-pub(super) fn validate_capture_limit(bytes: usize) -> Result<()> {
+/// [`capture_limit`](crate::exec::Subprocess::capture_limit) or
+/// [`stderr_limit`](crate::exec::Subprocess::stderr_limit) still promised one — a
+/// silent clamp in the dangerous direction.
+pub(super) fn validate_capture_limit(what: &str, bytes: usize) -> Result<()> {
     let max = super::MAX_OUTPUT_CAPTURE_LIMIT;
     if (1..=max).contains(&bytes) {
         Ok(())
     } else {
         Err(Error::InvalidSpace(format!(
-            "the capture limit must be in 1..={max} bytes, got {bytes}"
+            "the {what} must be in 1..={max} bytes, got {bytes}"
         )))
     }
 }

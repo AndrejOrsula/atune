@@ -26,6 +26,7 @@
 imports = [
   "from collections.abc import Callable, Iterable, Mapping, Sequence",
   "from enum import Enum",
+  "from os import PathLike",
   "from typing import Any, Literal, TypeAlias, TypeVar",
   "",
   "import datetime",
@@ -165,6 +166,21 @@ returns = "None"
 [symbols."atune.Study.param_importance"]
 returns = "dict[str, float]"
 params = { objective = "int", normalize = "bool", conditional = "bool" }
+
+# `atune doctor --format json`'s object; `sampler` uses the CLI's
+# `--sampler` spellings because a study does not record its sampler.
+[symbols."atune.Study.diagnose"]
+returns = "dict[str, JSONValue]"
+params = { sampler = 'Literal["random", "tpe", "qmc", "grid", "nsga2", "gp", "cmaes"] | None' }
+
+# Optuna on-disk interop: `atune export --optuna` / `--optuna-rdb`.
+[symbols."atune.Study.export_optuna_journal"]
+returns = "None"
+params = { path = "str | PathLike[str]" }
+
+[symbols."atune.Study.export_optuna_rdb"]
+returns = "None"
+params = { path = "str | PathLike[str]" }
 
 [symbols."atune.Study.pareto_front"]
 returns = "list[FrozenTrial]"
@@ -513,6 +529,10 @@ params = { seed = "int | None", n_startup_trials = "int", n_ei_candidates = "int
 returns = "Scheduler"
 params = { min_resource = "int", max_resource = "int", reduction_factor = "int" }
 
+[symbols."atune.schedulers.FreezeThaw"]
+returns = "Scheduler"
+params = { interval = "int", min_points = "int", reduction_factor = "int", kappa = "float", objective = "int" }
+
 [symbols."atune.schedulers.Hyperband"]
 returns = "Scheduler"
 params = { min_resource = "int", max_resource = "int", reduction_factor = "int" }
@@ -560,6 +580,36 @@ params = { trial = "FrozenTrial" }
 [symbols."atune.Study.add_trials"]
 returns = "None"
 params = { trials = "Iterable[FrozenTrial]" }
+
+# `atune import`, with the facade's four `ImportOptions` limits (`None` keeps
+# each finite default).
+[symbols."atune.import_optuna_journal"]
+returns = "OptunaImportReport"
+params = { path = "str | PathLike[str]", storage = "str", max_source_bytes = "int | None", max_line_bytes = "int | None", max_operations = "int | None", max_model_entries = "int | None" }
+
+[symbols."atune.OptunaImportReport.parsed"]
+returns = "int"
+
+[symbols."atune.OptunaImportReport.attempted"]
+returns = "int"
+
+[symbols."atune.OptunaImportReport.committed"]
+returns = "int"
+
+[symbols."atune.OptunaImportReport.incompatible"]
+returns = "int"
+
+[symbols."atune.OptunaImportReport.studies"]
+returns = "int"
+
+[symbols."atune.OptunaImportReport.trials"]
+returns = "int"
+
+[symbols."atune.OptunaImportReport.skipped_total"]
+returns = "int"
+
+[symbols."atune.OptunaImportReport.skipped"]
+returns = "list[str]"
 
 [symbols."atune.MaxTrialsCallback"]
 returns = "Callable[[Study, FrozenTrial], None]"

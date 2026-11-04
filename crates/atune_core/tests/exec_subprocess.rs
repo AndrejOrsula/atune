@@ -49,6 +49,9 @@ use std::time::Duration;
 /// - `CHILD_CONC_DIR`    — mark self alive, sleep, count live peers (concurrency);
 /// - `CHILD_SLEEP_MS`    — sleep this long (to be killed by a timeout);
 /// - `CHILD_STDERR`      — print this to stderr;
+/// - `CHILD_STDERR_BYTES` — write this many filler bytes to stderr;
+/// - `CHILD_STDOUT_BYTES` — write this many filler bytes and a newline to
+///   stdout before the objective;
 /// - `CHILD_ECHO_ENV`    — print the value of the named env var (the objective);
 /// - `CHILD_STDOUT`      — otherwise, print this literal as the objective;
 /// - `CHILD_EXIT`        — exit with this code (default 0).
@@ -110,6 +113,18 @@ fn main() {
 
     if let Ok(s) = env::var("CHILD_STDERR") {
         eprintln!("{s}");
+    }
+
+    let filler = |key: &str| env::var(key).ok().and_then(|n| n.parse::<usize>().ok());
+    if let Some(n) = filler("CHILD_STDERR_BYTES") {
+        use std::io::Write;
+        let _ = std::io::stderr().write_all(&vec![b'e'; n]);
+    }
+    if let Some(n) = filler("CHILD_STDOUT_BYTES") {
+        use std::io::Write;
+        let mut bytes = vec![b'o'; n];
+        bytes.push(b'\n');
+        let _ = std::io::stdout().write_all(&bytes);
     }
 
     if let Ok(key) = env::var("CHILD_ECHO_ENV") {
@@ -1891,12 +1906,14 @@ fn a_subprocess_study_resumes_from_its_journal() {
 // Explicit subprocess resource caps and the subprocess-outcome metric.
 // ---------------------------------------------------------------------------
 
-/// One captured metric event: the two label dimensions and the measured value.
+/// One captured event: a metric's two label dimensions and measured value,
+/// plus every field by name (for the executor's own `atune_core::exec` events).
 #[derive(Debug, Clone)]
 struct MetricEvent {
     metric: String,
     outcome: String,
     value: String,
+    fields: BTreeMap<String, String>,
 }
 
 // The metric events emitted on this thread, newest last. Per-thread rather
@@ -1934,6 +1951,7 @@ struct ThreadLocalMetrics;
 impl tracing::Subscriber for ThreadLocalMetrics {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         metadata.target() == atune_core::telemetry::METRICS_TARGET
+            || metadata.target() == "atune_core::exec"
     }
 
     fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -1952,6 +1970,7 @@ impl tracing::Subscriber for ThreadLocalMetrics {
             metric: field("metric"),
             outcome: field("outcome"),
             value: field("value"),
+            fields: visitor.fields,
         };
         THREAD_METRICS.with(|events| events.borrow_mut().push(captured));
     }
@@ -1983,6 +2002,15 @@ fn install_metric_capture() {
 /// executor's are kept, so the counts below stay a statement about the
 /// subprocess rather than about the rest of the loop.
 fn metrics_of(name: &str, exec: &Subprocess) -> Vec<MetricEvent> {
+    events_of(name, exec)
+        .into_iter()
+        .filter(|event| event.metric == "subprocess_outcome")
+        .collect()
+}
+
+/// Runs a one-trial study over `exec` and returns every event this thread
+/// captured, metrics and executor events alike.
+fn events_of(name: &str, exec: &Subprocess) -> Vec<MetricEvent> {
     install_metric_capture();
     THREAD_METRICS.with(|events| events.borrow_mut().clear());
 
@@ -1997,14 +2025,120 @@ fn metrics_of(name: &str, exec: &Subprocess) -> Vec<MetricEvent> {
         .unwrap();
     exec.run(&study).unwrap();
 
-    THREAD_METRICS.with(|events| {
-        events
-            .borrow()
-            .iter()
-            .filter(|event| event.metric == "subprocess_outcome")
-            .cloned()
-            .collect()
-    })
+    THREAD_METRICS.with(|events| events.borrow().clone())
+}
+
+/// The retained stdout and stderr byte counts of the one child `exec` runs,
+/// read from the executor's `child_exited` event, with its result category.
+fn retained_bytes(name: &str, exec: &Subprocess) -> (usize, usize, String) {
+    let exited: Vec<_> = events_of(name, exec)
+        .into_iter()
+        .filter(|event| event.fields.get("event").map(String::as_str) == Some("child_exited"))
+        .collect();
+    assert_eq!(exited.len(), 1, "one child, one exit event: {exited:?}");
+    let count = |key: &str| -> usize {
+        exited[0].fields[key]
+            .parse()
+            .unwrap_or_else(|err| panic!("{key} is not a count: {err}"))
+    };
+    (
+        count("stdout_bytes"),
+        count("stderr_bytes"),
+        exited[0].fields["result_category"].clone(),
+    )
+}
+
+const KIB: usize = 1024;
+
+/// A child writing `stdout` filler bytes, a newline and the objective `0.5`
+/// to stdout, and `stderr` filler bytes to stderr.
+fn chatty_exec(stdout: usize, stderr: usize) -> Subprocess {
+    probe_exec()
+        .env("CHILD_STDOUT_BYTES", stdout.to_string())
+        .env("CHILD_STDERR_BYTES", stderr.to_string())
+        .env("CHILD_STDOUT", "0.5")
+}
+
+#[test]
+fn the_default_limits_retain_64_kib_of_each_stream() {
+    let (stdout, stderr, result) =
+        retained_bytes("default-limits", &chatty_exec(200 * KIB, 200 * KIB));
+    assert_eq!(result, "complete", "the objective line survives the cap");
+    assert_eq!(stdout, 64 * KIB);
+    assert_eq!(stderr, 64 * KIB);
+}
+
+#[test]
+fn a_raised_capture_limit_bounds_stdout_only() {
+    // 200 KiB of filler, its newline, and "0.5\n": all under the 1 MiB stdout
+    // bound, while stderr keeps its own 64 KiB default.
+    let exec = chatty_exec(200 * KIB, 200 * KIB).capture_limit(1024 * KIB);
+    let (stdout, stderr, result) = retained_bytes("raised-capture-limit", &exec);
+    assert_eq!(result, "complete");
+    assert_eq!(stdout, 200 * KIB + 1 + 4);
+    assert_eq!(
+        stderr,
+        64 * KIB,
+        "capture_limit must not raise the stderr retention"
+    );
+}
+
+#[test]
+fn stderr_limit_bounds_stderr_and_leaves_stdout_to_capture_limit() {
+    let exec = chatty_exec(200 * KIB, 200 * KIB).stderr_limit(128 * KIB);
+    let (stdout, stderr, result) = retained_bytes("stderr-limit", &exec);
+    assert_eq!(result, "complete");
+    assert_eq!(stdout, 64 * KIB, "stdout keeps the default capture limit");
+    assert_eq!(stderr, 128 * KIB);
+
+    let exec = chatty_exec(200 * KIB, 200 * KIB)
+        .capture_limit(16 * KIB)
+        .stderr_limit(8 * KIB);
+    let (stdout, stderr, result) = retained_bytes("both-limits", &exec);
+    assert_eq!(result, "complete");
+    assert_eq!(stdout, 16 * KIB);
+    assert_eq!(stderr, 8 * KIB);
+}
+
+#[test]
+fn an_out_of_range_stderr_limit_is_refused_by_run_and_by_evaluate() {
+    for bytes in [0, atune_core::exec::MAX_OUTPUT_CAPTURE_LIMIT + 1] {
+        let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
+        let exec = probe_exec().stderr_limit(bytes).env("CHILD_STDOUT", "0.5");
+        let study = || {
+            Study::builder()
+                .clock(Arc::new(ManualClock::new(0)))
+                .budget(Budget::new_with_trials(1))
+                .create(
+                    StudyConfig::new("bad-stderr-limit")
+                        .with_seed(1)
+                        .with_space(schema.clone()),
+                )
+                .unwrap()
+        };
+
+        let run = study();
+        let error = exec.run(&run).unwrap_err();
+        assert!(
+            matches!(error, atune_core::Error::InvalidSpace(_)),
+            "{bytes}: {error:?}"
+        );
+        assert!(error.to_string().contains("stderr limit"), "{error}");
+        assert_eq!(run.trial_count().unwrap(), 0, "nothing was spawned");
+
+        // Through the `Objective` impl the refusal fails the trial before any
+        // child is spawned, naming the bound.
+        let evaluated = study();
+        evaluated.optimize_with(&exec).unwrap();
+        let trials = sorted_trials(&evaluated);
+        assert_eq!(trials.len(), 1);
+        assert_eq!(trials[0].state, TrialState::Failed);
+        let refused = trials[0].error.as_deref().unwrap_or_default();
+        assert!(
+            refused.contains("invalid search space: the stderr limit must be in"),
+            "{bytes}: {refused}"
+        );
+    }
 }
 
 /// An executor over the helper child, with `x` declared so `run` can sample it.

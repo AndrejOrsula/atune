@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
+import json
 import os
 import stat
 import subprocess
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -22,17 +26,15 @@ def test_installer_pins_the_static_asset_and_version() -> None:
         step for step in steps if step.get("name") == "install checksum-pinned Lychee"
     )
     assert install["timeout-minutes"] == 5
-    assert install["env"] == {
-        "LYCHEE_URL": (
-            "https://github.com/lycheeverse/lychee/releases/download/"
-            "lychee-v0.24.2/lychee-x86_64-unknown-linux-musl.tar.gz"
-        ),
-        "LYCHEE_SHA256": (
-            "73657a111819a30c47c08352896796f23d64e4eb2b3ed39b6d32149241566fc5"
-        ),
-    }
     script = install["run"]
     for required in (
+        'case "$(uname -m)" in',
+        "platform=x86_64-unknown-linux-musl",
+        "platform=aarch64-unknown-linux-musl",
+        "expected_sha256=73657a111819a30c47c08352896796f23d64e4eb2b3ed39b6d32149241566fc5",
+        "expected_sha256=5d0b0e3aeab240f41920c633a6eaf97599be6eedda034b36e858ede7dba5e535",
+        "https://github.com/lycheeverse/lychee/releases/download/"
+        "lychee-v0.24.2/lychee-$platform.tar.gz",
         'mktemp -d "$RUNNER_TEMP/lychee.XXXXXXXX"',
         "--retry 3",
         "--connect-timeout 15",
@@ -42,7 +44,7 @@ def test_installer_pins_the_static_asset_and_version() -> None:
         "--proto-redir '=https'",
         "sha256sum --check --strict",
         "--no-same-owner",
-        'member="lychee-x86_64-unknown-linux-musl/lychee"',
+        'member="lychee-$platform/lychee"',
         "--strip-components=1",
         'test "$("$lychee" --version)" = "lychee 0.24.2"',
         'printf \'ATUNE_LYCHEE=%s\\n\' "$lychee" >> "$GITHUB_ENV"',
@@ -58,6 +60,91 @@ def test_installer_pins_the_static_asset_and_version() -> None:
     assert "lycheeverse/lychee-action" not in "\n".join(
         str(step.get("uses", "")) for step in steps
     )
+
+
+@pytest.mark.parametrize(
+    "machine,failure",
+    [
+        ("x86_64", ""),
+        ("aarch64", ""),
+        ("riscv64", ""),
+        ("aarch64", "checksum"),
+        ("aarch64", "version"),
+    ],
+)
+def test_installer_selects_the_matching_archive_and_fails_closed(
+    tmp_path: Path,
+    machine: str,
+    failure: str,
+) -> None:
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    script = next(
+        entry["run"]
+        for entry in workflow["jobs"]["build"]["steps"]
+        if entry.get("name") == "install checksum-pinned Lychee"
+    )
+    fixture = tmp_path / "fixture.tar.gz"
+    version = "0.24.1" if failure == "version" else "0.24.2"
+    body = f"#!/bin/sh\necho 'lychee {version}'\n".encode()
+    with tarfile.open(fixture, "w:gz") as archive:
+        member = tarfile.TarInfo(f"lychee-{machine}-unknown-linux-musl/lychee")
+        member.size, member.mode = len(body), 0o755
+        archive.addfile(member, io.BytesIO(body))
+    digest = hashlib.sha256(fixture.read_bytes()).hexdigest()
+    if failure != "checksum":
+        # Substitute only the fixture digest; run the real checksum and tar.
+        script = script.replace(
+            "73657a111819a30c47c08352896796f23d64e4eb2b3ed39b6d32149241566fc5",
+            digest,
+        ).replace(
+            "5d0b0e3aeab240f41920c633a6eaf97599be6eedda034b36e858ede7dba5e535",
+            digest,
+        )
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    uname = fake_bin / "uname"
+    uname.write_text(f"#!/bin/sh\necho {machine}\n", encoding="utf-8")
+    uname.chmod(0o755)
+    curl = fake_bin / "curl"
+    curl.write_text(
+        "#!/bin/sh\n"
+        'while [ "$1" != --output ]; do shift; done\n'
+        'printf "%s\\n" "$3" > "$RUNNER_TEMP/download-url"\n'
+        f'cp {json.dumps(str(fixture))} "$2"\n',
+        encoding="utf-8",
+    )
+    curl.chmod(0o755)
+    environment = tmp_path / "environment"
+    result = subprocess.run(
+        ["bash", "-c", script],
+        env={
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.defpath}",
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_ENV": str(environment),
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if machine == "riscv64":
+        assert result.returncode != 0
+        assert "unsupported Lychee architecture" in result.stderr
+        assert not (tmp_path / "download-url").exists()
+    else:
+        assert (tmp_path / "download-url").read_text().strip() == (
+            "https://github.com/lycheeverse/lychee/releases/download/"
+            f"lychee-v0.24.2/lychee-{machine}-unknown-linux-musl.tar.gz"
+        )
+        if failure:
+            assert result.returncode != 0
+        else:
+            assert result.returncode == 0, result.stdout + result.stderr
+            binary = Path(environment.read_text().strip().removeprefix("ATUNE_LYCHEE="))
+            assert binary.is_file() and os.access(binary, os.X_OK)
+    if failure or machine == "riscv64":
+        assert not environment.exists()
 
 
 def fake_lychee(path: Path, exit_code: int = 0) -> Path:

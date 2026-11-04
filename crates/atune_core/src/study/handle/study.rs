@@ -99,6 +99,10 @@ pub struct Study {
     pub(super) operations: Mutex<BTreeMap<TrialId, OperationId>>,
     /// Local admission for shared sampler/scheduler seams and finalization.
     pub(super) finalization: Arc<FinalizationRuntime>,
+    /// Set when a writable load left recovery to a live claim owner, so the
+    /// sampler and scheduler still hold their constructed state; the next
+    /// `ask` restores the stored state first. Cleared by every restore.
+    pub(super) seams_unrestored: std::sync::atomic::AtomicBool,
     /// The one worker renewing every live trial lease of this handle.
     pub(super) renewals: crate::study::runtime::Renewals,
     /// This handle's cooperative stop flag, checked first by every `ask`.

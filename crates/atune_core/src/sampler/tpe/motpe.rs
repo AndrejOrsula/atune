@@ -1,5 +1,6 @@
 //! The MOTPE good/bad split: nondomination ranks over the feasible completed
-//! observations, with HSSP choosing the boundary front's survivors.
+//! observations, with HSSP choosing the boundary front's survivors. Only the
+//! fronts the split needs are ranked.
 
 use super::model::Obs;
 use crate::direction::Direction;
@@ -93,7 +94,7 @@ fn select_feasible<T: Borrow<Obs>>(
         .filter_map(|&index| observations.get(index))
         .map(|obs| Point::new_with_unconstrained(&obs.borrow().losses))
         .collect();
-    let ranks = crate::pareto::non_domination_ranks(&points, &directions);
+    let ranks = leading_ranks(&points, &directions, n_feasible_good);
 
     // Stable index order makes equal rank/front choices independent of how
     // the backing storage delivered completion updates.
@@ -134,6 +135,49 @@ fn select_feasible<T: Borrow<Obs>>(
         cursor = end;
     }
     Ok(selected)
+}
+
+/// Nondomination ranks of the leading fronts, peeled until they hold at least
+/// `needed` points; every later point keeps `usize::MAX`, which the selection
+/// never reaches.
+///
+/// Each covered point gets exactly its rank from
+/// [`non_domination_ranks`](crate::pareto::non_domination_ranks), because
+/// dominance is a strict partial order: a front is the minimal set of the
+/// points still unranked, found by one pass that keeps a candidate front,
+/// rejects a point some candidate dominates, and drops the candidates the
+/// point dominates. A pass costs `O(M·R·F)` for `R` unranked points and a
+/// candidate front of `F`, so a split that needs only the first few fronts no
+/// longer pays the full `O(M·N²)` sort.
+pub(super) fn leading_ranks(
+    points: &[Point<'_>],
+    directions: &[Direction],
+    needed: usize,
+) -> Vec<usize> {
+    let mut ranks = vec![usize::MAX; points.len()];
+    let mut remaining: Vec<usize> = (0..points.len()).collect();
+    let mut ranked = 0;
+    let mut rank = 0;
+    while ranked < needed && !remaining.is_empty() {
+        let mut front: Vec<usize> = Vec::new();
+        for &candidate in &remaining {
+            let dominates = |a: usize, b: usize| {
+                crate::pareto::constrained_dominates(points[a], points[b], directions)
+            };
+            if front.iter().any(|&member| dominates(member, candidate)) {
+                continue;
+            }
+            front.retain(|&member| !dominates(candidate, member));
+            front.push(candidate);
+        }
+        for &index in &front {
+            ranks[index] = rank;
+        }
+        remaining.retain(|&index| ranks[index] == usize::MAX);
+        ranked += front.len();
+        rank += 1;
+    }
+    ranks
 }
 
 /// Objective rows of a partial front in the same stable selection order.

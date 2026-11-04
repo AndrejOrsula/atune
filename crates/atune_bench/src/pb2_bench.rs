@@ -37,112 +37,49 @@
 //! tolerance, not as exact goldens — the same stance
 //! [`pbt_bench`](crate::pbt_bench) takes.
 
-use crate::pbt_bench::{LR, PbtReport, ScheduleProblem};
+use crate::pbt_bench::{
+    Carried, CheckpointStore, CheckpointedRun, PbtReport, ScheduleProblem, resolve_in,
+    run_checkpointed, store_in,
+};
 use atune::scheduler::Pb2;
-use atune_core::clock::ManualClock;
-use atune_core::objective::{Outcome, TrialCtx};
-use atune_core::study::{Budget, Direction, Study, StudyConfig};
-use atune_core::{Error, Result};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use atune_core::Result;
+use std::sync::Arc;
 
-/// The carried training state a checkpoint reference points at (segment index +
-/// accumulated reward) — the "progress" a PB2 exploit copies. Mirrors
-/// [`pbt_bench`](crate::pbt_bench)'s private `Carried`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Carried {
-    /// How many segments the lineage has already trained.
-    segment: u32,
-    /// The reward accumulated across those segments.
-    progress: f64,
-}
-
-/// The out-of-band store a checkpoint reference resolves to (oniro's run directory
-/// stand-in).
-type CheckpointStore = Arc<Mutex<HashMap<String, Carried>>>;
+/// The message the PB2 driver's checkpoint store reports when its lock is
+/// poisoned.
+const POISONED: &str = "PB2 checkpoint store lock poisoned";
 
 /// Runs single-worker PB2 over `problem` for `budget` trials and assembles the
 /// same [`PbtReport`] the PBT driver does.
 ///
 /// Each trial trains one segment from its parent's carried checkpoint and records
 /// its own, so PB2's GP-UCB exploit copies real checkpoint references through the
-/// real loop, exactly as the PBT driver does — the only difference between the two
-/// runs is the scheduler.
+/// real loop, exactly as the PBT driver does — the two share one loop
+/// (`pbt_bench::run_checkpointed`), so the only difference between the two runs is the
+/// scheduler.
 ///
 /// # Errors
 ///
 /// Anything the study loop, storage or the objective reports.
 pub fn run_pb2(problem: &ScheduleProblem, pb2: &Pb2, budget: u64, seed: u64) -> Result<PbtReport> {
-    let store: CheckpointStore = Arc::new(Mutex::new(HashMap::new()));
-    let config = StudyConfig::new("pb2-oracle")
-        .with_seed(seed)
-        .with_directions([Direction::Maximize])?
-        .with_space(problem.space()?);
-    let study = Study::builder()
-        .clock(Arc::new(ManualClock::new(0)))
-        .scheduler(Arc::new(pb2.clone()))
-        .budget(Budget::new_with_trials(budget))
-        .create(config)?;
-
-    let objective_store = Arc::clone(&store);
-    study.optimize(move |ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
-        let lr = ctx.suggest_f64(
-            LR,
-            problem.lr_low..=problem.lr_high,
-            atune_core::space::Scale::Log,
-        )?;
-
-        let carried = match ctx.parent_checkpoint() {
-            Some(reference) => resolve(&objective_store, reference)?,
-            None => Carried {
-                segment: 0,
-                progress: 0.0,
-            },
-        };
-
-        let reward = problem.segment_reward(carried.segment, lr, ctx.replicate_seed());
-        let advanced = if carried.segment >= problem.segments {
-            carried.segment
-        } else {
-            carried.segment + 1
-        };
-        let progress = carried.progress + reward;
-
-        let reference = format!("ckpt/{}", ctx.meta().id.get());
-        store_checkpoint(
-            &objective_store,
-            &reference,
-            Carried {
-                segment: advanced,
-                progress,
-            },
-        )?;
-        ctx.record_checkpoint(u64::from(advanced), reference)?;
-        ctx.report(u64::from(advanced), &[progress])?;
-        Ok(progress.into())
-    })?;
-
-    crate::pbt_bench::report_from_study(problem, &study)
+    run_checkpointed(problem, Arc::new(pb2.clone()), &RUN, budget, seed)
 }
+
+/// The PB2 driver's study name and checkpoint-store accessors.
+const RUN: CheckpointedRun = CheckpointedRun {
+    study: "pb2-oracle",
+    resolve,
+    store: store_checkpoint,
+};
 
 /// Reads the carried state a checkpoint reference points at.
 fn resolve(store: &CheckpointStore, reference: &str) -> Result<Carried> {
-    let map = store
-        .lock()
-        .map_err(|_| Error::Storage("PB2 checkpoint store lock poisoned".into()))?;
-    Ok(map.get(reference).copied().unwrap_or(Carried {
-        segment: 0,
-        progress: 0.0,
-    }))
+    resolve_in(store, reference, POISONED)
 }
 
 /// Writes the carried state a checkpoint reference points at.
 fn store_checkpoint(store: &CheckpointStore, reference: &str, carried: Carried) -> Result<()> {
-    let mut map = store
-        .lock()
-        .map_err(|_| Error::Storage("PB2 checkpoint store lock poisoned".into()))?;
-    map.insert(reference.to_owned(), carried);
-    Ok(())
+    store_in(store, reference, carried, POISONED)
 }
 
 /// The **fast-drift** non-stationary problem the ablation runs on — the regime

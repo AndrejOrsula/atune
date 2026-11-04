@@ -2,6 +2,7 @@ use super::TvGp;
 use atune_core::error::{Error, Result};
 use atune_core::id::TrialId;
 use atune_core::scheduler as core_scheduler;
+use atune_core::scheduler::shared::{occupies_population, quantile_count, value_at_step};
 use atune_core::scheduler::{
     Decision, FanReportMode, PopulationDecision, PopulationReport, PopulationReportMode,
     RestartMode, Scheduler, SchedulerState, TieBreak,
@@ -92,47 +93,13 @@ fn step_as_f64(step: u64) -> f64 {
 /// A value oriented so **higher is better** for either direction — the frame the
 /// improvement `y` and the acquisition are computed in.
 pub(super) fn oriented(value: f64, direction: Direction) -> f64 {
-    match direction {
-        Direction::Maximize => value,
-        Direction::Minimize => -value,
-    }
+    crate::sampler_utils::orient(value, direction)
 }
 
 /// The last `(step, value)` a trial reported for objective `obj`, if any.
 fn last_report(trial: &FrozenTrial, obj: usize) -> Option<(u64, f64)> {
     let (step, values) = trial.intermediates.last()?;
     values.get(obj).map(|v| (*step, *v))
-}
-
-/// A trial's objective value at an exact resource level `step` — the facade
-/// re-implementation of `atune_core`'s private `value_at_step`, reading the `pub`
-/// [`FrozenTrial::intermediates`] directly (matched by exact `step` equality).
-fn value_at_step(trial: &FrozenTrial, step: u64, obj: usize) -> Option<f64> {
-    trial
-        .intermediates
-        .iter()
-        .find(|(reported, _)| *reported == step)
-        .and_then(|(_, values)| values.get(obj).copied())
-}
-
-/// Whether a trial's life-cycle state lets it occupy the population at an interval
-/// (mirrors [`Pbt`](atune_core::scheduler::Pbt)).
-const fn occupies_population(state: TrialState) -> bool {
-    matches!(
-        state,
-        TrialState::Complete | TrialState::Pruned | TrialState::Running | TrialState::Paused
-    )
-}
-
-/// `floor(fraction · n)` for a quantile over a population of `n`.
-#[expect(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "a population count is tiny (exact in f64); the product lies in [0, n], so the floored cast is non-negative and within usize"
-)]
-fn quantile_count(fraction: f64, n: usize) -> usize {
-    (fraction.clamp(0.0, 1.0) * n as f64).floor() as usize
 }
 
 /// One `(t, θ) → y` improvement observation read from the population's lineages.
@@ -402,13 +369,7 @@ impl Pb2 {
     /// <code>1..=[MAX_CANDIDATES]</code>.
     #[must_use]
     pub const fn with_candidates(mut self, candidates: usize) -> Self {
-        self.candidates = if candidates < 1 {
-            1
-        } else if candidates > MAX_CANDIDATES {
-            MAX_CANDIDATES
-        } else {
-            candidates
-        };
+        self.candidates = crate::sampler_utils::clamp_candidate_count(candidates, MAX_CANDIDATES);
         self
     }
 

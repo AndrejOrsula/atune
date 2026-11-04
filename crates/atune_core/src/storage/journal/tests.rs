@@ -2606,6 +2606,216 @@ fn canonical_size_failure_after_publish_is_a_failed_metric() {
 }
 
 #[test]
+fn resent_head_rename_reply_does_not_fail_a_committed_append() {
+    let dir = temp_dir("resent-head-rename-reply");
+    let path = dir.join("study.jsonl");
+    let clock = Arc::new(ManualClock::new(4_000));
+    let clock_dyn: Arc<dyn Clock> = Arc::<ManualClock>::clone(&clock);
+    let storage = JournalStorage::try_new_with_options(
+        &path,
+        JournalOptions::new()
+            .worker(WorkerId::new(1))
+            .clock(Arc::clone(&clock_dyn))
+            .snapshot_every(None),
+    )
+    .unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("resent-head-rename-reply"))
+        .unwrap();
+    let lock =
+        FileLock::acquire(storage.lock_path(), WorkerId::new(1), &clock_dyn, 10, 50).unwrap();
+    let mut log = Log::try_new(
+        &path,
+        WorkerId::new(1),
+        clock.now_millis(),
+        &lock,
+        Durability::Record,
+    )
+    .unwrap();
+    let mut state = super::state::JournalState::default();
+    log.catch_up(&mut state).unwrap();
+    let record = OpRecord {
+        seq: log.ops() + 1,
+        worker: WorkerId::new(1),
+        at_millis: clock.now_millis(),
+        op: Op::CreateTrial {
+            study,
+            trial: TrialId::new(0),
+            number: TrialNumber::new(0),
+            template: None,
+        },
+    };
+
+    super::log::report_next_head_rename_missing();
+    log.append(&record, Durability::Record, &lock)
+        .expect("a resent ENOENT follows the committed rename");
+
+    assert_eq!(log.ops(), 2, "the committed record is adopted exactly once");
+    let mut reopened = Log::try_new(
+        &path,
+        WorkerId::new(1),
+        clock.now_millis(),
+        &lock,
+        Durability::Record,
+    )
+    .unwrap();
+    let mut reopened_state = super::state::JournalState::default();
+    reopened.catch_up(&mut reopened_state).unwrap();
+    assert_eq!(reopened.ops(), 2, "the canonical journal has one mutation");
+}
+
+/// One writer's log, caught up and holding its lock, plus the record it is
+/// about to append.
+struct StagedAppend {
+    _dir: TempDir,
+    path: PathBuf,
+    lock_path: PathBuf,
+    clock: Arc<ManualClock>,
+    lock: FileLock,
+    log: Log,
+    record: OpRecord,
+}
+
+fn staged_append(tag: &str) -> StagedAppend {
+    let dir = temp_dir(tag);
+    let path = dir.join("study.jsonl");
+    let lock_path = dir.join("study.jsonl.lock");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let clock_dyn: Arc<dyn Clock> = Arc::<ManualClock>::clone(&clock);
+    let study = JournalStorage::try_new_with_options(
+        &path,
+        JournalOptions::new()
+            .worker(WorkerId::new(1))
+            .clock(Arc::clone(&clock_dyn))
+            .lock_grace_millis(10)
+            .snapshot_every(None),
+    )
+    .unwrap()
+    .create_study(StudyConfig::new(tag))
+    .unwrap();
+    let lock = FileLock::acquire(&lock_path, WorkerId::new(1), &clock_dyn, 10, 50).unwrap();
+    let mut log = Log::try_new(
+        &path,
+        WorkerId::new(1),
+        clock.now_millis(),
+        &lock,
+        Durability::Record,
+    )
+    .unwrap();
+    log.catch_up(&mut super::state::JournalState::default())
+        .unwrap();
+    let record = OpRecord {
+        seq: log.ops() + 1,
+        worker: WorkerId::new(1),
+        at_millis: clock.now_millis(),
+        op: Op::CreateTrial {
+            study,
+            trial: TrialId::new(0),
+            number: TrialNumber::new(0),
+            template: None,
+        },
+    };
+    StagedAppend {
+        _dir: dir,
+        path,
+        lock_path,
+        clock,
+        lock,
+        log,
+        record,
+    }
+}
+
+/// a missing ticket after a takeover is a proven lease loss, not an
+/// uncertain outcome. The successor unlinked the ticket before the old
+/// owner's rename, so nothing of the old owner's committed and a retry is
+/// safe.
+#[test]
+fn takeover_before_head_rename_is_lease_lost() {
+    let StagedAppend {
+        _dir,
+        path,
+        lock_path,
+        clock,
+        mut lock,
+        mut log,
+        record,
+    } = staged_append("takeover-before-head-rename");
+    let successor_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = std::rc::Rc::clone(&successor_slot);
+    let (hook_path, hook_clock, hook_record) = (path.clone(), Arc::clone(&clock), record.clone());
+    // The renewer stops first; the successor proves the stale epoch only
+    // once the hook advances the clock, after the old owner's lease check.
+    lock.stop_renewer_for_test();
+    super::log::before_next_head_rename(move || {
+        hook_clock.set(61_001);
+        let clock_dyn: Arc<dyn Clock> = Arc::<ManualClock>::clone(&hook_clock);
+        let successor =
+            FileLock::acquire(&lock_path, WorkerId::new(2), &clock_dyn, 10, 30_000).unwrap();
+        let mut successor_log = Log::try_new(
+            &hook_path,
+            WorkerId::new(2),
+            hook_clock.now_millis(),
+            &successor,
+            Durability::Record,
+        )
+        .unwrap();
+        successor_log
+            .catch_up(&mut super::state::JournalState::default())
+            .unwrap();
+        let successor_record = OpRecord {
+            worker: WorkerId::new(2),
+            at_millis: hook_clock.now_millis(),
+            ..hook_record
+        };
+        successor_log
+            .append(&successor_record, Durability::Record, &successor)
+            .unwrap();
+        *slot.borrow_mut() = Some(successor);
+    });
+
+    let result = log.append(&record, Durability::Record, &lock);
+
+    assert!(
+        matches!(result, Err(crate::error::Error::LeaseLost)),
+        "a takeover before the rename is a lease loss: {result:?}"
+    );
+    assert!(successor_slot.borrow().is_some(), "the takeover ran");
+    let reader = JournalStorage::try_new_read_only(&path).unwrap();
+    assert_eq!(reader.ops().unwrap(), 2, "only the successor's record");
+    assert_eq!(
+        reader.get_trial(TrialId::new(0)).unwrap().worker,
+        Some(WorkerId::new(2))
+    );
+}
+
+/// a ticket that vanishes while this writer still holds a current
+/// lease leaves the outcome unverifiable, so the append is uncertain.
+#[test]
+fn vanished_ticket_under_a_current_lease_is_outcome_uncertain() {
+    let StagedAppend {
+        _dir,
+        path,
+        lock,
+        mut log,
+        record,
+        ..
+    } = staged_append("vanished-ticket-current-lease");
+    let ticket = lock.append_ticket_path().to_path_buf();
+    super::log::before_next_head_rename(move || std::fs::remove_file(&ticket).unwrap());
+
+    let result = log.append(&record, Durability::Record, &lock);
+
+    assert!(
+        matches!(result, Err(crate::error::Error::OutcomeUncertain(_))),
+        "an unverifiable rename under a current lease is uncertain: {result:?}"
+    );
+    lock.assert_current().unwrap();
+    let reader = JournalStorage::try_new_read_only(&path).unwrap();
+    assert_eq!(reader.ops().unwrap(), 1, "the journal gained no record");
+}
+
+#[test]
 fn fresh_log_header_honors_the_selected_durability() {
     fn open_empty(durability: Durability, suffix: &str) -> usize {
         let dir = temp_dir(suffix);

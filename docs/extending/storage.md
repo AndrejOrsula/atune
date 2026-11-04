@@ -204,9 +204,8 @@ yours goes exactly where a built-in would.
 What will *not* pick it up is a spec string. `:memory:`, `study.atj`,
 `study.db`/`study.sqlite`/`study.sqlite3` and `atune://host:port` are matched by a closed
 function in the facade. The CLI's `--study` flag goes through that function;
-Python's `create_study(storage=…)` accepts the in-memory, journal and SQLite
-forms, but the Python wheel does not enable the facade's `remote` feature and
-therefore does not accept `atune://host:port`. So an out-of-tree backend is
+Python's `create_study(storage=…)` accepts the same four forms. So an
+out-of-tree backend is
 usable from Rust and is not reachable from the CLI or from Python — worth
 knowing before you plan a deployment around it.
 

@@ -22,7 +22,10 @@ portfolio's demo kit v1: its script and tokens, its scheme order (dark by
 default whatever the system prefers, then a choice saved by the header's
 toggle, a `#light`/`#dark` fragment over that, and an embedding page's scheme,
 followed live, over all), the toggle hidden when embedded, the links back to
-the portfolio, and the status wording. Every model map comes from the model
+the portfolio, the status wording, and the description and Open Graph tags.
+With WebGL2 withheld, or the page binary's glue or module request blocked,
+startup must end in the kit's failure wording with the app's controls
+disabled. Every model map comes from the model
 worker, and a second copy of the site with the worker's loader withheld
 (`/0.1.1/demo/`) must fall back to the in-frame model, finish the map, and
 hover the same exact reading as the worker. Every browser run must
@@ -48,6 +51,7 @@ import argparse
 import functools
 import http.server
 import json
+import os
 import re
 import shutil
 import socket
@@ -185,6 +189,62 @@ KIT_HOME = {
     "footer": "https://andrejorsula.github.io/demos/",
 }
 CLAIM_WORDS = ("outperform", "better than", "beats", "superior", "worse than", "wins")
+# The kit's failure wording, as `report_startup_error` writes it, and the page's
+# own fallback when the WebAssembly never starts.
+STARTUP_FAILURE_STATUS = (
+    "The atune demo is unavailable right now. Reload the page, or open it in a "
+    "current browser with WebGL2 and WebAssembly enabled."
+)
+# The app's actions, which a failed startup leaves disabled; the kit's scheme
+# toggle stays usable.
+APP_CONTROLS = (
+    "atune-toggle",
+    "atune-step",
+    "atune-reset",
+    "atune-function",
+    "atune-sampler",
+    "atune-scheduler",
+    "atune-budget",
+    "atune-seed",
+    "atune-random-seed",
+    "atune-pace",
+    "atune-map",
+    "atune-chart",
+    "atune-contours",
+    "atune-formula",
+    "atune-apply",
+    "atune-brush",
+    "atune-brush-size",
+    "atune-copy",
+)
+# The page binary's requests a load failure blocks: Trunk's loader imports the
+# wasm-bindgen glue, then awaits `init` on the module. The model worker's
+# `atune_showcase_model*` files match neither pattern.
+BLOCKED_STARTUP = {
+    "glue": "*/atune_showcase-*.js",
+    "wasm": "*/atune_showcase-*_bg.wasm",
+}
+# The page's description and link-preview metadata. The image is the
+# portfolio's 1200 x 630 atune social card.
+PAGE_DESCRIPTION = (
+    "atune tunes a real reinforcement learner in your browser: pick one of nine "
+    "samplers and a scheduler, and each trial trains a small CartPole policy."
+)
+PAGE_METADATA = {
+    "description": PAGE_DESCRIPTION,
+    "og:type": "website",
+    "og:site_name": "atune",
+    "og:url": "https://andrejorsula.github.io/atune/latest/demo/",
+    "og:title": "atune live demo",
+    "og:description": PAGE_DESCRIPTION,
+    "og:image": "https://andrejorsula.github.io/img/social-cards/atune.webp",
+    "og:image:type": "image/webp",
+    "og:image:width": "1200",
+    "og:image:height": "630",
+    "og:image:alt": "The atune live demo: trial values of a CartPole search and "
+    "the best policy balancing its pole",
+    "twitter:card": "summary_large_image",
+}
 
 
 class Failure(RuntimeError):
@@ -216,6 +276,15 @@ def serve(root: Path) -> tuple[http.server.ThreadingHTTPServer, int]:
 
 
 def launch_chrome(chrome: str, port: int, profile: Path) -> subprocess.Popen[bytes]:
+    # Headless Chrome needs no display, and inheriting one can break it: a
+    # stale SSH X forward (`DISPLAY=localhost:10.0`) makes SwiftShader's ANGLE
+    # fail `xcb_connect`, so the page has no WebGL2 and every readiness wait
+    # same two variables before its browser capture.
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in ("DISPLAY", "WAYLAND_DISPLAY")
+    }
     return subprocess.Popen(
         [
             chrome,
@@ -242,6 +311,7 @@ def launch_chrome(chrome: str, port: int, profile: Path) -> subprocess.Popen[byt
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
+        env=env,
     )
 
 
@@ -290,6 +360,7 @@ class Browser:
         height: int = 800,
         media: list[dict[str, str]] | None = None,
         before_navigation_script: str | None = None,
+        blocked_urls: list[str] | None = None,
     ) -> BrowserPage:
         context = self.browser.call(
             "Target.createBrowserContext",
@@ -330,6 +401,10 @@ class Browser:
                     "Page.addScriptToEvaluateOnNewDocument",
                     {"source": before_navigation_script},
                 )
+            if blocked_urls:
+                # Fails matching requests as a network error, frames included.
+                page.call("Network.enable")
+                page.call("Network.setBlockedURLs", {"urls": blocked_urls})
             page.call("Page.navigate", {"url": self.origin + path})
             return page
         except BaseException:
@@ -1515,6 +1590,28 @@ def scenario_model_fallback(browser: Browser, out: Path, timeout: float) -> dict
     return {"worker": worker, "inline": inline}
 
 
+def startup_state(page: DevTools) -> dict[str, object]:
+    """The page's startup outcome: its status, run, readiness and controls."""
+
+    value = page.evaluate(
+        "(() => { const root = document.getElementById('atune-showcase'); "
+        "const by = id => document.getElementById(id); return {"
+        "status: by('atune-status').textContent, state: root.dataset.state ?? null, "
+        "trials: root.dataset.trials ?? null, run: root.dataset.run ?? null, "
+        "generation: root.dataset.generation ?? null, digest: root.dataset.digest ?? null, "
+        "failed: root.dataset.atuneStartupFailed ?? null, "
+        "ready: by('atune_canvas').dataset.atuneReady ?? null, "
+        "disabled: "
+        + json.dumps(list(APP_CONTROLS))
+        + ".map(id => [id, by(id)?.disabled ?? null]), "
+        "themeDisabled: document.querySelector('[data-demo-theme-toggle]')?.disabled ?? null, "
+        "console: by('atune-console-errors').textContent}; })()"
+    )
+    if not isinstance(value, dict):
+        raise Failure(f"unexpected startup state {value!r}")
+    return value
+
+
 def scenario_renderer_startup_failure(
     browser: Browser, timeout: float, out: Path | None = None
 ) -> dict:
@@ -1537,26 +1634,7 @@ def scenario_renderer_startup_failure(
         VERSION_PATH,
         before_navigation_script=block_webgl,
     )
-    controls = [
-        "atune-toggle",
-        "atune-step",
-        "atune-reset",
-        "atune-function",
-        "atune-sampler",
-        "atune-scheduler",
-        "atune-budget",
-        "atune-seed",
-        "atune-random-seed",
-        "atune-pace",
-        "atune-map",
-        "atune-chart",
-        "atune-contours",
-        "atune-formula",
-        "atune-apply",
-        "atune-brush",
-        "atune-brush-size",
-        "atune-copy",
-    ]
+    controls = list(APP_CONTROLS)
     try:
         wait_for(
             page,
@@ -1564,20 +1642,10 @@ def scenario_renderer_startup_failure(
             timeout,
             "renderer startup failure status",
         )
-        before = page.evaluate(
-            "(() => { const root = document.getElementById('atune-showcase'); "
-            "const by = id => document.getElementById(id); return {"
-            "status: by('atune-status').textContent, state: root.dataset.state, "
-            "trials: root.dataset.trials, run: root.dataset.run, "
-            "generation: root.dataset.generation, digest: root.dataset.digest, "
-            "failed: root.dataset.atuneStartupFailed, ready: by('atune_canvas').dataset.atuneReady ?? null, "
-            "blocked: window.__atune_blocked_webgl, "
-            "disabled: "
-            + json.dumps(controls)
-            + ".map(id => [id, by(id)?.disabled ?? null]), "
-            "themeDisabled: document.querySelector('[data-demo-theme-toggle]')?.disabled ?? null, "
-            "console: by('atune-console-errors').textContent}; })()"
-        )
+        before = {
+            **startup_state(page),
+            "blocked": page.evaluate("window.__atune_blocked_webgl"),
+        }
         check(
             isinstance(before, dict)
             and "unavailable right now" in str(before.get("status")),
@@ -1618,19 +1686,7 @@ def scenario_renderer_startup_failure(
             + "for (const [id,value] of Object.entries(original)) if(by(id) && value !== undefined) by(id).value=value; "
             + "return true; })()"
         )
-        after = page.evaluate(
-            "(() => { const root = document.getElementById('atune-showcase'); "
-            "const by = id => document.getElementById(id); return {"
-            "status: by('atune-status').textContent, state: root.dataset.state, "
-            "trials: root.dataset.trials, run: root.dataset.run, "
-            "generation: root.dataset.generation, digest: root.dataset.digest, "
-            "failed: root.dataset.atuneStartupFailed, ready: by('atune_canvas').dataset.atuneReady ?? null, "
-            "disabled: "
-            + json.dumps(controls)
-            + ".map(id => [id, by(id)?.disabled ?? null]), "
-            "themeDisabled: document.querySelector('[data-demo-theme-toggle]')?.disabled ?? null, "
-            "console: by('atune-console-errors').textContent}; })()"
-        )
+        after = startup_state(page)
         check(
             all(
                 before.get(key) == after.get(key)
@@ -1667,6 +1723,96 @@ def scenario_renderer_startup_failure(
         return results
     finally:
         page.disconnect()
+
+
+def scenario_wasm_load_failure(
+    browser: Browser, timeout: float, out: Path | None = None
+) -> dict:
+    """A page binary that never loads ends startup as a failed renderer does.
+
+    Trunk's loader awaits `init` in a module script with no catch, so Rust's
+    `report_startup_error` never runs when the glue or the module fails. A
+    failed import reports at the loader's script element; the rejected
+    top-level `await` of a failed module fetch reports at the window, which
+    the console line `[window.error]` records.
+    """
+
+    results: dict[str, object] = {}
+    status = "document.getElementById('atune-status')?.textContent"
+    for name, pattern in BLOCKED_STARTUP.items():
+        page = browser.page(VERSION_PATH, blocked_urls=[pattern])
+        try:
+            try:
+                wait_for(
+                    page,
+                    f"{status} === {json.dumps(STARTUP_FAILURE_STATUS)}",
+                    timeout,
+                    f"the startup failure status with the {name} blocked",
+                )
+            except Failure as error:
+                raise Failure(
+                    f"{error}; the status still reads {page.evaluate(status)!r}"
+                ) from None
+            frames(page)
+            outcome = startup_state(page)
+            check(
+                outcome["status"] == STARTUP_FAILURE_STATUS
+                and outcome["failed"] == "true"
+                and outcome["ready"] is None
+                and outcome["trials"] is None,
+                f"{name} blocked: startup did not end in its terminal failure: {outcome!r}",
+            )
+            check(
+                all(disabled is True for _id, disabled in outcome["disabled"]),
+                f"{name} blocked: app controls remained enabled: {outcome['disabled']!r}",
+            )
+            check(
+                outcome["themeDisabled"] is False,
+                f"{name} blocked: the startup failure disabled the demo-kit theme toggle",
+            )
+            console = str(outcome["console"])
+            check(
+                "atune showcase failed to start: " in console
+                and (name != "wasm" or "[window.error]" in console),
+                f"{name} blocked: the console lines do not record the failure: {console!r}",
+            )
+            results[name] = outcome
+            if out is not None:
+                results[f"{name}_capture"] = capture(
+                    page, out, f"wasm-load-failure-{name}", (1280, 800)
+                )
+        finally:
+            page.disconnect()
+    # An embedding page learns of the failure through the startup protocol.
+    page = browser.page(
+        "/embed.html", 1280, 900, blocked_urls=[BLOCKED_STARTUP["wasm"]]
+    )
+    try:
+        message = wait_for(
+            page,
+            "window.__messages.find(m => m.data && m.data.type === 'wasm-demo-error') ?? null",
+            timeout,
+            "the embedded startup error message",
+        )
+        check(isinstance(message, dict), f"message {message!r}")
+        data = message["data"]
+        check(
+            data.get("protocol") == 1
+            and data.get("id") == "atune"
+            and data.get("phase") == "startup"
+            and isinstance(data.get("message"), str)
+            and data["message"].strip()
+            and message["origin"] == browser.origin,
+            f"embedded startup error message {message}",
+        )
+        readies = page.evaluate(
+            "window.__messages.filter(m => m.data && m.data.type === 'wasm-demo-ready').length"
+        )
+        check(readies == 0, "the embedded demo posted ready without its module")
+        results["embed"] = message
+    finally:
+        page.disconnect()
+    return results
 
 
 def renderer(page: DevTools) -> dict[str, object]:
@@ -2002,6 +2148,9 @@ def scenario_demo_kit(browser: Browser, out: Path, timeout: float) -> dict:
             "scripts: [...document.scripts].map(s => s.getAttribute('src')).filter(Boolean),"
             "sheets: [...document.querySelectorAll('link[rel=stylesheet]')].map(l => l.getAttribute('href')),"
             "icon: document.querySelector('link[rel=icon]')?.getAttribute('href') ?? null,"
+            "meta: Object.fromEntries([...document.querySelectorAll("
+            "'meta[name=description], meta[property^=og], meta[name^=twitter]')]"
+            ".map(m => [m.getAttribute('property') ?? m.getAttribute('name'), m.content])),"
             "homes: Object.fromEntries([...document.querySelectorAll('.demo-home')].map(a =>"
             " [a.closest('footer') ? 'footer' : 'header', a.offsetParent !== null ? a.href : null]))}; })()"
         )
@@ -2020,6 +2169,11 @@ def scenario_demo_kit(browser: Browser, out: Path, timeout: float) -> dict:
             f"kit assets {kit}",
         )
         check(kit["homes"] == KIT_HOME, f"links back to the portfolio {kit['homes']}")
+        # The description and link-preview tags, as the other demos carry them.
+        check(
+            kit["meta"] == PAGE_METADATA,
+            f"the page's description and Open Graph tags {kit['meta']}",
+        )
         # The canvas draws its text in the kit's Inter, like the page's chrome.
         check(
             kit["font"].startswith("'Inter Demo', Inter,")
@@ -2203,6 +2357,9 @@ def main() -> int:
         try:
             browser = Browser(cdp_port, f"http://127.0.0.1:{http_port}", args.timeout)
             report["renderer_startup_failure"] = scenario_renderer_startup_failure(
+                browser, args.timeout, args.out
+            )
+            report["wasm_load_failure"] = scenario_wasm_load_failure(
                 browser, args.timeout, args.out
             )
             runs = scenario_runs(browser, host, args.out, args.timeout)

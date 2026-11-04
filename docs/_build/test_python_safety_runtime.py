@@ -675,13 +675,27 @@ def test_builder_rejects_non_llvm22_before_build(tmp_path: Path) -> None:
     archive, archive_sha256 = _archive(tmp_path)
     compiler, cxx, compiler_env = _toolchain(tmp_path)
     _, configure_marker, build_env = _build_tools(tmp_path)
-    del compiler_env
+    del compiler, cxx, compiler_env
+    # A fake older Clang, not the host's `/usr/bin/clang`: the docs build also
+    # runs on runner containers that have no system Clang, and there the
+    # builder stopped earlier with "executable is unavailable".
+    older = tmp_path / "older clang"
+    older.mkdir()
+    old_body = (
+        "#!/usr/bin/env bash\n"
+        'case "${1:-}" in\n'
+        "  --version) printf 'clang version 18.1.3 (seam test)\\n' ;;\n"
+        "  *) exit 0 ;;\n"
+        "esac\n"
+    )
+    old_cc = _executable(older / "clang", old_body)
+    old_cxx = _executable(older / "clang++", old_body)
     result = _run(
         tmp_path,
         archive,
         archive_sha256,
-        Path("/usr/bin/clang"),
-        Path("/usr/bin/clang++"),
+        old_cc,
+        old_cxx,
         build_env,
     )
 

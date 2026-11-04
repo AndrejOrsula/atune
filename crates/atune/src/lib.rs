@@ -601,6 +601,12 @@ pub mod pb2;
 #[cfg(feature = "carbs")]
 pub mod carbs;
 
+// Shared implementation details for the model-based samplers. This stays
+// private to the facade; the public sampler and scheduler contracts are
+// unchanged.
+#[cfg(any(feature = "gp", feature = "pb2", feature = "carbs"))]
+mod sampler_utils;
+
 // The seeded Box–Muller standard-normal draws CMA-ES and CARBS share (each
 // consumes the same uniforms in the same order). Private: `cmaes::box_muller`
 // stays the public spelling.

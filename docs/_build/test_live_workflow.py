@@ -186,13 +186,13 @@ def named_step(name: str) -> dict[str, Any]:
     return matches[0]
 
 
-def release_gate_step(name: str) -> dict[str, Any]:
-    """Return one uniquely named release-gate step."""
+def release_portable_step(name: str) -> dict[str, Any]:
+    """Return one uniquely named portable release-gate step."""
 
     parsed = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     matches = [
         step
-        for step in parsed["jobs"]["release_gate"]["steps"]
+        for step in parsed["jobs"]["release_portable"]["steps"]
         if step.get("name") == name
     ]
     assert len(matches) == 1
@@ -200,7 +200,7 @@ def release_gate_step(name: str) -> dict[str, Any]:
 
 
 def test_runner_disk_reclaim_is_github_hosted_only() -> None:
-    reclaim = release_gate_step("Reclaim runner disk")
+    reclaim = release_portable_step("Reclaim runner disk")
     assert reclaim["if"] == "runner.environment == 'github-hosted'"
     assert "sudo rm -rf" in reclaim["run"]
 
@@ -209,8 +209,8 @@ def test_cli_example_preflight_uses_the_real_script_and_fails_closed(
     tmp_path: Path,
 ) -> None:
     parsed = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    steps = parsed["jobs"]["release_gate"]["steps"]
-    preflight = release_gate_step("CLI example runtime preflight")
+    steps = parsed["jobs"]["release_portable"]["steps"]
+    preflight = release_portable_step("CLI example runtime preflight")
     assert preflight["timeout-minutes"] == 1
     script = preflight["run"]
     for required in (
@@ -289,7 +289,7 @@ def test_cli_example_machine_numbers_ignore_inherited_locale(
         command = [
             "/bin/bash",
             "-c",
-            release_gate_step("CLI example runtime preflight")["run"],
+            release_portable_step("CLI example runtime preflight")["run"],
         ]
     else:
         command = [
@@ -1204,3 +1204,34 @@ def test_docs_push_runs_never_share_a_concurrency_slot() -> None:
         "group": "${{ github.workflow }} deploy",
         "cancel-in-progress": False,
     }
+
+
+def _docs_build_step(name: str) -> str:
+    parsed = yaml.safe_load(DOCS_WORKFLOW.read_text(encoding="utf-8"))
+    return next(
+        step["run"]
+        for step in parsed["jobs"]["build"]["steps"]
+        if step.get("name") == name
+    )
+
+
+def test_installed_wheel_regressions_serve_a_study_with_the_built_cli() -> None:
+    # Without `ATUNE_TEST_CLI` the `atune serve` regression skips, so CI would
+    # never exercise Python on `atune://` storage.
+    script = _docs_build_step("installed-wheel Python regressions")
+    for required in (
+        "cargo build --locked -p atune_cli",
+        "cargo metadata --locked --format-version 1 --no-deps",
+        'test -x "$atune_cli"',
+        'ATUNE_TEST_CLI="$atune_cli"',
+    ):
+        assert required in script, required
+    assert "target/debug" not in script
+
+
+def test_the_showcase_browser_harness_unit_tests_run() -> None:
+    script = _docs_build_step("browser harness unit tests")
+    assert (
+        "python3 -m unittest crates/atune_showcase/scripts/test_browser_check.py"
+        in script
+    )

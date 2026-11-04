@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import selectors
 import signal
 import subprocess
 import sys
@@ -1759,3 +1760,303 @@ print(json.dumps({
         "create_study_load_if_exists": 20,
     }
     assert result["directions"] == ["maximize", "minimize", "minimize"]
+
+
+def test_installed_wheel_freeze_thaw_freezes_and_thaws_the_exact_sets(
+    tmp_path: Path,
+) -> None:
+    """The Python twin of `atune_bench`'s `freeze_thaw_oracle` seam scenario.
+
+    Same five curves, seed 7, twelve steps and `kappa=4.0`; the noise is the
+    bench's own SplitMix64 wobble, recomputed here. The objective continues from
+    `trial.parent_step`, so a thawed trial resumes rather than restarts.
+    """
+
+    result = _run_installed(
+        r"""
+import json
+import math
+
+import atune
+import atune.schedulers
+
+MASK = (1 << 64) - 1
+SEED = 7
+FINAL_STEP = 12
+
+
+def splitmix64(x):
+    z = (x + 0x9E3779B97F4A7C15) & MASK
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & MASK
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & MASK
+    return z ^ (z >> 31)
+
+
+def noise_seed(number):
+    return splitmix64(SEED ^ splitmix64(number + 1))
+
+
+def unit_noise(seed, step):
+    hashed = splitmix64(seed ^ splitmix64(step + 0x9E3779B9))
+    return 2.0 * ((hashed >> 11) / float(1 << 53)) - 1.0
+
+
+# (asymptote, rate, noise): mid, slow winner, deceptive, mid, deceptive.
+CURVES = [
+    (0.75, 2.0, 0.0),
+    (0.98, 0.10, 0.15),
+    (0.50, 2.0, 0.0),
+    (0.75, 2.0, 0.0),
+    (0.50, 2.0, 0.0),
+]
+
+
+def value_at(number, step):
+    asymptote, rate, noise = CURVES[number]
+    trend = asymptote * (1.0 - math.exp(-rate * step))
+    if noise == 0.0:
+        return trend
+    return noise * unit_noise(noise_seed(number), step) + trend
+
+
+calls = []
+pauses = []
+
+
+def objective(trial):
+    number = trial.number
+    start = trial.parent_step
+    calls.append([number, start])
+    for step in range((start or 0) + 1, FINAL_STEP + 1):
+        trial.record_checkpoint(step, f"ckpt/{number}/{step}")
+        try:
+            trial.report(value_at(number, step), step)
+        except atune.Paused:
+            pauses.append([number, step])
+            raise
+    return value_at(number, FINAL_STEP)
+
+
+scheduler = atune.schedulers.FreezeThaw(1, kappa=4.0)
+study = atune.create_study(direction="maximize", scheduler=scheduler, seed=SEED)
+study.optimize(objective, n_trials=len(CURVES))
+
+try:
+    atune.schedulers.FreezeThaw(0)
+except atune.AtuneError as error:
+    zero_interval = type(error).__name__
+else:
+    zero_interval = None
+
+trials = sorted(study.trials, key=lambda trial: trial.number)
+best = study.best_trial
+print(json.dumps({
+    "repr": repr(scheduler),
+    "calls": calls,
+    "pauses": pauses,
+    "states": [trial.state for trial in trials],
+    "steps": [max(step for step, _ in trial.intermediates) for trial in trials],
+    "values": [trial.value for trial in trials],
+    "best": None if best is None else best.number,
+    "zero_interval": zero_interval,
+}))
+""",
+        tmp_path,
+    )
+    paused = sorted({number for number, _ in result["pauses"]})
+    resumed = sorted({number for number, start in result["calls"] if start is not None})
+    assert result["repr"] == "<atune.schedulers.Scheduler>"
+    assert paused == [1, 2, 4], result
+    assert resumed == [1], result
+    assert result["states"] == ["complete", "complete", "paused", "complete", "paused"]
+    winner_pause = max(step for number, step in result["pauses"] if number == 1)
+    assert [1, winner_pause] in result["calls"], result
+    assert result["steps"][1] == 12 > winner_pause
+    assert result["best"] == 1
+    assert result["values"][1] > result["values"][0]
+    assert sum(result["steps"]) < 60, result
+    assert result["zero_interval"] == "AtuneError"
+
+
+def test_installed_wheel_diagnose_reports_the_doctor_findings(tmp_path: Path) -> None:
+    """`Study.diagnose` returns `atune doctor --format json`'s object.
+
+    Sixteen complete trials whose four best sit at `lr=99` of `[0, 100]` are
+    the Rust `diagnose` boundary-pressure fixture; the journal round trip
+    checks the result does not depend on the handle that wrote the trials.
+    """
+
+    result = _run_installed(
+        r"""
+import json
+
+import atune
+
+DIST = {"kind": "float", "low": 0.0, "high": 100.0}
+path = "diagnose.atj"
+study = atune.create_study(direction="minimize", storage=path, seed=0)
+too_few = study.diagnose()
+study.add_trials(
+    atune.create_trial(
+        value=float(i),
+        params={"lr": 99.0 if i < 4 else 50.0},
+        distributions={"lr": DIST},
+    )
+    for i in range(16)
+)
+plain = study.diagnose()
+tpe = study.diagnose(sampler="tpe")
+del study
+reloaded = atune.load_study(path).diagnose()
+try:
+    atune.create_study().diagnose(sampler="Tpe")
+except atune.AtuneError as error:
+    unknown = type(error).__name__
+else:
+    unknown = None
+print(json.dumps({
+    "too_few": too_few,
+    "plain": plain,
+    "tpe": tpe,
+    "reloaded": reloaded,
+    "unknown": unknown,
+}))
+""",
+        tmp_path,
+    )
+    assert result["too_few"] == {
+        "completed": 0,
+        "insufficient_data": True,
+        "findings": [],
+    }
+    inert = {
+        "kind": "Inert",
+        "reason": "needs at least 32 completed trials (16 so far)",
+    }
+    no_sampler = "needs the study's configured sampler, which was not given"
+    plain = result["plain"]
+    assert plain == {
+        "completed": 16,
+        "insufficient_data": False,
+        "findings": [
+            {
+                "parameter": "lr",
+                "message": "lr's upper bound (uniform(0, 100)) is crowded: 100% of "
+                "the top 4 trial(s) sit in the outer band, including the best trial",
+                "fix": {
+                    "description": "widen lr's upper bound and re-run \u2014 the "
+                    "suggested range roughly doubles the span on that side",
+                    "param_line": "lr=uniform(0, 200)",
+                },
+                "rule": {"kind": "BoundaryPressure", "side": "High", "pressure": 1.0},
+            }
+        ],
+        "unchecked": [
+            inert,
+            {"kind": "SamplerMismatch", "reason": no_sampler},
+            {"kind": "BudgetStarved", "reason": no_sampler},
+        ],
+    }
+    tpe = result["tpe"]
+    assert tpe["findings"][0] == plain["findings"][0]
+    assert [finding["rule"] for finding in tpe["findings"][1:]] == [
+        {"kind": "SamplerMismatch", "configured": "Tpe", "suggested": "GpEi"}
+    ]
+    assert tpe["unchecked"] == [inert]
+    assert result["reloaded"] == plain
+    assert result["unknown"] == "AtuneError"
+
+
+def _serve_cli() -> str:
+    """The `atune` CLI binary that serves a study (``ATUNE_TEST_CLI``)."""
+
+    cli = os.environ.get("ATUNE_TEST_CLI")
+    if not cli:
+        pytest.skip("set ATUNE_TEST_CLI to a built `atune` binary for `atune serve`")
+    return cli
+
+
+def test_installed_wheel_runs_a_study_on_a_remote_server(tmp_path: Path) -> None:
+    """A Python study on `atune://` storage, served by a real `atune serve`.
+
+    The server owns the journal; Python writes only through the wire. After the
+    server stops, the journal holds exactly the trials Python saw.
+    """
+
+    served = tmp_path / "served.atj"
+    server = subprocess.Popen(
+        [
+            _serve_cli(),
+            "serve",
+            "--storage",
+            str(served),
+            "--bind",
+            "127.0.0.1:0",
+        ],
+        cwd=tmp_path,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert server.stdout is not None
+        selector = selectors.DefaultSelector()
+        selector.register(server.stdout, selectors.EVENT_READ)
+        ready = selector.select(timeout=_SUBPROCESS_TIMEOUT_SECONDS)
+        selector.close()
+        banner = server.stdout.readline() if ready else ""
+        assert (
+            "listening on " in banner
+        ), f"atune serve did not start: {banner!r} {server.poll()}"
+        address = banner.split("listening on ", 1)[1].split()[0]
+        remote = _run_installed(
+            f"""
+import json
+import atune
+
+SPEC = "atune://{address}"
+study = atune.create_study(storage=SPEC, name="remote", seed=3)
+study.optimize(lambda t: t.suggest_float("x", -1.0, 1.0) ** 2, n_trials=4)
+trial = study.ask()
+x = trial.suggest_float("x", -1.0, 1.0)
+study.tell(trial, x * x)
+del study
+again = atune.load_study(SPEC, name="remote")
+again.optimize(lambda t: t.suggest_float("x", -1.0, 1.0) ** 2, n_trials=1)
+try:
+    atune.create_study(storage=SPEC, name="second")
+except atune.AtuneError as error:
+    second = type(error).__name__
+else:
+    second = None
+print(json.dumps({{
+    "trials": [[t.number, t.state, t.params, t.values] for t in again.trials],
+    "best": again.best_trial.number,
+    "second": second,
+}}))
+""",
+            tmp_path,
+        )
+    finally:
+        server.kill()
+        server.wait(timeout=_SUBPROCESS_TIMEOUT_SECONDS)
+    assert server.returncode is not None
+
+    stored = _run_installed(
+        f"""
+import json
+import atune
+
+study = atune.load_study({str(served)!r})
+print(json.dumps({{
+    "name": study.name,
+    "trials": [[t.number, t.state, t.params, t.values] for t in study.trials],
+}}))
+""",
+        tmp_path,
+    )
+    assert len(remote["trials"]) == 6
+    assert [trial[1] for trial in remote["trials"]] == ["complete"] * 6
+    assert remote["second"] == "AtuneError"
+    assert stored == {"name": "remote", "trials": remote["trials"]}

@@ -125,8 +125,10 @@ const REPOSITORY_DOCS_PREFIXES: [(&str, &str); 2] = [
 
 /// Directory names never descended into.
 ///
-/// `target` and `site` are build output; `.git` is the object store.
-/// The remaining entries in [`SKIPPED`] are tool caches.
+/// `target` and `site` are build output (a target directory under another name
+/// is recognised by its `CACHEDIR.TAG` in [`collect_files`]); `.git` is the object store. The
+/// rest are caches a Python or Node toolchain leaves behind, which are not the
+/// repository's documentation in any sense.
 const SKIPPED: [&str; 8] = [
     ".git",
     "target",
@@ -205,7 +207,7 @@ const NOT_A_PAGE: [&str; 3] = ["api/rust/", "demo/", "bench/"];
 pub fn run() -> core::result::Result<(), Vec<Error>> {
     let root = crate::generated_doc::repo_root();
     let mut files: Vec<PathBuf> = Vec::new();
-    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut visited = walked_before_the_scan(std::env::var_os("CARGO_TARGET_DIR").as_deref());
     if let Err(error) = collect_files(root, &mut files, &mut visited) {
         return Err(vec![error]);
     }
@@ -663,12 +665,31 @@ fn collect_files(
             }
         };
         if kind.is_dir() {
+            // Cargo tags every target directory it creates, whatever
+            // `CARGO_TARGET_DIR` names it (CI uses `target-docs-build/` and others).
+            if path.join("CACHEDIR.TAG").is_file() {
+                continue;
+            }
             collect_files(&path, into, visited)?;
         } else if kind.is_file() {
             into.push(path);
         }
     }
     Ok(())
+}
+
+/// The directories [`collect_files`] treats as already walked: the active Cargo
+/// target directory, when `CARGO_TARGET_DIR` names one that exists.
+///
+/// The `CACHEDIR.TAG` test in [`collect_files`] misses a target directory that
+/// existed before Cargo first ran in it — the docs job's `target-docs-build/`,
+/// which maturin creates — so the build output Cargo is writing right now is
+/// named here instead.
+fn walked_before_the_scan(target_dir: Option<&std::ffi::OsStr>) -> BTreeSet<PathBuf> {
+    target_dir
+        .and_then(|dir| Path::new(dir).canonicalize().ok())
+        .into_iter()
+        .collect()
 }
 
 /// A path as the repository-relative, `/`-separated string a message should name.
@@ -1073,6 +1094,56 @@ mod tests {
         assert_eq!(failures.len(), 1, "{failures:?}");
         let message = failures[0].to_string();
         assert!(message.contains("docs/unreadable.md"), "{message}");
+    }
+
+    #[test]
+    fn a_cargo_target_directory_under_any_name_is_not_scanned() {
+        // CI points `CARGO_TARGET_DIR` at `target-docs-build/` inside the checkout
+        // (an earlier source revision), and the rustdoc HTML there quotes `SITE_PAGE_PREFIX` as
+        // `…/latest/&quot`, which the scan read as a citation of `docs/&quot.md`
+        // (Documentation run 41743623063). Cargo marks every target directory it
+        // creates with a `CACHEDIR.TAG`, whatever the directory is called.
+        let dir = crate::test_support::TempDir::new("guide-links-target-dir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("target-docs-build/doc")).unwrap();
+        std::fs::write(
+            root.join("target-docs-build/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("target-docs-build/doc/page.html"), "x\n").unwrap();
+        std::fs::write(root.join("page.md"), "text\n").unwrap();
+
+        let mut files = Vec::new();
+        let mut visited = std::collections::BTreeSet::new();
+        super::collect_files(root, &mut files, &mut visited).unwrap();
+
+        assert_eq!(files, vec![root.join("page.md")]);
+    }
+
+    #[test]
+    fn the_active_cargo_target_directory_is_not_scanned_even_without_a_tag() {
+        // Cargo writes `CACHEDIR.TAG` only into a target directory it creates. In
+        // the docs job maturin creates `target-docs-build/maturin/` first, so the
+        // tag never appears and Documentation run 41758081315 (an earlier source revision) still
+        // scanned the rustdoc HTML there. `CARGO_TARGET_DIR` names it either way.
+        let dir = crate::test_support::TempDir::new("guide-links-active-target");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("target-docs-build/maturin")).unwrap();
+        std::fs::create_dir_all(root.join("target-docs-build/doc")).unwrap();
+        std::fs::write(root.join("target-docs-build/doc/page.html"), "x\n").unwrap();
+        std::fs::write(root.join("page.md"), "text\n").unwrap();
+
+        let target = root.join("target-docs-build");
+        let mut visited = super::walked_before_the_scan(Some(target.as_os_str()));
+        let mut files = Vec::new();
+        super::collect_files(root, &mut files, &mut visited).unwrap();
+
+        assert_eq!(files, vec![root.join("page.md")]);
+        // Unset, or naming nothing that exists, it seeds nothing.
+        assert!(super::walked_before_the_scan(None).is_empty());
+        let absent = root.join("absent");
+        assert!(super::walked_before_the_scan(Some(absent.as_os_str())).is_empty());
     }
 
     #[test]

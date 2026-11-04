@@ -1,7 +1,7 @@
 use crate::gp::{Gp, HyperFit};
 use atune_core::error::{Error, Result};
 use atune_core::pareto::Point;
-use atune_core::sampler::{Qmc, Random, Sampler, SamplerState};
+use atune_core::sampler::{Random, Sampler, SamplerState};
 use atune_core::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta};
@@ -29,7 +29,7 @@ pub const DEFAULT_CANDIDATES_PER_ORIGIN: usize = 24;
 pub const DEFAULT_SEARCH_RADIUS: f64 = 0.25;
 
 /// The smallest warmup floor: below this many usable completed trials the GPs are
-/// not fit and CARBS draws the space-filling [`Qmc`] sequence instead. The default
+/// not fit and CARBS draws the space-filling [`Qmc`](atune_core::sampler::Qmc) sequence instead. The default
 /// floor is `max(MIN_WARMUP, 2·d)`.
 pub const MIN_WARMUP: usize = 5;
 
@@ -58,15 +58,6 @@ const COST_STREAM: &str = "carbs-cost-mle";
 /// <code>max([MIN_WARMUP], 2·d)</code>.
 fn default_warmup(dim: usize) -> usize {
     dim.saturating_mul(2).max(MIN_WARMUP)
-}
-
-/// A value oriented so **higher is better** for either direction — the frame the
-/// performance GP, the baseline and the acquisition work in.
-fn orient(value: f64, direction: Direction) -> f64 {
-    match direction {
-        Direction::Maximize => value,
-        Direction::Minimize => -value,
-    }
 }
 
 /// Whether CARBS **drives** this distribution with the model (a real-valued axis)
@@ -225,13 +216,8 @@ impl Carbs {
     /// clamped to <code>1..=[MAX_CANDIDATES_PER_ORIGIN]</code>.
     #[must_use]
     pub const fn with_candidates(mut self, candidates: usize) -> Self {
-        self.config.candidates_per_origin = if candidates < 1 {
-            1
-        } else if candidates > MAX_CANDIDATES_PER_ORIGIN {
-            MAX_CANDIDATES_PER_ORIGIN
-        } else {
-            candidates
-        };
+        self.config.candidates_per_origin =
+            crate::sampler_utils::clamp_candidate_count(candidates, MAX_CANDIDATES_PER_ORIGIN);
         self
     }
 
@@ -246,7 +232,7 @@ impl Carbs {
     }
 
     /// Overrides the warmup floor: below this many usable completed trials CARBS
-    /// draws from [`Qmc`] rather than fitting its GPs. At least `2` (a GP needs two
+    /// draws from [`Qmc`](atune_core::sampler::Qmc) rather than fitting its GPs. At least `2` (a GP needs two
     /// points for the median heuristic).
     #[must_use]
     pub const fn with_warmup(mut self, warmup: usize) -> Self {
@@ -551,7 +537,7 @@ fn collect_training(
             continue;
         }
         inputs.push(point);
-        oriented_perf.push(orient(perf, layout.perf_dir));
+        oriented_perf.push(crate::sampler_utils::orient(perf, layout.perf_dir));
         log_costs.push(log_c);
         points.push([perf, cost]);
     }
@@ -632,16 +618,6 @@ fn top_perf_origins(inputs: &[Vec<f64>], oriented_perf: &[f64], cap: usize) -> V
         .collect()
 }
 
-/// The space-filling fallback used below the warmup floor and whenever a fit is
-/// degenerate: the deterministic [`Qmc`] draw, in sorted-name dimension order.
-/// That order is CARBS's own established fallback, kept when `Qmc`'s default
-/// became declaration order.
-fn warmup_draw(study: &StudyView, trial: &TrialMeta, space: &SpaceSchema) -> Result<Assignment> {
-    Qmc::new()
-        .with_schema_order(false)
-        .sample_relative(study, trial, space)
-}
-
 impl Sampler for Carbs {
     /// The study's declared space, verbatim — after validating the two-objective
     /// cost convention. A define-by-run study (no declared space) yields an empty
@@ -659,7 +635,7 @@ impl Sampler for Carbs {
     }
 
     /// Proposes the Gaussian-ball candidate that maximizes EI over the per-cost
-    /// baseline, or the space-filling [`Qmc`] draw below the warmup floor (or when
+    /// baseline, or the space-filling [`Qmc`](atune_core::sampler::Qmc) draw below the warmup floor (or when
     /// a GP fit is degenerate).
     ///
     /// Every returned value lies in its declared support: the winning unit
@@ -671,7 +647,7 @@ impl Sampler for Carbs {
     ///
     /// [`Error::Sampler`] if the two-objective convention is violated or the space
     /// has no driven dimension; [`Error::InvalidSpace`] if a declared distribution
-    /// is malformed; anything the [`Qmc`] fallback reports.
+    /// is malformed; anything the [`Qmc`](atune_core::sampler::Qmc) fallback reports.
     fn sample_relative(
         &self,
         study: &StudyView,
@@ -687,12 +663,12 @@ impl Sampler for Carbs {
 
         let training = collect_training(study, &driven, &layout);
         if training.inputs.len() < self.warmup(dim).max(2) {
-            return warmup_draw(study, trial, space);
+            return crate::sampler_utils::warmup_draw(study, trial, space);
         }
 
         let Ok(fitted) = self.fit_models(&training, &layout, trial.sampler_seed) else {
             // A pathological covariance: fall back rather than fail the trial.
-            return warmup_draw(study, trial, space);
+            return crate::sampler_utils::warmup_draw(study, trial, space);
         };
 
         let surrogates = super::acquisition::Surrogates {
@@ -721,7 +697,7 @@ impl Sampler for Carbs {
             self.config.candidates_per_origin,
             &mut rng,
         ) else {
-            return warmup_draw(study, trial, space);
+            return crate::sampler_utils::warmup_draw(study, trial, space);
         };
 
         let mut assignment = Assignment::new();
@@ -752,7 +728,7 @@ impl Sampler for Carbs {
         name: &str,
         dist: &Distribution,
     ) -> Result<ParamValue> {
-        Random::new().draw(trial.sampler_seed, name, dist)
+        crate::sampler_utils::sample_independent(trial, name, dist)
     }
 
     /// A no-op: CARBS recomputes its whole model from the [`StudyView`] each
