@@ -170,6 +170,14 @@
 //! failure. [`SqliteStorage::schema_version`] answers the question without
 //! opening the study.
 //!
+//! Schema v8 retains an optional objective vector for pruned trials in the
+//! existing `trial_value` table, atomically with the terminal state and outbox
+//! intent. Pruning without values still leaves `FrozenTrial.values` as
+//! `None` and preserves intermediate reports. The v7-to-v8 rung changes only
+//! the version stamp: v7 builds refuse v8 files instead of dropping those values.
+//! Close older handles before opening a database for migration. Migration cannot
+//! recover objective values discarded by older builds.
+//!
 //! An **up-to-date** database is opened with no write at all: the ladder takes
 //! no lock, stamps nothing, and does not touch `atune_meta`. That is what lets
 //! [`open_read_only`](SqliteStorage::try_new_read_only) — and, on a `chmod 444`

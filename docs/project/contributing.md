@@ -282,15 +282,17 @@ events, injected clocks) over elapsed-time assertions in new tests.
 
 ### CI and hooks
 
-The Rust workflow's `release_gate` and `wasm` jobs run the Rust checks on the
-MSRV, including the per-push extras `cargo dev check-lints`, `cargo dev
-check-guide-links` and the facade's no-default leg; its `gui` job runs the GUI
+The Rust workflow splits the release checks between `release_gate` and
+`release_portable`: `release_gate` runs the X64 parity checks and seven
+sampler bit pins, while `release_portable` runs the remaining portable release
+checks. Its `wasm` job runs the browser checks and its `gui` job runs the GUI
 crates' checks, their `wasm32` builds included, on 1.95.0; its `deny` job runs
 `cargo deny check advisories bans licenses sources` (pinned `cargo-deny`). The
 documentation workflow owns Python examples, both arms of parity,
 `cargo dev check-api-links` (after a fresh `cargo doc`), the strict site build,
 and the per-crate `docs.rs` builds. Run the full gate list locally; CI jobs split those checks
-across their required build artifacts.
+across their required build artifacts. Its site build can run on either Linux
+CPU architecture; deploy uses the architecture that built the wheel.
 
 CI's Python interpreter is CPython 3.10.22, the final 3.10 release and the
 `abi3-py310` floor, in every workflow and in the sanitizer build. The

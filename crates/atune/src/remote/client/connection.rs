@@ -21,7 +21,7 @@ pub(super) struct Connection {
     pub(super) addr: SocketAddr,
     pub(super) lifecycle_v1: bool,
     pub(super) outbox_pages: bool,
-    pub(super) atomic_import_v1: bool,
+    pub(super) atomic_import_version: u32,
     pub(super) finalization_ownership_v1: bool,
     pub(super) storage_error_escaping_v1: bool,
     pub(super) server_incarnation: u64,

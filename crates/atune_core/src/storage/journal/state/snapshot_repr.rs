@@ -19,6 +19,49 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl JournalState {
+    /// Minimum journal version for a state document containing these trials.
+    pub(in crate::storage::journal) fn format(&self) -> u32 {
+        if self
+            .trials
+            .values()
+            .any(|entry| entry.trial.state == TrialState::Pruned && entry.trial.values.is_some())
+            || self
+                .outboxes
+                .values()
+                .any(|record| matches!(record.terminal, TerminalOutcome::Pruned(Some(_))))
+        {
+            record::FORMAT_VERSION
+        } else {
+            record::DEFAULT_FORMAT_VERSION
+        }
+    }
+
+    /// Required version after this op, including raw or valueless pruning
+    /// that retains values already written while the trial was running.
+    pub(in crate::storage::journal) fn format_for_op(&self, op: &record::Op) -> u32 {
+        let trial = match op {
+            record::Op::Transition {
+                trial,
+                to: TrialState::Pruned,
+                ..
+            }
+            | record::Op::LifecycleTerminal {
+                trial,
+                outcome: record::TerminalOutcomeOp::Pruned { .. },
+                ..
+            } => Some(trial),
+            _ => None,
+        };
+        if trial
+            .and_then(|trial| self.trials.get(trial))
+            .is_some_and(|entry| entry.trial.values.is_some())
+        {
+            record::FORMAT_VERSION
+        } else {
+            op.format()
+        }
+    }
+
     /// The whole state, in its serializable form.
     pub(in crate::storage::journal) fn to_repr(&self) -> StateRepr {
         StateRepr {
@@ -358,7 +401,9 @@ impl JournalState {
                     trial.study
                 ))
             })?;
-            if let TerminalOutcome::Complete(values) = &record.terminal {
+            if let TerminalOutcome::Complete(values) | TerminalOutcome::Pruned(Some(values)) =
+                &record.terminal
+            {
                 let expected = study.cfg.directions().len();
                 if values.len() != expected {
                     return Err(super::corrupt(&format!(
@@ -638,50 +683,81 @@ impl JournalState {
 /// encoded image; this count cap protects compact forged arrays and the
 /// accumulation of many individually small collections.
 fn validate_snapshot_admission(repr: &StateRepr, limits: JournalLimits) -> Result<()> {
-    let mut total = 0_usize;
-    let mut add = |count: usize| -> Result<()> {
-        total = total
-            .checked_add(count)
-            .ok_or_else(|| admission::limit_error(admission::RECORDS_RESOURCE, limits.records))?;
-        limits.check_records(total)
-    };
+    validate_counters(repr, limits)?;
+    let mut budget = EntryBudget { total: 0, limits };
+    budget.add_all(&[
+        repr.studies.len(),
+        repr.trials.len(),
+        repr.states.len(),
+        repr.lifecycle.len(),
+        repr.outboxes.len(),
+        repr.replacement_effects.len(),
+    ])?;
+    repr.studies.iter().try_for_each(|study| {
+        budget.add_all(&[study.trials.len(), study.seen.len(), study.user_attrs.len()])
+    })?;
+    repr.trials
+        .iter()
+        .try_for_each(|entry| budget.add_trial(&entry.trial))?;
+    repr.outboxes
+        .iter()
+        .try_for_each(|outbox| budget.add_outbox(outbox))
+}
 
-    limits.check_u64_records(repr.next_study)?;
-    limits.check_u64_records(repr.next_trial)?;
-    add(repr.studies.len())?;
-    add(repr.trials.len())?;
-    add(repr.states.len())?;
-    add(repr.lifecycle.len())?;
-    add(repr.outboxes.len())?;
-    add(repr.replacement_effects.len())?;
+/// Refuses identifier counters past the per-document entry cap.
+fn validate_counters(repr: &StateRepr, limits: JournalLimits) -> Result<()> {
+    limits.check_u64_state_entries(repr.next_study)?;
+    limits.check_u64_state_entries(repr.next_trial)?;
+    repr.studies
+        .iter()
+        .try_for_each(|study| limits.check_u64_state_entries(study.next_number))
+}
 
-    for study in &repr.studies {
-        limits.check_u64_records(study.next_number)?;
-        add(study.trials.len())?;
-        add(study.seen.len())?;
-        add(study.user_attrs.len())?;
+/// Running total of decoded state entries, refused past the entry cap.
+struct EntryBudget {
+    total: usize,
+    limits: JournalLimits,
+}
+
+impl EntryBudget {
+    fn add(&mut self, count: usize) -> Result<()> {
+        self.total = self.total.checked_add(count).ok_or_else(|| {
+            admission::limit_error(
+                admission::RECORD_ENTRIES_RESOURCE,
+                self.limits.record_entries,
+            )
+        })?;
+        self.limits.check_state_entries(self.total)
     }
-    for entry in &repr.trials {
-        add(entry.trial.params.len())?;
-        add(entry.trial.distributions.len())?;
-        if let Some(values) = &entry.trial.values {
-            add(values.len())?;
-        }
-        add(entry.trial.intermediates.len())?;
-        for (_, values) in &entry.trial.intermediates {
-            add(values.len())?;
-        }
-        add(entry.trial.replicates.len())?;
-        add(entry.trial.user_attrs.len())?;
+
+    fn add_all(&mut self, counts: &[usize]) -> Result<()> {
+        counts.iter().try_for_each(|&count| self.add(count))
     }
-    for outbox in &repr.outboxes {
-        add(outbox.intent.effects.len())?;
-        add(outbox.completed_effects.len())?;
-        if let TerminalOutcome::Complete(values) = &outbox.terminal {
-            add(values.len())?;
+
+    fn add_trial(&mut self, trial: &TrialRepr) -> Result<()> {
+        self.add_all(&[
+            trial.params.len(),
+            trial.distributions.len(),
+            trial.values.as_ref().map_or(0, Vec::len),
+            trial.intermediates.len(),
+            trial.replicates.len(),
+            trial.user_attrs.len(),
+        ])?;
+        trial
+            .intermediates
+            .iter()
+            .try_for_each(|(_, values)| self.add(values.len()))
+    }
+
+    fn add_outbox(&mut self, outbox: &OutboxRecord) -> Result<()> {
+        self.add_all(&[outbox.intent.effects.len(), outbox.completed_effects.len()])?;
+        match &outbox.terminal {
+            TerminalOutcome::Complete(values) | TerminalOutcome::Pruned(Some(values)) => {
+                self.add(values.len())
+            }
+            _ => Ok(()),
         }
     }
-    Ok(())
 }
 
 /// Restores the worker omitted by a pre-worker outbox snapshot.
@@ -719,7 +795,7 @@ pub(in crate::storage::journal) struct StateRepr {
     #[serde(default)]
     lifecycle: Vec<LifecycleRepr>,
     /// Durable outbox records. Absent from pre-outbox snapshots.
-    #[serde(default)]
+    #[serde(default, with = "super::outbox_repr")]
     outboxes: Vec<OutboxRecord>,
     /// Idempotent replacement results. Absent from pre-outbox snapshots.
     #[serde(default)]

@@ -1733,6 +1733,156 @@ fn a_corrupt_snapshot_falls_back_to_a_full_replay() {
     assert_eq!(resumed.study_config(study).unwrap().name(), "s");
 }
 
+/// A snapshot that cannot be written costs a full state encode under the
+/// journal's lock. Once a study outgrows the snapshot budget every attempt
+/// fails, so retrying on the next mutation turned each mutation into that
+/// encode: the soak fell from 20 to about 1 trial per second.
+#[test]
+fn a_failed_snapshot_waits_a_full_interval_before_retrying() {
+    const EVERY: u64 = 4;
+    let dir = temp_dir("snap-retry");
+    let path = dir.join("study.jsonl");
+    let snapshot_path = dir.join("study.jsonl.snapshot");
+    // A non-empty directory at the published name fails the final rename.
+    std::fs::create_dir(&snapshot_path).unwrap();
+    std::fs::write(snapshot_path.join("blocker"), b"x").unwrap();
+    let storage = JournalStorage::try_new_with_options(
+        &path,
+        JournalOptions::new().snapshot_every(Some(EVERY)),
+    )
+    .unwrap();
+    let study = storage.create_study(StudyConfig::new("retry")).unwrap();
+    while storage.ops().unwrap() < EVERY {
+        storage.create_trial(study, None).unwrap();
+    }
+    let failed_at = storage.ops().unwrap();
+    std::fs::remove_dir_all(&snapshot_path).unwrap();
+
+    loop {
+        storage.create_trial(study, None).unwrap();
+        if storage.ops().unwrap() >= failed_at + EVERY {
+            break;
+        }
+        assert!(
+            !snapshot_path.exists(),
+            "retried at op {}, inside the interval after the failure at op {failed_at}",
+            storage.ops().unwrap()
+        );
+    }
+    assert!(
+        snapshot_path.is_file(),
+        "a full interval after the failure, the snapshot is written again"
+    );
+}
+
+/// Another handle's compaction restarts the op count under this handle. The
+/// snapshot interval restarts with it rather than waiting for the count to
+/// climb back past the last snapshot taken before the compaction.
+#[test]
+fn a_compaction_by_another_handle_restarts_the_snapshot_interval() {
+    const EVERY: u64 = 4;
+    let dir = temp_dir("snap-compaction-reset");
+    let path = dir.join("study.jsonl");
+    let snapshot_path = dir.join("study.jsonl.snapshot");
+    let snapshotting = JournalStorage::try_new_with_options(
+        &path,
+        JournalOptions::new().snapshot_every(Some(EVERY)),
+    )
+    .unwrap();
+    let study = snapshotting
+        .create_study(StudyConfig::new("reset"))
+        .unwrap();
+    while snapshotting.ops().unwrap() < 4 * EVERY {
+        snapshotting.create_trial(study, None).unwrap();
+    }
+    assert!(
+        snapshot_path.is_file(),
+        "snapshots taken before the compaction"
+    );
+
+    let compactor =
+        JournalStorage::try_new_with_options(&path, JournalOptions::new().snapshot_every(None))
+            .unwrap();
+    compactor.compact().unwrap();
+    drop(compactor);
+    std::fs::remove_file(&snapshot_path).unwrap();
+
+    loop {
+        snapshotting.create_trial(study, None).unwrap();
+        let ops = snapshotting.ops().unwrap();
+        if snapshot_path.is_file() {
+            assert!(
+                ops <= 2 * EVERY,
+                "first snapshot after the compaction at op {ops}"
+            );
+            break;
+        }
+        assert!(
+            ops < 2 * EVERY,
+            "no snapshot by op {ops}, a full interval after the compaction"
+        );
+    }
+}
+
+/// the operation-record cap bounds operations, not the entries of the
+/// replayed state. A study whose state outgrew `max_records` entries could no
+/// longer snapshot or compact, so a long-running default journal ended at its
+/// byte cap.
+#[test]
+fn a_state_with_more_entries_than_records_still_snapshots_compacts_and_reopens() {
+    const RECORDS: usize = 64;
+    const TRIALS: usize = 40;
+    let dir = temp_dir("state-entries");
+    let path = dir.join("study.jsonl");
+    let snapshot_path = dir.join("study.jsonl.snapshot");
+    let options = || {
+        JournalOptions::new()
+            .max_records(RECORDS)
+            .snapshot_every(Some(1))
+    };
+    let storage = JournalStorage::try_new_with_options(&path, options()).unwrap();
+    let study = storage.create_study(StudyConfig::new("entries")).unwrap();
+    for _ in 0..TRIALS {
+        storage.create_trial(study, None).unwrap();
+    }
+    let ops = storage.ops().unwrap();
+    assert!(ops < RECORDS as u64);
+    let snapshot: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
+    assert_eq!(
+        snapshot["ops"].as_u64(),
+        Some(ops),
+        "the latest op is snapshotted"
+    );
+    let mut entries = 0;
+    count_entries(&snapshot["state"], &mut entries);
+    assert!(entries > RECORDS, "the state holds {entries} entries");
+
+    storage.compact().unwrap();
+    drop(storage);
+    let reopened = JournalStorage::try_new_with_options(&path, options()).unwrap();
+    let (deltas, _) = reopened.sync(study, Cursor::BEGIN).unwrap();
+    assert_eq!(deltas.len(), TRIALS);
+}
+
+fn count_entries(value: &serde_json::Value, total: &mut usize) {
+    match value {
+        serde_json::Value::Array(items) => {
+            *total += items.len();
+            for item in items {
+                count_entries(item, total);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            *total += map.len();
+            for item in map.values() {
+                count_entries(item, total);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[test]
 fn a_snapshot_with_falsified_ops_cannot_reuse_a_sequence_number() {
     let dir = temp_dir("snap-stale-ops");
@@ -5102,4 +5252,89 @@ fn a_snapshot_from_a_forked_copy_is_ignored() {
         "left",
         "the fork's snapshot must not seed this journal"
     );
+}
+
+/// The decoded-state entry cap counts collection entries exactly: a study
+/// holding one bare trial is three entries (the study, the trial, and the
+/// study's trial list member), admitted at a cap of three and refused at two.
+#[test]
+fn the_state_entry_cap_admits_exactly_its_count() {
+    let dir = temp_dir("state-entry-count");
+    let storage = JournalStorage::try_new(dir.join("study.jsonl")).unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("entry-count"))
+        .unwrap();
+    storage.create_trial(study, None).unwrap();
+    let repr = storage.inner.lock().unwrap().state.to_repr();
+    let at = |record_entries| {
+        super::state::JournalState::from_repr_with_limits(
+            repr.clone(),
+            super::admission::JournalLimits {
+                record_entries,
+                ..super::admission::JournalLimits::default()
+            },
+        )
+    };
+    at(3).unwrap();
+    assert!(matches!(
+        at(2),
+        Err(crate::error::Error::ResourceLimit { .. })
+    ));
+}
+
+/// the record cap bounds operation lines, not identifiers. After
+/// compaction restarts the record count, a state whose study and trial
+/// counters exceed the cap still snapshots, compacts and reopens.
+#[test]
+fn counters_past_the_record_cap_survive_compaction_and_reload() {
+    const RECORDS: usize = 16;
+    const TRIALS: u64 = 40;
+    let dir = temp_dir("counters-past-records");
+    let path = dir.join("study.atj");
+    let options = || JournalOptions::new().max_records(RECORDS);
+    let storage = JournalStorage::try_new_with_options(&path, options()).unwrap();
+    let study = storage.create_study(StudyConfig::new("counters")).unwrap();
+    for _ in 0..TRIALS {
+        storage.create_trial(study, None).unwrap();
+    }
+    storage.snapshot().unwrap();
+    drop(storage);
+    let reopened = JournalStorage::try_new_with_options(&path, options()).unwrap();
+    let last = TrialId::new(TRIALS - 1);
+    assert_eq!(reopened.get_trial(last).unwrap().id, last);
+    std::fs::remove_file(super::sibling(&path, ".snapshot")).unwrap();
+    let replayed = JournalStorage::try_new_with_options(&path, options()).unwrap();
+    assert_eq!(replayed.get_trial(last).unwrap().id, last);
+}
+
+/// a forged identifier counter past the per-document entry cap is
+/// refused with a typed limit, whichever counter carries it.
+#[test]
+fn a_counter_past_the_entry_cap_is_refused() {
+    let dir = temp_dir("counter-entry-cap");
+    let storage = JournalStorage::try_new(dir.join("study.jsonl")).unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("counter-cap"))
+        .unwrap();
+    storage.create_trial(study, None).unwrap();
+    let repr = storage.inner.lock().unwrap().state.to_repr();
+    let limits = super::admission::JournalLimits {
+        record_entries: 64,
+        ..super::admission::JournalLimits::default()
+    };
+    let document = serde_json::to_value(&repr).unwrap();
+    for pointer in ["/next_study", "/next_trial", "/studies/0/next_number"] {
+        let mut forged = document.clone();
+        *forged.pointer_mut(pointer).unwrap() = serde_json::json!(65);
+        let forged = serde_json::from_value(forged).unwrap();
+        let refused = super::state::JournalState::from_repr_with_limits(forged, limits);
+        assert!(
+            matches!(
+                &refused,
+                Err(crate::error::Error::ResourceLimit { resource, limit: 64 })
+                    if resource == super::admission::RECORD_ENTRIES_RESOURCE
+            ),
+            "{pointer}"
+        );
+    }
 }

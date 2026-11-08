@@ -46,7 +46,7 @@ impl RemoteStorage {
         let connection = Self::dial(addr, role)?;
         let lifecycle_v1 = connection.lifecycle_v1;
         let outbox_pages = connection.outbox_pages;
-        let atomic_import_v1 = connection.atomic_import_v1;
+        let atomic_import_version = connection.atomic_import_version;
         let finalization_ownership_v1 = connection.finalization_ownership_v1;
         let resolved = connection.addr;
         Ok(Self {
@@ -58,7 +58,7 @@ impl RemoteStorage {
             role,
             lifecycle_v1,
             outbox_pages,
-            atomic_import_v1,
+            atomic_import_version,
             finalization_ownership_v1,
             client_namespace: super::new_client_namespace(),
             next_operation: AtomicU64::new(1),
@@ -84,7 +84,7 @@ impl RemoteStorage {
         let conn = Self::dial(server.addr(), ClientRole::Writer)?;
         let lifecycle_v1 = conn.lifecycle_v1;
         let outbox_pages = conn.outbox_pages;
-        let atomic_import_v1 = conn.atomic_import_v1;
+        let atomic_import_version = conn.atomic_import_version;
         let finalization_ownership_v1 = conn.finalization_ownership_v1;
         let addr = conn.addr;
         Ok(Self {
@@ -96,7 +96,7 @@ impl RemoteStorage {
             role: ClientRole::Writer,
             lifecycle_v1,
             outbox_pages,
-            atomic_import_v1,
+            atomic_import_version,
             finalization_ownership_v1,
             client_namespace: super::new_client_namespace(),
             next_operation: AtomicU64::new(1),
@@ -164,7 +164,7 @@ impl RemoteStorage {
                 atune_wire: WIRE_VERSION,
                 lifecycle: Some(LifecycleCapability::CURRENT),
                 outbox_pages: Some(OutboxPagesCapability::CURRENT),
-                atomic_import: Some(AtomicImportCapability::CURRENT),
+                atomic_import: Some(AtomicImportCapability::SUPPORTED),
                 finalization_ownership: Some(FinalizationOwnershipCapability::CURRENT),
                 storage_error_escaping: Some(StorageErrorEscapingCapability::CURRENT),
                 role,
@@ -224,12 +224,14 @@ impl RemoteStorage {
             }
         };
 
-        let atomic_import_v1 = match hello.atomic_import {
-            None => false,
+        let atomic_import_version = match hello.atomic_import {
+            None => 0,
             Some(capability)
-                if capability.version == crate::remote::wire::ATOMIC_IMPORT_VERSION =>
+                if (1..=crate::remote::wire::ATOMIC_IMPORT_VERSION)
+                    .contains(&capability.version)
+                    && capability.max_version.is_none() =>
             {
-                true
+                capability.version
             }
             Some(capability) => {
                 return Err(Error::Incompatible {
@@ -297,7 +299,7 @@ impl RemoteStorage {
             addr,
             lifecycle_v1,
             outbox_pages,
-            atomic_import_v1,
+            atomic_import_version,
             finalization_ownership_v1,
             storage_error_escaping_v1,
             server_incarnation: hello.server_incarnation,

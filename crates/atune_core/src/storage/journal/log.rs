@@ -5,7 +5,8 @@ use super::durable_dir;
 use super::extent::{self, DataWriter, Head, Pointer};
 use super::lock::FileLock;
 use super::record::{
-    self, Compaction, FIRST_EXTENT_FORMAT, FORMAT_VERSION, Header, Line, Op, OpRecord,
+    self, Compaction, DEFAULT_FORMAT_VERSION, FIRST_EXTENT_FORMAT, FORMAT_VERSION, Header, Line,
+    Op, OpRecord,
 };
 use super::state::JournalState;
 use crate::error::{Error, Result};
@@ -358,18 +359,12 @@ impl Log {
         }
         match record::decode_limited(&bytes, 0, self.limits)? {
             Line::Header(header) => {
-                if header.format > FORMAT_VERSION {
-                    return Err(Error::Incompatible {
-                        param: "<journal>".into(),
-                        reason: format!(
-                            "journal {}: format version {} was written by a newer atune ({}); this \
-                         build understands up to {FORMAT_VERSION}",
-                            self.path.display(),
-                            header.format,
-                            header.atune
-                        ),
-                    });
-                }
+                record::check_format_version(
+                    header.format,
+                    FORMAT_VERSION,
+                    "<journal>",
+                    &format!("journal {} (atune {})", self.path.display(), header.atune),
+                )?;
                 if header.format == 0 {
                     return Err(Error::Incompatible {
                         param: "<journal>".into(),
@@ -670,11 +665,11 @@ impl Log {
         else {
             return Err(extent::corrupt("missing migration header"));
         };
-        header.format = FORMAT_VERSION;
+        header.format = DEFAULT_FORMAT_VERSION;
         self.header_line =
             String::from_utf8(record::encode_limited(&Line::Header(header), self.limits)?)
                 .map_err(extent::corrupt)?;
-        self.format = FORMAT_VERSION;
+        self.format = DEFAULT_FORMAT_VERSION;
         self.applied = as_u64(self.header_line.len());
         self.ops = 0;
         let committed = if last == 0 {
@@ -1055,7 +1050,7 @@ impl Log {
     ) -> Result<()> {
         self.limits.check_u64_records(record.seq)?;
         let line = self.encode(record)?;
-        self.append_encoded(&line, record.seq, durability, lock)
+        self.append_encoded(&line, record.seq, record.op.format(), durability, lock)
     }
 
     /// Encodes one record as the line [`append_encoded`](Self::append_encoded)
@@ -1074,17 +1069,18 @@ impl Log {
                 .is_some_and(|bytes| self.limits.check_u64_journal_bytes(bytes).is_ok())
     }
 
-    /// [`append`](Self::append) for a line [`encode`](Self::encode) produced.
+    /// Publishes the first value-bearing terminal and its v8 header together.
     pub(super) fn append_encoded(
         &mut self,
         line: &[u8],
         seq: u64,
+        format: u32,
         durability: Durability,
         lock: &FileLock,
     ) -> Result<()> {
         let result = (|| {
             self.limits.check_u64_records(seq)?;
-            let committed = self.stage_extent(line, seq, lock)?;
+            let committed = self.stage_format_extent(line, seq, format, lock)?;
             // Takeover unlinks this generation's pre-created ticket. Only the
             // bounded head is renamed; orphan data is never reader-visible.
             lock.assert_current()?;
@@ -1187,6 +1183,39 @@ impl Log {
         Ok(())
     }
 
+    /// Reframes an unchanged operation prefix only when its header needs a
+    /// higher version. Publication remains one fenced rename; no v7 head can
+    /// expose a value-bearing pruned record. Other handles follow the existing
+    /// migration cursor translation, including noncanonical header widths.
+    fn stage_format_extent(
+        &mut self,
+        suffix: &[u8],
+        last: u64,
+        format: u32,
+        lock: &FileLock,
+    ) -> Result<Head> {
+        if format <= self.format {
+            return self.stage_extent(suffix, last, lock);
+        }
+        let header = self.header_at_format(format)?;
+        let stream = self.virtual_stream()?;
+        let mut payload = stream[self.header_line.len()..].to_vec();
+        payload.extend_from_slice(suffix);
+        self.data = None;
+        self.stage_extent_after(Some(&header), &payload, last, lock)
+    }
+
+    fn header_at_format(&self, format: u32) -> Result<String> {
+        let Line::Header(mut header) =
+            record::decode_limited(self.header_line.as_bytes(), 0, self.limits)?
+        else {
+            return Err(extent::corrupt("missing versioned header"));
+        };
+        header.format = format;
+        String::from_utf8(record::encode_limited(&Line::Header(header), self.limits)?)
+            .map_err(extent::corrupt)
+    }
+
     fn stage_extent(&mut self, payload: &[u8], last: u64, lock: &FileLock) -> Result<Head> {
         self.stage_extent_after(None, payload, last, lock)
     }
@@ -1250,6 +1279,7 @@ impl Log {
         state: &JournalState,
         worker: WorkerId,
         now_millis: u64,
+        minimum_format: u32,
     ) -> Result<CompactionImage> {
         if self.head.is_none() {
             return Err(extent::corrupt("only an extent journal compacts"));
@@ -1259,7 +1289,11 @@ impl Log {
         else {
             return Err(extent::corrupt("missing compaction header"));
         };
-        header.format = FORMAT_VERSION;
+        header.format = self
+            .format
+            .max(state.format())
+            .max(minimum_format)
+            .max(DEFAULT_FORMAT_VERSION);
         header.compaction = Some(Compaction {
             generation: self
                 .generation
@@ -1457,6 +1491,11 @@ impl Log {
         };
         // The shadow migrated to this build's format, which a v6 source keeps
         // until it compacts; the rest of the header is the identity.
+        let image_format = if image_header.format > DEFAULT_FORMAT_VERSION {
+            image_header.format
+        } else {
+            source_header.format
+        };
         image_header.format = source_header.format;
         if source_header != image_header {
             return Err(Error::Conflict(
@@ -1490,7 +1529,7 @@ impl Log {
             if suffix.is_empty() {
                 return Ok(());
             }
-            let committed = self.stage_extent(suffix, image.ops, lock)?;
+            let committed = self.stage_format_extent(suffix, image.ops, image_format, lock)?;
             lock.assert_current()?;
             self.publish_staged(lock, durability, Some(&committed))?;
             self.adopt_committed(committed);
@@ -1702,7 +1741,7 @@ impl Log {
         let validation = self.read_header().and_then(|()| {
             if identity.is_empty() || self.header_line == identity {
                 Ok(Change::None)
-            } else if format < FIRST_EXTENT_FORMAT && self.is_migration_of(&identity)? {
+            } else if self.is_migration_of(&identity)? {
                 Ok(Change::Migration)
             } else if self.is_compaction_of(&identity)? {
                 Ok(Change::Compaction)
@@ -1742,8 +1781,9 @@ impl Log {
         ) else {
             return Ok(false);
         };
+        let raised = new.format > old.format;
         old.format = new.format;
-        Ok(new.format == FORMAT_VERSION && old == new)
+        Ok(raised && (DEFAULT_FORMAT_VERSION..=FORMAT_VERSION).contains(&new.format) && old == new)
     }
 
     /// Whether the header just read is `identity` compacted: the same journal,
@@ -1755,7 +1795,10 @@ impl Log {
         ) else {
             return Ok(false);
         };
-        if new.format != FORMAT_VERSION || new.generation() <= old.generation() {
+        if !(DEFAULT_FORMAT_VERSION..=FORMAT_VERSION).contains(&new.format)
+            || new.format < old.format
+            || new.generation() <= old.generation()
+        {
             return Ok(false);
         }
         old.format = new.format;

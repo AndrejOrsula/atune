@@ -531,14 +531,81 @@ impl FencedMutationRequest {
 }
 
 /// An atomic terminal result.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Serialization retains the legacy terminal grammar and omits pruned values.
+/// In-memory lifecycle calls retain them; durable and remote backends require
+/// their versioned value-bearing formats before they can do so.
+#[derive(Debug, Clone, PartialEq)]
 pub enum TerminalOutcome {
     /// Record the final objective values and mark the trial complete.
     Complete(Vec<f64>),
-    /// Mark the trial pruned, retaining any accepted intermediate values.
-    Pruned,
+    /// Mark the trial pruned, retaining intermediates and optional objectives.
+    /// `None` preserves live scheduler pruning. Supplied values must match
+    /// the study's objective arity.
+    Pruned(Option<Vec<f64>>),
     /// Record the failure reason and mark the trial failed.
     Failed(String),
+}
+
+impl TerminalOutcome {
+    /// Sets a trial mirror's terminal state and the values or error this
+    /// outcome carries; a pruned outcome without values keeps the trial's
+    /// values. Shared by the in-process backends' mirrors.
+    pub(crate) fn apply_to(&self, trial: &mut crate::trial::FrozenTrial) {
+        match self {
+            Self::Complete(values) => {
+                trial.values = Some(values.clone());
+                trial.state = TrialState::Complete;
+            }
+            Self::Pruned(values) => {
+                if let Some(values) = values {
+                    trial.values = Some(values.clone());
+                }
+                trial.state = TrialState::Pruned;
+            }
+            Self::Failed(reason) => {
+                trial.error = Some(reason.clone());
+                trial.state = TrialState::Failed;
+            }
+        }
+    }
+}
+
+impl Serialize for TerminalOutcome {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Versioned SQLite, journal, and remote formats will carry
+        // pruned values; existing serialized outboxes keep their unit encoding.
+        #[derive(Serialize)]
+        #[serde(rename = "TerminalOutcome")]
+        enum Legacy<'a> {
+            Complete(&'a [f64]),
+            Pruned,
+            Failed(&'a str),
+        }
+        match self {
+            Self::Complete(values) => Legacy::Complete(values),
+            Self::Pruned(_) => Legacy::Pruned,
+            Self::Failed(reason) => Legacy::Failed(reason),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TerminalOutcome {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "TerminalOutcome")]
+        enum Legacy {
+            Complete(Vec<f64>),
+            Pruned,
+            Failed(String),
+        }
+        Ok(match Legacy::deserialize(deserializer)? {
+            Legacy::Complete(values) => Self::Complete(values),
+            Legacy::Pruned => Self::Pruned(None),
+            Legacy::Failed(reason) => Self::Failed(reason),
+        })
+    }
 }
 
 /// Input to an atomic terminal transition.

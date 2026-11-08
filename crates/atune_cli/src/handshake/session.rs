@@ -284,13 +284,58 @@ fn parent_directory(path: &Path) -> &Path {
 ///
 /// Best effort: a stale pointer is harmless, because the next `ask` finds its
 /// trial finished and clears it. A pointer that names another operation, or
-/// no longer reads back, belongs to another `ask` and stays. The check
-/// and the removal are two steps, so a pointer that another `ask` clears and
-/// republishes between them is still removed.
+/// no longer reads back, belongs to another `ask` and stays.
 pub(super) fn clear_session(study: &Path, session: &ScriptSession) {
+    clear_session_after(study, session, || {});
+}
+
+/// [`clear_session`], running `after_check` between its check and its removal.
+fn clear_session_after(study: &Path, session: &ScriptSession, after_check: impl FnOnce()) {
     if matches!(read_session(study), Ok(Some(current)) if current == *session) {
-        let _ = std::fs::remove_file(session_path(study));
+        after_check();
+        retire_pointer(&session_path(study), session);
     }
+}
+
+/// Retires the pointer at `target` unless it turns out to be another `ask`'s.
+///
+/// Another `ask` can clear and republish the pointer after the caller's check,
+/// and no filesystem primitive unlinks a name only if it still holds what was
+/// read. A rename is the atomic take: what it moved aside can be judged at
+/// leisure, and a foreign record goes back without replacing a newer one.
+/// Advisory file locks are not an option: the journal refuses them on
+/// shared filesystems, and this pointer lives beside the journal.
+///
+/// Until the record is back, `tell` finds no current trial and `ask` may start
+/// a new one. If that `ask` publishes first, its pointer stands and the
+/// displaced record is dropped; that trial's owner lease then expires.
+fn retire_pointer(target: &Path, session: &ScriptSession) {
+    let taken = temp_path(target);
+    if std::fs::rename(target, &taken).is_ok() {
+        settle_taken(&taken, target, session);
+    }
+}
+
+/// Disposes of the record at `taken`, restoring it to `target` if it is
+/// another `ask`'s and no newer pointer took the name.
+fn settle_taken(taken: &Path, target: &Path, session: &ScriptSession) {
+    let text = std::fs::read_to_string(taken).unwrap_or_default();
+    // An empty claim stays dropped: its `ask` publishes by rename whether or
+    // not the claim is there, and a restore could overwrite that record.
+    if text.is_empty()
+        || names_session(&text, session)
+        || publish_exclusive(taken, target, link_session).is_err()
+    {
+        let _ = std::fs::remove_file(taken);
+    }
+}
+
+/// Whether `text` is the record of exactly `session`.
+fn names_session(text: &str, session: &ScriptSession) -> bool {
+    serde_json::from_str(text)
+        .ok()
+        .and_then(|value| parse_session(&value).ok())
+        .is_some_and(|record| record == *session)
 }
 
 /// Stable journal identity recorded in the scripted session.
@@ -379,6 +424,94 @@ mod tests {
 
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         assert!(!target.exists(), "the claim is gone");
+    }
+
+    /// A pointer another `ask` clears and republishes after the check is the
+    /// newer operation's, and stays for its `tell`.
+    #[test]
+    fn clearing_keeps_a_pointer_republished_after_the_check() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let study = dir.path().join("study.atj");
+        std::fs::write(&study, b"").unwrap();
+        let (old, new) = (session_for(&study, 1), session_for(&study, 2));
+        write_session(&study, &old).unwrap();
+
+        clear_session_after(&study, &old, || {
+            std::fs::remove_file(session_path(&study)).unwrap();
+            write_session(&study, &new).unwrap();
+        });
+
+        assert_eq!(read_session(&study).unwrap(), Some(new));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    /// A displaced record never replaces a pointer published while it was
+    /// aside, and leaves no temporary behind.
+    #[test]
+    fn a_taken_record_yields_to_a_newer_pointer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let study = dir.path().join("study.atj");
+        std::fs::write(&study, b"").unwrap();
+        let newest = session_for(&study, 3);
+        write_session(&study, &newest).unwrap();
+        let taken = dir.path().join("taken");
+        std::fs::write(&taken, b"{\"displaced\":true}").unwrap();
+
+        settle_taken(&taken, &session_path(&study), &session_for(&study, 1));
+
+        assert_eq!(read_session(&study).unwrap(), Some(newest));
+        assert!(!taken.exists(), "the displaced record is not left behind");
+    }
+
+    /// A pointer retired by a rival after the check leaves nothing to take.
+    #[test]
+    fn clearing_tolerates_a_pointer_removed_after_the_check() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let study = dir.path().join("study.atj");
+        std::fs::write(&study, b"").unwrap();
+        let old = session_for(&study, 1);
+        write_session(&study, &old).unwrap();
+
+        clear_session_after(&study, &old, || {
+            std::fs::remove_file(session_path(&study)).unwrap();
+        });
+
+        assert_eq!(read_session(&study).unwrap(), None);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Content that is no session record is not this operation's to destroy.
+    #[test]
+    fn clearing_restores_an_unreadable_record_found_after_the_check() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let study = dir.path().join("study.atj");
+        std::fs::write(&study, b"").unwrap();
+        let old = session_for(&study, 1);
+        write_session(&study, &old).unwrap();
+
+        clear_session_after(&study, &old, || {
+            std::fs::write(session_path(&study), b"{torn").unwrap();
+        });
+
+        assert_eq!(std::fs::read(session_path(&study)).unwrap(), b"{torn");
+    }
+
+    /// A rival's empty claim is dropped, not restored: its publishing rename
+    /// needs no claim, and a restore could overwrite the record it publishes.
+    #[test]
+    fn clearing_drops_a_claim_found_after_the_check() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let study = dir.path().join("study.atj");
+        std::fs::write(&study, b"").unwrap();
+        let old = session_for(&study, 1);
+        write_session(&study, &old).unwrap();
+
+        clear_session_after(&study, &old, || {
+            std::fs::write(session_path(&study), b"").unwrap();
+        });
+
+        assert_eq!(read_session(&study).unwrap(), None);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     /// An empty pointer is a claim another `ask` has not filled yet: the reader

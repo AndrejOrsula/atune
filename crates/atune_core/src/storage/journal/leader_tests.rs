@@ -33,7 +33,7 @@ const WRITERS: usize = 8;
 /// How long a test waits for its writers to make progress before it fails
 /// rather than hangs. On a shared disk under load the writers can be slow
 /// in total, so only a stall this long counts as a hang.
-const PATIENCE: Duration = Duration::from_secs(60);
+const PATIENCE: Duration = Duration::from_mins(1);
 
 /// One writer's call on the shared handle.
 type Write<T> = Box<dyn FnOnce(&JournalStorage) -> Result<T> + Send>;

@@ -707,12 +707,11 @@ fn without_compaction_the_byte_cap_ends_the_group() {
     assert_ne!(reached[0], OutboxPhase::Initial);
 }
 
-/// The record cap ends the sequence the same way even with compaction on,
-/// which cannot lower a record count.
+/// Without compaction, the record cap ends the sequence the same way.
 #[test]
 fn the_record_cap_ends_the_group() {
     let (outcome, published, keys, dir) = grouped_under(("group-records", 1, false), |ops, _| {
-        JournalOptions::new().max_records(ops + 3)
+        JournalOptions::new().max_records(ops + 3).compaction(false)
     });
     assert!(
         matches!(outcome, Err(Error::ResourceLimit { .. })),
@@ -720,6 +719,18 @@ fn the_record_cap_ends_the_group() {
     );
     assert_eq!(published, 1);
     assert_eq!(phases(&replayed(&dir), &keys), vec![OutboxPhase::Resume]);
+}
+
+/// With compaction on, the record cap compacts instead: the base restarts the
+/// record count, so the sequence completes. Before the base also had to
+/// fit the record cap in entries, so a small cap refused it.
+#[test]
+fn the_record_cap_compacts_and_the_group_completes() {
+    let (outcome, _, keys, dir) = grouped_under(("group-records-compact", 1, false), |ops, _| {
+        JournalOptions::new().max_records(ops + 3)
+    });
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!(phases(&replayed(&dir), &keys), vec![OutboxPhase::Done]);
 }
 
 /// A group whose publication fails leaves the journal as it was, and the

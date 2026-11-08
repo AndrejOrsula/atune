@@ -130,9 +130,11 @@ fn many_small_records_hit_the_count_cap_without_torn_state() {
 
 #[test]
 fn snapshot_rejection_preserves_cache_and_same_options_reopen() {
+    const ENTRIES: usize = 24;
     let dir = TempDir::new("snapshot-count-boundary");
     let path = dir.join("study.jsonl");
-    let limited = options().snapshot_every(None).max_records(2);
+    // Every line fits the entry cap; the replayed state, one document, does not.
+    let limited = options().snapshot_every(None).max_record_entries(ENTRIES);
     let storage =
         JournalStorage::try_new_with_options(&path, limited.clone()).expect("open journal");
     let study = storage

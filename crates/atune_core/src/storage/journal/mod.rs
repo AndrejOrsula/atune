@@ -40,6 +40,20 @@
 //! serialised by the lock, so the first worker to reach an empty path writes the
 //! header and the `create-study` record, and every other worker replays it.
 //!
+//! ## Format compatibility
+//!
+//! New journals and ordinary compaction use v7. The first terminal that
+//! retains pruned objective values publishes a v8 header and its records in
+//! one fenced rename. That one-time upgrade reframes the unchanged
+//! operation prefix; existing v8-capable handles follow the version change.
+//! v8 readers still open and append v7 histories; v7 readers reject a v8
+//! header with [`crate::error::Error::Incompatible`]. Compaction bases keep
+//! v8, and snapshots containing pruned values use snapshot format 8 instead
+//! of the legacy format 5. Journal-only outbox encoding retains the same
+//! objective vector as the trial, including non-finite values. Histories
+//! without value-bearing pruning retain their v7 bytes, including snapshots
+//! and compaction bases.
+//!
 //! ## The durability knob
 //!
 //! [`Durability`] chooses whether publication also requests a containing-
@@ -163,6 +177,8 @@ mod group_tests;
 mod leader_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod value_tests;
 
 pub use crate::storage::FailedOver;
 pub use log::Durability;

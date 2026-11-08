@@ -8,7 +8,9 @@ use crate::remote::wire::{
     encoded_len,
 };
 use atune_core::error::{Error, Result};
-use atune_core::storage::{AtomicImportStorage, ImportBatch, ImportBatchResult};
+use atune_core::storage::{
+    AtomicImportStorage, ImportBatch, ImportBatchResult, ImportOutcome, ImportTrial,
+};
 
 impl RemoteStorage {
     /// Sends one atomic-import control request without replaying it. Begin and
@@ -19,37 +21,22 @@ impl RemoteStorage {
         &self,
         request: AtomicImportV1Request,
     ) -> Result<AtomicImportV1Response> {
-        if !self.atomic_import_v1 {
+        if self.atomic_import_version == 0 {
             return Err(Error::Unsupported(
                 "remote atomic-import capability was not negotiated".to_owned(),
             ));
         }
+        if let AtomicImportV1Request::Chunk { trials, .. } = &request {
+            require_pruned_import_version(trials, self.atomic_import_version)?;
+        }
         let method = request.method();
         let commit = matches!(&request, AtomicImportV1Request::Commit { .. });
-        let payload = match self.call_tracked(&Request::AtomicImport {
-            request: AtomicImportRequestEnvelope::AtomicImportV1(request),
-        }) {
-            Ok(payload) => payload,
-            Err(failure) if commit => {
-                let explicit_unknown = matches!(
-                    &failure.error,
-                    Error::Storage(message)
-                        if message.starts_with(ATOMIC_IMPORT_UNKNOWN_PREFIX)
-                );
-                if failure.outcome_uncertain || explicit_unknown {
-                    return Err(Error::OutcomeUncertain(failure.error.to_string()));
-                }
-                return Err(failure.error);
-            }
-            Err(failure) => return Err(failure.error),
-        };
-        match payload {
-            Payload::AtomicImport(
-                crate::remote::wire::AtomicImportResponseEnvelope::AtomicImportV1(response),
-            ) if !commit || matches!(&response, AtomicImportV1Response::Result(_)) => Ok(response),
-            _ if commit => Err(unknown_atomic_import_commit(method)),
-            _ => Err(super::unexpected(method)),
-        }
+        let payload = self
+            .call_tracked(&Request::AtomicImport {
+                request: AtomicImportRequestEnvelope::new(request, self.atomic_import_version),
+            })
+            .map_err(|failure| atomic_import_failure(failure, commit))?;
+        decode_import_response(payload, self.atomic_import_version, commit, method)
     }
 
     /// Abandons a staged session on deterministic client-side staging failure.
@@ -58,6 +45,53 @@ impl RemoteStorage {
     fn abort_import_session(&self, session: AtomicImportToken) {
         let _ = self.atomic_import_call(AtomicImportV1Request::Abort { session });
     }
+}
+
+/// Only a commit whose reply may be lost is ambiguous; staging is never
+/// published, and an explicit backend refusal remains definitive.
+fn atomic_import_failure(failure: super::connection::CallFailure, commit: bool) -> Error {
+    let explicit_unknown = matches!(
+        &failure.error,
+        Error::Storage(message) if message.starts_with(ATOMIC_IMPORT_UNKNOWN_PREFIX)
+    );
+    if commit && (failure.outcome_uncertain || explicit_unknown) {
+        Error::OutcomeUncertain(failure.error.to_string())
+    } else {
+        failure.error
+    }
+}
+
+fn decode_import_response(
+    payload: Payload,
+    version: u32,
+    commit: bool,
+    method: &str,
+) -> Result<AtomicImportV1Response> {
+    let response = match payload {
+        Payload::AtomicImport(response) => response.into_response(version),
+        _ => None,
+    };
+    match response {
+        Some(response) if !commit || matches!(&response, AtomicImportV1Response::Result(_)) => {
+            Ok(response)
+        }
+        _ if commit => Err(unknown_atomic_import_commit(method)),
+        _ => Err(super::unexpected(method)),
+    }
+}
+
+/// Refuse the entire batch before allocating a session or sending a frame.
+fn require_pruned_import_version(trials: &[ImportTrial], version: u32) -> Result<()> {
+    if version < 2
+        && trials
+            .iter()
+            .any(|trial| matches!(trial.outcome, ImportOutcome::Pruned(Some(_))))
+    {
+        return Err(Error::Unsupported(
+            "remote atomic-import V2 capability is required for pruned objective values".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// A commit consumes the server's staging session before its response is
@@ -70,6 +104,7 @@ fn unknown_atomic_import_commit(method: &str) -> Error {
 
 impl AtomicImportStorage for RemoteStorage {
     fn import_batch(&self, batch: &ImportBatch) -> Result<ImportBatchResult> {
+        require_pruned_import_version(&batch.trials, self.atomic_import_version)?;
         let studies = u64::try_from(batch.studies.len()).map_err(|_| Error::ResourceLimit {
             resource: "atomic import study count".to_owned(),
             limit: usize::MAX,
@@ -90,6 +125,7 @@ impl AtomicImportStorage for RemoteStorage {
             session,
             batch,
             crate::remote::wire::DEFAULT_IMPORT_CHUNK_BYTES,
+            self.atomic_import_version,
         ) {
             Ok(chunks) => chunks,
             Err(error) => {
@@ -169,9 +205,12 @@ enum ImportLane {
 /// The encoded size of one chunk request, measured as the frame encodes it
 /// with the widest sequence and request identities, so a chunk planned to fit
 /// still fits whichever identities the connection later stamps on it.
-pub(super) fn import_chunk_request_len(request: AtomicImportV1Request) -> Result<usize> {
+pub(super) fn import_chunk_request_len(
+    request: AtomicImportV1Request,
+    version: u32,
+) -> Result<usize> {
     let request = Request::AtomicImport {
-        request: AtomicImportRequestEnvelope::AtomicImportV1(request),
+        request: AtomicImportRequestEnvelope::new(request, version),
     };
     encoded_len(&RequestEnvelopeRef {
         seq: u64::MAX,
@@ -201,12 +240,16 @@ pub(super) fn plan_import_chunks(
     session: AtomicImportToken,
     batch: &ImportBatch,
     budget: usize,
+    version: u32,
 ) -> Result<Vec<ImportChunkPlan>> {
-    let empty = import_chunk_request_len(AtomicImportV1Request::Chunk {
-        session,
-        studies: Vec::new(),
-        trials: Vec::new(),
-    })?;
+    let empty = import_chunk_request_len(
+        AtomicImportV1Request::Chunk {
+            session,
+            studies: Vec::new(),
+            trials: Vec::new(),
+        },
+        version,
+    )?;
     let mut plans = Vec::new();
     let mut current = ImportChunkPlan {
         studies: 0..0,
@@ -218,13 +261,14 @@ pub(super) fn plan_import_chunks(
         .iter()
         .enumerate()
         .map(|(index, study)| (ImportLane::Studies, index, encoded_len(study)))
-        .chain(
-            batch
-                .trials
-                .iter()
-                .enumerate()
-                .map(|(index, trial)| (ImportLane::Trials, index, encoded_len(trial))),
-        );
+        .chain(batch.trials.iter().enumerate().map(|(index, trial)| {
+            let len = if version == 2 {
+                encoded_len(&crate::remote::wire::ImportTrialV2::from(trial))
+            } else {
+                encoded_len(trial)
+            };
+            (ImportLane::Trials, index, len)
+        }));
     for (lane, index, item) in items {
         let item = item.map_err(|error| import_chunk_sizing_error(&error))?;
         if let Some(next) = pack_import_item(&mut current, lane, index, item, empty, budget)? {

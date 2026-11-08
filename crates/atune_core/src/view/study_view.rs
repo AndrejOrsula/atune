@@ -280,8 +280,8 @@ impl StudyView {
     /// order**, so the answer does not depend on completion order.
     ///
     /// Candidates are [`visible`](StudyView::visible) trials with an objective
-    /// vector of the right arity (a pruned trial competes on its last
-    /// intermediate, as everywhere else); a trial with a `NaN` objective is
+    /// vector of the right arity (a pruned trial uses its stored objectives,
+    /// or its last intermediate when absent); a trial with a `NaN` objective is
     /// dominated by every well-formed one and can never reach the front
     /// ([`dominates`](crate::pareto::dominates)). Ranking is
     /// [`constrained_dominates`](crate::pareto::constrained_dominates) over each

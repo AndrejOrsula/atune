@@ -18,7 +18,7 @@
 //!   reader wants from a format reference is a file they can trust byte for byte.
 //!
 //! Two fail-closed checks tie the two together. The golden's own header must carry
-//! the `FORMAT_VERSION` the code writes — a page cannot show a v1 file as an
+//! the `DEFAULT_FORMAT_VERSION` the code writes without pruned values — a page cannot show a v1 file as an
 //! example of a v2 format — and every `kind` in the golden must be a variant the
 //! enum declares, so the example can never contain a line the table above it does
 //! not explain.
@@ -66,15 +66,16 @@ impl GeneratedDoc for JournalFormat {
             })?,
         };
         let items = rust_source::items(&parsed.file);
-        let version = format_version(&items)?;
+        let version = format_version(&items, "FORMAT_VERSION")?;
+        let default_version = format_version(&items, "DEFAULT_FORMAT_VERSION")?;
         let operations = operations(&items)?;
 
         let mut out = String::new();
-        render_envelope(&mut out, &items, version)?;
+        render_envelope(&mut out, &items, version, default_version)?;
         render_extent_layout(&mut out)?;
         render_operations(&mut out, &operations);
         render_floats(&mut out, &parsed)?;
-        render_golden(&mut out, version, &operations)?;
+        render_golden(&mut out, default_version, &operations)?;
         Ok(out)
     }
 }
@@ -91,12 +92,12 @@ struct Operation {
     documentation: Vec<String>,
 }
 
-/// The `FORMAT_VERSION` the code writes.
-fn format_version(items: &[&Item]) -> Result<u64> {
+/// A declared format version, read from the source registry.
+fn format_version(items: &[&Item], name: &str) -> Result<u64> {
     let value = items
         .iter()
         .find_map(|item| match item {
-            Item::Const(declaration) if declaration.ident == "FORMAT_VERSION" => {
+            Item::Const(declaration) if declaration.ident == name => {
                 Some(declaration.expr.as_ref())
             }
             _ => None,
@@ -104,9 +105,7 @@ fn format_version(items: &[&Item]) -> Result<u64> {
         .ok_or_else(|| {
             Error::unclassifiable(
                 GENERATOR,
-                format!(
-                    "{SOURCE} declares no `FORMAT_VERSION`, so the page has no version to state"
-                ),
+                format!("{SOURCE} declares no `{name}`, so the page has no version to state"),
             )
         })?;
     match value {
@@ -116,20 +115,25 @@ fn format_version(items: &[&Item]) -> Result<u64> {
         }) => number.base10_parse::<u64>().map_err(|error| {
             Error::unclassifiable(
                 GENERATOR,
-                format!("`FORMAT_VERSION` in {SOURCE} is not a plain integer: {error}"),
+                format!("`{name}` in {SOURCE} is not a plain integer: {error}"),
             )
         }),
         _ => Err(Error::unclassifiable(
             GENERATOR,
             format!(
-                "`FORMAT_VERSION` in {SOURCE} is not an integer literal; the page will not guess at the on-disk version"
+                "`{name}` in {SOURCE} is not an integer literal; the page will not guess at the on-disk version"
             ),
         )),
     }
 }
 
 /// Writes the two line shapes and their common envelope.
-fn render_envelope(out: &mut String, items: &[&Item], version: u64) -> Result<()> {
+fn render_envelope(
+    out: &mut String,
+    items: &[&Item],
+    version: u64,
+    default_version: u64,
+) -> Result<()> {
     let header = named_struct(items, "Header")?;
     let record = named_struct(items, "OpRecord")?;
 
@@ -144,26 +148,40 @@ fn render_envelope(out: &mut String, items: &[&Item], version: u64) -> Result<()
     );
     let _ = writeln!(
         out,
-        "This build writes **format version {version}** (`FORMAT_VERSION` in `{SOURCE}`). A journal \
+        "This build reads through **format version {version}** (`FORMAT_VERSION` in `{SOURCE}`) and \
+         writes **format version {default_version}** by default (`DEFAULT_FORMAT_VERSION`). A journal \
          whose header names a *higher* version is refused rather than guessed at; a lower one still \
          opens read-only. Writable v1-v5 opens migrate once under the lease; stop all older handles \
          before upgrading writers. Logical offsets remain positions in the virtual header-and-operation \
          stream. Failed or uncertain appends seal the data file; missing or short committed extents \
-         are corruption. Each append writes one extent plus a bounded head, committed through the \
+         are corruption. Ordinary appends write one extent plus a bounded head, committed through the \
          generation-bound ticket rename. New-file data and both directories are synced before the \
          first referencing head.\n"
     );
     let _ = writeln!(
         out,
-        "A writable v7 handle compacts online. When the next record would exceed the \
+        "A writable v7/v8 handle compacts online. When the next record would exceed the \
          journal's record or byte cap, and the compacted image fits half the byte cap, the writer \
          publishes, under its lease, a header whose `compaction` generation is one higher and one \
          extent in a new data file: a `base` record holding the whole state as record 1, then the \
          pending record as record 2. It then deletes the data files it listed before creating that \
          one; the head's counted totals restart at the base. `JournalStorage::compact` does the \
          same on demand. A reader that sees the generation rise rewinds and replays from the base. \
-         A v6 journal keeps its v6 header until its first compaction, and builds before v7 refuse \
+         Without value-bearing pruning, a v6 journal keeps its header until compaction, and builds before v7 refuse \
          a compacted or newly created v7 journal.\n"
+    );
+
+    let _ = writeln!(
+        out,
+        "Journal v8 adds value-bearing pruning. The first pruned terminal retaining objectives \
+         publishes its v8 header and records in one fenced rename, reframing the unchanged operation \
+         prefix once. v8-capable handles follow that version change; v7 readers refuse it with \
+         `Incompatible`. Other histories keep v7 output byte for byte. A `lifecycle-terminal` \
+         pruned outcome omits `values` in v7 and carries a JSON-safe objective vector only in v8. \
+         Compaction bases retain v8 after the upgrade. Snapshots containing pruned values use \
+         snapshot format 8 instead of 5; their journal-only outbox terminal encodes \
+         `{{\"PrunedValues\":[...]}}` while legacy valueless pruning remains `\"Pruned\"`. \
+         Both trial and outbox pruned vectors use the journal float encoding.\n"
     );
 
     let _ = writeln!(out, "### The header line\n");

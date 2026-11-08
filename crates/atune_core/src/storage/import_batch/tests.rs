@@ -221,3 +221,121 @@ fn incompatible_trial_is_reported_as_a_safe_skip() {
         TrialState::Failed
     );
 }
+
+#[test]
+fn pruned_outcomes_keep_legacy_json_bytes() {
+    use crate::storage::TerminalOutcome;
+    for values in [None, Some(vec![0.7]), Some(vec![f64::NAN, f64::INFINITY])] {
+        assert_eq!(
+            serde_json::to_vec(&ImportOutcome::Pruned(values.clone())).unwrap(),
+            br#""Pruned""#
+        );
+        assert_eq!(
+            serde_json::to_vec(&TerminalOutcome::Pruned(values)).unwrap(),
+            br#""Pruned""#
+        );
+    }
+    assert_eq!(
+        serde_json::from_slice::<ImportOutcome>(br#""Pruned""#).unwrap(),
+        ImportOutcome::Pruned(None)
+    );
+    assert_eq!(
+        serde_json::from_slice::<TerminalOutcome>(br#""Pruned""#).unwrap(),
+        TerminalOutcome::Pruned(None)
+    );
+    assert_eq!(
+        serde_json::to_vec(&ImportOutcome::Complete(vec![0.7])).unwrap(),
+        br#"{"Complete":[0.7]}"#
+    );
+    assert_eq!(
+        serde_json::to_vec(&TerminalOutcome::Complete(vec![0.7])).unwrap(),
+        br#"{"Complete":[0.7]}"#
+    );
+    assert_eq!(
+        serde_json::to_vec(&ImportOutcome::Complete(vec![
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY
+        ]))
+        .unwrap(),
+        br#"{"Complete":["NaN","Infinity","-Infinity"]}"#
+    );
+    assert_eq!(
+        serde_json::to_vec(&ImportOutcome::Failed("reason".into())).unwrap(),
+        br#"{"Failed":"reason"}"#
+    );
+    assert_eq!(
+        serde_json::to_vec(&ImportOutcome::Unfinished).unwrap(),
+        br#""Unfinished""#
+    );
+    assert_eq!(
+        serde_json::to_vec(&TerminalOutcome::Failed("reason".into())).unwrap(),
+        br#"{"Failed":"reason"}"#
+    );
+}
+
+#[test]
+fn pruned_batch_values_are_arity_checked_before_publication() {
+    for values in [vec![], vec![0.1, 0.2]] {
+        let storage = crate::storage::MemStorage::new();
+        let mut batch = batch();
+        batch.trials[0].outcome = ImportOutcome::Pruned(Some(values));
+        assert!(matches!(
+            storage.import_batch(&batch),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(storage.study_count().unwrap(), 0);
+        assert_eq!(storage.trial_count().unwrap(), 0);
+    }
+}
+
+#[test]
+fn pruned_terminal_values_are_arity_checked_before_mutation() {
+    use crate::id::WorkerId;
+    use crate::storage::{
+        ClaimRequest, ClaimTarget, MemStorage, ReservationOutcome, ReserveAndCreateRequest,
+        TerminalOutcome, TerminalRequest, TrialLifecycleStorage,
+    };
+    let storage = MemStorage::new();
+    let study = storage
+        .create_study(StudyConfig::new("pruned-terminal"))
+        .unwrap();
+    let ReservationOutcome::Created(reservation) = storage
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    else {
+        panic!("unbounded reservation")
+    };
+    let token = storage
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(0),
+            0,
+        ))
+        .unwrap();
+    for values in [vec![], vec![0.1, 0.2]] {
+        let before = storage.get_trial(token.trial_id()).unwrap();
+        assert!(matches!(
+            storage.terminal(TerminalRequest::new(
+                token,
+                TerminalOutcome::Pruned(Some(values))
+            )),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(storage.get_trial(token.trial_id()).unwrap(), before);
+        assert!(storage.list_outbox().unwrap().is_empty());
+    }
+    storage
+        .terminal(TerminalRequest::new(
+            token,
+            TerminalOutcome::Pruned(Some(vec![0.7])),
+        ))
+        .unwrap();
+    let trial = storage.get_trial(token.trial_id()).unwrap();
+    assert_eq!(trial.state, TrialState::Pruned);
+    assert_eq!(trial.values, Some(vec![0.7]));
+    assert_eq!(
+        storage.list_outbox().unwrap()[0].terminal,
+        TerminalOutcome::Pruned(Some(vec![0.7]))
+    );
+}

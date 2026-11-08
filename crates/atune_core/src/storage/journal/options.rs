@@ -74,7 +74,7 @@ pub struct JournalOptions {
     max_journal_bytes: usize,
     /// Maximum encoded bytes in the snapshot side file.
     max_snapshot_bytes: usize,
-    /// Maximum decoded operation records and snapshot collection entries.
+    /// Maximum decoded operation records.
     max_records: usize,
     /// Maximum decoded JSON array/map entries in one header or operation line.
     max_record_entries: usize,
@@ -240,7 +240,8 @@ impl JournalOptions {
     }
 
     /// Caps decoded JSON array/map entries in one JSONL header or operation
-    /// line, including fixed envelope fields.
+    /// line, including fixed envelope fields, and in one state document: the
+    /// snapshot side file and a compaction base. Default 8,388,608.
     #[must_use]
     pub const fn max_record_entries(mut self, entries: usize) -> Self {
         self.max_record_entries = entries;
@@ -279,7 +280,9 @@ impl JournalOptions {
         self.max_snapshot_bytes(bytes)
     }
 
-    /// Caps decoded Journal operation records and snapshot collection entries.
+    /// Caps decoded Journal operation records. A state document's entries and
+    /// identifier counters are capped by
+    /// [`max_record_entries`](Self::max_record_entries) instead.
     #[must_use]
     pub const fn max_records(mut self, records: usize) -> Self {
         self.max_records = records;

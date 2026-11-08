@@ -141,7 +141,7 @@ Usage: atune run [OPTIONS] --study <PATH> --trials <N> -- <PROGRAM [ARG]...>...
 - `--prune-exit-code <CODE>` — The child exit code that means "prune this trial" (1..=255; default 42)
 - `--export-params` — Also export each sampled parameter to the child as `ATUNE_PARAM_<name>`
 - `--name <NAME>` — A name for the study — only used when the study is first created
-- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions, which also bounds the collection entries of the state it compacts to [default: 1048576]
+- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions [default: 1048576]
 - `--journal-max-bytes <BYTES>` — The most bytes a `*.atj` journal holds between compactions [default: 134217728, 128 MiB]
 - `-h, --help` — Print help (see a summary with '-h')
 
@@ -184,7 +184,7 @@ Usage: atune ask [OPTIONS] <NAME> <SPEC>
     - `gp` — Gaussian-process expected improvement (logEI), refitted on the finished trials at every decision
     - `cmaes` — CMA-ES over the continuous parameters. It keeps state between trials, so a standalone `atune ask` refuses it; a child of `atune run` can still ask for extra parameters
 - `--study-name <NAME>` — A name for the study — only used when the study is first created
-- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions, which also bounds the collection entries of the state it compacts to [default: 1048576]
+- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions [default: 1048576]
 - `--journal-max-bytes <BYTES>` — The most bytes a `*.atj` journal holds between compactions [default: 134217728, 128 MiB]
 - `-h, --help` — Print help (see a summary with '-h')
 
@@ -207,7 +207,7 @@ Usage: atune tell [OPTIONS] <VALUE>...
 - `--study <PATH>` — The journal file (defaults to `$ATUNE_JOURNAL`).
 
     Journal files are plaintext. Require restrictive file permissions, an encrypted volume, and protected backups (encrypted when transferred).
-- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions, which also bounds the collection entries of the state it compacts to [default: 1048576]
+- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions [default: 1048576]
 - `--journal-max-bytes <BYTES>` — The most bytes a `*.atj` journal holds between compactions [default: 134217728, 128 MiB]
 - `-h, --help` — Print help (see a summary with '-h')
 
@@ -236,7 +236,7 @@ Usage: atune best [OPTIONS] --study <PATH>
 
     - `text` — A compact human-readable table
     - `json` — Machine-readable JSON
-- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions, which also bounds the collection entries of the state it compacts to [default: 1048576]
+- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions [default: 1048576]
 - `--journal-max-bytes <BYTES>` — The most bytes a `*.atj` journal holds between compactions [default: 134217728, 128 MiB]
 - `-h, --help` — Print help (see a summary with '-h')
 
@@ -265,7 +265,7 @@ Usage: atune trials [OPTIONS] --study <PATH>
 
     - `text` — A compact human-readable table
     - `json` — Machine-readable JSON
-- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions, which also bounds the collection entries of the state it compacts to [default: 1048576]
+- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions [default: 1048576]
 - `--journal-max-bytes <BYTES>` — The most bytes a `*.atj` journal holds between compactions [default: 134217728, 128 MiB]
 - `-h, --help` — Print help (see a summary with '-h')
 
@@ -294,7 +294,7 @@ Usage: atune export [OPTIONS] --study <PATH>
 - `--optuna-rdb <PATH>` — Also write an Optuna **RDB-sqlite** database to this path.
 
     Optuna's relational on-disk form: `optuna-dashboard sqlite:///<PATH>` or `optuna.load_study(storage="sqlite:///<PATH>")` opens it. An existing file at `PATH` is replaced. May be combined with `--optuna` (each names its own output). Unlike `--optuna`, it has no stdout form — a database needs a path. The `SQLite` output is plaintext study data; require restrictive file permissions, an encrypted volume, and protected backups.
-- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions, which also bounds the collection entries of the state it compacts to [default: 1048576]
+- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions [default: 1048576]
 - `--journal-max-bytes <BYTES>` — The most bytes a `*.atj` journal holds between compactions [default: 134217728, 128 MiB]
 - `-h, --help` — Print help (see a summary with '-h')
 
@@ -319,7 +319,7 @@ Usage: atune import [OPTIONS] --storage <SPEC> <INPUT>
     Local Journal (`*.atj`) and `SQLite` (`*.db`, `*.sqlite`, `*.sqlite3`) files are plaintext. Require restrictive file permissions, an encrypted volume, and protected backups (encrypted when transferred).
 
     Required.
-- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions, which also bounds the collection entries of the state it compacts to [default: 1048576]
+- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions [default: 1048576]
 - `--journal-max-bytes <BYTES>` — The most bytes a `*.atj` journal holds between compactions [default: 134217728, 128 MiB]
 - `-h, --help` — Print help (see a summary with '-h')
 
@@ -344,7 +344,7 @@ Usage: atune recipe [OPTIONS] --study <PATH> --trial <N>
 - `--out <PATH>` — Write the recipe to this path instead of standard output (`-` is standard output).
 
     The recipe carries trial parameters. Require restrictive file permissions when they are sensitive.
-- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions, which also bounds the collection entries of the state it compacts to [default: 1048576]
+- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions [default: 1048576]
 - `--journal-max-bytes <BYTES>` — The most bytes a `*.atj` journal holds between compactions [default: 134217728, 128 MiB]
 - `-h, --help` — Print help (see a summary with '-h')
 
@@ -368,7 +368,7 @@ Usage: atune top [OPTIONS] --study <PATH>
 - `--interval <MS>` — How often to re-read the study, in milliseconds (floored at 100)
 
     Default: `1000`.
-- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions, which also bounds the collection entries of the state it compacts to [default: 1048576]
+- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions [default: 1048576]
 - `--journal-max-bytes <BYTES>` — The most bytes a `*.atj` journal holds between compactions [default: 134217728, 128 MiB]
 - `-h, --help` — Print help (see a summary with '-h')
 
@@ -392,7 +392,7 @@ Usage: atune report [OPTIONS] --study <PATH>
 - `--out <PATH>` — Write the HTML report to this path (omit for standard output).
 
     Report output is plaintext study data. Require restrictive file permissions, an encrypted volume, and protected backups.
-- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions, which also bounds the collection entries of the state it compacts to [default: 1048576]
+- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions [default: 1048576]
 - `--journal-max-bytes <BYTES>` — The most bytes a `*.atj` journal holds between compactions [default: 134217728, 128 MiB]
 - `-h, --help` — Print help (see a summary with '-h')
 
@@ -417,7 +417,7 @@ Usage: atune importance [OPTIONS] --study <PATH>
 
     Default: `0`.
 - `--raw` — Print the raw (un-normalized) PED-ANOVA values instead of the sum-to-one normalized importances
-- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions, which also bounds the collection entries of the state it compacts to [default: 1048576]
+- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions [default: 1048576]
 - `--journal-max-bytes <BYTES>` — The most bytes a `*.atj` journal holds between compactions [default: 134217728, 128 MiB]
 - `-h, --help` — Print help (see a summary with '-h')
 
@@ -444,7 +444,7 @@ Usage: atune serve [OPTIONS] --storage <SPEC>
     Each connection costs one thread on the server, so this is the bound on what a crowd of workers — or a stuck one that never disconnects — can make the process hold. A worker that arrives when the limit is already reached is refused immediately with an error naming the limit, rather than queued or left waiting, and may retry once another disconnects.
 
     Default: `128`.
-- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions, which also bounds the collection entries of the state it compacts to [default: 1048576]
+- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions [default: 1048576]
 - `--journal-max-bytes <BYTES>` — The most bytes a `*.atj` journal holds between compactions [default: 134217728, 128 MiB]
 - `-h, --help` — Print help (see a summary with '-h')
 
@@ -486,7 +486,7 @@ Usage: atune doctor [OPTIONS] --study <PATH>
     - `nsga2` — Multi-objective NSGA-II
     - `gp` — Gaussian-process expected improvement (GP-EI)
     - `cmaes` — CMA-ES
-- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions, which also bounds the collection entries of the state it compacts to [default: 1048576]
+- `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions [default: 1048576]
 - `--journal-max-bytes <BYTES>` — The most bytes a `*.atj` journal holds between compactions [default: 134217728, 128 MiB]
 - `-h, --help` — Print help (see a summary with '-h')
 

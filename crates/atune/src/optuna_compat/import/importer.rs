@@ -474,13 +474,10 @@ fn staged_outcome(
             BatchOutcome::Complete(values.clone())
         }
         Some(STATE_PRUNED) => {
-            // a pruned trial's values are checked but not carried, so a
-            // multi-objective pruned trial loses them; carrying them needs a
-            // payload on `ImportOutcome::Pruned` here.
             if let Some(values) = objective {
                 check_arity(ordinal, "pruned objective", values, arity, errors);
             }
-            BatchOutcome::Pruned
+            BatchOutcome::Pruned(objective.cloned())
         }
         Some(STATE_FAIL) => {
             reject_objective(ordinal, "failed", objective, errors);

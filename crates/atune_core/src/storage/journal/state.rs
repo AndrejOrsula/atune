@@ -59,6 +59,7 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 mod apply;
 mod lifecycle_ops;
+mod outbox_repr;
 mod planning;
 mod snapshot_repr;
 mod state_model;

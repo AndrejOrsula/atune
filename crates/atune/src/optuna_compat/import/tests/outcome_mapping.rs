@@ -600,7 +600,11 @@ fn float_choice_labels_match_python_str() {
         (0.0, "0.0"),
         (-0.0, "-0.0"),
     ] {
-        assert_eq!(super::importer::python_float_str(value), python, "{value:e}");
+        assert_eq!(
+            super::importer::python_float_str(value),
+            python,
+            "{value:e}"
+        );
     }
 }
 
@@ -674,11 +678,18 @@ fn pruned_trial_takes_the_recorded_value() {
     let (storage, _report) = import(text);
     let trial = storage.get_trial(TrialId::new(0)).unwrap();
     assert_eq!(trial.state, TrialState::Pruned);
-    // By design a pruned trial's value is its last reported intermediate,
-    // not the journal's final `values`; the two differ here so the test
-    // can tell which one the import kept.
-    assert_eq!(trial.single_objective_value(), Some(0.55));
-    assert_ne!(trial.single_objective_value(), Some(0.7));
+    assert_eq!(trial.values, Some(vec![0.7]));
+    assert_eq!(trial.single_objective_value(), Some(0.7));
+    assert_eq!(trial.intermediates, vec![(0, vec![0.9]), (1, vec![0.55])]);
+    let reader = StudyReader::try_new(Arc::new(storage), StudyId::new(0)).unwrap();
+    let mut journal = Vec::new();
+    crate::optuna_compat::export_reader(&reader, &mut journal).unwrap();
+    let (round_trip, report) = import(std::str::from_utf8(&journal).unwrap());
+    assert_eq!(report.committed, 1);
+    assert_eq!(
+        round_trip.get_trial(TrialId::new(0)).unwrap().values,
+        Some(vec![0.7])
+    );
 }
 
 /// Imports one study whose only study attr is `atune:seed_protocol`.
@@ -810,4 +821,261 @@ fn multi_objective_directions_and_values() {
     );
     let trial = storage.get_trial(TrialId::new(0)).unwrap();
     assert_eq!(trial.objective_value(), Some(&[1.5, 2.5][..]));
+}
+
+/// Both Optuna `CREATE_TRIAL` templates and incremental state updates carry
+/// pruned objectives. Their final vector wins over any intermediate report.
+#[test]
+fn pruned_import_keeps_values_through_views_and_journal_export() {
+    for multi in [false, true] {
+        for has_values in [false, true] {
+            for has_intermediates in [false, true] {
+                for template in [false, true] {
+                    let directions = if multi { "[1,2]" } else { "[1]" };
+                    let values = if !has_values {
+                        "null"
+                    } else if multi {
+                        "[0.7,3.0]"
+                    } else {
+                        "[0.7]"
+                    };
+                    let report = if has_intermediates {
+                        r#"{"op_code":7,"trial_id":0,"step":2,"intermediate_value":0.55}"#
+                    } else {
+                        ""
+                    };
+                    let intermediates = if has_intermediates {
+                        r#"{"2":0.55}"#
+                    } else {
+                        "{}"
+                    };
+                    let trial = if template {
+                        format!(
+                            r#"{{"op_code":4,"study_id":0,"state":2,"value":null,"values":{values},"distributions":{{}},"params":{{}},"user_attrs":{{}},"system_attrs":{{}},"intermediate_values":{intermediates}}}"#
+                        )
+                    } else {
+                        format!(
+                            "{{\"op_code\":4,\"study_id\":0}}\n{report}\n{{\"op_code\":6,\"trial_id\":0,\"state\":2,\"values\":{values}}}"
+                        )
+                    };
+                    let text = format!(
+                        "{{\"op_code\":0,\"study_name\":\"pruned-values\",\"directions\":{directions}}}\n{trial}\n"
+                    );
+                    let expected =
+                        has_values.then(|| if multi { vec![0.7, 3.0] } else { vec![0.7] });
+                    let intermediates = if has_intermediates {
+                        vec![(2, vec![0.55])]
+                    } else {
+                        vec![]
+                    };
+                    assert_pruned_import_round_trip(
+                        &text,
+                        multi,
+                        expected.as_deref(),
+                        &intermediates,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn assert_pruned_import_round_trip(
+    text: &str,
+    multi: bool,
+    expected: Option<&[f64]>,
+    expected_intermediates: &[(u64, Vec<f64>)],
+) {
+    let (storage, report) = import(text);
+    assert_eq!(report.committed, 1);
+    let trial = storage.get_trial(TrialId::new(0)).unwrap();
+    assert_eq!(trial.state, TrialState::Pruned);
+    assert_eq!(trial.values.as_deref(), expected, "source: {text}");
+    assert_eq!(trial.intermediates, expected_intermediates);
+    let reader = StudyReader::try_new(Arc::new(storage), StudyId::new(0)).unwrap();
+    let snapshot = reader.snapshot();
+    let visible = snapshot.view().visible().next().unwrap();
+    assert_eq!(visible.values.as_deref(), expected);
+    let objective = expected.or_else(|| {
+        expected_intermediates
+            .last()
+            .map(|(_, values)| values.as_slice())
+    });
+    assert_eq!(visible.objective_value(), objective);
+    // Keep atune's existing semantics: visible pruned trials
+    // participate when their objective has the study's arity.
+    let comparable = objective.is_some_and(|v| v.len() == if multi { 2 } else { 1 });
+    assert_eq!(snapshot.pareto_front().len(), usize::from(comparable));
+    assert_eq!(snapshot.best_trial().is_some(), !multi && comparable);
+    let mut journal = Vec::new();
+    crate::optuna_compat::export_reader(&reader, &mut journal).unwrap();
+    let encoded: Vec<JsonValue> = std::str::from_utf8(&journal)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let exported = encoded.iter().find(|op| op["op_code"] == 4).unwrap();
+    assert_eq!(exported["state"], 2);
+    if let Some(values) = expected {
+        if multi {
+            assert_eq!(exported["values"], serde_json::json!(values));
+        } else {
+            assert_eq!(exported["value"], values[0]);
+        }
+        let (round_trip, report) = import(std::str::from_utf8(&journal).unwrap());
+        assert_eq!(report.committed, 1);
+        let round_trip = round_trip.get_trial(TrialId::new(0)).unwrap();
+        assert_eq!(round_trip.state, TrialState::Pruned);
+        assert_eq!(round_trip.values.as_deref(), expected);
+        assert_eq!(round_trip.intermediates, expected_intermediates);
+    }
+}
+
+#[cfg(feature = "optuna-rdb")]
+#[test]
+fn pruned_import_keeps_values_in_optuna_rdb_export() {
+    for multi in [false, true] {
+        let directions = if multi { "[1,2]" } else { "[1]" };
+        let values = if multi { "[0.7,3.0]" } else { "[0.7]" };
+        let text = format!(
+            "{{\"op_code\":0,\"study_name\":\"pruned-rdb\",\"directions\":{directions}}}\n{{\"op_code\":4,\"study_id\":0}}\n{{\"op_code\":7,\"trial_id\":0,\"step\":2,\"intermediate_value\":0.55}}\n{{\"op_code\":6,\"trial_id\":0,\"state\":2,\"values\":{values}}}\n"
+        );
+        let (storage, _) = import(&text);
+        let reader = StudyReader::try_new(Arc::new(storage), StudyId::new(0)).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("pruned.db");
+        crate::optuna_compat::export_reader_rdb(&reader, &path).unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let state: String = conn
+            .query_row("SELECT state FROM trials", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(state, "PRUNED");
+        let values: Vec<(i64, f64, String)> = conn
+            .prepare("SELECT objective, value, value_type FROM trial_values ORDER BY objective")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        let mut expected = vec![(0, 0.7, String::from("FINITE"))];
+        if multi {
+            expected.push((1, 3.0, String::from("FINITE")));
+        }
+        assert_eq!(values, expected);
+        let intermediate: f64 = conn
+            .query_row(
+                "SELECT intermediate_value FROM trial_intermediate_values WHERE step = 2",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(intermediate.to_bits(), 0.55_f64.to_bits());
+    }
+}
+
+#[cfg(feature = "system")]
+#[test]
+fn pruned_optuna_import_keeps_values_in_native_journal() {
+    use atune_core::storage::{JournalOptions, JournalStorage};
+    for has_intermediates in [false, true] {
+        for template in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("study.atj");
+            let storage = JournalStorage::try_new_with_options(
+                &path,
+                JournalOptions::new().snapshot_every(None),
+            )
+            .unwrap();
+            // Exercise a nonempty prefix and an observer already caught up before import.
+            storage.create_study(StudyConfig::new("existing")).unwrap();
+            let observer = JournalStorage::try_new_read_only(&path).unwrap();
+            assert_eq!(
+                observer.study_config(StudyId::new(0)).unwrap().name(),
+                "existing"
+            );
+            let intermediate = if has_intermediates {
+                r#"{"2":0.55}"#
+            } else {
+                "{}"
+            };
+            let trial = if template {
+                format!(
+                    r#"{{"op_code":4,"study_id":0,"state":2,"values":[0.7,3.0],"params":{{}},"distributions":{{}},"user_attrs":{{}},"system_attrs":{{}},"intermediate_values":{intermediate}}}"#
+                )
+            } else {
+                let report = if has_intermediates {
+                    "{\"op_code\":7,\"trial_id\":0,\"step\":2,\"intermediate_value\":0.55}\n"
+                } else {
+                    ""
+                };
+                format!(
+                    "{{\"op_code\":4,\"study_id\":0}}\n{report}{{\"op_code\":6,\"trial_id\":0,\"state\":2,\"values\":[0.7,3.0]}}"
+                )
+            };
+            let source = format!(
+                "{{\"op_code\":0,\"study_name\":\"pruned-import\",\"directions\":[1,2]}}\n{trial}\n"
+            );
+            assert_eq!(
+                import_journal(Cursor::new(source), &storage)
+                    .unwrap()
+                    .committed,
+                1
+            );
+            let header: JsonValue = serde_json::from_str(
+                std::fs::read_to_string(&path)
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(header["format"], 8);
+            assert_native_journal_pruned(&observer, has_intermediates);
+            storage.snapshot().unwrap();
+            assert_native_journal_pruned(
+                &JournalStorage::try_new_read_only(&path).unwrap(),
+                has_intermediates,
+            );
+            storage.compact().unwrap();
+            assert_native_journal_pruned(&observer, has_intermediates);
+            assert_native_journal_pruned(
+                &JournalStorage::try_new(&path).unwrap(),
+                has_intermediates,
+            );
+            let header: JsonValue = serde_json::from_str(
+                std::fs::read_to_string(&path)
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(header["format"], 8);
+        }
+    }
+}
+
+#[cfg(feature = "system")]
+fn assert_native_journal_pruned(
+    backend: &atune_core::storage::JournalStorage,
+    has_intermediates: bool,
+) {
+    let trial = backend.get_trial(TrialId::new(0)).unwrap();
+    assert_eq!(trial.state, TrialState::Pruned);
+    assert_eq!(trial.values, Some(vec![0.7, 3.0]));
+    assert_eq!(
+        trial.intermediates,
+        if has_intermediates {
+            vec![(2, vec![0.55])]
+        } else {
+            vec![]
+        }
+    );
+    let records = backend.trial_lifecycle().unwrap().list_outbox().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key.trial_id(), trial.id);
+    assert_eq!(
+        records[0].terminal,
+        atune_core::storage::TerminalOutcome::Pruned(Some(vec![0.7, 3.0]))
+    );
 }

@@ -276,7 +276,7 @@ impl TrialLifecycleStorage for SqliteImportView<'_, '_> {
         self.with_savepoint(|tx| {
             lifecycle::terminal_with_intent_tx(
                 tx,
-                finished_at,
+                || finished_at,
                 request,
                 FinalizationIntent::default(),
                 None,
@@ -292,7 +292,7 @@ impl TrialLifecycleStorage for SqliteImportView<'_, '_> {
     ) -> Result<OutboxKey> {
         let finished_at = self.storage.options.clock.now_millis();
         self.with_savepoint(|tx| {
-            lifecycle::terminal_with_intent_tx(tx, finished_at, request, intent, None)
+            lifecycle::terminal_with_intent_tx(tx, || finished_at, request, intent, None)
         })
     }
 

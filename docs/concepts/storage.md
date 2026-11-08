@@ -89,11 +89,14 @@ structural costs, not throughput guarantees:
 | Remote | Many machines, no shared filesystem | Wraps *any* other backend and serves it over TCP | A round trip per operation, and **no authentication and no encryption** — it binds to localhost unless you say otherwise |
 
 The journal writes one immutable extent plus a bounded head per append,
-independent of history length. Unpublished tails never replay. When the next
+independent of history length during ordinary appends. The first value-bearing
+pruned terminal reframes the unchanged operation prefix once, publishing its
+v8 header and records in one fenced rename. Unpublished tails never replay. When the next
 record would pass the record or byte cap, a writer compacts the journal online
 into one `base` record and deletes the superseded data files, so long trials
 keep renewing their leases (format v7). A live state too large for the caps
-(more collection entries than the record cap, or more than half the byte cap)
+(more collection entries than the per-document entry cap, 8,388,608 by default,
+or more than half the byte cap)
 cannot compact, and the write fails with that cap's `ResourceLimit`. The caps
 are `JournalOptions` in Rust, `--journal-max-records` and `--journal-max-bytes`
 on every `atune` subcommand that opens a study, and `journal_max_records=` and
@@ -101,7 +104,12 @@ on every `atune` subcommand that opens a study, and `journal_max_records=` and
 record them, so every opener of a journal grown past the defaults passes the
 same values; they apply only to a `*.atj` spec. Writable v1–v5 journals migrate once,
 and a v6 journal becomes v7 at its first compaction; stop all older handles
-before upgrading. Keep the `<journal>.d/` data directory
+before upgrading. v8 readers keep reading and appending v7 histories; a journal
+without value-bearing pruning retains v7 bytes. Once pruned objectives are
+retained, its header and compaction bases use v8, which v7 readers refuse with
+`Incompatible`. Snapshots containing those values use snapshot format 8 rather
+than 5, including a journal-specific outbox terminal encoding that keeps the
+vector. Keep the `<journal>.d/` data directory
 with the canonical head when copying or deleting a study.
 Observers (`StudyReader::refresh`, `atune top`) rehydrate the full snapshot on
 every refresh. The `atune_core::storage::journal` module documentation owns the
@@ -168,6 +176,15 @@ does not work over NFS. That is why both file backends exist. The server side of
 it is [`atune serve`](../reference/cli.md#atune-serve), which takes a spec of its
 own — so what the workers talk to and what actually holds the study stay two
 separate decisions.
+
+Remote atomic-import capability V2 preserves a pruned trial's optional objective
+vector. It negotiates alongside V1 within wire v5; V1 peers keep the existing
+frames and can import complete, failed, unfinished, and value-less pruned trials.
+A value-bearing pruned batch sent to a V1-only peer returns `Unsupported` before
+staging or publishing anything. Lifecycle V4 cannot represent these vectors:
+terminal writes return `Unsupported` (use atomic-import V2 to import them), and
+outbox reads report such a terminal as plain `Pruned` while trial reads keep the
+vector. Ordinary pruning without final values remains unchanged.
 
 Remote telemetry separates client-side serialization from service time. The
 `atune_core::metrics` target emits `remote_queue_time` as whole microseconds waiting

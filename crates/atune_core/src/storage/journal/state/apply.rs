@@ -789,13 +789,7 @@ impl JournalState {
             .get(&trial)
             .ok_or_else(|| super::no_trial(trial))?;
         let study_id = current.study;
-        let terminal_outcome = match outcome {
-            TerminalOutcomeOp::Complete { values } => {
-                TerminalOutcome::Complete(JsonF64::unwrap_all(values))
-            }
-            TerminalOutcomeOp::Pruned => TerminalOutcome::Pruned,
-            TerminalOutcomeOp::Failed { reason } => TerminalOutcome::Failed(reason.clone()),
-        };
+        let terminal_outcome = TerminalOutcome::from(outcome);
         let effective_intent = intent.cloned().unwrap_or_default();
         let expected_key = OutboxKey::new(trial, worker, epoch);
         let existing_outbox = self.outboxes.get(&expected_key).cloned();
@@ -833,19 +827,7 @@ impl JournalState {
             )));
         }
         let mut updated = current.trial.clone();
-        match &terminal_outcome {
-            TerminalOutcome::Complete(values) => {
-                updated.values = Some(values.clone());
-                updated.state = TrialState::Complete;
-            }
-            TerminalOutcome::Pruned => {
-                updated.state = TrialState::Pruned;
-            }
-            TerminalOutcome::Failed(reason) => {
-                updated.error = Some(reason.clone());
-                updated.state = TrialState::Failed;
-            }
-        }
+        terminal_outcome.apply_to(&mut updated);
         updated.finished_at_millis = Some(at);
         let next_seq = self.next_seq_for(trial)?;
         if let Some(intent) = intent {

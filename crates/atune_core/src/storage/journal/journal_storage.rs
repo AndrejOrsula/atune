@@ -3,7 +3,7 @@
 use super::group_commit::{Job, Queued, Writers};
 use super::lock::FileLock;
 use super::log::Log;
-use super::record::{Op, OpRecord};
+use super::record::{self, Op, OpRecord};
 use super::snapshot;
 use super::state::JournalState;
 use super::{Durability, FailedOver, JournalOptions};
@@ -53,6 +53,7 @@ pub(super) fn fail_apply_after(applies: u32) {
 /// but not yet published: their encoded lines, in sequence order.
 #[derive(Default)]
 struct Group {
+    format: u32,
     bytes: Vec<u8>,
     records: u64,
 }
@@ -76,7 +77,7 @@ pub(super) struct Inner {
     pub(super) log: Log,
     /// The replayed state.
     pub(super) state: JournalState,
-    /// The op count the last successful snapshot covered.
+    /// The op count of the last snapshot attempt, successful or not.
     snapshot_ops: u64,
     /// Whether `state` is behind a record this handle published but could not
     /// apply, so the next call must re-read the journal first.
@@ -116,7 +117,8 @@ pub(super) struct Inner {
 /// higher with a head naming only that record, and deletes the data files the
 /// old stream used. Every handle follows it on its next catch-up; a
 /// [`Cursor`] stays valid across it, and [`ops`](Self::ops) restarts at the
-/// base. A compaction writes format v7, which builds older than v7 refuse.
+/// base. A compaction writes v7, or retains v8 after value-bearing pruning;
+/// older readers refuse a newer header.
 ///
 /// # Files
 ///
@@ -777,9 +779,13 @@ impl JournalStorage {
                 Some(record),
             )?;
         if !compacted {
-            inner
-                .log
-                .append_encoded(line, seq, self.options.durability, lock)?;
+            inner.log.append_encoded(
+                line,
+                seq,
+                inner.state.format_for_op(&record.op),
+                self.options.durability,
+                lock,
+            )?;
         }
         if let Err(error) = Self::apply_published(inner, record) {
             // The record is published, so memory is now behind the file and
@@ -964,6 +970,7 @@ impl JournalStorage {
             self.publish_record(inner, lock, record, line, now)?;
             return Ok(Planned::Alone);
         }
+        let format = inner.state.format_for_op(&record.op);
         if let Err(error) = Self::apply_published(inner, record) {
             // Planning missed an invariant, and applying may have changed
             // memory part way: publish nothing of the group and re-read.
@@ -971,6 +978,7 @@ impl JournalStorage {
             inner.stale = true;
             return Err(error);
         }
+        group.format = group.format.max(format);
         group.bytes.extend_from_slice(line);
         group.records += 1;
         Ok(Planned::Grouped)
@@ -993,12 +1001,13 @@ impl JournalStorage {
         let published = lock.assert_current().and_then(|()| {
             inner
                 .log
-                .append_encoded(&bytes, last, self.options.durability, lock)
+                .append_encoded(&bytes, last, group.format, self.options.durability, lock)
         });
         if let Err(error) = published {
             inner.stale = true;
             return Err(error);
         }
+        group.format = 0;
         self.maybe_snapshot(inner, now);
         Ok(())
     }
@@ -1029,10 +1038,14 @@ impl JournalStorage {
     ) -> Result<bool> {
         let cap = byte_cap.map(|bytes| u64::try_from(bytes / 2).unwrap_or(u64::MAX));
         lock.assert_current()?;
-        let image = match inner
-            .log
-            .compaction_image(&inner.state, self.options.worker, now)
-        {
+        let image = match inner.log.compaction_image(
+            &inner.state,
+            self.options.worker,
+            now,
+            then.map_or(record::DEFAULT_FORMAT_VERSION, |record| {
+                inner.state.format_for_op(&record.op)
+            }),
+        ) {
             Ok(image) => image,
             // An automatic compaction whose base cannot be one record stands
             // aside, so the append reports the cap that refused its record.
@@ -1052,8 +1065,10 @@ impl JournalStorage {
     /// Snapshots if enough ops have accumulated. Best effort, on purpose.
     ///
     /// A mutation that reached the disk succeeded; a snapshot that did not is
-    /// an optimization that did not happen. `snapshot_ops` is left alone on
-    /// failure, so the next mutation tries again.
+    /// an optimization that did not happen. A failed attempt still advances
+    /// `snapshot_ops`, so the next try waits a full interval: an attempt
+    /// encodes the whole state under the lock, and a study past the snapshot
+    /// budget fails every one.
     fn maybe_snapshot(&self, inner: &mut Inner, now: u64) {
         // Another handle's compaction restarted the count under this one.
         if inner.snapshot_ops > inner.log.ops() {
@@ -1065,7 +1080,9 @@ impl JournalStorage {
         if every == 0 || inner.log.ops().saturating_sub(inner.snapshot_ops) < every {
             return;
         }
-        let _ = self.write_snapshot(inner, now);
+        if self.write_snapshot(inner, now).is_err() {
+            inner.snapshot_ops = inner.log.ops();
+        }
     }
 
     /// Writes the snapshot side-file and records that it covers `ops`.
@@ -1076,7 +1093,11 @@ impl JournalStorage {
             inner.log.sync()?;
         }
         let snapshot = snapshot::Snapshot {
-            format: snapshot::SNAPSHOT_VERSION,
+            format: if inner.state.format() > record::DEFAULT_FORMAT_VERSION {
+                snapshot::SNAPSHOT_VERSION
+            } else {
+                snapshot::DEFAULT_SNAPSHOT_VERSION
+            },
             journal_header: inner.log.header_line().to_owned(),
             ops: inner.log.ops(),
             byte_offset: inner.log.applied(),

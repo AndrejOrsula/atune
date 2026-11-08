@@ -567,3 +567,57 @@ fn open_remote_event_gates() {
 }
 
 include!("tests/lifecycle.rs");
+
+/// The handshake selects the atomic-import grammar the connection may use: a
+/// client that advertised nothing gets none, a V1-only client keeps V1, and a
+/// client offering the V1-to-V2 range gets V2, all from one server.
+#[test]
+fn handshake_selects_the_atomic_import_grammar_each_client_offered() {
+    use crate::remote::wire::AtomicImportCapability;
+
+    for (offered, selected) in [
+        (None, 0),
+        (Some(AtomicImportCapability::V1), 1),
+        (
+            Some(AtomicImportCapability::SUPPORTED),
+            wire::ATOMIC_IMPORT_VERSION,
+        ),
+    ] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a loopback listener binds");
+        let address = listener.local_addr().expect("the listener has an address");
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("the peer connects");
+            let mut reader = BufReader::new(stream);
+            super::handshake_with_capabilities(&mut reader, true, true, 7)
+                .expect("the client is accepted")
+        });
+        let mut peer = TcpStream::connect(address).expect("connect to the handshake server");
+        wire::write_frame(
+            &mut peer,
+            &ClientHello {
+                atune_wire: WIRE_VERSION,
+                lifecycle: None,
+                outbox_pages: None,
+                atomic_import: offered,
+                finalization_ownership: None,
+                storage_error_escaping: None,
+                role: ClientRole::Writer,
+            },
+        )
+        .expect("the hello writes");
+        let mut response = BufReader::new(peer);
+        let bytes = wire::read_frame(&mut response, wire::MAX_FRAME_BYTES)
+            .expect("the handshake response reads")
+            .expect("the server sends a handshake response");
+        let hello: ServerHello = serde_json::from_slice(&bytes).expect("the response decodes");
+        let negotiated = server.join().expect("the handshake server joins");
+        assert_eq!(negotiated.atomic_import_version, selected, "{offered:?}");
+        assert_eq!(
+            hello
+                .atomic_import
+                .map_or(0, |capability| capability.version),
+            selected,
+            "{offered:?}"
+        );
+    }
+}

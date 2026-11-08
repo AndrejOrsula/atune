@@ -164,6 +164,12 @@ fn push_pending(out: &mut String, summary: &StudySummary) {
     out.push_str("</tbody>\n</table></div>\n");
 }
 
+/// [`summary::no_best_reason`] as a sentence of prose.
+fn no_best_sentence(summary: &StudySummary) -> String {
+    let reason = summary::no_best_reason(summary.counts.complete > 0);
+    format!("{}{}.", reason[..1].to_ascii_uppercase(), &reason[1..])
+}
+
 /// The best trial and its parameters.
 fn push_best(out: &mut String, summary: &StudySummary) {
     out.push_str("<h2>Best trial</h2>\n");
@@ -175,7 +181,7 @@ fn push_best(out: &mut String, summary: &StudySummary) {
                 summary.directions.len()
             )
         } else {
-            "No completed trials yet.".to_owned()
+            no_best_sentence(summary)
         };
         let _ = writeln!(out, "<p class=\"empty\">{}</p>", esc(&msg));
         return;
@@ -243,7 +249,11 @@ fn push_history(out: &mut String, summary: &StudySummary) {
         return;
     }
     if summary.history.is_empty() {
-        out.push_str("<p class=\"empty\">No completed trials yet.</p>\n");
+        let _ = writeln!(
+            out,
+            "<p class=\"empty\">{}</p>",
+            esc(&no_best_sentence(summary))
+        );
         return;
     }
     #[expect(clippy::cast_precision_loss, reason = "trial number for a plot axis")]
@@ -937,6 +947,30 @@ mod tests {
             "must be escaped"
         );
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    }
+
+    /// A completed study with only NaN objectives has completed trials, so the
+    /// report gives the same reason as `best`, `run` and `top`.
+    #[test]
+    fn a_nan_only_study_is_not_reported_as_empty() {
+        let config = StudyConfig::new("nan")
+            .with_directions([Direction::Minimize])
+            .unwrap();
+        let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
+        let mut trial = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), STUDY, 0);
+        trial.state = TrialState::Complete;
+        trial.values = Some(vec![f64::NAN]);
+        view.upsert(trial);
+
+        let html = render_html(&StudySummary::new(&config, &view));
+
+        assert!(!html.contains("No completed trials yet"), "{html}");
+        assert_eq!(
+            html.matches("No best trial: no completed trial has a non-NaN objective value.")
+                .count(),
+            2,
+            "the best-trial and history sections both say why"
+        );
     }
 
     #[test]

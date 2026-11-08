@@ -169,8 +169,7 @@ impl Storage for RemoteStorage {
     }
 
     fn atomic_import(&self) -> Option<&dyn AtomicImportStorage> {
-        self.atomic_import_v1
-            .then_some(self as &dyn AtomicImportStorage)
+        (self.atomic_import_version != 0).then_some(self as &dyn AtomicImportStorage)
     }
 
     fn study_catalog(&self) -> Option<&dyn StudyCatalog> {

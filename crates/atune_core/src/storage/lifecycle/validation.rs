@@ -85,7 +85,7 @@ pub fn validate_outbox_terminal(
     }
     let outcome_state = match &record.terminal {
         TerminalOutcome::Complete(_) => TrialState::Complete,
-        TerminalOutcome::Pruned => TrialState::Pruned,
+        TerminalOutcome::Pruned(_) => TrialState::Pruned,
         TerminalOutcome::Failed(_) => TrialState::Failed,
     };
     if outcome_state != state {
@@ -168,7 +168,7 @@ mod shared_invariant_tests {
         let key = OutboxKey::new(TrialId::new(4), WorkerId::new(2), 3);
         for (terminal, state) in [
             (TerminalOutcome::Complete(vec![1.0]), TrialState::Complete),
-            (TerminalOutcome::Pruned, TrialState::Pruned),
+            (TerminalOutcome::Pruned(None), TrialState::Pruned),
             (TerminalOutcome::Failed("boom".into()), TrialState::Failed),
         ] {
             validate_outbox_terminal("outbox", key, &record(key, terminal), state).unwrap();
@@ -182,7 +182,7 @@ mod shared_invariant_tests {
         let err = validate_outbox_terminal(
             "sqlite outbox",
             key,
-            &record(other, TerminalOutcome::Pruned),
+            &record(other, TerminalOutcome::Pruned(None)),
             TrialState::Pruned,
         )
         .unwrap_err();
@@ -203,9 +203,9 @@ mod shared_invariant_tests {
         let key = OutboxKey::new(TrialId::new(4), WorkerId::new(2), 3);
         for (terminal, state) in [
             (TerminalOutcome::Complete(vec![1.0]), TrialState::Pruned),
-            (TerminalOutcome::Pruned, TrialState::Failed),
+            (TerminalOutcome::Pruned(None), TrialState::Failed),
             (TerminalOutcome::Failed("boom".into()), TrialState::Complete),
-            (TerminalOutcome::Pruned, TrialState::Running),
+            (TerminalOutcome::Pruned(None), TrialState::Running),
         ] {
             let err =
                 validate_outbox_terminal("outbox", key, &record(key, terminal), state).unwrap_err();

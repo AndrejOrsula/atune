@@ -37,7 +37,7 @@ pub fn virtual_bytes(path: &Path) -> Vec<u8> {
     let canonical = std::fs::read(path).unwrap();
     let header_end = canonical.iter().position(|byte| *byte == b'\n').unwrap() + 1;
     let header: Value = serde_json::from_slice(&canonical[..header_end]).unwrap();
-    // v6 and v7 store extents behind a bounded head; v1-v5 are the stream.
+    // v6 to v8 store extents behind a bounded head; v1-v5 are the stream.
     if header["format"].as_u64() < Some(6) {
         return canonical;
     }
@@ -61,12 +61,19 @@ pub fn virtual_bytes(path: &Path) -> Vec<u8> {
     stream
 }
 
+/// Rewrites an extent-backed journal as the in-file v5 stream, so a test can
+/// cut it at arbitrary offsets. A v8 header (a pruned trial kept its
+/// values) is rewritten too; the operation lines are identical across formats.
 pub fn legacy_bytes(path: &Path) -> Vec<u8> {
-    String::from_utf8(virtual_bytes(path))
-        .unwrap()
-        .replacen("\"format\":7", "\"format\":5", 1)
-        .replacen("\"format\":6", "\"format\":5", 1)
-        .into_bytes()
+    let stream = virtual_bytes(path);
+    let header_end = stream.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+    let mut header = String::from_utf8(stream[..header_end].to_vec()).unwrap();
+    for format in ["\"format\":8", "\"format\":7", "\"format\":6"] {
+        header = header.replacen(format, "\"format\":5", 1);
+    }
+    let mut legacy = header.into_bytes();
+    legacy.extend_from_slice(&stream[header_end..]);
+    legacy
 }
 
 pub fn write_legacy(path: &Path) {

@@ -583,8 +583,7 @@ pub struct DoctorArgs {
 /// grown past the defaults needs the same values.
 #[derive(Debug, Clone, Copy, Default, clap::Args)]
 pub struct JournalArgs {
-    /// The most records a `*.atj` journal holds between compactions, which also
-    /// bounds the collection entries of the state it compacts to [default:
+    /// The most records a `*.atj` journal holds between compactions [default:
     /// 1048576].
     #[arg(long, value_name = "N")]
     pub journal_max_records: Option<NonZeroUsize>,

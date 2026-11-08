@@ -347,11 +347,16 @@ fn validate_intent(
 }
 
 fn validate_terminal_outcome(facts: &LifecycleFacts<'_>, outcome: &TerminalOutcome) -> Result<()> {
-    if let TerminalOutcome::Complete(values) = outcome
+    if let TerminalOutcome::Complete(values) | TerminalOutcome::Pruned(Some(values)) = outcome
         && values.len() != facts.objectives
     {
+        let state = if matches!(outcome, TerminalOutcome::Complete(_)) {
+            "complete"
+        } else {
+            "pruned"
+        };
         return Err(Error::Conflict(format!(
-            "terminal complete: study declares {} objective(s), got {}",
+            "terminal {state}: study declares {} objective(s), got {}",
             facts.objectives,
             values.len()
         )));

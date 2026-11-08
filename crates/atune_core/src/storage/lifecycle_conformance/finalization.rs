@@ -53,7 +53,7 @@ pub fn check_terminal_atomicity(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     assert_eq!(complete.values, Some(vec![1.0, 2.0]));
 
     for (index, outcome) in [
-        TerminalOutcome::Pruned,
+        TerminalOutcome::Pruned(None),
         TerminalOutcome::Failed("boom".into()),
     ]
     .into_iter()
@@ -407,7 +407,7 @@ pub fn check_finalized_state(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         Some(replacement)
     );
     for (outcome, marker) in [
-        (TerminalOutcome::Pruned, "pruned"),
+        (TerminalOutcome::Pruned(None), "pruned"),
         (TerminalOutcome::Failed("failed".into()), "failed"),
     ] {
         let terminal_reservation = support::make_reservation(&*storage, study, Some(3));

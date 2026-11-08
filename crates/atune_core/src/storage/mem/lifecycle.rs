@@ -443,6 +443,53 @@ fn apply_fenced_mutation_with_owner(
     inner.commit_trial_at(trial_id, updated, next_seq)
 }
 
+/// Checks that a terminal write may touch the study's finalization state:
+/// an owned write needs the owner's token, an unowned one that replaces
+/// canonical sampler or scheduler state needs no live owner.
+fn validate_terminal_access(
+    inner: &Inner,
+    study_id: StudyId,
+    finalization_owner: Option<FinalizationToken>,
+    intent: &FinalizationIntent,
+) -> Result<()> {
+    if finalization_owner.is_some() {
+        super::validate_finalization_access(
+            inner,
+            study_id,
+            finalization_owner,
+            FinalizationWriteKind::Owned,
+        )
+    } else if intent_scopes(study_id, intent).is_empty() {
+        Ok(())
+    } else {
+        super::validate_finalization_access(
+            inner,
+            study_id,
+            None,
+            FinalizationWriteKind::CanonicalStateReplacement,
+        )
+    }
+}
+
+/// The canonical state blobs a terminal intent replaces, by scope.
+fn intent_states(study_id: StudyId, intent: &FinalizationIntent) -> Vec<(Scope, &StateBlob)> {
+    [
+        (Scope::Sampler(study_id), intent.sampler_state.as_ref()),
+        (Scope::Scheduler(study_id), intent.scheduler_state.as_ref()),
+    ]
+    .into_iter()
+    .filter_map(|(scope, state)| state.map(|state| (scope, state)))
+    .collect()
+}
+
+/// The scopes a terminal intent replaces.
+fn intent_scopes(study_id: StudyId, intent: &FinalizationIntent) -> Vec<Scope> {
+    intent_states(study_id, intent)
+        .into_iter()
+        .map(|(scope, _)| scope)
+        .collect()
+}
+
 fn terminal_with_intent_and_owner(
     storage: &MemStorage,
     request: TerminalRequest,
@@ -461,31 +508,10 @@ fn terminal_with_intent_and_owner(
         .get(&trial_id)
         .ok_or_else(|| super::no_trial(trial_id))?
         .study;
-    if finalization_owner.is_some() {
-        super::validate_finalization_access(
-            inner,
-            study_id,
-            finalization_owner,
-            FinalizationWriteKind::Owned,
-        )?;
-    } else if intent.sampler_state.is_some() || intent.scheduler_state.is_some() {
-        super::validate_finalization_access(
-            inner,
-            study_id,
-            None,
-            FinalizationWriteKind::CanonicalStateReplacement,
-        )?;
-    }
+    validate_terminal_access(inner, study_id, finalization_owner, &intent)?;
     let existing_outbox = inner.outboxes.get(&expected_key);
     let targets = inner.lifecycle_effect_targets(&intent.effects);
-    let mut scopes = Vec::new();
-    if intent.sampler_state.is_some() {
-        scopes.push(Scope::Sampler(study_id));
-    }
-    if intent.scheduler_state.is_some() {
-        scopes.push(Scope::Scheduler(study_id));
-    }
-    let states = inner.lifecycle_states(scopes);
+    let states = inner.lifecycle_states(intent_scopes(study_id, &intent));
     let plan = {
         let facts = inner.lifecycle_facts(trial_id, &states, existing_outbox, &targets)?;
         lifecycle::plan_lifecycle(
@@ -509,27 +535,10 @@ fn terminal_with_intent_and_owner(
         .clone();
     let next_seq = inner.next_seq_for(trial_id)?;
     let mut updated = current_trial;
-    match &request.outcome {
-        TerminalOutcome::Complete(values) => {
-            updated.values = Some(values.clone());
-            updated.state = TrialState::Complete;
-        }
-        TerminalOutcome::Pruned => {
-            updated.state = TrialState::Pruned;
-        }
-        TerminalOutcome::Failed(reason) => {
-            updated.error = Some(reason.clone());
-            updated.state = TrialState::Failed;
-        }
-    }
+    request.outcome.apply_to(&mut updated);
     updated.finished_at_millis = Some(now);
-    if let Some(state) = &intent.sampler_state {
-        inner.states.insert(Scope::Sampler(study_id), state.clone());
-    }
-    if let Some(state) = &intent.scheduler_state {
-        inner
-            .states
-            .insert(Scope::Scheduler(study_id), state.clone());
+    for (scope, state) in intent_states(study_id, &intent) {
+        inner.states.insert(scope, state.clone());
     }
     inner
         .lifecycle

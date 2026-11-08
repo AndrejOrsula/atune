@@ -13,9 +13,9 @@ use super::{
     lifecycle_effect_targets, lifecycle_entry, lifecycle_facts, lifecycle_seen, lifecycle_states,
     list_outbox_page_tx, next_trial_id, plan_finalization_acquire, plan_finalization_release,
     plan_finalization_renew, plan_lifecycle, put_constraints, put_param_batch, put_report,
-    put_state_row, put_values, read_finalization_observation, replacement_scope,
-    reserve_lifecycle_trial_tx, study_row, terminal_with_intent_tx, token_matches, touch,
-    trial_state_row, validate_finalization_write,
+    put_state_row, read_finalization_observation, replacement_scope, reserve_lifecycle_trial_tx,
+    study_row, terminal_with_intent_tx, token_matches, touch, trial_state_row,
+    validate_finalization_write,
 };
 use super::{encode, lifecycle, outbox};
 use atune_core::storage::OutboxEffectKey;
@@ -588,149 +588,19 @@ impl TrialLifecycleStorage for SqliteStorage {
             .map(|_| ())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "terminal state, owner release, seam state, and outbox intent commit in one transaction"
-    )]
     fn terminal_with_intent(
         &self,
         request: TerminalRequest,
         intent: FinalizationIntent,
     ) -> Result<OutboxKey> {
         self.write(|tx| {
-            let trial = request.token.trial_id();
-            let current = trial_state_row(tx, trial)?;
-            if intent.sampler_state.is_some() || intent.scheduler_state.is_some() {
-                validate_finalization_write(
-                    tx,
-                    current.study,
-                    None,
-                    FinalizationWriteKind::CanonicalState,
-                )?;
-            }
-            let key = OutboxKey::from_token(request.token);
-            let existing_outbox = outbox::outbox_record(tx, key)?;
-            let targets = lifecycle_effect_targets(tx, &intent.effects)?;
-            let mut scopes = Vec::new();
-            if intent.sampler_state.is_some() {
-                scopes.push(Scope::Sampler(current.study));
-            }
-            if intent.scheduler_state.is_some() {
-                scopes.push(Scope::Scheduler(current.study));
-            }
-            let states = lifecycle_states(tx, scopes)?;
-            let seen = lifecycle_seen(tx, current.study, &[])?;
-            {
-                let facts = lifecycle_facts(
-                    tx,
-                    trial,
-                    &seen,
-                    &states,
-                    existing_outbox.as_ref(),
-                    &targets,
-                )?;
-                let _ = plan_lifecycle(
-                    &facts,
-                    LifecycleRequest::Terminal {
-                        request: &request,
-                        intent: &intent,
-                    },
-                )?;
-            }
-            if let TerminalOutcome::Complete(values) = &request.outcome {
-                put_values(tx, trial, values)?;
-            }
-
-            if let Some(state) = &intent.sampler_state {
-                let data = encode::to_json("a terminal sampler state", &state.data)?;
-                put_state_row(tx, &Scope::Sampler(current.study), state, &data)?;
-            }
-            if let Some(state) = &intent.scheduler_state {
-                let data = encode::to_json("a terminal scheduler state", &state.data)?;
-                put_state_row(tx, &Scope::Scheduler(current.study), state, &data)?;
-            }
-
-            let finished_at = self.options.clock.now_millis();
-            let changed = match &request.outcome {
-                TerminalOutcome::Complete(_) => tx.execute(
-                    "UPDATE trial SET state = 'complete', finished_at_millis = ?1
-                         WHERE id = ?2 AND state = 'running'
-                           AND EXISTS (
-                               SELECT 1 FROM trial_lifecycle
-                               WHERE trial = ?2 AND owner = ?3 AND epoch = ?4
-                           )",
-                    rusqlite::params![
-                        encode::to_i64(finished_at),
-                        encode::to_i64(trial.get()),
-                        encode::to_i64(request.token.worker().get()),
-                        encode::to_i64(request.token.epoch()),
-                    ],
-                ),
-                TerminalOutcome::Pruned => tx.execute(
-                    "UPDATE trial SET state = 'pruned', finished_at_millis = ?1
-                         WHERE id = ?2 AND state = 'running'
-                           AND EXISTS (
-                               SELECT 1 FROM trial_lifecycle
-                               WHERE trial = ?2 AND owner = ?3 AND epoch = ?4
-                           )",
-                    rusqlite::params![
-                        encode::to_i64(finished_at),
-                        encode::to_i64(trial.get()),
-                        encode::to_i64(request.token.worker().get()),
-                        encode::to_i64(request.token.epoch()),
-                    ],
-                ),
-                TerminalOutcome::Failed(reason) => tx.execute(
-                    "UPDATE trial SET state = 'failed', error = ?1,
-                                finished_at_millis = ?2
-                         WHERE id = ?3 AND state = 'running'
-                           AND EXISTS (
-                               SELECT 1 FROM trial_lifecycle
-                               WHERE trial = ?3 AND owner = ?4 AND epoch = ?5
-                           )",
-                    rusqlite::params![
-                        reason,
-                        encode::to_i64(finished_at),
-                        encode::to_i64(trial.get()),
-                        encode::to_i64(request.token.worker().get()),
-                        encode::to_i64(request.token.epoch()),
-                    ],
-                ),
-            }
-            .map_err(|err| encode::sql("committing a lifecycle terminal state", &err))?;
-            if changed == 0 {
-                return Err(Error::LeaseLost);
-            }
-            let metadata_changed = tx
-                .execute(
-                    "UPDATE trial_lifecycle SET owner = NULL
-                     WHERE trial = ?1 AND owner = ?2 AND epoch = ?3",
-                    rusqlite::params![
-                        encode::to_i64(trial.get()),
-                        encode::to_i64(request.token.worker().get()),
-                        encode::to_i64(request.token.epoch()),
-                    ],
-                )
-                .map_err(|err| encode::sql("clearing a terminal lifecycle owner", &err))?;
-            if metadata_changed == 0 {
-                return Err(Error::LeaseLost);
-            }
-            let lock = TrialLock {
-                study: current.study,
-                row: study_row(tx, current.study)?,
-            };
-            touch(tx, trial, &lock)?;
-            outbox::insert_outbox(
+            terminal_with_intent_tx(
                 tx,
-                &OutboxRecord {
-                    key,
-                    terminal: request.outcome,
-                    phase: OutboxPhase::Initial,
-                    intent,
-                    completed_effects: Vec::new(),
-                },
-            )?;
-            Ok(key)
+                || self.options.clock.now_millis(),
+                request,
+                intent,
+                None,
+            )
         })
     }
 
@@ -741,7 +611,7 @@ impl TrialLifecycleStorage for SqliteStorage {
         intent: FinalizationIntent,
     ) -> Result<OutboxKey> {
         let finished_at = self.options.clock.now_millis();
-        self.write(|tx| terminal_with_intent_tx(tx, finished_at, request, intent, Some(owner)))
+        self.write(|tx| terminal_with_intent_tx(tx, || finished_at, request, intent, Some(owner)))
     }
 
     fn advance_outbox(&self, request: OutboxAdvanceRequest) -> Result<OutboxPhase> {

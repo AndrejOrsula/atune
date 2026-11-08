@@ -2140,7 +2140,7 @@ mod tests {
         wait_for_epoch(&path, 1);
         // Several renewal intervals with an unwritable heartbeat directory.
         let previous = with_mode(dir.path(), 0o500, || {
-            std::thread::sleep(Duration::from_millis(1_000));
+            std::thread::sleep(Duration::from_secs(1));
             super::read_owner(&path).unwrap().epoch
         });
         wait_for_epoch(&path, previous);

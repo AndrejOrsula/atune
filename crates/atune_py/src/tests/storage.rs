@@ -540,14 +540,16 @@ def message(call):
 tmp = tempfile.TemporaryDirectory()
 path = os.path.join(tmp.name, "capped.atj")
 
-study = atune.create_study(storage=path, journal_max_records=16)
+# A records cap now compacts; a byte cap whose half cannot hold the
+# compacted state still stops the writer.
+study = atune.create_study(storage=path, journal_max_bytes=4096)
 capped = message(lambda: study.optimize(objective, n_trials=12))
 del study
 
 written = len(atune.load_study(path).trials)
 small_records = message(lambda: atune.load_study(path, journal_max_records=2))
 small_bytes = message(lambda: atune.load_study(path, journal_max_bytes=64))
-raised = len(atune.load_study(path, journal_max_records=4096).trials)
+raised = len(atune.load_study(path, journal_max_bytes=8192).trials)
 
 db = os.path.join(tmp.name, "study.db")
 other = [
@@ -566,7 +568,7 @@ except BaseException as error:
         );
         let get = |name: &str| -> String { module.getattr(name).unwrap().extract().unwrap() };
         let capped = get("capped");
-        assert!(capped.contains("journal records"), "{capped}");
+        assert!(capped.contains("journal bytes"), "{capped}");
         let written: usize = module.getattr("written").unwrap().extract().unwrap();
         assert!(
             (1..12).contains(&written),

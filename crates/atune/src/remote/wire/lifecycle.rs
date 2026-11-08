@@ -597,7 +597,7 @@ impl From<OutboxRecord> for LifecycleOutboxRecordRepr {
     fn from(record: OutboxRecord) -> Self {
         Self {
             key: record.key.into(),
-            terminal: record.terminal.into(),
+            terminal: LifecycleTerminalOutcomeRepr::outbox_projection(record.terminal),
             phase: record.phase.into(),
             intent: record.intent.into(),
             completed_effects: record
@@ -1281,15 +1281,38 @@ pub(crate) enum LifecycleTerminalOutcomeRepr {
     Failed { reason: String },
 }
 
-impl From<TerminalOutcome> for LifecycleTerminalOutcomeRepr {
-    fn from(outcome: TerminalOutcome) -> Self {
+impl LifecycleTerminalOutcomeRepr {
+    /// An outbox's terminal as lifecycle V4 reports it. V4 has no pruned
+    /// payload, so a value-bearing pruned outbox reads as `Pruned`: the outbox
+    /// only drives finalization, and the trial itself keeps the vector for
+    /// trial reads. Refusing here would make every outbox read of the study
+    /// fail and stall its remote drainer. Writes still refuse (`TryFrom`).
+    pub(crate) fn outbox_projection(outcome: TerminalOutcome) -> Self {
         match outcome {
             TerminalOutcome::Complete(values) => Self::Complete {
                 values: WireF64::wrap_all(&values),
             },
-            TerminalOutcome::Pruned => Self::Pruned,
+            TerminalOutcome::Pruned(_) => Self::Pruned,
             TerminalOutcome::Failed(reason) => Self::Failed { reason },
         }
+    }
+}
+
+impl TryFrom<TerminalOutcome> for LifecycleTerminalOutcomeRepr {
+    type Error = Error;
+
+    fn try_from(outcome: TerminalOutcome) -> Result<Self> {
+        Ok(match outcome {
+            TerminalOutcome::Complete(values) => Self::Complete {
+                values: WireF64::wrap_all(&values),
+            },
+            TerminalOutcome::Pruned(None) => Self::Pruned,
+            TerminalOutcome::Pruned(Some(_)) => return Err(Error::Unsupported(
+                "remote lifecycle V4 cannot preserve pruned objective values; use atomic-import V2"
+                    .to_owned(),
+            )),
+            TerminalOutcome::Failed(reason) => Self::Failed { reason },
+        })
     }
 }
 
@@ -1299,7 +1322,7 @@ impl From<LifecycleTerminalOutcomeRepr> for TerminalOutcome {
             LifecycleTerminalOutcomeRepr::Complete { values } => {
                 Self::Complete(WireF64::unwrap_all(&values))
             }
-            LifecycleTerminalOutcomeRepr::Pruned => Self::Pruned,
+            LifecycleTerminalOutcomeRepr::Pruned => Self::Pruned(None),
             LifecycleTerminalOutcomeRepr::Failed { reason } => Self::Failed(reason),
         }
     }
@@ -1627,22 +1650,26 @@ impl TryFrom<FencedMutationRequest> for LifecycleV1Request {
     }
 }
 
-impl From<TerminalRequest> for LifecycleV1Request {
-    fn from(request: TerminalRequest) -> Self {
-        Self::Terminal {
+impl TryFrom<TerminalRequest> for LifecycleV1Request {
+    type Error = Error;
+
+    fn try_from(request: TerminalRequest) -> Result<Self> {
+        Ok(Self::Terminal {
             token: request.token.into(),
-            outcome: request.outcome.into(),
-        }
+            outcome: request.outcome.try_into()?,
+        })
     }
 }
 
-impl From<(TerminalRequest, FinalizationIntent)> for LifecycleV1Request {
-    fn from((request, intent): (TerminalRequest, FinalizationIntent)) -> Self {
-        Self::TerminalWithIntent {
+impl TryFrom<(TerminalRequest, FinalizationIntent)> for LifecycleV1Request {
+    type Error = Error;
+
+    fn try_from((request, intent): (TerminalRequest, FinalizationIntent)) -> Result<Self> {
+        Ok(Self::TerminalWithIntent {
             token: request.token.into(),
-            outcome: request.outcome.into(),
+            outcome: request.outcome.try_into()?,
             intent: intent.into(),
-        }
+        })
     }
 }
 

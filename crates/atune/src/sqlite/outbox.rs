@@ -8,7 +8,7 @@ use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::storage::lifecycle as core_lifecycle;
 use atune_core::storage::{
     OutboxCursor, OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPage, OutboxPageItem,
-    OutboxPageRequest, OutboxPhase, OutboxRecord,
+    OutboxPageRequest, OutboxPhase, OutboxRecord, TerminalOutcome,
 };
 use atune_core::trial::TrialState;
 use rusqlite::{Connection, OptionalExtension};
@@ -69,6 +69,40 @@ pub(super) fn outbox_record<C: Deref<Target = Connection>>(
     )?))
 }
 
+/// `SQLite` v8 extends the legacy terminal grammar without changing the shared
+/// serializer used by older journal and remote formats. Bits preserve every
+/// float, including signed zero and non-finite objectives, in JSON.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum StoredTerminal {
+    Complete(Vec<f64>),
+    Pruned,
+    PrunedWithValueBits(Vec<u64>),
+    Failed(String),
+}
+
+fn decode_terminal(raw: &str) -> Result<TerminalOutcome> {
+    let stored = encode::from_json("a finalization terminal outcome", raw)?;
+    Ok(match stored {
+        StoredTerminal::Complete(values) => TerminalOutcome::Complete(values),
+        StoredTerminal::Pruned => TerminalOutcome::Pruned(None),
+        StoredTerminal::PrunedWithValueBits(bits) => {
+            TerminalOutcome::Pruned(Some(bits.into_iter().map(f64::from_bits).collect()))
+        }
+        StoredTerminal::Failed(reason) => TerminalOutcome::Failed(reason),
+    })
+}
+
+fn encode_terminal(terminal: &TerminalOutcome) -> Result<String> {
+    if let TerminalOutcome::Pruned(Some(values)) = terminal {
+        let stored = StoredTerminal::PrunedWithValueBits(
+            values.iter().map(|value| value.to_bits()).collect(),
+        );
+        encode::to_json("a finalization terminal outcome", &stored)
+    } else {
+        encode::to_json("a finalization terminal outcome", terminal)
+    }
+}
+
 pub(super) fn decode_outbox_record(
     key: OutboxKey,
     phase: &str,
@@ -79,7 +113,7 @@ pub(super) fn decode_outbox_record(
     Ok(OutboxRecord {
         key,
         phase: outbox_phase_from_text(phase)?,
-        terminal: encode::from_json("a finalization terminal outcome", terminal)?,
+        terminal: decode_terminal(terminal)?,
         intent: encode::from_json("a finalization intent", intent)?,
         completed_effects: encode::from_json("completed finalization effects", completed_effects)?,
     })
@@ -401,7 +435,7 @@ pub(super) fn list_outbox_page_tx<C: Deref<Target = Connection>>(
 
 pub(super) fn outbox_payload(record: &OutboxRecord) -> Result<(String, String, String)> {
     Ok((
-        encode::to_json("a finalization terminal outcome", &record.terminal)?,
+        encode_terminal(&record.terminal)?,
         encode::to_json("a finalization intent", &record.intent)?,
         encode::to_json("completed finalization effects", &record.completed_effects)?,
     ))

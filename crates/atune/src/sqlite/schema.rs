@@ -32,7 +32,7 @@ use serde_json::Value;
 /// A database stamped with a **higher** version is refused by
 /// [`SqliteStorage::try_new`](super::SqliteStorage::try_new) rather than misread; a
 /// lower one is migrated forward in place.
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// Version 1 — the initial schema.
 ///
@@ -330,11 +330,21 @@ const V7: &str = "
 -- user_attrs columns are added conditionally by migrate_user_attrs.
 ";
 
+/// Version 8 — retained objective vectors for pruned terminals.
+///
+/// No table changes: `trial_value` already stores objective vectors. The stamp
+/// fences out v7 readers/writers, which discard pruned values, before a v8
+/// terminal can commit its values and outbox together. The private outbox adds
+/// `PrunedWithValueBits`, retaining legacy terminals while encoding pruned floats
+/// as IEEE-754 bits (including non-finite values). Existing v7 rows need no
+/// rewrite; values lost by earlier builds cannot be recovered by migration.
+const V8: &str = "-- Pruned terminals may now own trial_value rows.\n";
+
 /// The migration ladder: `(target version, the statements that reach it)`.
 ///
 /// Entry *n* is applied to a database currently at version *n − 1*. Append,
 /// never edit.
-const MIGRATIONS: [(u32, &str); 7] = [
+const MIGRATIONS: [(u32, &str); 8] = [
     (1, V1),
     (2, V2),
     (3, V3),
@@ -342,6 +352,7 @@ const MIGRATIONS: [(u32, &str); 7] = [
     (5, V5),
     (6, V6),
     (7, V7),
+    (8, V8),
 ];
 
 fn legacy_completed_effect_error(key: OutboxKey, detail: impl core::fmt::Display) -> Error {
@@ -613,16 +624,19 @@ pub(super) fn version_of(conn: &Connection) -> Result<u32> {
     })
 }
 
-/// "This file was written by a newer atune."
+/// Refuses a schema newer than the reader/writer supports.
 ///
 /// Refusing is the point: a v2 database read through v1's tables would silently
 /// produce wrong answers, which is the one outcome a storage backend must never
 /// have.
-fn too_new(found: u32) -> Error {
-    Error::Storage(format!(
+pub(super) fn check_supported_version(found: u32, supported: u32) -> Result<()> {
+    if found <= supported {
+        return Ok(());
+    }
+    Err(Error::Storage(format!(
         "sqlite: database schema version {found} is newer than this build understands \
-         (version {SCHEMA_VERSION}); upgrade atune rather than risk misreading the study"
-    ))
+         (version {supported}); upgrade atune rather than risk misreading the study"
+    )))
 }
 
 /// Refuses a database that is at `user_version` 0 but already holds schema
@@ -696,9 +710,7 @@ pub(super) fn refuse_foreign(conn: &Connection) -> Result<()> {
 /// what lets a `chmod 444` study file be opened at all.
 pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
     let found = version_of(conn)?;
-    if found > SCHEMA_VERSION {
-        return Err(too_new(found));
-    }
+    check_supported_version(found, SCHEMA_VERSION)?;
     if found == SCHEMA_VERSION {
         // Nothing to do — and nothing written. Every open after the first takes
         // this path, so reopening a study is a pure read.
@@ -728,9 +740,7 @@ fn climb_ladder(tx: &Transaction<'_>) -> Result<()> {
     // `migrate` and the lock it took, another handle may have built the whole
     // schema.
     let found = version_of(tx)?;
-    if found > SCHEMA_VERSION {
-        return Err(too_new(found));
-    }
+    check_supported_version(found, SCHEMA_VERSION)?;
     // Under the write lock too, so the decision that the file is empty is made
     // from the same read that the ladder acts on.
     refuse_foreign(tx)?;
@@ -789,9 +799,7 @@ fn apply_rung(tx: &Transaction<'_>, target: u32, statements: &str) -> Result<()>
 /// mysterious "no such table" from the first query.
 pub(super) fn check_readable(conn: &Connection) -> Result<()> {
     let found = version_of(conn)?;
-    if found > SCHEMA_VERSION {
-        return Err(too_new(found));
-    }
+    check_supported_version(found, SCHEMA_VERSION)?;
     // A foreign file is not "an older atune database"; telling the reader to
     // reopen it writable would steer them into the refusal `migrate` gives.
     refuse_foreign(conn)?;

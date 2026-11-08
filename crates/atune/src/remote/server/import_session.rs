@@ -46,9 +46,29 @@ pub(super) struct ImportSessionCache {
 }
 
 #[derive(Serialize)]
-struct ImportChunkRef<'chunk> {
+struct ImportChunkRef<'chunk, T> {
     studies: &'chunk [ImportStudy],
-    trials: &'chunk [ImportTrial],
+    trials: &'chunk [T],
+}
+
+/// Charge value-bearing trials with their V2 encoding, preserving V1's
+/// existing accounting for batches that do not need the new grammar.
+fn import_chunk_bytes(studies: &[ImportStudy], trials: &[ImportTrial]) -> Result<usize> {
+    let bytes = if trials.iter().any(|trial| {
+        matches!(
+            trial.outcome,
+            atune_core::storage::ImportOutcome::Pruned(Some(_))
+        )
+    }) {
+        let trials: Vec<_> = trials.iter().map(wire::ImportTrialV2::from).collect();
+        wire::encoded_len(&ImportChunkRef {
+            studies,
+            trials: &trials,
+        })
+    } else {
+        wire::encoded_len(&ImportChunkRef { studies, trials })
+    };
+    bytes.map_err(|err| Error::Storage(format!("remote atomic-import chunk sizing failed: {err}")))
 }
 
 impl ImportSessionCache {
@@ -130,13 +150,7 @@ impl ImportSessionCache {
                 "remote atomic-import staging chunk is empty".to_owned(),
             ));
         }
-        let chunk_bytes = wire::encoded_len(&ImportChunkRef {
-            studies: &studies,
-            trials: &trials,
-        })
-        .map_err(|err| {
-            Error::Storage(format!("remote atomic-import chunk sizing failed: {err}"))
-        })?;
+        let chunk_bytes = import_chunk_bytes(&studies, &trials)?;
         let mut state = self.state.lock().map_err(|_| {
             Error::Storage("remote atomic-import staging state is poisoned".to_owned())
         })?;

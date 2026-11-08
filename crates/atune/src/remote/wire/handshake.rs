@@ -27,8 +27,9 @@ pub(crate) const LIFECYCLE_OPERATION_VERSION: u32 = 1;
 /// match.
 pub(crate) const OUTBOX_PAGES_VERSION: u32 = 1;
 
-/// Version of the optional whole-import staging capability.
-pub(crate) const ATOMIC_IMPORT_VERSION: u32 = 1;
+/// Latest whole-import grammar. V2 keeps pruned objective vectors; V1 remains
+/// supported within wire v5 through an overlapping handshake range.
+pub(crate) const ATOMIC_IMPORT_VERSION: u32 = 2;
 
 /// Version of the optional study-wide finalization ownership capability.
 pub(crate) const FINALIZATION_OWNERSHIP_VERSION: u32 = 1;
@@ -251,15 +252,39 @@ impl OutboxPagesCapability {
 /// Optional capability for all-or-none import publication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AtomicImportCapability {
-    /// The private staged-import DTO version.
+    /// Minimum supported request grammar in a client hello; selected grammar
+    /// in a server hello. V1-only peers require this to remain 1.
     #[serde(default)]
     pub(crate) version: u32,
+    /// Inclusive client maximum. Absent means an exact version, as in V1.
+    /// Old servers ignore this additive field and select V1 unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_version: Option<u32>,
 }
 
 impl AtomicImportCapability {
-    pub(crate) const CURRENT: Self = Self {
-        version: ATOMIC_IMPORT_VERSION,
+    /// Byte-identical V1 advertisement for legacy peers and fixtures.
+    pub(crate) const V1: Self = Self {
+        version: 1,
+        max_version: None,
     };
+
+    /// Overlapping client advertisement, accepted by V1-only servers.
+    pub(crate) const SUPPORTED: Self = Self {
+        version: Self::V1.version,
+        max_version: Some(ATOMIC_IMPORT_VERSION),
+    };
+
+    /// Select the newest mutually supported grammar, or reject invalid and
+    /// disjoint ranges. Server replies always select one exact version.
+    pub(crate) fn negotiate(self) -> Option<Self> {
+        let max = self.max_version.unwrap_or(self.version);
+        let selected = max.min(ATOMIC_IMPORT_VERSION);
+        (self.version >= 1 && self.version <= selected).then_some(Self {
+            version: selected,
+            max_version: None,
+        })
+    }
 }
 
 /// Optional capability for study-wide fenced finalization ownership.

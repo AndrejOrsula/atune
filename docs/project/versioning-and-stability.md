@@ -30,10 +30,13 @@ The guarantees are narrower than a general API stability promise:
   conformance suite is what an out-of-tree backend is held to. See
   [Extending](../extending/sampler.md).
 - **The on-disk journal has a version field and a compatibility rule.** This
-  build creates format version 7; a reader refuses a journal whose header names a
+  build creates format version 7 and raises it to 8 atomically with the first
+  value-bearing pruned terminal; a reader refuses a journal whose header names a
   *higher* version rather than guessing at it, and still opens a lower one (a
   writable open migrates a v1–v5 journal to v7 once, and an existing v6 journal
-  keeps its v6 header until its first compaction makes it v7). The
+  keeps its v6 header until compaction or value-bearing pruning raises it).
+  Journals without value-bearing pruning keep v7 bytes. Compaction bases retain
+  v8 once raised; snapshots holding pruned values use format 8 rather than 5. The
   format is documented field by field on the
   [journal reference](../reference/journal-format.md) and pinned by a committed
   golden file.
@@ -53,8 +56,23 @@ The guarantees are narrower than a general API stability promise:
 | `atune` on PyPI | The Python package | Mirrors the facade's shape rather than its exact API |
 | Cargo features | Part of the public API | Adding one is additive; removing or renaming one is breaking. The [feature reference](../reference/features.md) is generated from the manifests |
 | The journal file | The on-disk study | Versioned, with the compatibility rule above |
-| The SQLite schema | The `sqlite` backend's tables | Versioned (schema 7); a newer schema is refused, an older one migrates |
-| The remote wire | `atune serve` and its clients | Versioned (wire 5, newline-delimited JSON, 64 MiB frames); a frame change bumps the version |
+| The SQLite schema | The `sqlite` backend's tables | Versioned (schema 8); a newer schema is refused, an older one migrates |
+| The remote wire | `atune serve` and its clients | Versioned (wire 5, newline-delimited JSON, 64 MiB frames); incompatible transport changes bump the version, optional grammars negotiate overlapping capability versions |
+
+SQLite schema 8 retains optional pruned-trial objective vectors in the existing
+`trial_value` table. The v7-to-v8 migration updates the version stamps
+without changing tables or rewriting trial data. A v7 build refuses a v8 file;
+close older handles before upgrading. Values discarded by earlier builds cannot
+be recovered by migration.
+
+Remote atomic-import V2 retains optional pruned-trial objective vectors within
+wire v5. New clients advertise the V1-to-V2 range; old servers ignore the additive
+maximum and select V1, while new servers select V2 only when offered. V1-only
+clients and servers retain V1 frames. Value-bearing pruned batches require V2
+and fail with `Unsupported` before staging when it is unavailable. Lifecycle V4
+retains its existing grammar: it refuses value-bearing pruned terminal writes
+rather than lose the vector, and reports such an outbox's terminal as plain
+`Pruned` on reads, since the trial keeps the vector.
 
 ## The facade subset Oniro builds on
 
@@ -200,6 +218,12 @@ The contract is checked, not just written down:
 time, requires the rendered list to equal the checked-in file byte for byte,
 and drives each area end to end through those paths only, as a dependent crate
 would.
+
+Close v7 SQLite handles before upgrading. Version 7 clients refuse v8
+databases. The migration updates only the version stamps and preserves
+existing tables and rows. Version 8 stores pruned trials' objective vectors
+in the existing `trial_value` table. Upgrading cannot recover previously
+discarded values.
 
 ## Determinism is a within-version promise
 

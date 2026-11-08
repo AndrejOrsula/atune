@@ -207,25 +207,29 @@ fn write_history(
             ),
         )?;
     }
-    let outcome = match trial.state {
-        TrialState::Complete => TerminalOutcome::Complete(
-            trial
-                .values
-                .clone()
-                .ok_or_else(|| Error::Conflict("complete history requires values".into()))?,
-        ),
-        TrialState::Pruned => TerminalOutcome::Pruned,
-        TrialState::Failed => TerminalOutcome::Failed(trial.error.clone().unwrap_or_default()),
-        _ => {
-            return Err(Error::Conflict("history must be terminal".into()));
-        }
-    };
+    let outcome = history_outcome(trial)?;
     let key = lifecycle.terminal_with_intent_owned(
         owner,
         TerminalRequest::new(token, outcome),
         FinalizationIntent::default(),
     )?;
     finish_empty_outbox(lifecycle, owner, key)
+}
+
+/// The terminal outcome a terminal history record commits; a pruned record
+/// keeps its objective values.
+fn history_outcome(trial: &FrozenTrial) -> Result<TerminalOutcome> {
+    Ok(match trial.state {
+        TrialState::Complete => TerminalOutcome::Complete(
+            trial
+                .values
+                .clone()
+                .ok_or_else(|| Error::Conflict("complete history requires values".into()))?,
+        ),
+        TrialState::Pruned => TerminalOutcome::Pruned(trial.values.clone()),
+        TrialState::Failed => TerminalOutcome::Failed(trial.error.clone().unwrap_or_default()),
+        _ => return Err(Error::Conflict("history must be terminal".into())),
+    })
 }
 
 /// History has no callbacks or external effects: advance its empty outbox
@@ -320,6 +324,17 @@ mod tests {
         failed.error = Some("boom".into());
         let failed = append_and_check(&MemStorage::new(), &failed);
         assert_eq!(failed.error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn mem_keeps_a_pruned_trials_objective_values() {
+        // a pruned trial added with values keeps them.
+        let mut pruned = source(TrialState::Pruned);
+        pruned.values = Some(vec![0.375]);
+        let stored = append_and_check(&MemStorage::new(), &pruned);
+        assert_eq!(stored.values, Some(vec![0.375]));
+        let bare = append_and_check(&MemStorage::new(), &source(TrialState::Pruned));
+        assert_eq!(bare.values, None);
     }
 
     #[test]

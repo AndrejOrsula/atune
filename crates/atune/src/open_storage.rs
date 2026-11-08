@@ -507,7 +507,9 @@ mod tests {
         let dir = TempDir::new("journal-options");
         let path = dir.join("study.atj");
         let spec = path.to_str().expect("utf-8 temp path");
-        let small = JournalOptions::new().max_records(16);
+        // Without compaction the record cap is a hard stop the writer must hit;
+        // with it, the cap only triggers compaction.
+        let small = JournalOptions::new().max_records(16).compaction(false);
         let storage = open_storage_with_options(spec, small.clone()).expect("open with options");
         let id = storage
             .create_study(StudyConfig::new("capped"))

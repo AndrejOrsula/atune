@@ -36,7 +36,7 @@ mod representation;
 
 pub(crate) use atomic_import::{
     AtomicImportRequestEnvelope, AtomicImportResponseEnvelope, AtomicImportToken,
-    AtomicImportV1Request, AtomicImportV1Response,
+    AtomicImportV1Request, AtomicImportV1Response, ImportTrialV2,
 };
 pub(crate) use conversions::*;
 pub(crate) use error::WireError;

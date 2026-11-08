@@ -122,47 +122,13 @@ pub(super) fn execute_with_capabilities(
             })?;
             paging_handlers::page_snapshot(backend, sessions, &request, limit, session)?
         }
-        Request::AtomicImport { request } => {
-            if !capabilities.atomic_import_v1 {
-                return Err(Error::Unsupported(
-                    "remote atomic-import capability was not negotiated".to_owned(),
-                ));
-            }
-            let atomic = backend.atomic_import().ok_or_else(|| {
-                Error::Unsupported("remote backend has no atomic-import capability".to_owned())
-            })?;
-            let sessions = import_sessions.ok_or_else(|| {
-                Error::Unsupported("remote atomic-import staging is not available".to_owned())
-            })?;
-            let response = match request {
-                AtomicImportRequestEnvelope::AtomicImportV1(request) => match request {
-                    AtomicImportV1Request::Begin { studies, trials } => {
-                        AtomicImportV1Response::Session(sessions.begin_for_owner(
-                            import_owner,
-                            studies,
-                            trials,
-                        )?)
-                    }
-                    AtomicImportV1Request::Chunk {
-                        session,
-                        studies,
-                        trials,
-                    } => {
-                        sessions.append_for_owner(import_owner, session, studies, trials)?;
-                        AtomicImportV1Response::Unit
-                    }
-                    AtomicImportV1Request::Commit { session } => {
-                        let batch = sessions.take_for_owner(import_owner, session)?;
-                        AtomicImportV1Response::Result(atomic.import_batch(&batch)?)
-                    }
-                    AtomicImportV1Request::Abort { session } => {
-                        sessions.abort_for_owner(import_owner, session)?;
-                        AtomicImportV1Response::Unit
-                    }
-                },
-            };
-            Payload::AtomicImport(AtomicImportResponseEnvelope::AtomicImportV1(response))
-        }
+        Request::AtomicImport { request } => execute_atomic_import(
+            backend,
+            capabilities.atomic_import_version,
+            import_sessions,
+            import_owner,
+            request,
+        )?,
         Request::Lifecycle { envelope } => {
             if !capabilities.lifecycle_v1 {
                 return Err(Error::Unsupported(
@@ -178,6 +144,52 @@ pub(super) fn execute_with_capabilities(
     })
 }
 
+/// Validate the negotiated grammar before touching even temporary staging.
+fn execute_atomic_import(
+    backend: &dyn Storage,
+    version: u32,
+    sessions: Option<&ImportSessionCache>,
+    owner: u64,
+    envelope: AtomicImportRequestEnvelope,
+) -> Result<Payload> {
+    if version == 0 || envelope.version() != version {
+        return Err(Error::Unsupported(format!(
+            "remote atomic-import V{} capability was not negotiated",
+            envelope.version()
+        )));
+    }
+    let atomic = backend.atomic_import().ok_or_else(|| {
+        Error::Unsupported("remote backend has no atomic-import capability".to_owned())
+    })?;
+    let sessions = sessions.ok_or_else(|| {
+        Error::Unsupported("remote atomic-import staging is not available".to_owned())
+    })?;
+    let response = match envelope.into_request()? {
+        AtomicImportV1Request::Begin { studies, trials } => {
+            AtomicImportV1Response::Session(sessions.begin_for_owner(owner, studies, trials)?)
+        }
+        AtomicImportV1Request::Chunk {
+            session,
+            studies,
+            trials,
+        } => {
+            sessions.append_for_owner(owner, session, studies, trials)?;
+            AtomicImportV1Response::Unit
+        }
+        AtomicImportV1Request::Commit { session } => {
+            let batch = sessions.take_for_owner(owner, session)?;
+            AtomicImportV1Response::Result(atomic.import_batch(&batch)?)
+        }
+        AtomicImportV1Request::Abort { session } => {
+            sessions.abort_for_owner(owner, session)?;
+            AtomicImportV1Response::Unit
+        }
+    };
+    Ok(Payload::AtomicImport(AtomicImportResponseEnvelope::new(
+        response, version,
+    )))
+}
+
 /// Executes one version-one lifecycle DTO only through the backend capability.
 /// A raw `Storage` implementation can therefore never receive an emulated
 /// sequence of CRUD calls.
@@ -189,7 +201,7 @@ pub(super) fn execute_lifecycle(
     let capabilities = NegotiatedCapabilities {
         lifecycle_v1: true,
         outbox_pages: true,
-        atomic_import_v1: true,
+        atomic_import_version: 1,
         finalization_ownership_v1: true,
         storage_error_escaping_v1: false,
         role: ClientRole::Writer,

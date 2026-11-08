@@ -1616,7 +1616,7 @@ fn apply_life(storage: &dyn Storage, ctx: &mut LifeCtx, op: &LifeOp) -> Outcome 
             };
             let result = match outcome % 3 {
                 0 => TerminalOutcome::Complete(vec![f64::from(outcome) / 4.0]),
-                1 => TerminalOutcome::Pruned,
+                1 => TerminalOutcome::Pruned(None),
                 _ => TerminalOutcome::Failed("generated failure".to_owned()),
             };
             let request = TerminalRequest::new(token, result);

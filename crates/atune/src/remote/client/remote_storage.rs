@@ -85,10 +85,6 @@ pub(super) fn poisoned_lock(name: &str) -> Error {
 /// default. A non-loopback deployment needs a private VPN plus firewall,
 /// cloud/network ACLs, or an mTLS proxy; network reachability is not identity.
 #[derive(Debug)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "the public handle keeps independent negotiated capability bits for compatibility"
-)]
 pub struct RemoteStorage {
     // Declared before `_server` so that, on drop, the client disconnects first
     // (letting the server's handler thread see EOF) *then* the embedded server
@@ -112,7 +108,7 @@ pub struct RemoteStorage {
     pub(super) role: ClientRole,
     pub(super) lifecycle_v1: bool,
     pub(super) outbox_pages: bool,
-    pub(super) atomic_import_v1: bool,
+    pub(super) atomic_import_version: u32,
     pub(super) finalization_ownership_v1: bool,
     pub(super) client_namespace: u64,
     pub(super) next_operation: AtomicU64,

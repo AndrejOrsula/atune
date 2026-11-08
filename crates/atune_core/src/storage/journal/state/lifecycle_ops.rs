@@ -8,9 +8,9 @@ use super::{
     LifecycleTrialFacts, Op, OutboxAdvanceRequest, OutboxEffect, OutboxEffectCompletion,
     OutboxEffectIntent, OutboxEffectKey, OutboxEffectKeyRepr, OutboxKey, OutboxKeyRepr,
     OutboxPhase, OutboxRecord, ParamEntry, ParamValue, ParamValueRepr, RenewRequest,
-    ReplacementOutcome, ReservationOutcome, Result, Scope, StateBlob, StudyId, TerminalOutcome,
-    TerminalOutcomeOp, TerminalRequest, TrialId, TrialNumber, TrialOwnerToken, TrialReservation,
-    TrialState, TrialTemplateRepr, WorkerId,
+    ReplacementOutcome, ReservationOutcome, Result, Scope, StateBlob, StudyId, TerminalOutcomeOp,
+    TerminalRequest, TrialId, TrialNumber, TrialOwnerToken, TrialReservation, TrialState,
+    TrialTemplateRepr, WorkerId,
 };
 use crate::storage::lifecycle::{ParamWrite, ReserveAndCreateRequest};
 use crate::storage::{finalization, lifecycle};
@@ -587,13 +587,7 @@ impl JournalState {
             };
             key
         };
-        let outcome = match request.outcome {
-            TerminalOutcome::Complete(values) => TerminalOutcomeOp::Complete {
-                values: JsonF64::wrap_all(&values),
-            },
-            TerminalOutcome::Pruned => TerminalOutcomeOp::Pruned,
-            TerminalOutcome::Failed(reason) => TerminalOutcomeOp::Failed { reason },
-        };
+        let outcome = TerminalOutcomeOp::from(request.outcome);
         Ok((
             Op::LifecycleTerminal {
                 trial,

@@ -13,7 +13,7 @@ use crate::telemetry::OperationId;
 const fn terminal_state(outcome: &TerminalOutcome) -> TrialState {
     match outcome {
         TerminalOutcome::Complete(_) => TrialState::Complete,
-        TerminalOutcome::Pruned => TrialState::Pruned,
+        TerminalOutcome::Pruned(_) => TrialState::Pruned,
         TerminalOutcome::Failed(_) => TrialState::Failed,
     }
 }
@@ -71,7 +71,7 @@ impl Study {
     /// Recoverable non-consuming form of [`tell_pruned`](Self::tell_pruned).
     #[doc(hidden)]
     pub fn tell_pruned_recoverable(&self, ctx: &mut TrialCtx<'_>) -> Result<()> {
-        self.terminal_ctx(ctx, TerminalOutcome::Pruned, None)
+        self.terminal_ctx(ctx, TerminalOutcome::Pruned(None), None)
     }
 
     /// Records a trial as failed, keeping `message`.

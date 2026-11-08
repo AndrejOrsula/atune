@@ -9,6 +9,13 @@
 //! database, or `:memory:`); the client is a fourth backend that passes the same
 //! conformance suite as the other three.
 //!
+//! Atomic imports negotiate capability V1 or V2 within wire v5. V2 retains
+//! optional pruned objective vectors; V1 requests keep their original bytes.
+//! A value-bearing pruned batch requires V2 and is refused before staging on
+//! V1-only peers. Lifecycle V4 cannot carry that vector: terminal writes
+//! return `Error::Unsupported` rather than discard values, and outbox reads
+//! report such a terminal as plain `Pruned` while the trial keeps the vector.
+//!
 //! # Target support
 //!
 //! This module is functional on native hosts. It is also compile-checked with

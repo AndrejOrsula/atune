@@ -1,0 +1,6 @@
+{"record":"header","format":7,"atune":"0.1.0","created_at_millis":1000,"created_by":0}
+{"record":"op","seq":1,"worker":0,"at_millis":1000,"op":{"kind":"create-study","study":0,"config":{"name":"pruned-values","directions":["Minimize","Maximize"],"seed":0,"space":null,"resource_unit":"Steps","metric_names":null}}}
+{"record":"op","seq":2,"worker":0,"at_millis":1000,"op":{"kind":"lifecycle-reserve","study":0,"trial":0,"number":0,"managed":true}}
+{"record":"op","seq":3,"worker":0,"at_millis":1000,"op":{"kind":"lifecycle-claim","trial":0,"from":"Waiting","worker":3,"heartbeat_millis":1,"epoch":1,"heartbeat_seq":1,"params":[]}}
+{"record":"op","seq":4,"worker":0,"at_millis":1000,"op":{"kind":"lifecycle-fenced","trial":0,"worker":3,"epoch":1,"mutation":{"kind":"report","step":2,"values":[0.55,4.0]}}}
+{"record":"op","seq":5,"worker":0,"at_millis":1000,"op":{"kind":"lifecycle-terminal","trial":0,"worker":3,"epoch":1,"outcome":{"kind":"pruned"},"intent":{"sampler_state":null,"scheduler_state":null,"effects":[]}}}

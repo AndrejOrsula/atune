@@ -376,10 +376,10 @@ fn observer_role_reads_but_rejects_every_write() {
         lifecycle.fenced_mutate(FencedMutationRequest::new(owner, FencedMutation::Pause)),
     );
     assert_observer_reject(
-        lifecycle.terminal(TerminalRequest::new(owner, TerminalOutcome::Pruned)),
+        lifecycle.terminal(TerminalRequest::new(owner, TerminalOutcome::Pruned(None))),
     );
     assert_observer_reject(lifecycle.terminal_with_intent(
-        TerminalRequest::new(owner, TerminalOutcome::Pruned),
+        TerminalRequest::new(owner, TerminalOutcome::Pruned(None)),
         FinalizationIntent::new(),
     ));
     let outbox = OutboxKey::from_token(owner);

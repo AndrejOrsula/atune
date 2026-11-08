@@ -536,7 +536,7 @@ fn outbox_page_final_wire_size_trims_trailing_items_with_a_cursor() {
             OutboxCursor::new(StudyId::new(1), 3, id, key),
             OutboxRecord {
                 key,
-                terminal: TerminalOutcome::Pruned,
+                terminal: TerminalOutcome::Pruned(None),
                 phase: OutboxPhase::Initial,
                 intent: atune_core::storage::FinalizationIntent::new(),
                 completed_effects: Vec::new(),
@@ -958,7 +958,7 @@ fn v5_handshake_matches_the_checked_in_compatibility_fixture() {
         atune_wire: WIRE_VERSION,
         lifecycle: Some(LifecycleCapability::CURRENT),
         outbox_pages: Some(OutboxPagesCapability::CURRENT),
-        atomic_import: Some(AtomicImportCapability::CURRENT),
+        atomic_import: Some(AtomicImportCapability::V1),
         finalization_ownership: Some(FinalizationOwnershipCapability::CURRENT),
         storage_error_escaping: None,
         role: ClientRole::Writer,
@@ -968,7 +968,7 @@ fn v5_handshake_matches_the_checked_in_compatibility_fixture() {
         accepted: true,
         lifecycle: Some(LifecycleCapability::CURRENT),
         outbox_pages: Some(OutboxPagesCapability::CURRENT),
-        atomic_import: Some(AtomicImportCapability::CURRENT),
+        atomic_import: Some(AtomicImportCapability::V1),
         finalization_ownership: Some(FinalizationOwnershipCapability::CURRENT),
         storage_error_escaping: None,
         error: None,
@@ -985,4 +985,147 @@ fn v5_handshake_matches_the_checked_in_compatibility_fixture() {
         actual,
         include_str!("../../../tests/fixtures/remote-handshake-v5.jsonl")
     );
+}
+
+#[test]
+fn value_less_pruning_keeps_remote_v5_lifecycle_and_import_bytes() {
+    use super::atomic_import::{AtomicImportToken, AtomicImportV1Request};
+    use super::lifecycle::LifecycleTerminalOutcomeRepr;
+    use atune_core::storage::{ImportOutcome, ImportTrial};
+    let terminal = LifecycleTerminalOutcomeRepr::try_from(TerminalOutcome::Pruned(None)).unwrap();
+    assert_eq!(serde_json::to_vec(&terminal).unwrap(), br#""Pruned""#);
+    let decoded: TerminalOutcome = terminal.into();
+    assert_eq!(decoded, TerminalOutcome::Pruned(None));
+    let chunk = AtomicImportV1Request::Chunk {
+        session: AtomicImportToken::new(1, 2),
+        studies: vec![],
+        trials: vec![ImportTrial {
+            study: 0,
+            params: vec![],
+            intermediates: vec![],
+            user_attrs: atune_core::UserAttrs::new(),
+            constraints: None,
+            outcome: ImportOutcome::Pruned(None),
+        }],
+    };
+    let bytes = serde_json::to_vec(&chunk).unwrap();
+    assert_eq!(bytes, br#"{"Chunk":{"session":{"server_incarnation":1,"sequence":2},"studies":[],"trials":[{"study":0,"params":[],"intermediates":[],"user_attrs":{},"constraints":null,"outcome":"Pruned"}]}}"#);
+    let decoded: AtomicImportV1Request = serde_json::from_slice(&bytes).unwrap();
+    let AtomicImportV1Request::Chunk { trials, .. } = decoded else {
+        panic!("chunk")
+    };
+    assert_eq!(trials[0].outcome, ImportOutcome::Pruned(None));
+    assert_eq!(WIRE_VERSION, 5);
+}
+
+#[test]
+fn v1_atomic_import_frames_match_legacy_outcome_goldens() {
+    use super::{AtomicImportRequestEnvelope, AtomicImportToken, AtomicImportV1Request};
+    use atune_core::storage::{ImportOutcome, ImportTrial};
+    let cases = [
+        (ImportOutcome::Complete(vec![0.5]), r#"{"Complete":[0.5]}"#),
+        (
+            ImportOutcome::Failed("failed".to_owned()),
+            r#"{"Failed":"failed"}"#,
+        ),
+        (ImportOutcome::Unfinished, r#""Unfinished""#),
+        (ImportOutcome::Pruned(None), r#""Pruned""#),
+    ];
+    for (outcome, expected) in cases {
+        let request = RequestEnvelope {
+            seq: 7,
+            request_id: 9,
+            request: Request::AtomicImport {
+                request: AtomicImportRequestEnvelope::AtomicImportV1(
+                    AtomicImportV1Request::Chunk {
+                        session: AtomicImportToken::new(1, 2),
+                        studies: Vec::new(),
+                        trials: vec![ImportTrial {
+                            study: 0,
+                            params: Vec::new(),
+                            intermediates: Vec::new(),
+                            user_attrs: atune_core::UserAttrs::new(),
+                            constraints: None,
+                            outcome,
+                        }],
+                    },
+                ),
+            },
+        };
+        let expected = format!(
+            r#"{{"seq":7,"request_id":9,"request":{{"AtomicImport":{{"request":{{"AtomicImportV1":{{"Chunk":{{"session":{{"server_incarnation":1,"sequence":2}},"studies":[],"trials":[{{"study":0,"params":[],"intermediates":[],"user_attrs":{{}},"constraints":null,"outcome":{expected}}}]}}}}}}}}}}}}"#
+        ) + "\n";
+        assert_eq!(
+            super::encode_frame(
+                &RequestEnvelopeRef {
+                    seq: request.seq,
+                    request_id: request.request_id,
+                    request: &request.request
+                },
+                MAX_FRAME_BYTES
+            )
+            .unwrap()
+            .unwrap(),
+            expected.as_bytes()
+        );
+    }
+}
+
+#[test]
+fn v2_atomic_import_keeps_special_pruned_values() {
+    use super::{AtomicImportRequestEnvelope, AtomicImportToken, AtomicImportV1Request};
+    use atune_core::storage::{ImportOutcome, ImportTrial};
+    let values = vec![
+        -0.0,
+        f64::MIN_POSITIVE,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let request = AtomicImportV1Request::Chunk {
+        session: AtomicImportToken::new(1, 2),
+        studies: Vec::new(),
+        trials: vec![ImportTrial {
+            study: 0,
+            params: Vec::new(),
+            intermediates: Vec::new(),
+            user_attrs: atune_core::UserAttrs::new(),
+            constraints: None,
+            outcome: ImportOutcome::Pruned(Some(values.clone())),
+        }],
+    };
+    let bytes = serde_json::to_vec(&AtomicImportRequestEnvelope::new(request, 2)).unwrap();
+    let decoded: AtomicImportRequestEnvelope = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(decoded.version(), 2);
+    let AtomicImportV1Request::Chunk { trials, .. } = decoded.into_request().unwrap() else {
+        panic!("chunk")
+    };
+    let ImportOutcome::Pruned(Some(actual)) = &trials[0].outcome else {
+        panic!("kept vector")
+    };
+    assert_eq!(
+        actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        values.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn atomic_import_selects_overlapping_ranges_and_refuses_invalid_ranges() {
+    use super::AtomicImportCapability;
+    for (json, expected) in [
+        (r#"{"version":1}"#, Some(1)),
+        (r#"{"version":2}"#, Some(2)),
+        (r#"{"version":1,"max_version":2}"#, Some(2)),
+        (r#"{"version":1,"max_version":99}"#, Some(2)),
+        (r#"{"version":0,"max_version":2}"#, None),
+        (r#"{"version":2,"max_version":1}"#, None),
+        (r#"{"version":3}"#, None),
+    ] {
+        let capability: AtomicImportCapability = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            capability.negotiate().map(|v| v.version),
+            expected,
+            "{json}"
+        );
+    }
 }

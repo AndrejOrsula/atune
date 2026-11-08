@@ -8,9 +8,9 @@ use crate::remote::wire::{
     AtomicImportCapability, AtomicImportRequestEnvelope, AtomicImportResponseEnvelope,
     AtomicImportToken, AtomicImportV1Request, AtomicImportV1Response, ClientHello, ClientRole,
     DEFAULT_IMPORT_CHUNK_BYTES, FrozenTrialRepr, LifecycleCapability, MAX_FRAME_BYTES, PageLimit,
-    PageToken, Payload, REQUEST_ID_FIRST, Request, RequestEnvelope, ResponseEnvelopeRef,
-    ServerHello, SnapshotPageRepr, StorageErrorEscapingCapability, TrialChunkRepr,
-    TrialDeltaChunkRepr, WIRE_VERSION, WireError, WireF64, WireResult, encoded_len,
+    PageToken, Payload, REQUEST_ID_FIRST, Request, RequestEnvelope, RequestEnvelopeRef,
+    ResponseEnvelopeRef, ServerHello, SnapshotPageRepr, StorageErrorEscapingCapability,
+    TrialChunkRepr, TrialDeltaChunkRepr, WIRE_VERSION, WireError, WireF64, WireResult, encoded_len,
     encoded_len_frozen_trial, read_frame, write_frame,
 };
 use atune_core::error::Error;
@@ -107,7 +107,7 @@ fn new_client_keeps_legacy_error_decoding_when_old_server_omits_capability() {
                 accepted: true,
                 lifecycle: Some(LifecycleCapability::CURRENT),
                 outbox_pages: Some(OutboxPagesCapability::CURRENT),
-                atomic_import: Some(AtomicImportCapability::CURRENT),
+                atomic_import: Some(AtomicImportCapability::V1),
                 finalization_ownership: Some(FinalizationOwnershipCapability::CURRENT),
                 storage_error_escaping: None,
                 error: None,
@@ -162,7 +162,7 @@ fn client_rejects_an_unknown_server_storage_error_escaping_version() {
                 accepted: true,
                 lifecycle: Some(LifecycleCapability::CURRENT),
                 outbox_pages: Some(OutboxPagesCapability::CURRENT),
-                atomic_import: Some(AtomicImportCapability::CURRENT),
+                atomic_import: Some(AtomicImportCapability::V1),
                 finalization_ownership: Some(FinalizationOwnershipCapability::CURRENT),
                 storage_error_escaping: Some(StorageErrorEscapingCapability { version: u32::MAX }),
                 error: None,
@@ -191,7 +191,7 @@ fn scripted_remote(addr: SocketAddr) -> RemoteStorage {
             addr,
             lifecycle_v1: false,
             outbox_pages: false,
-            atomic_import_v1: false,
+            atomic_import_version: 0,
             finalization_ownership_v1: false,
             storage_error_escaping_v1: false,
             server_incarnation: 7,
@@ -206,7 +206,7 @@ fn scripted_remote(addr: SocketAddr) -> RemoteStorage {
         role: ClientRole::Writer,
         lifecycle_v1: false,
         outbox_pages: false,
-        atomic_import_v1: false,
+        atomic_import_version: 0,
         finalization_ownership_v1: false,
         client_namespace: 1,
         next_operation: AtomicU64::new(1),
@@ -224,7 +224,7 @@ fn poisoned_client_mutexes_fail_closed_with_storage_errors() {
         remote.call(&Request::CatalogList),
         Err(Error::Storage(message)) if message.contains("connection mutex is poisoned")
     ));
-    remote.atomic_import_v1 = true;
+    remote.atomic_import_version = 1;
     assert!(matches!(
         remote.atomic_import_call(AtomicImportV1Request::Commit {
             session: AtomicImportToken::new(7, 1),
@@ -552,7 +552,7 @@ fn semantic_commit_mismatch_is_unknown_without_poisoning_connection() {
             addr,
             lifecycle_v1: false,
             outbox_pages: false,
-            atomic_import_v1: true,
+            atomic_import_version: 1,
             finalization_ownership_v1: false,
             storage_error_escaping_v1: false,
             server_incarnation: 7,
@@ -567,7 +567,7 @@ fn semantic_commit_mismatch_is_unknown_without_poisoning_connection() {
         role: ClientRole::Writer,
         lifecycle_v1: false,
         outbox_pages: false,
-        atomic_import_v1: true,
+        atomic_import_version: 1,
         finalization_ownership_v1: false,
         client_namespace: 1,
         next_operation: AtomicU64::new(1),
@@ -650,7 +650,7 @@ fn lifecycle_remote(control: SocketAddr, data: SocketAddr) -> RemoteStorage {
         addr,
         lifecycle_v1: true,
         outbox_pages: false,
-        atomic_import_v1: false,
+        atomic_import_version: 0,
         finalization_ownership_v1: false,
         storage_error_escaping_v1: false,
         server_incarnation: 7,
@@ -667,7 +667,7 @@ fn lifecycle_remote(control: SocketAddr, data: SocketAddr) -> RemoteStorage {
         role: ClientRole::Writer,
         lifecycle_v1: true,
         outbox_pages: false,
-        atomic_import_v1: false,
+        atomic_import_version: 0,
         finalization_ownership_v1: false,
         client_namespace: 1,
         next_operation: AtomicU64::new(1),
@@ -749,7 +749,7 @@ fn packed_import_chunks_are_exact_ordered_and_within_budget() {
     let items = batch.studies.len() + batch.trials.len();
 
     let whole =
-        atomic_import::plan_import_chunks(session, &batch, DEFAULT_IMPORT_CHUNK_BYTES).unwrap();
+        atomic_import::plan_import_chunks(session, &batch, DEFAULT_IMPORT_CHUNK_BYTES, 1).unwrap();
     assert_eq!(
         whole.len(),
         1,
@@ -757,7 +757,7 @@ fn packed_import_chunks_are_exact_ordered_and_within_budget() {
     );
 
     let budget = whole[0].bytes / 3;
-    let plans = atomic_import::plan_import_chunks(session, &batch, budget).unwrap();
+    let plans = atomic_import::plan_import_chunks(session, &batch, budget, 1).unwrap();
     assert!(
         plans.len() > 1 && plans.len() < items,
         "packing must need several chunks yet fewer than one per item: {}",
@@ -773,7 +773,7 @@ fn packed_import_chunks_are_exact_ordered_and_within_budget() {
     for (index, plan) in plans.iter().enumerate() {
         let request = plan.request(session, &batch);
         assert_eq!(
-            atomic_import::import_chunk_request_len(request.clone()).unwrap(),
+            atomic_import::import_chunk_request_len(request.clone(), 1).unwrap(),
             plan.bytes,
             "chunk {index}'s planned size is its exact encoded size"
         );
@@ -815,7 +815,7 @@ fn packed_import_chunks_are_exact_ordered_and_within_budget() {
     );
 
     assert!(matches!(
-        atomic_import::plan_import_chunks(session, &batch, whole[0].bytes / 50),
+        atomic_import::plan_import_chunks(session, &batch, whole[0].bytes / 50, 1),
         Err(Error::ResourceLimit { resource, .. }) if resource == "atomic import chunk bytes"
     ));
     assert_eq!(
@@ -825,12 +825,52 @@ fn packed_import_chunks_are_exact_ordered_and_within_budget() {
                 studies: Vec::new(),
                 trials: Vec::new(),
             },
-            budget
+            budget,
+            1,
         )
         .unwrap(),
         Vec::new(),
         "an empty batch stages no chunk"
     );
+}
+
+#[test]
+fn packed_v2_pruned_import_chunks_match_actual_frames() {
+    let session = AtomicImportToken::new(3, 41);
+    let mut batch = packing_batch();
+    for trial in &mut batch.trials {
+        trial.outcome = ImportOutcome::Pruned(Some(vec![0.7; 16]));
+    }
+    let budget = 1200;
+    let plans = atomic_import::plan_import_chunks(session, &batch, budget, 2).unwrap();
+    assert!(plans.len() > 1);
+    let mut decoded_trials = Vec::new();
+    for plan in plans {
+        let request = Request::AtomicImport {
+            request: AtomicImportRequestEnvelope::new(plan.request(session, &batch), 2),
+        };
+        let frame = crate::remote::wire::encode_frame(
+            &RequestEnvelopeRef {
+                seq: u64::MAX,
+                request_id: u64::MAX,
+                request: &request,
+            },
+            MAX_FRAME_BYTES,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(frame.len() - 1, plan.bytes);
+        assert!(plan.bytes <= budget);
+        let decoded: RequestEnvelope = serde_json::from_slice(&frame).unwrap();
+        let Request::AtomicImport { request } = decoded.request else {
+            panic!("import")
+        };
+        let AtomicImportV1Request::Chunk { trials, .. } = request.into_request().unwrap() else {
+            panic!("chunk")
+        };
+        decoded_trials.extend(trials);
+    }
+    assert_eq!(decoded_trials, batch.trials);
 }
 
 enum ReplayPeerReply {
@@ -1113,4 +1153,59 @@ fn replayed_lease_loss_keeps_its_definitive_typed_error() {
     assert_eq!(peer.join().unwrap(), 1);
     drop(remote);
     drop(idle);
+}
+
+/// A server hello must select exactly one supported atomic-import grammar:
+/// version 0, a version above this client's maximum, or a range instead of a
+/// selection is refused as incompatible before any request is sent.
+#[test]
+fn a_server_hello_with_an_unselectable_atomic_import_version_is_refused() {
+    use crate::remote::wire::{FinalizationOwnershipCapability, OutboxPagesCapability};
+
+    for capability in [
+        AtomicImportCapability {
+            version: 0,
+            max_version: None,
+        },
+        AtomicImportCapability {
+            version: crate::remote::wire::ATOMIC_IMPORT_VERSION + 1,
+            max_version: None,
+        },
+        AtomicImportCapability {
+            version: 1,
+            max_version: Some(2),
+        },
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let bytes = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+            let hello: ClientHello = serde_json::from_slice(&bytes).unwrap();
+            write_frame(
+                &mut stream,
+                &ServerHello {
+                    atune_wire: WIRE_VERSION,
+                    accepted: true,
+                    lifecycle: Some(LifecycleCapability::CURRENT),
+                    outbox_pages: Some(OutboxPagesCapability::CURRENT),
+                    atomic_import: Some(capability),
+                    finalization_ownership: Some(FinalizationOwnershipCapability::CURRENT),
+                    storage_error_escaping: None,
+                    error: None,
+                    server_incarnation: 1,
+                    role: hello.role,
+                    page_tokens: true,
+                },
+            )
+            .unwrap();
+        });
+        let refused = RemoteStorage::try_new(addr).unwrap_err();
+        assert!(
+            matches!(&refused, Error::Incompatible { param, .. } if param == "remote.atomic_import"),
+            "{capability:?}: {refused:?}"
+        );
+        peer.join().unwrap();
+    }
 }

@@ -67,24 +67,30 @@ fn validate_batch(batch: &ImportBatch) -> Result<()> {
                 trial.study
             ))
         })?;
-        validate_attrs(&trial.user_attrs, &format!("trial {index}"))?;
-        if let Some(constraints) = &trial.constraints
-            && u32::try_from(constraints.len()).is_err()
-        {
-            return Err(Error::OutOfRange {
-                param: "constraints".into(),
-                detail: "constraint vector has more than u32::MAX dimensions".into(),
-            });
-        }
-        if let ImportOutcome::Complete(values) = &trial.outcome
-            && values.len() != study.config.directions().len()
-        {
-            return Err(Error::Conflict(format!(
-                "import trial {index}: study declares {} objective(s), got {}",
-                study.config.directions().len(),
-                values.len()
-            )));
-        }
+        validate_trial(index, trial, study.config.directions().len())?;
+    }
+    Ok(())
+}
+
+/// Checks one staged trial's attributes, constraint width and objective
+/// arity against its study's `arity`.
+fn validate_trial(index: usize, trial: &ImportTrial, arity: usize) -> Result<()> {
+    validate_attrs(&trial.user_attrs, &format!("trial {index}"))?;
+    if let Some(constraints) = &trial.constraints
+        && u32::try_from(constraints.len()).is_err()
+    {
+        return Err(Error::OutOfRange {
+            param: "constraints".into(),
+            detail: "constraint vector has more than u32::MAX dimensions".into(),
+        });
+    }
+    if let ImportOutcome::Complete(values) | ImportOutcome::Pruned(Some(values)) = &trial.outcome
+        && values.len() != arity
+    {
+        return Err(Error::Conflict(format!(
+            "import trial {index}: study declares {arity} objective(s), got {}",
+            values.len()
+        )));
     }
     Ok(())
 }
@@ -105,20 +111,10 @@ fn reconstruct_trial(
     study: StudyId,
     trial: &ImportTrial,
 ) -> Result<ImportTrialOutcome> {
-    let reservation =
-        match lifecycle.reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None)) {
-            Ok(ReservationOutcome::Created(reservation)) => reservation,
-            Ok(ReservationOutcome::Exhausted) => {
-                return Err(Error::Conflict(
-                    "unbounded Optuna import reservation was exhausted".into(),
-                ));
-            }
-            Err(Error::Incompatible { param, reason }) => {
-                return Ok(ImportTrialOutcome::Incompatible { param, reason });
-            }
-            Err(error) => return Err(error),
-        };
-
+    let reservation = match reserve(lifecycle, study)? {
+        Ok(reservation) => reservation,
+        Err(incompatible) => return Ok(incompatible),
+    };
     let claim = ClaimRequest::new(
         ClaimTarget::Reservation(reservation),
         IMPORT_WORKER,
@@ -130,85 +126,111 @@ fn reconstruct_trial(
         Err(error) => return after_reservation_failure(lifecycle, reservation, error),
     };
 
+    match write_claimed(lifecycle, study, token, trial) {
+        Ok(Some(key)) => {
+            finish_empty_outbox(lifecycle, key)?;
+            Ok(ImportTrialOutcome::Committed)
+        }
+        Ok(None) => Ok(ImportTrialOutcome::Committed),
+        Err(error) => after_claim_failure(lifecycle, token, error),
+    }
+}
+
+/// Reserves the trial slot an import fills, or the safe-skip outcome when the
+/// backend cannot represent the trial.
+fn reserve(
+    lifecycle: &dyn TrialLifecycleStorage,
+    study: StudyId,
+) -> Result<core::result::Result<crate::storage::TrialReservation, ImportTrialOutcome>> {
+    match lifecycle.reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None)) {
+        Ok(ReservationOutcome::Created(reservation)) => Ok(Ok(reservation)),
+        Ok(ReservationOutcome::Exhausted) => Err(Error::Conflict(
+            "unbounded Optuna import reservation was exhausted".into(),
+        )),
+        Err(Error::Incompatible { param, reason }) => {
+            Ok(Err(ImportTrialOutcome::Incompatible { param, reason }))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Writes a claimed trial's constraint vector.
+fn put_constraints(
+    lifecycle: &dyn TrialLifecycleStorage,
+    study: StudyId,
+    token: crate::storage::TrialOwnerToken,
+    values: &[f64],
+) -> Result<()> {
+    let arity = u32::try_from(values.len()).map_err(|_| Error::OutOfRange {
+        param: "constraints".into(),
+        detail: "constraint vector has more than u32::MAX dimensions".into(),
+    })?;
+    let blob = StateBlob::encode(
+        CONSTRAINT_BLOB_KIND,
+        CONSTRAINT_BLOB_VERSION,
+        &TrialConstraints::new(values.to_vec()),
+    )?;
+    lifecycle.fenced_mutate(FencedMutationRequest::new(
+        token,
+        FencedMutation::PutConstraints {
+            scope: crate::pareto::constraint_scope(study, token.trial_id()),
+            blob,
+            arity,
+        },
+    ))
+}
+
+/// Writes a claimed trial's constraints, user attributes and intermediates.
+fn write_side_data(
+    lifecycle: &dyn TrialLifecycleStorage,
+    study: StudyId,
+    token: crate::storage::TrialOwnerToken,
+    trial: &ImportTrial,
+) -> Result<()> {
+    let mutate = |mutation| lifecycle.fenced_mutate(FencedMutationRequest::new(token, mutation));
     if let Some(values) = &trial.constraints {
-        let arity = u32::try_from(values.len()).map_err(|_| Error::OutOfRange {
-            param: "constraints".into(),
-            detail: "constraint vector has more than u32::MAX dimensions".into(),
-        });
-        let arity = match arity {
-            Ok(arity) => arity,
-            Err(error) => return after_claim_failure(lifecycle, token, error),
-        };
-        let blob = match StateBlob::encode(
-            CONSTRAINT_BLOB_KIND,
-            CONSTRAINT_BLOB_VERSION,
-            &TrialConstraints::new(values.clone()),
-        ) {
-            Ok(blob) => blob,
-            Err(error) => return after_claim_failure(lifecycle, token, error),
-        };
-        let request = FencedMutationRequest::new(
-            token,
-            FencedMutation::PutConstraints {
-                scope: crate::pareto::constraint_scope(study, token.trial_id()),
-                blob,
-                arity,
-            },
-        );
-        if let Err(error) = lifecycle.fenced_mutate(request) {
-            return after_claim_failure(lifecycle, token, error);
-        }
+        put_constraints(lifecycle, study, token, values)?;
     }
-
     for (key, value) in &trial.user_attrs {
-        let request = FencedMutationRequest::new(
-            token,
-            FencedMutation::SetUserAttr {
-                key: key.clone(),
-                value: value.clone(),
-            },
-        );
-        if let Err(error) = lifecycle.fenced_mutate(request) {
-            return after_claim_failure(lifecycle, token, error);
-        }
+        mutate(FencedMutation::SetUserAttr {
+            key: key.clone(),
+            value: value.clone(),
+        })?;
     }
-
     for (step, values) in &trial.intermediates {
-        let request = FencedMutationRequest::new(
-            token,
-            FencedMutation::Report {
-                step: *step,
-                values: values.clone(),
-            },
-        );
-        if let Err(error) = lifecycle.fenced_mutate(request) {
-            return after_claim_failure(lifecycle, token, error);
-        }
+        mutate(FencedMutation::Report {
+            step: *step,
+            values: values.clone(),
+        })?;
     }
+    Ok(())
+}
 
+/// Writes a claimed trial's side data, then pauses it (`None`) or commits its
+/// terminal outcome (the outbox key). Any error leaves the claim for the
+/// caller's terminal cleanup.
+fn write_claimed(
+    lifecycle: &dyn TrialLifecycleStorage,
+    study: StudyId,
+    token: crate::storage::TrialOwnerToken,
+    trial: &ImportTrial,
+) -> Result<Option<OutboxKey>> {
+    write_side_data(lifecycle, study, token, trial)?;
     let outcome = match &trial.outcome {
         ImportOutcome::Unfinished => {
-            if let Err(error) =
-                lifecycle.fenced_mutate(FencedMutationRequest::new(token, FencedMutation::Pause))
-            {
-                return after_claim_failure(lifecycle, token, error);
-            }
-            return Ok(ImportTrialOutcome::Committed);
+            lifecycle.fenced_mutate(FencedMutationRequest::new(token, FencedMutation::Pause))?;
+            return Ok(None);
         }
         ImportOutcome::Complete(values) => TerminalOutcome::Complete(values.clone()),
-        ImportOutcome::Pruned => TerminalOutcome::Pruned,
+        ImportOutcome::Pruned(values) => TerminalOutcome::Pruned(values.clone()),
         ImportOutcome::Failed(reason) => TerminalOutcome::Failed(reason.clone()),
     };
-
-    let key = match lifecycle.terminal_with_intent(
-        TerminalRequest::new(token, outcome),
-        FinalizationIntent::default(),
-    ) {
-        Ok(key) => key,
-        Err(error) => return after_claim_failure(lifecycle, token, error),
-    };
-    finish_empty_outbox(lifecycle, key)?;
-    Ok(ImportTrialOutcome::Committed)
+    lifecycle
+        .terminal_with_intent(
+            TerminalRequest::new(token, outcome),
+            FinalizationIntent::default(),
+        )
+        .map(Some)
 }
 
 /// Abandons a reservation after a claim attempt failed.

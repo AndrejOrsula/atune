@@ -841,27 +841,20 @@ pub(super) fn fenced_mutate_tx<C: Deref<Target = Connection>>(
     touch(tx, trial, &lock)
 }
 
-/// Commits one terminal result and its initial outbox intent in one transaction.
-#[expect(
-    clippy::too_many_lines,
-    reason = "terminal, owner release, and outbox insertion share one transaction"
-)]
-pub(super) fn terminal_with_intent_tx<C: Deref<Target = Connection>>(
+/// Validates the terminal plan before any writes.
+fn validate_terminal<C: Deref<Target = Connection>>(
     tx: &C,
-    finished_at: u64,
-    request: TerminalRequest,
-    intent: FinalizationIntent,
+    study: StudyId,
+    request: &TerminalRequest,
+    intent: &FinalizationIntent,
     finalization_owner: Option<FinalizationToken>,
-) -> Result<OutboxKey> {
+) -> Result<()> {
     let trial = request.token.trial_id();
-    let current = trial_state_row(tx, trial)?;
-    if finalization_owner.is_some()
-        || intent.sampler_state.is_some()
-        || intent.scheduler_state.is_some()
-    {
+    let scopes = terminal_scopes(study, intent);
+    if finalization_owner.is_some() || !scopes.is_empty() {
         validate_finalization_write(
             tx,
-            current.study,
+            study,
             finalization_owner,
             FinalizationWriteKind::Terminal,
         )?;
@@ -869,45 +862,71 @@ pub(super) fn terminal_with_intent_tx<C: Deref<Target = Connection>>(
     let key = OutboxKey::from_token(request.token);
     let existing_outbox = outbox::outbox_record(tx, key)?;
     let targets = lifecycle_effect_targets(tx, &intent.effects)?;
-    let mut scopes = Vec::new();
-    if intent.sampler_state.is_some() {
-        scopes.push(Scope::Sampler(current.study));
-    }
-    if intent.scheduler_state.is_some() {
-        scopes.push(Scope::Scheduler(current.study));
-    }
     let states = lifecycle_states(tx, scopes)?;
-    let seen = lifecycle_seen(tx, current.study, &[])?;
-    {
-        let facts = lifecycle_facts(
-            tx,
-            trial,
-            &seen,
-            &states,
-            existing_outbox.as_ref(),
-            &targets,
-        )?;
-        let _ = core_lifecycle::plan_lifecycle(
-            &facts,
-            LifecycleRequest::Terminal {
-                request: &request,
-                intent: &intent,
-            },
-        )?;
-    }
-    if let TerminalOutcome::Complete(values) = &request.outcome {
-        put_values(tx, trial, values)?;
-    }
+    let seen = lifecycle_seen(tx, study, &[])?;
+    let facts = lifecycle_facts(
+        tx,
+        trial,
+        &seen,
+        &states,
+        existing_outbox.as_ref(),
+        &targets,
+    )?;
+    core_lifecycle::plan_lifecycle(&facts, LifecycleRequest::Terminal { request, intent }).map(drop)
+}
 
+/// The canonical state scopes a terminal intent replaces.
+fn terminal_scopes(study: StudyId, intent: &FinalizationIntent) -> Vec<Scope> {
+    [
+        intent.sampler_state.as_ref().map(|_| Scope::Sampler(study)),
+        intent
+            .scheduler_state
+            .as_ref()
+            .map(|_| Scope::Scheduler(study)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Writes the objective vector a complete or value-bearing pruned terminal
+/// carries; other outcomes write none.
+fn put_terminal_values<C: Deref<Target = Connection>>(
+    tx: &C,
+    trial: TrialId,
+    outcome: &TerminalOutcome,
+) -> Result<()> {
+    match outcome {
+        TerminalOutcome::Complete(values) | TerminalOutcome::Pruned(Some(values)) => {
+            put_values(tx, trial, values)
+        }
+        TerminalOutcome::Pruned(None) | TerminalOutcome::Failed(_) => Ok(()),
+    }
+}
+
+fn put_terminal_states<C: Deref<Target = Connection>>(
+    tx: &C,
+    study: StudyId,
+    intent: &FinalizationIntent,
+) -> Result<()> {
     if let Some(state) = &intent.sampler_state {
         let data = encode::to_json("a terminal sampler state", &state.data)?;
-        put_state_row(tx, &Scope::Sampler(current.study), state, &data)?;
+        put_state_row(tx, &Scope::Sampler(study), state, &data)?;
     }
     if let Some(state) = &intent.scheduler_state {
         let data = encode::to_json("a terminal scheduler state", &state.data)?;
-        put_state_row(tx, &Scope::Scheduler(current.study), state, &data)?;
+        put_state_row(tx, &Scope::Scheduler(study), state, &data)?;
     }
 
+    Ok(())
+}
+
+fn put_terminal_state<C: Deref<Target = Connection>>(
+    tx: &C,
+    finished_at: u64,
+    request: &TerminalRequest,
+) -> Result<()> {
+    let trial = request.token.trial_id();
     let changed = match &request.outcome {
         TerminalOutcome::Complete(_) => tx.execute(
             "UPDATE trial SET state = 'complete', finished_at_millis = ?1
@@ -923,7 +942,7 @@ pub(super) fn terminal_with_intent_tx<C: Deref<Target = Connection>>(
                 encode::to_i64(request.token.epoch()),
             ],
         ),
-        TerminalOutcome::Pruned => tx.execute(
+        TerminalOutcome::Pruned(_) => tx.execute(
             "UPDATE trial SET state = 'pruned', finished_at_millis = ?1
                  WHERE id = ?2 AND state = 'running'
                    AND EXISTS (
@@ -958,20 +977,45 @@ pub(super) fn terminal_with_intent_tx<C: Deref<Target = Connection>>(
     if changed == 0 {
         return Err(Error::LeaseLost);
     }
+    Ok(())
+}
+
+fn release_terminal_owner<C: Deref<Target = Connection>>(
+    tx: &C,
+    token: TrialOwnerToken,
+) -> Result<()> {
     let metadata_changed = tx
         .execute(
             "UPDATE trial_lifecycle SET owner = NULL
              WHERE trial = ?1 AND owner = ?2 AND epoch = ?3",
             rusqlite::params![
-                encode::to_i64(trial.get()),
-                encode::to_i64(request.token.worker().get()),
-                encode::to_i64(request.token.epoch()),
+                encode::to_i64(token.trial_id().get()),
+                encode::to_i64(token.worker().get()),
+                encode::to_i64(token.epoch()),
             ],
         )
         .map_err(|err| encode::sql("clearing a terminal lifecycle owner", &err))?;
     if metadata_changed == 0 {
         return Err(Error::LeaseLost);
     }
+    Ok(())
+}
+
+/// Commits one terminal result and its initial outbox intent in one transaction.
+pub(super) fn terminal_with_intent_tx<C: Deref<Target = Connection>>(
+    tx: &C,
+    finished_at: impl FnOnce() -> u64,
+    request: TerminalRequest,
+    intent: FinalizationIntent,
+    finalization_owner: Option<FinalizationToken>,
+) -> Result<OutboxKey> {
+    let trial = request.token.trial_id();
+    let current = trial_state_row(tx, trial)?;
+    validate_terminal(tx, current.study, &request, &intent, finalization_owner)?;
+    put_terminal_values(tx, trial, &request.outcome)?;
+    put_terminal_states(tx, current.study, &intent)?;
+    put_terminal_state(tx, finished_at(), &request)?;
+    release_terminal_owner(tx, request.token)?;
     let lock = TrialLock {
         study: current.study,
         row: study_row(tx, current.study)?,
@@ -980,14 +1024,14 @@ pub(super) fn terminal_with_intent_tx<C: Deref<Target = Connection>>(
     outbox::insert_outbox(
         tx,
         &OutboxRecord {
-            key,
+            key: OutboxKey::from_token(request.token),
             terminal: request.outcome,
             phase: OutboxPhase::Initial,
             intent,
             completed_effects: Vec::new(),
         },
     )?;
-    Ok(key)
+    Ok(OutboxKey::from_token(request.token))
 }
 
 /// Advances one outbox phase inside the caller's transaction.

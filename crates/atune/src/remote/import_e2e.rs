@@ -77,6 +77,13 @@ fn budget_spanning_batch() -> ImportBatch {
     batch
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ImportPeer {
+    Current,
+    V1,
+    Missing,
+}
+
 #[derive(Debug)]
 struct FrameProxy {
     addr: SocketAddr,
@@ -92,6 +99,14 @@ struct ProxyCounts {
 
 impl FrameProxy {
     fn spawn(upstream: SocketAddr, drop_commit_response: bool) -> io::Result<Self> {
+        Self::spawn_with_version(upstream, drop_commit_response, ImportPeer::Current)
+    }
+
+    fn spawn_with_version(
+        upstream: SocketAddr,
+        drop_commit_response: bool,
+        version: ImportPeer,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -141,6 +156,7 @@ impl FrameProxy {
             let hello = super::wire::read_frame(&mut client_reader, MAX_FRAME_BYTES)
                 .expect("client hello frame reads")
                 .expect("client hello exists");
+            let hello = legacy_import_hello(hello, version);
             write_raw_frame(&server, &hello).expect("hello forwards upstream");
             let response = super::wire::read_frame(&mut server_reader, MAX_FRAME_BYTES)
                 .expect("server hello response reads")
@@ -152,22 +168,9 @@ impl FrameProxy {
             {
                 let request: RequestEnvelope =
                     serde_json::from_slice(&frame).expect("request envelope decodes");
-                let is_chunk = matches!(
-                    &request.request,
-                    Request::AtomicImport {
-                        request: super::wire::AtomicImportRequestEnvelope::AtomicImportV1(
-                            AtomicImportV1Request::Chunk { .. }
-                        )
-                    }
-                );
-                let is_commit = matches!(
-                    &request.request,
-                    Request::AtomicImport {
-                        request: super::wire::AtomicImportRequestEnvelope::AtomicImportV1(
-                            AtomicImportV1Request::Commit { .. }
-                        )
-                    }
-                );
+                let method = request.request.method();
+                let is_chunk = method == "atomic_import.chunk";
+                let is_commit = method == "atomic_import.commit";
                 counts.atomic_requests +=
                     usize::from(matches!(&request.request, Request::AtomicImport { .. }));
                 counts.chunks += usize::from(is_chunk);
@@ -204,6 +207,24 @@ impl Drop for FrameProxy {
             let _ = handle.join();
         }
     }
+}
+
+/// Model a V1-only or pre-import peer by replacing only its capability
+/// advertisement. Requests and responses still cross the real TCP server.
+fn legacy_import_hello(bytes: Vec<u8>, version: ImportPeer) -> Vec<u8> {
+    if matches!(version, ImportPeer::Current) {
+        return bytes;
+    }
+    let mut hello: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        hello["atomic_import"]["version"], 1,
+        "new client must overlap V1"
+    );
+    hello["atomic_import"] = match version {
+        ImportPeer::V1 => serde_json::json!({"version":1}),
+        ImportPeer::Missing | ImportPeer::Current => serde_json::Value::Null,
+    };
+    serde_json::to_vec(&hello).unwrap()
 }
 
 fn write_raw_frame(stream: &TcpStream, frame: &[u8]) -> io::Result<()> {
@@ -680,4 +701,383 @@ fn unsupported_remote_backend_rejects_before_any_mutation() {
     let counts = proxy.finish();
     assert_eq!(counts.atomic_requests, 0);
     drop(server);
+}
+
+#[test]
+fn pruned_values_round_trip_remote_v2_memory() {
+    assert_pruned_values_round_trip(&Arc::new(MemStorage::new()));
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn pruned_values_round_trip_remote_v2_sqlite() {
+    assert_pruned_values_round_trip(&Arc::new(
+        crate::sqlite::SqliteStorage::try_new_in_memory().unwrap(),
+    ));
+}
+
+#[test]
+fn pruned_values_round_trip_remote_v2_journal() {
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let path = std::env::temp_dir().join(format!(
+        "atune-remote-pruned-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&path).unwrap();
+    let scratch = Scratch(path);
+    let backend = atune_core::storage::JournalStorage::try_new(scratch.0.join("journal")).unwrap();
+    assert_pruned_values_round_trip(&Arc::new(backend));
+}
+
+fn assert_pruned_values_round_trip<S: Storage + 'static>(backend: &Arc<S>) {
+    let server = EmbeddedServer::spawn(Arc::<S>::clone(backend)).unwrap();
+    let remote = RemoteStorage::try_new(server.addr()).unwrap();
+    let mut source_study = study("pruned-v2");
+    source_study.config = source_study
+        .config
+        .with_directions([
+            atune_core::study::Direction::Minimize,
+            atune_core::study::Direction::Maximize,
+        ])
+        .unwrap();
+    let plain = trial(0, ImportOutcome::Pruned(Some(vec![0.7, 3.0])));
+    let mut reported = plain.clone();
+    reported.intermediates = vec![(2, vec![0.55, 4.0])];
+    let batch = ImportBatch {
+        studies: vec![source_study],
+        trials: vec![plain, reported],
+    };
+    let result = remote
+        .atomic_import()
+        .unwrap()
+        .import_batch(&batch)
+        .unwrap();
+    assert_eq!(result.outcomes, vec![ImportTrialOutcome::Committed; 2]);
+    let imported = backend.sync(result.study_ids[0], Cursor::BEGIN).unwrap().0;
+    assert_eq!(imported.len(), 2);
+    for (source, delta) in batch.trials.iter().zip(imported) {
+        let id = delta.trial.id;
+        for actual in [
+            backend.get_trial(id).unwrap(),
+            remote.get_trial(id).unwrap(),
+        ] {
+            assert_eq!(actual.state, TrialState::Pruned);
+            assert_eq!(actual.values, Some(vec![0.7, 3.0]));
+            assert_eq!(actual.intermediates, source.intermediates);
+        }
+    }
+}
+
+#[test]
+fn lifecycle_refuses_pruned_values_before_terminal_mutation() {
+    use atune_core::id::WorkerId;
+    use atune_core::storage::{
+        ClaimRequest, ClaimTarget, FinalizationIntent, ReservationOutcome, ReserveAndCreateRequest,
+        TerminalOutcome, TerminalRequest,
+    };
+    let backend = Arc::new(MemStorage::new());
+    let server = EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).unwrap();
+    let remote = RemoteStorage::try_new(server.addr()).unwrap();
+    let study = remote
+        .create_study(StudyConfig::new("lifecycle-pruned-values"))
+        .unwrap();
+    let lifecycle = remote.trial_lifecycle().unwrap();
+    let ReservationOutcome::Created(reservation) = lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    else {
+        panic!("reservation")
+    };
+    let token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(1),
+            1,
+        ))
+        .unwrap();
+    let request = || TerminalRequest::new(token, TerminalOutcome::Pruned(Some(vec![0.7])));
+    let error = lifecycle
+        .terminal(request())
+        .expect_err("V4 cannot preserve values");
+    assert!(
+        matches!(error, Error::Unsupported(ref message) if message.contains("lifecycle") && message.contains("pruned objective values")),
+        "{error:?}"
+    );
+    let error = lifecycle
+        .terminal_with_intent(request(), FinalizationIntent::new())
+        .expect_err("V4 intent cannot preserve values");
+    assert!(matches!(error, Error::Unsupported(_)), "{error:?}");
+    let owner = lifecycle
+        .acquire_finalization(atune_core::storage::FinalizationAcquireRequest::new(study))
+        .unwrap();
+    let error = lifecycle
+        .terminal_with_intent_owned(owner, request(), FinalizationIntent::new())
+        .unwrap_err();
+    assert!(matches!(error, Error::Unsupported(_)), "{error:?}");
+    lifecycle.release_finalization(owner).unwrap();
+    assert_eq!(
+        backend.get_trial(TrialId::new(0)).unwrap().state,
+        TrialState::Running
+    );
+    lifecycle
+        .terminal(TerminalRequest::new(token, TerminalOutcome::Pruned(None)))
+        .unwrap();
+    assert_eq!(
+        remote.get_trial(TrialId::new(0)).unwrap().state,
+        TrialState::Pruned
+    );
+}
+
+#[test]
+fn value_bearing_pruned_import_refuses_v1_and_missing_capabilities_atomically() {
+    use atune_core::storage::AtomicImportStorage;
+    for version in [ImportPeer::V1, ImportPeer::Missing] {
+        let backend = Arc::new(MemStorage::new());
+        let server = EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).unwrap();
+        let proxy = FrameProxy::spawn_with_version(server.addr(), false, version).unwrap();
+        let remote = RemoteStorage::try_new(proxy.addr).unwrap();
+        let mut batch = small_multi_study_batch();
+        batch
+            .trials
+            .push(trial(1, ImportOutcome::Pruned(Some(vec![0.7]))));
+        let error = remote
+            .import_batch(&batch)
+            .expect_err("peer cannot keep the vector");
+        assert!(
+            matches!(error, Error::Unsupported(ref message) if message.contains("atomic-import V2")),
+            "{error:?}"
+        );
+        assert!(
+            backend
+                .study_catalog()
+                .unwrap()
+                .list_studies()
+                .unwrap()
+                .is_empty()
+        );
+        drop(remote);
+        assert_eq!(
+            proxy.finish().atomic_requests,
+            0,
+            "no staging frame may be sent"
+        );
+    }
+}
+
+#[test]
+fn v1_only_peer_keeps_all_legacy_import_outcomes() {
+    let backend = Arc::new(MemStorage::new());
+    let server = EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).unwrap();
+    let proxy = FrameProxy::spawn_with_version(server.addr(), false, ImportPeer::V1).unwrap();
+    let remote = RemoteStorage::try_new(proxy.addr).unwrap();
+    let batch = ImportBatch {
+        studies: vec![study("legacy-v1")],
+        trials: vec![
+            trial(0, ImportOutcome::Complete(vec![0.5])),
+            trial(0, ImportOutcome::Failed("source failure".to_owned())),
+            trial(0, ImportOutcome::Unfinished),
+            trial(0, ImportOutcome::Pruned(None)),
+        ],
+    };
+    let result = remote
+        .atomic_import()
+        .unwrap()
+        .import_batch(&batch)
+        .unwrap();
+    assert_eq!(result.outcomes, vec![ImportTrialOutcome::Committed; 4]);
+    for (index, state) in [
+        TrialState::Complete,
+        TrialState::Failed,
+        TrialState::Paused,
+        TrialState::Pruned,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for actual in [
+            backend.get_trial(TrialId::new(index as u64)).unwrap(),
+            remote.get_trial(TrialId::new(index as u64)).unwrap(),
+        ] {
+            assert_eq!(actual.state, state);
+            assert_eq!(actual.values, (index == 0).then_some(vec![0.5]));
+        }
+    }
+    drop(remote);
+    let counts = proxy.finish();
+    assert_eq!(counts.commits, 1);
+    assert_eq!(counts.chunks, 1);
+}
+
+#[test]
+fn pruned_values_count_toward_remote_staging_budget() {
+    let backend = Arc::new(MemStorage::new());
+    let config = ServeConfig::new().with_max_import_staging_bytes(6000);
+    let server = EmbeddedServer::spawn_with(Arc::<MemStorage>::clone(&backend), config).unwrap();
+    let remote = RemoteStorage::try_new(server.addr()).unwrap();
+    let mut source = study("staging-vector-budget");
+    source.config = source
+        .config
+        .with_directions(vec![atune_core::study::Direction::Minimize; 256])
+        .unwrap();
+    let batch = ImportBatch {
+        studies: vec![source],
+        trials: vec![trial(
+            0,
+            ImportOutcome::Pruned(Some(vec![1.234_567_890_123_456_7; 256])),
+        )],
+    };
+    let error = remote
+        .atomic_import()
+        .unwrap()
+        .import_batch(&batch)
+        .expect_err("vector exceeds staging budget");
+    assert!(
+        matches!(error, Error::ResourceLimit { ref resource, .. } if resource == "atomic import staging bytes"),
+        "{error:?}"
+    );
+    assert!(
+        backend
+            .study_catalog()
+            .unwrap()
+            .list_studies()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn v1_connection_refuses_unnegotiated_v2_frames() {
+    use super::wire::{
+        self, AtomicImportRequestEnvelope, AtomicImportToken, ResponseEnvelope, ServerHello,
+        WireError, WireResult,
+    };
+    let backend = Arc::new(MemStorage::new());
+    let server = EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).unwrap();
+    let stream = TcpStream::connect(server.addr()).unwrap();
+    stream.set_read_timeout(Some(PROXY_IO_TIMEOUT)).unwrap();
+    let mut reader = BufReader::new(stream);
+    write_raw_frame(
+        reader.get_ref(),
+        br#"{"atune_wire":5,"atomic_import":{"version":1}}"#,
+    )
+    .unwrap();
+    let hello: ServerHello = serde_json::from_slice(
+        &wire::read_frame(&mut reader, MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(hello.accepted);
+    assert_eq!(hello.atomic_import.unwrap().version, 1);
+    let request = RequestEnvelope {
+        seq: 1,
+        request_id: 1,
+        request: Request::AtomicImport {
+            request: AtomicImportRequestEnvelope::new(
+                AtomicImportV1Request::Chunk {
+                    session: AtomicImportToken::new(1, 1),
+                    studies: vec![study("unnegotiated")],
+                    trials: vec![trial(0, ImportOutcome::Pruned(Some(vec![0.7])))],
+                },
+                2,
+            ),
+        },
+    };
+    wire::write_frame(
+        reader.get_ref(),
+        &wire::RequestEnvelopeRef {
+            seq: request.seq,
+            request_id: request.request_id,
+            request: &request.request,
+        },
+    )
+    .unwrap();
+    let response: ResponseEnvelope = serde_json::from_slice(
+        &wire::read_frame(&mut reader, MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        matches!(response.result, WireResult::Err(WireError::Unsupported(ref message)) if message.contains("atomic-import V2"))
+    );
+    assert!(
+        backend
+            .study_catalog()
+            .unwrap()
+            .list_studies()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn remote_outbox_reads_project_value_bearing_pruned_terminals() {
+    use atune_core::id::WorkerId;
+    use atune_core::storage::{
+        ClaimRequest, ClaimTarget, FinalizationIntent, OutboxPageRequest, ReservationOutcome,
+        ReserveAndCreateRequest, SnapshotRequest, TerminalOutcome, TerminalRequest,
+    };
+    let backend = Arc::new(MemStorage::new());
+    let study = backend
+        .create_study(StudyConfig::new("local-pruned-outbox"))
+        .unwrap();
+    let lifecycle = backend.trial_lifecycle().unwrap();
+    let ReservationOutcome::Created(reservation) = lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    else {
+        panic!("reservation")
+    };
+    let token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(1),
+            1,
+        ))
+        .unwrap();
+    let key = lifecycle
+        .terminal_with_intent(
+            TerminalRequest::new(token, TerminalOutcome::Pruned(Some(vec![0.7]))),
+            FinalizationIntent::new(),
+        )
+        .unwrap();
+    let remote = RemoteStorage::try_new_embedded(backend).unwrap();
+    let lifecycle = remote.trial_lifecycle().unwrap();
+    // V4 has no pruned payload: every outbox read still answers, reporting the
+    // terminal as plain `Pruned`, so a remote drainer is never wedged.
+    let projected = |record: Option<atune_core::storage::OutboxRecord>| {
+        record.map(|record| (record.key, record.terminal))
+    };
+    let expected = Some((key, TerminalOutcome::Pruned(None)));
+    assert_eq!(projected(lifecycle.get_outbox(key).unwrap()), expected);
+    assert_eq!(
+        projected(lifecycle.list_outbox().unwrap().into_iter().next()),
+        expected
+    );
+    let page = lifecycle
+        .list_outbox_page(OutboxPageRequest::new_with_defaults(study))
+        .unwrap();
+    assert_eq!(
+        projected(page.items.into_iter().next().map(|item| item.record)),
+        expected
+    );
+    let snapshot = remote
+        .read_snapshot(&SnapshotRequest::new(study).with_outbox())
+        .unwrap();
+    assert_eq!(projected(snapshot.outboxes().first().cloned()), expected);
+    // The trial itself keeps the vector.
+    assert_eq!(
+        remote.get_trial(token.trial_id()).unwrap().values,
+        Some(vec![0.7])
+    );
 }

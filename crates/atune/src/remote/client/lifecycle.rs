@@ -282,6 +282,20 @@ impl RemoteStorage {
         self.lifecycle_call_for(request, OperationId::NONE)
     }
 
+    /// A lifecycle call whose only successful answer is `Unit`; `method`
+    /// names it in the unexpected-response error.
+    fn lifecycle_unit_call(
+        &self,
+        request: LifecycleV1Request,
+        correlation: OperationId,
+        method: &'static str,
+    ) -> Result<()> {
+        match self.lifecycle_call_for(request, correlation)? {
+            LifecycleV1Response::Unit => Ok(()),
+            _ => Err(super::unexpected(method)),
+        }
+    }
+
     /// [`lifecycle_call`](Self::lifecycle_call) carrying the caller's
     /// correlation id, so the server logs the same id the worker's own events
     /// carry and the two processes' records of one trial can be joined.
@@ -507,18 +521,12 @@ impl TrialLifecycleStorage for RemoteStorage {
 
     fn fenced_mutate(&self, request: FencedMutationRequest) -> Result<()> {
         let correlation = request.operation;
-        match self.lifecycle_call_for(request.try_into()?, correlation)? {
-            LifecycleV1Response::Unit => Ok(()),
-            _ => Err(super::unexpected("lifecycle.fenced_mutate")),
-        }
+        self.lifecycle_unit_call(request.try_into()?, correlation, "lifecycle.fenced_mutate")
     }
 
     fn terminal(&self, request: TerminalRequest) -> Result<()> {
         let correlation = request.operation;
-        match self.lifecycle_call_for(request.into(), correlation)? {
-            LifecycleV1Response::Unit => Ok(()),
-            _ => Err(super::unexpected("lifecycle.terminal")),
-        }
+        self.lifecycle_unit_call(request.try_into()?, correlation, "lifecycle.terminal")
     }
 
     fn terminal_with_intent(
@@ -527,7 +535,7 @@ impl TrialLifecycleStorage for RemoteStorage {
         intent: FinalizationIntent,
     ) -> Result<OutboxKey> {
         let correlation = request.operation;
-        match self.lifecycle_call_for((request, intent).into(), correlation)? {
+        match self.lifecycle_call_for((request, intent).try_into()?, correlation)? {
             LifecycleV1Response::OutboxKey(key) => Ok(key.into()),
             _ => Err(super::unexpected("lifecycle.terminal_with_intent")),
         }
@@ -544,7 +552,7 @@ impl TrialLifecycleStorage for RemoteStorage {
             LifecycleV1Request::TerminalWithIntentOwned {
                 owner: owner.into(),
                 token: request.token.into(),
-                outcome: request.outcome.into(),
+                outcome: request.outcome.try_into()?,
                 intent: intent.into(),
             },
             correlation,
@@ -665,10 +673,11 @@ impl TrialLifecycleStorage for RemoteStorage {
         request: OutboxEffectCompletion,
         operation: OperationId,
     ) -> Result<()> {
-        match self.lifecycle_call_for(request.into(), operation)? {
-            LifecycleV1Response::Unit => Ok(()),
-            _ => Err(super::unexpected("lifecycle.complete_outbox_effect")),
-        }
+        self.lifecycle_unit_call(
+            request.into(),
+            operation,
+            "lifecycle.complete_outbox_effect",
+        )
     }
 
     fn create_replacement(&self, effect: OutboxEffectKey) -> Result<ReplacementOutcome> {
@@ -695,9 +704,6 @@ impl TrialLifecycleStorage for RemoteStorage {
         request: FinalizedStateRequest,
         operation: OperationId,
     ) -> Result<()> {
-        match self.lifecycle_call_for(request.into(), operation)? {
-            LifecycleV1Response::Unit => Ok(()),
-            _ => Err(super::unexpected("lifecycle.put_finalized_state")),
-        }
+        self.lifecycle_unit_call(request.into(), operation, "lifecycle.put_finalized_state")
     }
 }

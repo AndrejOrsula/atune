@@ -6,13 +6,12 @@ use super::DEFAULT_PAGE_SESSION_TTL;
 use super::config::{DEFAULT_MAX_IMPORT_STAGING_BYTES, DEFAULT_MAX_IMPORT_STAGING_ENTRIES};
 use super::request_handlers;
 use super::{
-    Arc, AtomicImportCapability, AtomicImportRequestEnvelope, AtomicImportV1Request, BufReader,
-    CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER, ClientHello, ClientRole, ConnectionSlot,
-    FinalizationOwnershipCapability, FrameSeq, HANDSHAKE_TIMEOUT, ImportOwnerGuard,
-    ImportSessionCache, Instant, LifecycleCapability, LifecycleRequestEnvelope, MAX_FRAME_BYTES,
-    OutboxPagesCapability, PageSessionCache, REQUEST_ID_UNKNOWN, ReplayCoordinator, ReplayDecision,
-    Request, RequestEnvelope, ResponseEnvelopeRef, SEQ_UNKNOWN, ServerHello, Storage, TcpStream,
-    WIRE_VERSION, WireError, WireResult,
+    Arc, AtomicImportCapability, BufReader, CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER, ClientHello,
+    ClientRole, ConnectionSlot, FinalizationOwnershipCapability, FrameSeq, HANDSHAKE_TIMEOUT,
+    ImportOwnerGuard, ImportSessionCache, Instant, LifecycleCapability, LifecycleRequestEnvelope,
+    MAX_FRAME_BYTES, OutboxPagesCapability, PageSessionCache, REQUEST_ID_UNKNOWN,
+    ReplayCoordinator, ReplayDecision, Request, RequestEnvelope, ResponseEnvelopeRef, SEQ_UNKNOWN,
+    ServerHello, Storage, TcpStream, WIRE_VERSION, WireError, WireResult,
 };
 use crate::remote::wire::{self, StorageErrorEscapingCapability};
 
@@ -136,11 +135,7 @@ pub(super) fn handle_connection_with_import(
                 let method = request.method();
                 let atomic_import_commit = matches!(
                     &request,
-                    Request::AtomicImport {
-                        request: AtomicImportRequestEnvelope::AtomicImportV1(
-                            AtomicImportV1Request::Commit { .. }
-                        ),
-                    }
+                    Request::AtomicImport { request } if request.is_commit()
                 );
                 let started = Instant::now();
                 let response = dispatch_with_replay_capabilities(
@@ -249,7 +244,7 @@ pub(super) fn recover_request_id(bytes: &[u8]) -> u64 {
 pub(super) struct NegotiatedCapabilities {
     pub(super) lifecycle_v1: bool,
     pub(super) outbox_pages: bool,
-    pub(super) atomic_import_v1: bool,
+    pub(super) atomic_import_version: u32,
     pub(super) finalization_ownership_v1: bool,
     pub(super) storage_error_escaping_v1: bool,
     pub(super) role: ClientRole,
@@ -267,10 +262,63 @@ pub(super) fn handshake(
     handshake_with_capabilities(reader, backend_has_lifecycle, false, incarnation)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "explicit capability-version checks keep handshake rejection fail closed"
-)]
+/// The first optional capability the client advertised at a version this
+/// server cannot speak, as the error its rejected hello carries. Checks run in
+/// the hello's field order; `atomic_import_ok` is the negotiated range result.
+fn unsupported_capability(client: &ClientHello, atomic_import_ok: bool) -> Option<WireError> {
+    let mismatch = |param: &str, name: &str, version: u32| WireError::Incompatible {
+        param: format!("remote.{param}"),
+        reason: format!("client advertised unsupported {name} version {version}"),
+    };
+    let checks = [
+        client.lifecycle.map(|c| {
+            (
+                c.version == wire::LIFECYCLE_VERSION,
+                "lifecycle",
+                "lifecycle",
+                c.version,
+            )
+        }),
+        client.outbox_pages.map(|c| {
+            (
+                c.version == wire::OUTBOX_PAGES_VERSION,
+                "outbox_pages",
+                "outbox-pages",
+                c.version,
+            )
+        }),
+        client.atomic_import.map(|c| {
+            (
+                atomic_import_ok,
+                "atomic_import",
+                "atomic-import",
+                c.version,
+            )
+        }),
+        client.finalization_ownership.map(|c| {
+            (
+                c.version == wire::FINALIZATION_OWNERSHIP_VERSION,
+                "finalization_ownership",
+                "finalization-ownership",
+                c.version,
+            )
+        }),
+        client.storage_error_escaping.map(|c| {
+            (
+                c.version == wire::STORAGE_ERROR_ESCAPING_VERSION,
+                "storage_error_escaping",
+                "storage-error escaping",
+                c.version,
+            )
+        }),
+    ];
+    checks
+        .into_iter()
+        .flatten()
+        .find(|(supported, ..)| !supported)
+        .map(|(_, param, name, version)| mismatch(param, name, version))
+}
+
 pub(super) fn handshake_with_capabilities(
     reader: &mut BufReader<TcpStream>,
     backend_has_lifecycle: bool,
@@ -299,94 +347,11 @@ pub(super) fn handshake_with_capabilities(
         }
         return None;
     }
-    if let Some(capability) = client.lifecycle
-        && capability.version != wire::LIFECYCLE_VERSION
-    {
-        let hello = rejected_hello(
-            incarnation,
-            Some(WireError::Incompatible {
-                param: "remote.lifecycle".to_owned(),
-                reason: format!(
-                    "client advertised unsupported lifecycle version {}",
-                    capability.version
-                ),
-            }),
-        );
-        wire::set_io_deadline(reader.get_ref(), deadline);
-        if wire::write_frame_with_deadline(reader.get_ref(), &hello, deadline).is_err() {
-            return None;
-        }
-        return None;
-    }
-
-    if let Some(capability) = client.outbox_pages
-        && capability.version != wire::OUTBOX_PAGES_VERSION
-    {
-        let hello = rejected_hello(
-            incarnation,
-            Some(WireError::Incompatible {
-                param: "remote.outbox_pages".to_owned(),
-                reason: format!(
-                    "client advertised unsupported outbox-pages version {}",
-                    capability.version
-                ),
-            }),
-        );
-        wire::set_io_deadline(reader.get_ref(), deadline);
-        if wire::write_frame_with_deadline(reader.get_ref(), &hello, deadline).is_err() {
-            return None;
-        }
-        return None;
-    }
-
-    if let Some(capability) = client.atomic_import
-        && capability.version != wire::ATOMIC_IMPORT_VERSION
-    {
-        let hello = rejected_hello(
-            incarnation,
-            Some(WireError::Incompatible {
-                param: "remote.atomic_import".to_owned(),
-                reason: format!(
-                    "client advertised unsupported atomic-import version {}",
-                    capability.version
-                ),
-            }),
-        );
-        wire::set_io_deadline(reader.get_ref(), deadline);
-        let _ = wire::write_frame_with_deadline(reader.get_ref(), &hello, deadline);
-        return None;
-    }
-    if let Some(capability) = client.finalization_ownership
-        && capability.version != wire::FINALIZATION_OWNERSHIP_VERSION
-    {
-        let hello = rejected_hello(
-            incarnation,
-            Some(WireError::Incompatible {
-                param: "remote.finalization_ownership".to_owned(),
-                reason: format!(
-                    "client advertised unsupported finalization-ownership version {}",
-                    capability.version
-                ),
-            }),
-        );
-        wire::set_io_deadline(reader.get_ref(), deadline);
-        let _ = wire::write_frame_with_deadline(reader.get_ref(), &hello, deadline);
-        return None;
-    }
-
-    if let Some(capability) = client.storage_error_escaping
-        && capability.version != wire::STORAGE_ERROR_ESCAPING_VERSION
-    {
-        let hello = rejected_hello(
-            incarnation,
-            Some(WireError::Incompatible {
-                param: "remote.storage_error_escaping".to_owned(),
-                reason: format!(
-                    "client advertised unsupported storage-error escaping version {}",
-                    capability.version
-                ),
-            }),
-        );
+    let atomic_import = client
+        .atomic_import
+        .and_then(AtomicImportCapability::negotiate);
+    if let Some(error) = unsupported_capability(&client, atomic_import.is_some()) {
+        let hello = rejected_hello(incarnation, Some(error));
         wire::set_io_deadline(reader.get_ref(), deadline);
         let _ = wire::write_frame_with_deadline(reader.get_ref(), &hello, deadline);
         return None;
@@ -400,8 +365,7 @@ pub(super) fn handshake_with_capabilities(
         lifecycle,
         outbox_pages: (backend_has_lifecycle && client.outbox_pages.is_some())
             .then_some(OutboxPagesCapability::CURRENT),
-        atomic_import: (backend_has_atomic_import && client.atomic_import.is_some())
-            .then_some(AtomicImportCapability::CURRENT),
+        atomic_import: atomic_import.filter(|_| backend_has_atomic_import),
         finalization_ownership: (backend_has_lifecycle && client.finalization_ownership.is_some())
             .then_some(FinalizationOwnershipCapability::CURRENT),
         storage_error_escaping: client
@@ -420,7 +384,9 @@ pub(super) fn handshake_with_capabilities(
     Some(NegotiatedCapabilities {
         lifecycle_v1: negotiated,
         outbox_pages: backend_has_lifecycle && client.outbox_pages.is_some(),
-        atomic_import_v1: backend_has_atomic_import && client.atomic_import.is_some(),
+        atomic_import_version: hello
+            .atomic_import
+            .map_or(0, |capability| capability.version),
         finalization_ownership_v1: backend_has_lifecycle && client.finalization_ownership.is_some(),
         storage_error_escaping_v1: client.storage_error_escaping.is_some(),
         role: client.role,
@@ -481,7 +447,7 @@ pub(super) fn dispatch(backend: &dyn Storage, lifecycle_v1: bool, request: Reque
     let capabilities = NegotiatedCapabilities {
         lifecycle_v1,
         outbox_pages: true,
-        atomic_import_v1: true,
+        atomic_import_version: 1,
         finalization_ownership_v1: true,
         storage_error_escaping_v1: false,
         role: ClientRole::Writer,
@@ -508,7 +474,7 @@ pub(super) fn dispatch_with_replay(
     let capabilities = NegotiatedCapabilities {
         lifecycle_v1,
         outbox_pages: true,
-        atomic_import_v1: true,
+        atomic_import_version: 1,
         finalization_ownership_v1: true,
         storage_error_escaping_v1: false,
         role,

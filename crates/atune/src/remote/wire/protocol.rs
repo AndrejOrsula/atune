@@ -140,9 +140,7 @@ impl Request {
             Self::Sync { .. } => "sync",
             Self::GetTrial { .. } => "get_trial",
             Self::Snapshot { .. } => "read_snapshot",
-            Self::AtomicImport { request } => match request {
-                AtomicImportRequestEnvelope::AtomicImportV1(request) => request.method(),
-            },
+            Self::AtomicImport { request } => request.method(),
             Self::Lifecycle { envelope } => match envelope {
                 LifecycleRequestEnvelope::LifecycleV1(envelope) => envelope.request.method(),
             },

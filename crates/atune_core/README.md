@@ -52,6 +52,13 @@ Finalization admission, recovery fencing, callback timing, and at-least-once
 effects follow the [resume and fail-closed guidance](../../docs/howto/resume-and-scale.md).
 Keep callbacks short and external effects idempotent.
 
+A writable load normally drains pending finalization outboxes before returning.
+When recovery confirms another live claim owner, load can return with recovery
+deferred. The handle's next `ask` retries recovery and restores the stored sampler
+and scheduler state before sampling; it reports backpressure while that owner
+still holds the claim. Without `system`, a claim held at the first observation
+still refuses the load.
+
 ## Features
 
 | Feature | Default | Meaning |

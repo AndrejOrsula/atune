@@ -212,9 +212,12 @@ in Rust, `create_study(resource_unit="steps")` in Python — and cap a run with
 `Budget::with_fidelity_units(n)` in Rust or `study.optimize(objective,
 max_resource=n)` in Python. The Rust limit is on the study's total charge; the
 Python amount is added to what the study had already spent when the call began,
-as `n_trials` is. Both are cooperative: no trial starts once the charge reaches
-the limit, and the trial that crossed it finishes. An objective must `report`
-its steps to be charged at all.
+as `n_trials` is. Both are cooperative: once the charge reaches the limit, the
+study does not start fresh trials. Currently, queued and scheduler-requested
+resumes and durable replacements are served before that check, so repeated
+resumptions can exceed the charge limit; it is not a hard upper bound. A trial
+that crosses the limit finishes. An objective must `report` its steps to be
+charged at all.
 
 ## PB2, and when to reach for it
 

@@ -61,12 +61,14 @@ const POLL_EVERY: Duration = Duration::from_millis(250);
 /// How often the monitor samples every running trial's heartbeat.
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(1);
 /// How often the monitor prints a progress line.
-const PROGRESS_EVERY: Duration = Duration::from_secs(60);
+const PROGRESS_EVERY: Duration = Duration::from_mins(1);
 /// Intermediate reports per trial; the objective's sleep is split evenly.
 const STEPS: u32 = 3;
-/// The objective's shortest and longest sleep, in seconds.
-const MIN_SLEEP_SECS: f64 = 0.2;
-const MAX_SLEEP_SECS: f64 = 3.0;
+/// The objective's shortest and longest sleep, in seconds. The 100 s mean
+/// paces a day at about 55k trials, the scale of a long real study, so a
+/// default-limit journal must snapshot and compact through it.
+const MIN_SLEEP_SECS: f64 = 2.0;
+const MAX_SLEEP_SECS: f64 = 198.0;
 /// Share of trials the objective prunes after its second report, and share
 /// it fails after its last, so both finalization paths stay exercised.
 const PRUNE_SHARE: f64 = 0.05;
@@ -354,23 +356,27 @@ fn a_day_of_64_concurrent_trials_never_stalls() {
     );
     assert_eq!(watch.running, 0, "trials left running after the deadline");
     // Every slot finishes a trial at least every MAX_SLEEP_SECS when nothing
-    // stalls; half that rate is the floor, the MIN_SLEEP_SECS rate the ceiling.
+    // stalls; half that rate is the floor, the MIN_SLEEP_SECS rate (plus the
+    // first wave) the ceiling.
     let finished = watch.finished();
     assert!(watch.complete > 0, "no trial completed");
     assert!(
-        finished >= CONCURRENCY_U64 * secs / 6,
+        finished >= CONCURRENCY_U64 * secs / 396,
         "{finished} trials in {secs} s"
     );
     assert!(
-        finished <= CONCURRENCY_U64 * (secs * 5 + 1),
+        finished <= CONCURRENCY_U64 * (secs / 2 + 1),
         "{finished} trials in {secs} s"
     );
     assert!(
         elapsed >= Duration::from_secs(secs),
         "stopped early: {elapsed:?}"
     );
+    // The deadline stops new asks; a trial asked just before it still sleeps
+    // up to MAX_SLEEP_SECS, and finishing it may stall no longer than `STALL_LIMIT`.
     assert!(
-        elapsed <= Duration::from_secs(secs) + STALL_LIMIT,
+        elapsed
+            <= Duration::from_secs(secs) + Duration::from_secs_f64(MAX_SLEEP_SECS) + STALL_LIMIT,
         "overran the deadline: {elapsed:?}"
     );
 

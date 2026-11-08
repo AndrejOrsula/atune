@@ -576,3 +576,126 @@ for kind, path in zip(("journal", "rdb"), sys.argv[1:3]):
         checks.append(kind + ":" + name)
 print(json.dumps({"version": optuna.__version__, "checks": checks, "timezone": time.tzname[0], "forced_timezone": forced_timezone}))
 "#;
+
+/// Writes an Optuna 5.0.0 journal (path `argv[1]`) whose multi-objective study
+/// holds pruned trials with and without objective vectors.
+const PRUNED_VECTORS_SCRIPT: &str = r#"
+import sys
+import optuna
+from optuna.distributions import FloatDistribution
+from optuna.trial import TrialState, create_trial
+optuna.logging.set_verbosity(optuna.logging.CRITICAL)
+storage = optuna.storages.JournalStorage(
+    optuna.storages.journal.JournalFileBackend(sys.argv[1]))
+study = optuna.create_study(
+    study_name="pruned-vectors", directions=["minimize", "maximize"], storage=storage)
+x = FloatDistribution(0.0, 1.0)
+study.add_trial(create_trial(state=TrialState.PRUNED, values=[0.7, 3.0],
+    params={"x": 0.25}, distributions={"x": x}, intermediate_values={2: 0.55}))
+study.add_trial(create_trial(state=TrialState.PRUNED,
+    params={"x": 0.5}, distributions={"x": x}, intermediate_values={1: 0.4}))
+study.add_trial(create_trial(state=TrialState.COMPLETE, values=[1.0, 2.0],
+    params={"x": 0.75}, distributions={"x": x}))
+"#;
+
+/// Reads an Optuna RDB file (`argv[1]`, study `argv[2]`) and prints each
+/// trial's state, values and intermediate steps as JSON.
+const RDB_DUMP_SCRIPT: &str = r#"
+import json, os, sys
+import optuna
+optuna.logging.set_verbosity(optuna.logging.CRITICAL)
+study = optuna.load_study(study_name=sys.argv[2],
+    storage="sqlite:///" + os.path.abspath(sys.argv[1]))
+print(json.dumps({"trials": [
+    {"state": t.state.name, "values": t.values,
+     "intermediate_values": {str(k): v for k, v in t.intermediate_values.items()}}
+    for t in study.get_trials(deepcopy=False)]}))
+"#;
+
+/// /: a multi-objective pruned trial's objective vector survives a
+/// real Optuna 5.0.0 journal, atune's import into a durable journal, and
+/// atune's journal and RDB exports read back by Optuna 5.0.0. A pruned trial
+/// without values keeps none in atune and exports as Optuna's own `tell` would.
+#[test]
+#[ignore = "requires Optuna 5.0.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
+fn optuna_5_0_pruned_objective_vectors_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.optuna.log");
+    let status = Command::new(interop_support::pinned_python())
+        .arg("-c")
+        .arg(PRUNED_VECTORS_SCRIPT)
+        .arg(&source)
+        .status()
+        .expect("run python3");
+    assert!(status.success(), "python failed to write the journal");
+
+    let atj = dir.path().join("imported.atj");
+    {
+        let storage = JournalStorage::try_new(&atj).unwrap();
+        let text = std::fs::read(&source).unwrap();
+        let report = optuna_compat::import_journal(std::io::Cursor::new(text), &storage).unwrap();
+        assert_eq!((report.studies, report.trials), (1, 3));
+    }
+    let study = load(&atj);
+    let view = study.snapshot().view();
+    let mut trials: Vec<FrozenTrial> = view.all().cloned().collect();
+    trials.sort_by_key(|trial| trial.number.get());
+    let atune: Vec<_> = trials
+        .iter()
+        .map(|trial| (trial.state, trial.values.clone()))
+        .collect();
+    assert_eq!(
+        atune,
+        vec![
+            (TrialState::Pruned, Some(vec![0.7, 3.0])),
+            (TrialState::Pruned, None),
+            (TrialState::Complete, Some(vec![1.0, 2.0])),
+        ]
+    );
+
+    // A pruned trial without values exports its last intermediate as its
+    // value, exactly as Optuna 5.0.0's own `tell` registers one
+    // (`optuna/study/_tell.py`), whatever the objective count.
+    let expected = serde_json::json!([
+        {"state": "PRUNED", "values": [0.7, 3.0], "intermediate_values": {"2": 0.55}},
+        {"state": "PRUNED", "values": [0.4], "intermediate_values": {"1": 0.4}},
+        {"state": "COMPLETE", "values": [1.0, 2.0], "intermediate_values": {}},
+    ]);
+    let pick = |dump: &Value| -> Value {
+        dump["trials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|trial| {
+                serde_json::json!({
+                    "state": trial["state"],
+                    "values": trial["values"],
+                    "intermediate_values": trial["intermediate_values"],
+                })
+            })
+            .collect()
+    };
+
+    let journal = dir.path().join("export.optuna.log");
+    let mut file = std::fs::File::create(&journal).unwrap();
+    optuna_compat::export_reader(&study, &mut file).unwrap();
+    drop(file);
+    assert_eq!(pick(&optuna_dump(&journal, "pruned-vectors")), expected);
+
+    let rdb = dir.path().join("export.db");
+    optuna_compat::export_reader_rdb(&study, &rdb).unwrap();
+    let output = Command::new(interop_support::pinned_python())
+        .arg("-c")
+        .arg(RDB_DUMP_SCRIPT)
+        .arg(&rdb)
+        .arg("pruned-vectors")
+        .output()
+        .expect("run python3");
+    assert!(
+        output.status.success(),
+        "python failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let dump: Value = serde_json::from_slice(&output.stdout).expect("python emitted JSON");
+    assert_eq!(pick(&dump), expected);
+}

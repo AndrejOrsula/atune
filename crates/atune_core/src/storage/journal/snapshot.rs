@@ -45,12 +45,15 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The snapshot format version this build writes.
-pub(super) const SNAPSHOT_VERSION: u32 = 5;
+pub(super) const SNAPSHOT_VERSION: u32 = 8;
+
+/// State documents without value-bearing pruning retain the v7-era format.
+pub(super) const DEFAULT_SNAPSHOT_VERSION: u32 = 5;
 
 /// The oldest snapshot format still used. Formats 1-4 carry no
 /// [`chain_hash`](Snapshot::chain_hash), so nothing ties their state to this
 /// stream; they are ignored, which costs one full replay, and the next
-/// snapshot is written at format 5.
+/// snapshot is written at format 5, or 8 for pruned values.
 const MIN_SNAPSHOT_VERSION: u32 = 5;
 
 /// A whole replayed state, as of a known position in the log.
@@ -77,6 +80,31 @@ pub(super) struct Snapshot {
     pub state: StateRepr,
 }
 
+/// Version and identity, decoded before interpreting a state document.
+#[derive(Deserialize)]
+struct SnapshotEnvelope {
+    format: u32,
+    journal_header: String,
+}
+
+/// Refuses this journal's snapshot when its format is newer than this build reads.
+///
+/// The envelope is inspected before the state grammar is decoded, because a
+/// newer grammar may not parse at all and would otherwise be ignored silently.
+fn check_envelope_format(bytes: &[u8], journal_header: &str, path: &Path) -> Result<()> {
+    match serde_json::from_slice::<SnapshotEnvelope>(bytes) {
+        Ok(envelope) if envelope.journal_header == journal_header => {
+            super::record::check_format_version(
+                envelope.format,
+                SNAPSHOT_VERSION,
+                "<journal snapshot>",
+                &format!("journal snapshot {}", path.display()),
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Reads the snapshot at `path`, if there is a usable one.
 ///
 /// A missing, unreadable or unparsable snapshot is `None`, not an error: the
@@ -84,6 +112,7 @@ pub(super) struct Snapshot {
 /// went bad would be the wrong trade.
 /// Reads the snapshot with finite byte and decoded-collection admission.
 ///
+/// A matching cache with a newer format is a typed incompatibility.
 /// Small corrupt or unreadable cache files retain the historical fallback to
 /// full journal replay.  A file that exceeds the configured snapshot budget is
 /// different: it is a typed refusal, so a forged or unexpectedly large cache
@@ -97,23 +126,24 @@ pub(super) fn load_with_limits(
     let Ok(mut file) = std::fs::File::open(path) else {
         return Ok(None);
     };
-    let bytes = match admission::read_bytes_limited(
+    let Some(bytes) = admitted(admission::read_bytes_limited(
         &mut file,
         limits.snapshot_bytes,
         admission::SNAPSHOT_BYTES_RESOURCE,
-    ) {
-        Ok(bytes) => bytes,
-        Err(error) if !is_resource_limit(&error) => return Ok(None),
-        Err(error) => return Err(error),
+    ))?
+    else {
+        return Ok(None);
     };
-    if let Err(error) =
-        admission::check_json_collection_budget(&bytes, limits.records, admission::RECORDS_RESOURCE)
+    if admitted(admission::check_json_collection_budget(
+        &bytes,
+        limits.record_entries,
+        admission::RECORD_ENTRIES_RESOURCE,
+    ))?
+    .is_none()
     {
-        if is_resource_limit(&error) {
-            return Err(error);
-        }
         return Ok(None);
     }
+    check_envelope_format(&bytes, journal_header, path)?;
     let Ok(snapshot) = serde_json::from_slice::<Snapshot>(&bytes) else {
         return Ok(None);
     };
@@ -156,8 +186,17 @@ pub(super) fn store_with_limits(
         admission::SNAPSHOT_BYTES_RESOURCE,
         limits.snapshot_bytes,
     )?;
-    admission::check_json_collection_budget(&bytes, limits.records, admission::RECORDS_RESOURCE)?;
+    admission::check_json_collection_budget(
+        &bytes,
+        limits.record_entries,
+        admission::RECORD_ENTRIES_RESOURCE,
+    )?;
 
+    publish(path, &temp, &bytes)
+}
+
+/// Stages `bytes` at `temp`, syncs them, and renames them onto `path`.
+fn publish(path: &Path, temp: &Path, bytes: &[u8]) -> Result<()> {
     // `create_new` never opens through an existing name, so a symlink planted
     // at the staging path cannot redirect the write onto its target.
     // An existing entry, a leftover of an interrupted write at this position
@@ -168,17 +207,17 @@ pub(super) fn store_with_limits(
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&temp)
+            .open(temp)
     };
     let mut file = match create() {
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            std::fs::remove_file(&temp).and_then(|()| create())
+            std::fs::remove_file(temp).and_then(|()| create())
         }
         created => created,
     }
     .map_err(|err| Error::Storage(format!("journal snapshot {}: {err}", temp.display())))?;
     let write = |file: &mut std::fs::File| -> std::io::Result<()> {
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         // Durable *before* the rename, so the rename can never publish a file
         // whose contents are still in flight.
         file.sync_all()
@@ -186,14 +225,14 @@ pub(super) fn store_with_limits(
     let written = write(&mut file);
     drop(file);
     if let Err(err) = written {
-        let _ = std::fs::remove_file(&temp);
+        let _ = std::fs::remove_file(temp);
         return Err(Error::Storage(format!(
             "journal snapshot {}: {err}",
             temp.display()
         )));
     }
-    std::fs::rename(&temp, path).map_err(|err| {
-        let _ = std::fs::remove_file(&temp);
+    std::fs::rename(temp, path).map_err(|err| {
+        let _ = std::fs::remove_file(temp);
         Error::Storage(format!(
             "journal snapshot {}: publishing: {err}",
             path.display()
@@ -206,6 +245,16 @@ pub(super) fn store_with_limits(
     // slow cache would be the worse trade. See `super::durable_dir`.
     let _ = super::durable_dir::sync_containing_dir(path);
     Ok(())
+}
+
+/// A cache read's outcome: a resource limit stays a typed refusal, any other
+/// failure is a cache miss that falls back to full replay.
+fn admitted<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if is_resource_limit(&error) => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 fn is_resource_limit(error: &Error) -> bool {

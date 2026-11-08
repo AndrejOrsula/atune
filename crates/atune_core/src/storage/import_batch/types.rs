@@ -2,7 +2,7 @@ use crate::attrs::UserAttrs;
 use crate::error::Result;
 use crate::id::StudyId;
 use crate::storage::ParamWrite;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// One serializable, fully staged import.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -43,16 +43,62 @@ pub struct ImportTrial {
 }
 
 /// Terminal state represented by a staged import trial.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Serialization retains the legacy V1 import grammar, which has no pruned
+/// objective vector. Remote atomic-import V2 uses a separate value-bearing DTO;
+/// V1-only peers refuse such batches before sending any request.
+#[derive(Debug, Clone, PartialEq)]
 pub enum ImportOutcome {
     /// Record final objective values and complete the trial.
-    Complete(#[serde(with = "super::serialization::json_f64_vec")] Vec<f64>),
-    /// Preserve accepted intermediates and leave a pruned terminal trial.
-    Pruned,
+    Complete(Vec<f64>),
+    /// Preserve accepted intermediates and optional final objective values.
+    /// Supplied values must match the study's objective arity.
+    Pruned(Option<Vec<f64>>),
     /// Record the failure reason and leave a failed terminal trial.
     Failed(String),
     /// Preserve the trial as paused, without terminal objective values.
     Unfinished,
+}
+
+impl Serialize for ImportOutcome {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        // Keep the original V1 bytes. Value-bearing remote imports use the
+        // negotiated V2 DTO instead of this legacy outcome encoding.
+        #[derive(Serialize)]
+        #[serde(rename = "ImportOutcome")]
+        enum Legacy<'a> {
+            Complete(#[serde(with = "super::serialization::json_f64_vec")] &'a [f64]),
+            Pruned,
+            Failed(&'a str),
+            Unfinished,
+        }
+        match self {
+            Self::Complete(values) => Legacy::Complete(values),
+            Self::Pruned(_) => Legacy::Pruned,
+            Self::Failed(reason) => Legacy::Failed(reason),
+            Self::Unfinished => Legacy::Unfinished,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ImportOutcome {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "ImportOutcome")]
+        enum Legacy {
+            Complete(#[serde(with = "super::serialization::json_f64_vec")] Vec<f64>),
+            Pruned,
+            Failed(String),
+            Unfinished,
+        }
+        Ok(match Legacy::deserialize(deserializer)? {
+            Legacy::Complete(values) => Self::Complete(values),
+            Legacy::Pruned => Self::Pruned(None),
+            Legacy::Failed(reason) => Self::Failed(reason),
+            Legacy::Unfinished => Self::Unfinished,
+        })
+    }
 }
 
 /// Outcome for one staged trial in an [`ImportBatchResult`].

@@ -61,10 +61,8 @@ allow = [
     # dependency) is Zlib-licensed: a permissive, OSI-approved, FSF-free license
     # with no binary-attribution burden, in the same class as MIT/BSD.
     "Zlib", # https://spdx.org/licenses/Zlib.html
-    # The four below all arrive through `atune_gui` (`publish = false`), which
-    # was added without extending this list — so `cargo deny check licenses`,
-    # and therefore the whole `deny` CI job, has been red since then. Each is
-    # permissive and in the same class as the entries above.
+    # These GUI dependency licenses are permissive and in the same class as the
+    # entries above.
     #
     # `libloading` (dlib → wayland-sys → glutin → eframe) is ISC: the two-clause
     # BSD text with one redundant sentence removed, OSI-approved and FSF-free.

@@ -1,10 +1,10 @@
 //! The on-disk record format: one JSON object per line.
 //!
 //! The virtual journal stream begins with a [`Header`], followed by JSON Lines
-//! [`OpRecord`] values. V1-v5 store that stream directly; v6 and v7 store
+//! [`OpRecord`] values. V1-v5 store that stream directly; v6-v8 store
 //! operations in checksummed immutable extents and publish a bounded tip head.
 //! Physical data files may contain unpublished tails, so a raw `grep` is not a
-//! committed-history query. A compacted v7 journal's stream starts over at an
+//! committed-history query. A compacted v7/v8 journal's stream starts over at an
 //! [`Op::Base`] record that carries the whole state the compacted records built.
 //!
 //! # Why the floats are special
@@ -33,7 +33,7 @@ use std::collections::BTreeMap;
 use super::admission::{self, JournalLimits};
 use super::state::StateRepr;
 
-/// The journal format version this build writes.
+/// The newest journal format version this build understands.
 ///
 /// Bumping it is a breaking change to the on-disk format; a journal whose
 /// header carries a *higher* version is refused rather than guessed at.
@@ -75,7 +75,33 @@ use super::state::StateRepr;
 ///   framing is v6's. A v6 journal keeps its header until its first
 ///   compaction, so older builds read it until then; new journals and
 ///   migrated v1-v5 journals are v7.
-pub(super) const FORMAT_VERSION: u32 = 7;
+/// - **v8**: pruned terminals can carry optional objective values.
+///   Only value-bearing pruning raises the header, atomically with its first
+///   records. Other journals retain v7 output. v8 compaction bases and snapshot
+///   format 8 preserve both trial and outbox values; v7 readers refuse the
+///   journal header. All older journals remain readable.
+pub(super) const FORMAT_VERSION: u32 = 8;
+
+/// Ordinary journals retain the v7 grammar and bytes.
+pub(super) const DEFAULT_FORMAT_VERSION: u32 = 7;
+
+/// The existing typed newer-format refusal, shared by headers and state documents.
+pub(super) fn check_format_version(
+    format: u32,
+    supported: u32,
+    param: &str,
+    source: &str,
+) -> Result<()> {
+    if format > supported {
+        return Err(Error::Incompatible {
+            param: param.into(),
+            reason: format!(
+                "{source}: format version {format} was written by a newer atune; this build understands up to {supported}"
+            ),
+        });
+    }
+    Ok(())
+}
 
 /// The first format stored as extents behind a bounded head (v6). Older
 /// formats are one JSON Lines stream in the canonical file.
@@ -333,8 +359,12 @@ pub(super) enum TerminalOutcomeOp {
         /// The values, one per study direction.
         values: Vec<JsonF64>,
     },
-    /// Prune while retaining intermediate reports.
-    Pruned,
+    /// Prune while retaining intermediate reports and optional objectives (v8).
+    Pruned {
+        /// Optional imported objectives; present only behind a v8 header.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        values: Option<Vec<JsonF64>>,
+    },
     /// Fail with a durable reason.
     Failed {
         /// The failure reason.
@@ -342,9 +372,53 @@ pub(super) enum TerminalOutcomeOp {
     },
 }
 
+impl From<crate::storage::TerminalOutcome> for TerminalOutcomeOp {
+    fn from(outcome: crate::storage::TerminalOutcome) -> Self {
+        use crate::storage::TerminalOutcome;
+        match outcome {
+            TerminalOutcome::Complete(values) => Self::Complete {
+                values: JsonF64::wrap_all(&values),
+            },
+            TerminalOutcome::Pruned(values) => Self::Pruned {
+                values: values.as_deref().map(JsonF64::wrap_all),
+            },
+            TerminalOutcome::Failed(reason) => Self::Failed { reason },
+        }
+    }
+}
+
+impl From<&TerminalOutcomeOp> for crate::storage::TerminalOutcome {
+    fn from(outcome: &TerminalOutcomeOp) -> Self {
+        match outcome {
+            TerminalOutcomeOp::Complete { values } => Self::Complete(JsonF64::unwrap_all(values)),
+            TerminalOutcomeOp::Pruned { values } => {
+                Self::Pruned(values.as_deref().map(JsonF64::unwrap_all))
+            }
+            TerminalOutcomeOp::Failed { reason } => Self::Failed(reason.clone()),
+        }
+    }
+}
+
 // =========================================================================
 // lines
 // =========================================================================
+
+impl Op {
+    /// Minimum header version required by this payload.
+    pub(super) fn format(&self) -> u32 {
+        if matches!(
+            self,
+            Self::LifecycleTerminal {
+                outcome: TerminalOutcomeOp::Pruned { values: Some(_) },
+                ..
+            }
+        ) {
+            FORMAT_VERSION
+        } else {
+            FIRST_EXTENT_FORMAT
+        }
+    }
+}
 
 /// One line of a journal.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,7 +437,7 @@ pub(super) enum Line {
 /// anything else.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Header {
-    /// The on-disk format version — [`FORMAT_VERSION`] when this build wrote it.
+    /// The on-disk format version: v7 by default, v8 after value-bearing pruning.
     pub format: u32,
     /// The `atune_core` version that created the journal, for forensics.
     pub atune: String,
@@ -380,7 +454,7 @@ impl Header {
     /// The header this build writes.
     pub(super) fn new(created_at_millis: u64, created_by: WorkerId) -> Self {
         Self {
-            format: FORMAT_VERSION,
+            format: DEFAULT_FORMAT_VERSION,
             atune: env!("CARGO_PKG_VERSION").to_owned(),
             created_at_millis,
             created_by,

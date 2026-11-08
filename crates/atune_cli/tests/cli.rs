@@ -1620,8 +1620,10 @@ fn journal_caps_reach_the_writer_and_every_reader() {
             "1",
             "--param",
             "x=uniform(0,1)",
-            "--journal-max-records",
-            "16",
+            // A records cap now compacts; a byte cap whose half
+            // cannot hold the compacted state still stops the writer.
+            "--journal-max-bytes",
+            "4096",
             "--",
             &child(),
             "--x={x}",
@@ -1630,7 +1632,7 @@ fn journal_caps_reach_the_writer_and_every_reader() {
         .expect("run atune run");
     let stderr = String::from_utf8_lossy(&capped.stderr);
     assert!(!capped.status.success(), "the capped run stops: {stderr}");
-    assert!(stderr.contains("journal records"), "{stderr}");
+    assert!(stderr.contains("journal bytes"), "{stderr}");
     let written = trials_json(&study).len();
     assert!(
         (1..12).contains(&written),
@@ -1657,8 +1659,8 @@ fn journal_caps_reach_the_writer_and_every_reader() {
             &study,
             "--format",
             "json",
-            "--journal-max-records",
-            "4096",
+            "--journal-max-bytes",
+            "8192",
         ])
         .output()
         .expect("run atune trials");

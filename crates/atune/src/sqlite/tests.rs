@@ -1508,7 +1508,7 @@ fn outbox_and_replacement_identity_include_worker() {
     storage
         .trial_lifecycle()
         .unwrap()
-        .terminal(TerminalRequest::new(token, TerminalOutcome::Pruned))
+        .terminal(TerminalRequest::new(token, TerminalOutcome::Pruned(None)))
         .unwrap();
     let first_key = OutboxKey::from_token(token);
     let second_key = OutboxKey::new(first_key.trial_id(), WorkerId::new(22), first_key.epoch());
@@ -1673,7 +1673,7 @@ fn insert_v5_completed_outbox(
             rusqlite::params![
                 encode::to_i64(trial.get()),
                 encode::to_i64(epoch),
-                serde_json::to_string(&TerminalOutcome::Pruned).unwrap(),
+                serde_json::to_string(&TerminalOutcome::Pruned(None)).unwrap(),
                 serde_json::to_string(intent).unwrap(),
                 serde_json::to_string(&completed).unwrap(),
                 encode::to_i64(worker.get()),
@@ -1783,7 +1783,7 @@ fn v5_migration_normalizes_completed_replacement_owner_and_recovery_finishes() {
                 encode::to_i64(trial.get()),
                 encode::to_i64(epoch),
                 "effects",
-                serde_json::to_string(&TerminalOutcome::Pruned).unwrap(),
+                serde_json::to_string(&TerminalOutcome::Pruned(None)).unwrap(),
                 serde_json::to_string(&intent).unwrap(),
                 serde_json::to_string(&legacy_completed).unwrap(),
                 encode::to_i64(worker.get()),
@@ -1990,7 +1990,7 @@ fn v5_migration_rejects_malformed_or_mismatched_completed_effect_keys() {
                  VALUES (?1, 4, 'effects', ?2, ?3, ?4, 7)",
                 rusqlite::params![
                     encode::to_i64(trial.get()),
-                    serde_json::to_string(&TerminalOutcome::Pruned).unwrap(),
+                    serde_json::to_string(&TerminalOutcome::Pruned(None)).unwrap(),
                     serde_json::to_string(&intent).unwrap(),
                     completed,
                 ],
@@ -3855,4 +3855,246 @@ fn a_batched_renewal_is_one_commit() {
         batched > 0 && batched * 2 <= one_by_one,
         "{batched} WAL frames for the batch, {one_by_one} one by one"
     );
+}
+
+fn multi_objective_config(name: &str) -> StudyConfig {
+    StudyConfig::new(name)
+        .with_directions([
+            atune_core::study::Direction::Minimize,
+            atune_core::study::Direction::Maximize,
+        ])
+        .unwrap()
+}
+
+fn write_pruned_terminal(
+    storage: &SqliteStorage,
+    study: StudyId,
+    values: Option<Vec<f64>>,
+    owned: bool,
+    intermediates: &[(u64, Vec<f64>)],
+) -> TrialId {
+    let token = sqlite_claim(storage, sqlite_reservation(storage, study, 100));
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    for (step, values) in intermediates {
+        lifecycle
+            .fenced_mutate(FencedMutationRequest::new(
+                token,
+                FencedMutation::Report {
+                    step: *step,
+                    values: values.clone(),
+                },
+            ))
+            .unwrap();
+    }
+    let request = TerminalRequest::new(token, TerminalOutcome::Pruned(values));
+    if owned {
+        let finalizer = lifecycle
+            .acquire_finalization(FinalizationAcquireRequest::new(study))
+            .unwrap();
+        lifecycle
+            .terminal_with_intent_owned(finalizer, request, FinalizationIntent::default())
+            .unwrap();
+        lifecycle.release_finalization(finalizer).unwrap();
+    } else {
+        lifecycle.terminal(request).unwrap();
+    }
+    token.trial_id()
+}
+
+fn assert_pruned_terminal_reopens(values: Option<&[f64]>) {
+    let bits = |values: Option<&[f64]>| {
+        values.map(|values| {
+            values
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        })
+    };
+    for owned in [false, true] {
+        for has_intermediates in [false, true] {
+            let (_dir, path) = lifecycle_temp_path("pruned-values");
+            let intermediates = if has_intermediates {
+                vec![(2, vec![0.55, 4.0])]
+            } else {
+                vec![]
+            };
+            let trial = {
+                let storage = SqliteStorage::try_new(&path).unwrap();
+                let study = storage
+                    .create_study(multi_objective_config("pruned"))
+                    .unwrap();
+                write_pruned_terminal(
+                    &storage,
+                    study,
+                    values.map(<[f64]>::to_vec),
+                    owned,
+                    &intermediates,
+                )
+            };
+            let storage = SqliteStorage::try_new(&path).unwrap();
+            let frozen = storage.get_trial(trial).unwrap();
+            assert_eq!(frozen.state, TrialState::Pruned);
+            assert_eq!(frozen.intermediates, intermediates);
+            assert_eq!(bits(frozen.values.as_deref()), bits(values));
+            let records = storage.trial_lifecycle().unwrap().list_outbox().unwrap();
+            let TerminalOutcome::Pruned(outbox_values) = &records[0].terminal else {
+                panic!("expected a pruned outbox terminal")
+            };
+            assert_eq!(bits(outbox_values.as_deref()), bits(values));
+        }
+    }
+}
+
+#[test]
+fn pruned_terminal_values_survive_reopen() {
+    for values in [
+        vec![0.7, 3.0],
+        vec![-0.0, f64::INFINITY],
+        vec![f64::NAN, f64::NEG_INFINITY],
+    ] {
+        assert_pruned_terminal_reopens(Some(&values));
+    }
+}
+
+#[test]
+fn pruned_terminal_without_values_stays_none_after_reopen() {
+    assert_pruned_terminal_reopens(None);
+}
+
+#[cfg(feature = "optuna-compat")]
+#[test]
+fn optuna_pruned_vectors_survive_sqlite_reopen_with_and_without_intermediates() {
+    for has_values in [false, true] {
+        for has_intermediates in [false, true] {
+            for template in [false, true] {
+                let (_dir, path) = lifecycle_temp_path("optuna-pruned");
+                let values = if has_values { "[0.7,3.0]" } else { "null" };
+                let intermediate = if has_intermediates {
+                    r#"{"2":0.55}"#
+                } else {
+                    "{}"
+                };
+                let trial = if template {
+                    format!(
+                        r#"{{"op_code":4,"study_id":0,"state":2,"value":null,"values":{values},"distributions":{{}},"params":{{}},"user_attrs":{{}},"system_attrs":{{}},"intermediate_values":{intermediate}}}"#
+                    )
+                } else {
+                    let report = if has_intermediates {
+                        r#"{"op_code":7,"trial_id":0,"step":2,"intermediate_value":0.55}"#
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "{{\"op_code\":4,\"study_id\":0}}\n{report}\n{{\"op_code\":6,\"trial_id\":0,\"state\":2,\"values\":{values}}}"
+                    )
+                };
+                let text = format!(
+                    "{{\"op_code\":0,\"study_name\":\"pruned\",\"directions\":[1,2]}}\n{trial}\n"
+                );
+                {
+                    let storage = SqliteStorage::try_new(&path).unwrap();
+                    let report =
+                        crate::optuna_compat::import_journal(std::io::Cursor::new(text), &storage)
+                            .unwrap();
+                    assert_eq!(report.committed, 1);
+                    assert_eq!(report.incompatible, 0);
+                }
+                let storage = SqliteStorage::try_new(&path).unwrap();
+                let trial = storage.get_trial(TrialId::new(1)).unwrap();
+                assert_eq!(trial.state, TrialState::Pruned);
+                assert_eq!(
+                    trial.intermediates,
+                    if has_intermediates {
+                        vec![(2, vec![0.55])]
+                    } else {
+                        vec![]
+                    }
+                );
+                assert_eq!(trial.values, has_values.then(|| vec![0.7, 3.0]));
+            }
+        }
+    }
+}
+
+#[test]
+fn v7_migration_keeps_all_rows_and_allows_pruned_vectors() {
+    let (_dir, path) = lifecycle_temp_path("v7-migration");
+    let (study, completed, before) = {
+        let storage = SqliteStorage::try_new(&path).unwrap();
+        let study = storage
+            .create_study(multi_objective_config("legacy-v7"))
+            .unwrap();
+        storage
+            .set_study_user_attr(study, "source", serde_json::json!("v7"))
+            .unwrap();
+        sqlite_seed_seams(&storage, study);
+        let token = sqlite_claim(&storage, sqlite_reservation(&storage, study, 100));
+        let lifecycle = storage.trial_lifecycle().unwrap();
+        lifecycle
+            .fenced_mutate(FencedMutationRequest::new(
+                token,
+                FencedMutation::Report {
+                    step: 1,
+                    values: vec![1.0, 2.0],
+                },
+            ))
+            .unwrap();
+        lifecycle
+            .terminal(TerminalRequest::new(
+                token,
+                TerminalOutcome::Complete(vec![0.25, 3.0]),
+            ))
+            .unwrap();
+        storage
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE atune_meta SET value = '7' WHERE key = 'schema_version';
+             PRAGMA user_version = 7;",
+            )
+            .unwrap();
+        let before = sqlite_table_dump(&storage);
+        (study, storage.get_trial(token.trial_id()).unwrap(), before)
+    };
+    assert_eq!(SqliteStorage::schema_version(&path).unwrap(), Some(7));
+    let storage = SqliteStorage::try_new(&path).unwrap();
+    assert_eq!(SqliteStorage::schema_version(&path).unwrap(), Some(8));
+    assert_eq!(storage.get_trial(completed.id).unwrap(), completed);
+    let data_rows = |rows: Vec<(String, Vec<Vec<Value>>)>| {
+        rows.into_iter()
+            .filter(|(name, _)| name != "atune_meta")
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(data_rows(sqlite_table_dump(&storage)), data_rows(before));
+    let mirrored: String = storage
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT value FROM atune_meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(mirrored, "8");
+    let trial = write_pruned_terminal(&storage, study, Some(vec![0.7, 3.0]), false, &[]);
+    drop(storage);
+    let storage = SqliteStorage::try_new(&path).unwrap();
+    assert_eq!(
+        storage.get_trial(trial).unwrap().values,
+        Some(vec![0.7, 3.0])
+    );
+    assert_eq!(storage.get_trial(trial).unwrap().state, TrialState::Pruned);
+}
+
+#[test]
+fn v7_version_gate_refuses_a_v8_database_without_writing() {
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
+    let before = sqlite_table_dump(&storage);
+    let conn = storage.lock().unwrap();
+    let found = super::schema::version_of(&conn).unwrap();
+    let error = super::schema::check_supported_version(found, 7).unwrap_err();
+    assert!(matches!(error, Error::Storage(message)
+        if message.contains("version 8") && message.contains("version 7")));
+    drop(conn);
+    assert_eq!(sqlite_table_dump(&storage), before);
 }

@@ -855,10 +855,10 @@ fn terminal_and_stale_intents_preserve_duplicate_ids_for_core_conflict() {
             .with_effect(OutboxEffectIntent::new_with_resume(7, target.trial_id()))
     };
 
-    let terminal_request = LifecycleV1Request::from((
+    let terminal_request = LifecycleV1Request::try_from((
         TerminalRequest::new(source, TerminalOutcome::Failed("duplicate".to_owned())),
         duplicate_intent(),
-    ));
+    )).unwrap();
     let terminal_error = execute_lifecycle(
         &backend,
         LifecycleRequestEnvelope::LifecycleV1(LifecycleV1RequestEnvelope {

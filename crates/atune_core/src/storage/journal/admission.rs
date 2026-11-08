@@ -20,12 +20,13 @@ pub(super) const DEFAULT_MAX_JOURNAL_BYTES: usize = 128 * 1024 * 1024;
 /// The default maximum encoded bytes in one snapshot side file.
 pub(super) const DEFAULT_MAX_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
 
-/// The default maximum number of decoded Journal operation records or snapshot
-/// collection entries.
+/// The default maximum number of decoded Journal operation records.
 pub(super) const DEFAULT_MAX_RECORDS: usize = 1_048_576;
 
-/// The default maximum number of decoded JSON array/map entries in one line.
-pub(super) const DEFAULT_MAX_RECORD_ENTRIES: usize = 1_048_576;
+/// The default maximum number of decoded JSON array/map entries in one line or
+/// state document (snapshot side file, compaction base). A state holds about
+/// 69 entries per trial, so this admits about 122,000 trials.
+pub(super) const DEFAULT_MAX_RECORD_ENTRIES: usize = 8_388_608;
 
 /// Error resource names used by Journal admission failures.
 pub(super) const RECORD_BYTES_RESOURCE: &str = "journal record bytes";
@@ -83,11 +84,6 @@ impl JournalLimits {
         check_size(SNAPSHOT_BYTES_RESOURCE, size, self.snapshot_bytes)
     }
 
-    /// Refuses a decoded collection above its configured entry limit.
-    pub(super) fn check_records(self, count: usize) -> Result<()> {
-        check_size(RECORDS_RESOURCE, count, self.records)
-    }
-
     /// Refuses a decoded byte/count value represented as `u64` when it is
     /// above the finite `usize` policy on the current target.
     pub(super) fn check_u64_records(self, count: u64) -> Result<()> {
@@ -97,6 +93,19 @@ impl JournalLimits {
     /// Refuses a virtual record-stream length represented as `u64`.
     pub(super) fn check_u64_journal_bytes(self, size: u64) -> Result<()> {
         check_u64(JOURNAL_BYTES_RESOURCE, size, self.journal_bytes)
+    }
+
+    /// Refuses a state document's identifier counter above the per-document
+    /// entry policy: counters grow with the state, not with the
+    /// operation lines a compaction restarts.
+    pub(super) fn check_u64_state_entries(self, count: u64) -> Result<()> {
+        check_u64(RECORD_ENTRIES_RESOURCE, count, self.record_entries)
+    }
+
+    /// Refuses a decoded state document whose collections hold more entries
+    /// than the per-document policy.
+    pub(super) fn check_state_entries(self, count: usize) -> Result<()> {
+        check_size(RECORD_ENTRIES_RESOURCE, count, self.record_entries)
     }
 
     /// Refuses decoded JSON collection growth above the per-line policy.
@@ -441,7 +450,7 @@ mod tests {
         assert_eq!(limits.journal_bytes, 128 * 1024 * 1024);
         assert_eq!(limits.snapshot_bytes, 128 * 1024 * 1024);
         assert_eq!(limits.records, 1_048_576);
-        assert_eq!(limits.record_entries, 1_048_576);
+        assert_eq!(limits.record_entries, 8_388_608);
         assert_eq!(DEFAULT_MAX_RECORD_BYTES, limits.record_bytes);
         assert_eq!(DEFAULT_MAX_JOURNAL_BYTES, limits.journal_bytes);
         assert_eq!(DEFAULT_MAX_SNAPSHOT_BYTES, limits.snapshot_bytes);
@@ -517,8 +526,11 @@ mod tests {
             .check_snapshot_bytes(7)
             .expect("snapshot bytes are within limit");
         limits
-            .check_records(2)
+            .check_u64_records(2)
             .expect("record count is within limit");
+        limits
+            .check_state_entries(2)
+            .expect("state entries are within limit");
         limits
             .check_record_entries(b"[0,1]")
             .expect("record entries are within limit");
@@ -526,7 +538,8 @@ mod tests {
             limits.check_record_bytes(4).unwrap_err(),
             limits.check_u64_journal_bytes(6).unwrap_err(),
             limits.check_snapshot_bytes(8).unwrap_err(),
-            limits.check_records(3).unwrap_err(),
+            limits.check_u64_records(3).unwrap_err(),
+            limits.check_state_entries(3).unwrap_err(),
             limits.check_record_entries(b"[0,1,2]").unwrap_err(),
         ] {
             assert!(matches!(error, Error::ResourceLimit { .. }));

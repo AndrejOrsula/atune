@@ -939,7 +939,7 @@ mod lifecycle_paths {
             trials: vec![
                 trial(ImportOutcome::Complete(vec![0.5])),
                 trial(ImportOutcome::Failed("boom".into())),
-                trial(ImportOutcome::Pruned),
+                trial(ImportOutcome::Pruned(None)),
             ],
         };
         let result = storage.import_batch(&batch).unwrap();
