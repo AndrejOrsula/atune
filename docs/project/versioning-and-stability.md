@@ -202,7 +202,7 @@ The contract is narrower than it may look:
   (`atune::Study`, `atune::Tpe`) are conveniences and may move; the facade and
   core preludes were removed as part of the version 2 Oniro facade contract migration.
 - The pinned enums without `#[non_exhaustive]` (`Direction`, `TrialState`,
-  `Distribution`, `ParamValue`, `Aggregate`, `Pairing`, `RestartMode`,
+  `Distribution`, `ParamValue`, `Scale`, `Aggregate`, `Pairing`, `RestartMode`,
   `StudyLoadOutcome` and `pb2::Explore`) gain no variant and no
   `#[non_exhaustive]` within a version of the Oniro facade contract, since Oniro may match them
   exhaustively. A variant arrives only with a new version of the Oniro facade contract.

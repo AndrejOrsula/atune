@@ -118,7 +118,7 @@ Every lifecycle check panics at its first call if `trial_lifecycle` returns
 | Capability | Suite | Tests |
 |---|---|---|
 | The base trait: CRUD, contiguous numbering, cursor reads, state blobs, and `StudyCatalog` when present | `atune_core::storage_conformance_tests!` | 35 |
-| Budgeted reservation, claim and heartbeat renewal, abandon, `fail_stale`, fenced mutations, terminal writes, pause and epoch-advancing reclaim, and the state-compatibility matrix | `atune_core::lifecycle_conformance_tests!` | 10 |
+| Budgeted reservation, claim and heartbeat renewal, abandon, `fail_stale`, fenced mutations, terminal writes, pause and epoch-advancing reclaim, and the state-compatibility matrix | `atune_core::lifecycle_conformance_tests!` | 11 |
 | Pause that atomically replaces both seam states (`FencedMutation::PauseWithState`) | `atune_core::lifecycle_state_conformance_tests!` | 1 |
 | The terminal-finalization outbox: `terminal_with_intent`, `advance_outbox`, outbox reads, `create_replacement`, `put_finalized_state`, and `fail_stale` outbox atomicity | `atune_core::outbox_conformance_tests!` | 4 |
 
@@ -129,8 +129,9 @@ lifecycle macros are separate so an adapter can land ownership first and opt
 into the outbox once it is durable, but such an adapter cannot yet run a
 `Study` to completion. The four macros' test names do not collide, so they can
 share one module, kept apart from your own tests.
-`atune_core::storage::lifecycle_conformance::run_all` runs all fifteen
-lifecycle checks as one smoke test.
+`atune_core::storage::lifecycle_conformance::run_all` runs all sixteen
+lifecycle checks (twelve ownership and state checks plus the four outbox
+checks) as one smoke test.
 
 The four suites are not the whole contract. They do not call the finalization
 claim operations (`observe_finalization`, `acquire_finalization`,

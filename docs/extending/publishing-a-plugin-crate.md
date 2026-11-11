@@ -23,7 +23,7 @@ There are two crates you could point at, and the choice is not a matter of taste
 
 | Depend on | When | What it costs your users |
 |---|---|---|
-| `atune_core` | You need the traits and the model, which is the normal case for a sampler, a scheduler or a storage backend | Six direct dependencies, and a crate that compiles to `wasm32` |
+| `atune_core` | You need the traits and the model, which is the normal case for a sampler, a scheduler or a storage backend | Seven required direct dependencies (plus `rustix` on Unix under `system`), and a crate that compiles to `wasm32` |
 | `atune` (the facade) | You need something the facade owns — a feature-gated backend, or one of the heavier algorithms to build on | The facade's feature graph, resolved in your users' builds as well as yours |
 
 The reason the first row is the default is the same reason `cmaes`, `gp`, `carbs`

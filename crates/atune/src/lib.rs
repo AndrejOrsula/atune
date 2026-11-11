@@ -435,7 +435,7 @@ pub mod seed_protocol {
 pub mod space {
     /// The string DSL: parse a compact text spec into a [`Distribution`], and
     /// render one back (`atune_core::space::dsl`). The zero-code path shared by
-    /// the CLI and the TOML overlay.
+    /// the CLI and TOML-driven consumers.
     pub use atune_core::space::dsl;
     pub use atune_core::space::{
         Assignment, CatChoiceValue, CatChoices, Distribution, GrowthDecision, GrowthReason,

@@ -28,6 +28,24 @@ pub fn apply_import_batch(storage: &dyn Storage, batch: &ImportBatch) -> Result<
         Error::Unsupported("atomic import requires the trial lifecycle capability".into())
     })?;
 
+    let study_ids = create_studies(storage, batch)?;
+    let outcomes = batch
+        .trials
+        .iter()
+        .enumerate()
+        .map(|(index, trial)| {
+            reconstruct_trial(lifecycle, *study_of(&study_ids, index, trial)?, trial)
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(ImportBatchResult {
+        study_ids,
+        outcomes,
+    })
+}
+
+/// Creates the batch's studies, with their attributes, in batch order.
+fn create_studies(storage: &dyn Storage, batch: &ImportBatch) -> Result<Vec<StudyId>> {
     let mut study_ids = Vec::with_capacity(batch.studies.len());
     for study in &batch.studies {
         let id = storage.create_study(study.config.clone())?;
@@ -36,21 +54,17 @@ pub fn apply_import_batch(storage: &dyn Storage, batch: &ImportBatch) -> Result<
         }
         study_ids.push(id);
     }
+    Ok(study_ids)
+}
 
-    let mut outcomes = Vec::with_capacity(batch.trials.len());
-    for trial in &batch.trials {
-        let study = *study_ids.get(trial.study).ok_or_else(|| {
-            Error::Conflict(format!(
-                "import trial references unknown study index {}",
-                trial.study
-            ))
-        })?;
-        outcomes.push(reconstruct_trial(lifecycle, study, trial)?);
-    }
-
-    Ok(ImportBatchResult {
-        study_ids,
-        outcomes,
+/// The entry of `studies` (staged studies, or their created ids) that trial
+/// `index` names.
+fn study_of<'a, T>(studies: &'a [T], index: usize, trial: &ImportTrial) -> Result<&'a T> {
+    studies.get(trial.study).ok_or_else(|| {
+        Error::Conflict(format!(
+            "import trial {index} references unknown study index {}",
+            trial.study
+        ))
     })
 }
 
@@ -61,12 +75,7 @@ fn validate_batch(batch: &ImportBatch) -> Result<()> {
     }
 
     for (index, trial) in batch.trials.iter().enumerate() {
-        let study = batch.studies.get(trial.study).ok_or_else(|| {
-            Error::Conflict(format!(
-                "import trial {index} references unknown study index {}",
-                trial.study
-            ))
-        })?;
+        let study = study_of(&batch.studies, index, trial)?;
         validate_trial(index, trial, study.config.directions().len())?;
     }
     Ok(())
@@ -115,17 +124,38 @@ fn reconstruct_trial(
         Ok(reservation) => reservation,
         Err(incompatible) => return Ok(incompatible),
     };
+    match claim_reserved(lifecycle, reservation, trial)? {
+        Ok(token) => commit_claimed(lifecycle, study, token, trial),
+        Err(skip) => Ok(skip),
+    }
+}
+
+/// Claims a reserved slot with the trial's parameters, or abandons the
+/// reservation and returns the safe-skip outcome a claim refusal maps to.
+fn claim_reserved(
+    lifecycle: &dyn TrialLifecycleStorage,
+    reservation: crate::storage::TrialReservation,
+    trial: &ImportTrial,
+) -> Result<core::result::Result<crate::storage::TrialOwnerToken, ImportTrialOutcome>> {
     let claim = ClaimRequest::new(
         ClaimTarget::Reservation(reservation),
         IMPORT_WORKER,
         IMPORT_HEARTBEAT_MILLIS,
     )
     .with_params(trial.params.clone());
-    let token = match lifecycle.claim(claim) {
-        Ok(token) => token,
-        Err(error) => return after_reservation_failure(lifecycle, reservation, error),
-    };
+    match lifecycle.claim(claim) {
+        Ok(token) => Ok(Ok(token)),
+        Err(error) => after_reservation_failure(lifecycle, reservation, error).map(Err),
+    }
+}
 
+/// Writes a claimed trial and settles its outbox, or cleans up the claim.
+fn commit_claimed(
+    lifecycle: &dyn TrialLifecycleStorage,
+    study: StudyId,
+    token: crate::storage::TrialOwnerToken,
+    trial: &ImportTrial,
+) -> Result<ImportTrialOutcome> {
     match write_claimed(lifecycle, study, token, trial) {
         Ok(Some(key)) => {
             finish_empty_outbox(lifecycle, key)?;
@@ -246,7 +276,7 @@ fn after_reservation_failure(
     match cleanup {
         Ok(true) => classify(error),
         Ok(false) => Err(Error::LostRace),
-        Err(cleanup) => Err(cleanup_failure(&error, &cleanup)),
+        Err(cleanup) => Err(cleanup_failure(error, &cleanup)),
     }
 }
 
@@ -263,12 +293,28 @@ fn after_claim_failure(
     if let Err(cleanup_error) =
         lifecycle.terminal_with_intent(cleanup, FinalizationIntent::default())
     {
-        return Err(cleanup_failure(&error, &cleanup_error));
+        return Err(cleanup_failure(error, &cleanup_error));
     }
     classify(error)
 }
 
-fn cleanup_failure(original: &Error, cleanup: &Error) -> Error {
+/// The error for a failed trial whose cleanup also failed. A cleanup refused
+/// by the very resource limit that stopped the trial adds nothing, so the
+/// original typed limit is kept; any other cleanup failure is reported
+/// alongside the original.
+fn cleanup_failure(original: Error, cleanup: &Error) -> Error {
+    if let (
+        Error::ResourceLimit { resource, limit },
+        Error::ResourceLimit {
+            resource: cleanup_resource,
+            limit: cleanup_limit,
+        },
+    ) = (&original, cleanup)
+        && resource == cleanup_resource
+        && limit == cleanup_limit
+    {
+        return original;
+    }
     Error::Storage(format!(
         "Optuna import failed ({original}); cleanup failed ({cleanup})"
     ))
@@ -293,3 +339,38 @@ fn finish_empty_outbox(lifecycle: &dyn TrialLifecycleStorage, key: OutboxKey) ->
 }
 
 // --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::cleanup_failure;
+    use crate::error::Error;
+
+    fn limit(resource: &str, limit: usize) -> Error {
+        Error::ResourceLimit {
+            resource: resource.to_owned(),
+            limit,
+        }
+    }
+
+    /// a cleanup refused by the same limit keeps the original typed
+    /// limit; any other cleanup failure is reported alongside the original.
+    #[test]
+    fn a_cleanup_refused_by_the_same_limit_keeps_the_typed_limit() {
+        assert!(matches!(
+            cleanup_failure(limit("journal records", 2), &limit("journal records", 2)),
+            Error::ResourceLimit { resource, limit: 2 } if resource == "journal records"
+        ));
+        for (original, cleanup) in [
+            (limit("journal records", 2), limit("journal records", 3)),
+            (limit("journal records", 2), limit("journal bytes", 2)),
+            (limit("journal records", 2), Error::Storage("disk".into())),
+            (Error::Storage("disk".into()), limit("journal records", 2)),
+        ] {
+            let error = cleanup_failure(original, &cleanup);
+            assert!(
+                matches!(&error, Error::Storage(reason) if reason.contains("cleanup failed")),
+                "{error}"
+            );
+        }
+    }
+}

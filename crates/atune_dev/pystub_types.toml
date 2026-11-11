@@ -1,7 +1,7 @@
 # The type annotations pyo3 cannot supply, for the generated stubs under
 # `crates/atune_py/python/atune/`.
 #
-# the `pystub` generator reads the *live* `atune` module for the symbol
+# The `pystub` generator reads the *live* `atune` module for the symbol
 # set, the parameter names and defaults (pyo3's derived `__text_signature__`)
 # and the docstrings (pyo3's `__doc__`, from the `///` comments). It cannot read
 # types — the Rust signature says `Option<u64>`, and only a human knows that is
@@ -585,7 +585,7 @@ params = { trials = "Iterable[FrozenTrial]" }
 # each finite default).
 [symbols."atune.import_optuna_journal"]
 returns = "OptunaImportReport"
-params = { path = "str | PathLike[str]", storage = "str", max_source_bytes = "int | None", max_line_bytes = "int | None", max_operations = "int | None", max_model_entries = "int | None" }
+params = { path = "str | PathLike[str]", storage = "str", max_source_bytes = "int | None", max_line_bytes = "int | None", max_operations = "int | None", max_model_entries = "int | None", journal_max_records = "int | None", journal_max_bytes = "int | None" }
 
 [symbols."atune.OptunaImportReport.parsed"]
 returns = "int"

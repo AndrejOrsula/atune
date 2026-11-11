@@ -573,8 +573,9 @@ impl TerminalOutcome {
 
 impl Serialize for TerminalOutcome {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // Versioned SQLite, journal, and remote formats will carry
-        // pruned values; existing serialized outboxes keep their unit encoding.
+        // SQLite v8, journal v8 and remote atomic-import V2 carry pruned
+        // values in their own encodings; this legacy serde form keeps the
+        // unit encoding.
         #[derive(Serialize)]
         #[serde(rename = "TerminalOutcome")]
         enum Legacy<'a> {

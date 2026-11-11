@@ -1,7 +1,102 @@
 # Migrate from Optuna
 
-**Goal: run the Optuna code you already have, and know the six places where it
+**Goal: run the Optuna code you already have, and know the places where it
 means something else.**
+
+There are two routes. Change one import and keep your Optuna script as it is
+(below), or port the script to atune's own API (the rest of this page) to reach
+what atune adds.
+
+## One import: `atune.optuna`
+
+```python
+import atune.optuna as optuna  # was: import optuna
+```
+
+`atune.optuna` is a pure-Python facade over the native binding that
+answers Optuna 5's names, keywords, enums and errors: `create_study`,
+`load_study`, `delete_study`, `copy_study`, `get_all_study_names`,
+`get_all_study_summaries`, `optimize`, `ask`/`tell`, `Trial`, `FrozenTrial`,
+`TrialState`, `StudyDirection`, `TrialPruned`, the sampler and pruner classes,
+distribution objects, `create_trial`, `MaxTrialsCallback`, `trials_dataframe`
+(with pandas), `importance`, `logging`, `exceptions` and `storages`.
+`from optuna.samplers import TPESampler` becomes
+`from atune.optuna.samplers import TPESampler`. Importing the facade does not
+import Optuna.
+
+**atune when it can, Optuna when it must.** A study runs on atune's Rust
+optimizer whenever atune has what it asks for. A study that needs something
+atune lacks — a sampler you wrote yourself, an Optuna option with no atune
+equivalent such as `TPESampler(gamma=…)`, `BruteForceSampler`, a PostgreSQL or
+MySQL URL, Optuna's `JournalStorage`, or a database file Optuna wrote — runs on
+an installed Optuna instead, behind the same `Study` interface. The facade
+warns once per reason with `OptunaFallbackWarning` and names how to stay on
+atune. Without Optuna installed, the same study raises `NotImplementedError`
+with that advice. To make sure a script runs on atune or not at all, turn the
+fallback off:
+
+```python
+import atune.optuna as optuna
+
+optuna.set_fallback(False)  # a study atune cannot run now raises NotImplementedError
+```
+
+Names the facade does not define are forwarded to Optuna, so
+`optuna.integration`, `optuna.artifacts`, `optuna.terminator` and imports such
+as `from atune.optuna.storages.journal import JournalFileBackend` resolve to
+Optuna's own objects. They need `atune[optuna]`, as do `visualization` and
+evaluator-based `importance`, which hand Optuna an in-memory snapshot of the
+study. Optuna's objects work with the facade's: `isinstance` accepts either,
+`TrialState` and `StudyDirection` compare equal to Optuna's, distributions
+compare equal across the two libraries, and an Optuna `TrialPruned` raised by
+an integration callback prunes the trial.
+
+{{ code_block("optuna_dropin", section="script", languages=["python"]) }}
+
+The script is
+[`examples/python/optuna_dropin.py`](https://github.com/AndrejOrsula/atune/blob/main/examples/python/optuna_dropin.py),
+which `pytest examples/python` runs. The installed-wheel gate
+`crates/atune_py/tests/test_optuna_dropin.py` checks every Optuna 5.0.0
+export and parameter against the facade, runs one script under both modules,
+and pins each row below. `crates/atune_py/tests/test_optuna_corpus.py` runs
+fifteen patterns from Optuna's tutorial (conditional and loop-built spaces,
+batch ask-and-tell, define-and-run, Hyperband pruning, multi-objective,
+constraints, resuming from `sqlite:///`, enqueueing, callbacks and `stop`,
+`add_trial` and `FixedTrial`, importance and plots, study management, CMA-ES)
+unchanged under both modules: each one gives Optuna's result and stays on atune.
+
+| Optuna behavior | Under `atune.optuna` | Check |
+|---|---|---|
+| Default sampler and pruner | TPE and the median rule, as in Optuna | [example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/optuna_dropin.py) |
+| `report(value, step)` then `should_prune()` | `report` records and never raises; `should_prune` reports the pruner's decision. A pruned trial is recorded pruned even when the objective returns a value. Reporting a step twice warns and keeps the first value, as in Optuna | [example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/optuna_dropin.py) |
+| `TPESampler(seed=…)` and other sampler seeds | The seed becomes the study seed; atune derives every seed from it. Without a seed, the study draws one from the operating system, as an unseeded Optuna study is nondeterministic. `load_study` keeps the stored seed | [gate](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_py/tests/test_optuna_dropin.py) |
+| Keywords | A keyword you pass keeps Optuna's meaning; one you omit keeps atune's default. A keyword atune cannot honor (`TPESampler(gamma=…)`, `MedianPruner(interval_steps=2)`, `NSGAIISampler(crossover_prob=…)`, …) runs the study on Optuna, as above | [example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/optuna_dropin.py), [gate](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_py/tests/test_optuna_dropin.py) |
+| Custom `BaseSampler` subclasses, `BruteForceSampler`, `PartialFixedSampler`, Optuna's own sampler, pruner or storage objects | Run on Optuna, as above | [gate](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_py/tests/test_optuna_dropin.py) |
+| Custom `BasePruner` subclasses, `ThresholdPruner` | Run on atune: `should_prune` calls the pruner's `prune(study, trial)` | [gate](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_py/tests/test_optuna_dropin.py) |
+| `SuccessiveHalvingPruner(min_resource="auto")`, `HyperbandPruner(max_resource="auto")` | Resolved as Optuna does, from the completed trials' last steps; no trial is pruned before the first one completes | [example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/optuna_dropin.py), [gate](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_py/tests/test_optuna_dropin.py) |
+| Exceptions in `optimize` | With `n_jobs=1`, the failing trial is recorded `FAIL`, no further trial starts and the exception propagates. With `n_jobs>1`, the remaining trials run first. `catch=`, NaN and non-float results record `FAIL` as Optuna does. An Optuna `TrialPruned` prunes | [gate](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_py/tests/test_optuna_dropin.py) |
+| `sqlite:///path.db`, `RDBStorage`, `InMemoryStorage` | atune's own SQLite file at `path.db`, or memory. A file Optuna wrote, or an `RDBStorage` option only SQLAlchemy honors (`engine_kwargs`, heartbeats and their callbacks, `skip_compatibility_check`, `skip_table_creation`), runs on Optuna, unchanged; `copy_study(from_study_name=…, from_storage=<Optuna URL>, to_storage="sqlite:///atune.db")` moves its history to atune | [gate](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_py/tests/test_optuna_dropin.py) |
+| Many studies per storage; `delete_study`, `get_all_study_names`, `get_all_study_summaries`, `copy_study` | An `InMemoryStorage` holds any number of named studies. An atune file holds one study; `delete_study` removes the file and its side files after checking the name | [gate](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_py/tests/test_optuna_dropin.py) |
+| Several open `ask`s | Supported. The first time a second trial is asked, a study in memory moves to a private temporary SQLite file, which makes each later trial cost about 50 ms; a study in a file needs nothing | [example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/optuna_dropin.py), [gate](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_py/tests/test_optuna_dropin.py) |
+| `CmaEsSampler`, `GPSampler`, `NSGAIISampler`, `NSGAIIISampler` | A study in memory takes its search space from the first completed trial. A study in a file records the space at creation: pass `create_study(search_space={name: distribution})`, or it samples each parameter independently and warns | [gate](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_py/tests/test_optuna_dropin.py) |
+| `constraints_func=` | Evaluated for each completed trial and recorded as its constraints (`system_attrs["constraints"]`) | [gate](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_py/tests/test_optuna_dropin.py) |
+| `enqueue_trial(params, user_attrs=…)` | Supported. When atune has not recorded a categorical value yet, that trial runs in Python: the enqueued values are used and other parameters are drawn uniformly at random | [example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/optuna_dropin.py), [gate](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_py/tests/test_optuna_dropin.py) |
+| `set_metric_names` | Rebuilds a study in memory with its history. Any other study keeps the names in the reserved study attribute `optuna:metric_names`, as Optuna keeps them in a system attribute; the facade hides it from `user_attrs` | [gate](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_py/tests/test_optuna_dropin.py) |
+| `set_system_attr`, `create_trial(system_attrs=…)` | atune has no system attributes: `set_system_attr` warns and records a user attribute; `system_attrs` keys other than `constraints` warn and are dropped | [gate](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_py/tests/test_optuna_dropin.py) |
+| `logging.set_verbosity` | Remembered and applied to real Optuna when plots or importance delegate to it; atune prints no per-trial lines | [example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/optuna_dropin.py) |
+| `callbacks=`, `show_progress_bar=` | Optuna's `(study, frozen_trial)` shape; the progress bar uses tqdm when it is installed. With `n_jobs>1` either one warns and the study runs on one worker | [gate](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_py/tests/test_optuna_dropin.py) |
+
+Unknown attributes fall through to the wrapped atune objects, so
+`trial.replicate_seed` or `study.param_importance()` remain reachable, and
+`create_study` passes atune's own keywords (`n_seeds=`, `metric_names=`,
+`seed=`, …) through. An `atune.samplers` or `atune.schedulers` handle is
+accepted as `sampler=` or `pruner=`.
+
+{{ code_block("optuna_dropin", section="differences", languages=["python"]) }}
+
+## Port to atune's own API
+
+The rest of this page maps Optuna code onto `import atune` directly.
 
 `Trial.report(value, step)` takes Optuna's argument order, but **raises
 `atune.Pruned` itself** when the scheduler stops a trial. Optuna's `report`
@@ -128,7 +223,9 @@ to it, so give atune a new path and import the study from an Optuna journal.
 
 ## Class names are not aliased
 
-One name per concept, so the [catalogue](../reference/catalog.md) stays readable.
+In `atune` itself, one name per concept, so the
+[catalogue](../reference/catalog.md) stays readable. The Optuna class names
+exist only in the `atune.optuna` facade.
 The samplers live in `atune.samplers` and the pruning/scheduling policies in
 `atune.schedulers` (Optuna's `optuna.pruners`).
 
@@ -194,6 +291,12 @@ PED-ANOVA unless you pass `conditional=True` (Optuna 5's default evaluator);
 {{ code_block("migrate", section="optional", languages=["python"]) }}
 
 ## What atune does not have
+
+These are absent from `atune` itself. The `atune.optuna` facade provides
+`logging`, the deprecated `suggest_*` spellings, `ThresholdPruner`,
+`NopPruner` and the study-management functions (`delete_study`, `copy_study`,
+`get_all_study_names`, `get_all_study_summaries`) on atune, and runs the rest
+on an installed Optuna.
 
 | Optuna | Here instead |
 |---|---|

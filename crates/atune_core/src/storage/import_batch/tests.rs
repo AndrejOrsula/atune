@@ -339,3 +339,55 @@ fn pruned_terminal_values_are_arity_checked_before_mutation() {
         TerminalOutcome::Pruned(Some(vec![0.7]))
     );
 }
+
+/// A trial naming a study the batch does not stage is refused, with its
+/// index, before any study is created.
+#[test]
+fn unknown_study_index_aborts_before_any_destination_creation() {
+    let storage = crate::storage::MemStorage::new();
+    let mut batch = batch();
+    batch.trials[0].study = 1;
+    let error = storage.import_batch(&batch).unwrap_err();
+    assert!(
+        matches!(&error, Error::Conflict(reason)
+            if reason == "import trial 0 references unknown study index 1"),
+        "{error}"
+    );
+    assert_eq!(storage.study_count().unwrap(), 0);
+    assert_eq!(storage.trial_count().unwrap(), 0);
+}
+
+/// A reserved attribute key is refused before mutation, and the refusal
+/// names the study or trial that carried it.
+#[test]
+fn reserved_attr_keys_name_their_owner_and_abort_before_mutation() {
+    let reserved = || UserAttrs::from([(String::from("atune:x"), serde_json::json!(1))]);
+    let mut on_study = batch();
+    on_study.studies[0].user_attrs = reserved();
+    let mut on_trial = batch();
+    on_trial.trials[0].user_attrs = reserved();
+    for (batch, owner) in [(on_study, "study 0: "), (on_trial, "trial 0: ")] {
+        let storage = crate::storage::MemStorage::new();
+        let error = storage.import_batch(&batch).unwrap_err();
+        assert!(
+            matches!(&error, Error::Conflict(reason)
+                if reason.starts_with(owner) && reason.contains("`atune:x`")),
+            "{error}"
+        );
+        assert_eq!(storage.study_count().unwrap(), 0);
+    }
+}
+
+/// Import has no callbacks or effects, so each imported terminal trial's
+/// outbox is already `Done`: no recovery work is left behind.
+#[test]
+fn imported_terminal_trials_leave_only_done_outboxes() {
+    use crate::storage::{OutboxPhase, TrialLifecycleStorage};
+
+    let storage = crate::storage::MemStorage::new();
+    let result = storage.import_batch(&batch()).unwrap();
+    assert_eq!(result.outcomes, vec![ImportTrialOutcome::Committed]);
+    let outboxes = storage.list_outbox().unwrap();
+    assert_eq!(outboxes.len(), 1);
+    assert_eq!(outboxes[0].phase, OutboxPhase::Done);
+}

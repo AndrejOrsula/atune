@@ -644,6 +644,61 @@ fn lifecycle_metadata_replays_through_snapshot_and_stale_tokens_are_fenced() {
     );
 }
 
+/// a records cap that the shadow reaches after a trial is claimed also
+/// refuses that trial's terminal cleanup. The import must still fail with the
+/// cap's typed `ResourceLimit`, as a cap reached before the claim does, not an
+/// untyped cleanup failure, and leave the journal untouched.
+#[test]
+fn atomic_import_under_a_tight_records_cap_refuses_with_the_typed_limit() {
+    let batch = ImportBatch {
+        studies: vec![ImportStudy {
+            config: StudyConfig::new("imported"),
+            user_attrs: UserAttrs::new(),
+        }],
+        trials: vec![ImportTrial {
+            study: 0,
+            params: Vec::new(),
+            intermediates: vec![(0, vec![0.5]), (1, vec![0.25])],
+            user_attrs: UserAttrs::from([(String::from("k"), serde_json::json!(1))]),
+            constraints: None,
+            outcome: ImportOutcome::Complete(vec![1.0]),
+        }],
+    };
+    let mut refused = Vec::new();
+    for cap in 1..64 {
+        let dir = temp_dir("atomic-import-records-cap");
+        let path = dir.join("study.jsonl");
+        let options = JournalOptions::new().snapshot_every(None).max_records(cap);
+        let storage = JournalStorage::try_new_with_options(&path, options).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        match storage.atomic_import().unwrap().import_batch(&batch) {
+            Ok(_) => {
+                assert!(cap > 1, "a one-record cap cannot hold a study and a trial");
+                assert_eq!(storage.list_studies().unwrap().len(), 1);
+                break;
+            }
+            Err(error) => {
+                assert!(
+                    matches!(
+                        &error,
+                        crate::error::Error::ResourceLimit { resource, limit }
+                            if resource == "journal records" && *limit == cap
+                    ),
+                    "cap {cap}: {error}"
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), before, "cap {cap}");
+                assert!(storage.list_studies().unwrap().is_empty(), "cap {cap}");
+                refused.push(cap);
+            }
+        }
+    }
+    assert!(
+        refused.len() >= 3,
+        "the sweep reached past the claim: {refused:?}"
+    );
+    assert!(refused.len() < 63, "some cap admits the batch: {refused:?}");
+}
+
 #[test]
 fn atomic_import_publishes_once_and_rolls_back_shadow_failures() {
     let dir = temp_dir("atomic-import");

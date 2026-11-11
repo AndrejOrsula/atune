@@ -92,9 +92,20 @@ the host protocol and snapshot timing.
 
 ## `atune.optuna`
 
-An optional, pure-Python adapter. Its inline annotations ship in the wheel;
-the generator validates its public export and generates its API link. Calling
-it requires `atune[optuna]`; importing the module does not load Optuna.
+A pure-Python package with two parts. Most of it is an Optuna 5
+source-compatibility facade: `import atune.optuna as optuna` runs an
+Optuna script on atune, with Optuna's own API as its reference and the
+differences listed in [Migrate from Optuna](../howto/migrate-from-optuna.md#one-import-atuneoptuna).
+Importing it does not load Optuna. A study that needs something atune lacks
+runs on an installed Optuna with an `OptunaFallbackWarning`;
+`atune.optuna.set_fallback(False)` makes that an error, and
+`atune.optuna.get_fallback()` reports the setting. Names the facade does not
+define are forwarded to Optuna.
+
+The other part is the snapshot adapter below. Its inline annotations ship in
+the wheel; the generator validates its public export and generates its API
+link. Calling it requires `atune[optuna]`; it accepts a native study or a
+facade study.
 
 The adapter copies a study into an in-memory Optuna study. Optuna's on-disk
 formats are handled by the compiled converters in `atune` itself instead, and

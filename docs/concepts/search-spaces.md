@@ -75,7 +75,8 @@ consequence people forget is that a space defined this way is only known
 retrospectively — the study infers what the parameters were from what has been
 suggested so far.
 
-**A declared space** is the other way, and it is Rust-only today. A struct with
+**A declared space** is the other way. In Python, `create_study(search_space=…)`
+declares fixed distributions up front; in Rust, a struct with
 one field per parameter and a `#[derive(Space)]` on it produces the space, the
 decoding from an assignment and the encoding back, with the bounds written as
 [attributes](../reference/space-dsl.md#the-derivespace-attributes) next to the
@@ -136,7 +137,7 @@ good trials keep landing at one edge of a declared range, which usually means
 the edge was guessed too tight rather than that the true optimum sits exactly
 on it.
 
-The finding names the crowded side (`lower` or `upper`) and a *pressure*: the
+The finding names the crowded side (`.rule.side`: `"Low"` or `"High"`) and a *pressure*: the
 fraction of the top trials in that side's outer band, on the parameter's own
 scale. A pressure of at least one half is reported; in a single-objective study
 the best trial must also sit in the band. Widen a plain range yourself (bound

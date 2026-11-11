@@ -4,8 +4,8 @@
 //! configuration files](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/)): any
 //! TOML-configured or CLI-driven program becomes tunable by writing a
 //! distribution as text, without a Rust type. The same notation is shared by
-//! the CLI (`atune run --param lr=loguniform(1e-5,1e-2)`) and the TOML overlay
-//! (the oniro path), so it is **total** — every byte sequence maps to either a
+//! the CLI (`atune run --param lr=loguniform(1e-5,1e-2)`) and external
+//! TOML-driven consumers such as Oniro's `oniro_tuning`, so it is **total** — every byte sequence maps to either a
 //! [`Distribution`] or a descriptive [`Error`], and nothing here can panic.
 //!
 //! Everything lowers to the existing [`Distribution`] constructors; the DSL
@@ -213,7 +213,8 @@ pub use parser::parse_named;
 
 /// Parses an ordered sequence of `(name, spec)` pairs into a [`SpaceSchema`].
 ///
-/// This is the entry point the CLI and the TOML overlay call: a TOML table or a
+/// This is the entry point the CLI and TOML-driven consumers (for example
+/// Oniro's `oniro_tuning`) call: a TOML table or a
 /// `--param name=spec` list is exactly a sequence of `(name, spec-string)` pairs.
 /// **Declaration order is preserved** (the schema keeps a `Vec` plus a name
 /// index), and duplicate names are rejected.

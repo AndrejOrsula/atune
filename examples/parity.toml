@@ -85,6 +85,10 @@ rust = "custom_sampler"
 reason = "implementing the Sampler trait is a Rust-only exercise: the Python bindings expose sampler handles, not the trait"
 
 [[unpaired]]
+python = "optuna_dropin.py"
+reason = "The Optuna facade compares two Python APIs and has no Rust counterpart."
+
+[[unpaired]]
 python = "lightning_callback.py"
 reason = "Lightning owns the Python training loop; its callback integration has no Rust arm"
 

@@ -12,6 +12,7 @@
 //! formats and need no Python dependency.
 use std::fs::File;
 use std::io::BufReader;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use atune_facade::optuna_compat::{self, ImportOptions, ImportReport};
@@ -62,8 +63,11 @@ fn import_options(
 ///
 /// The binding of `atune import`: `storage` is a spec string as
 /// `create_study(storage=...)` takes it (`":memory:"`, a `*.atj` journal, a
-/// `*.db` `SQLite` file or an `atune://host:port` server); a `*.atj` destination opens with the default journal
-/// caps. Every study in the journal is imported, each with
+/// `*.db` `SQLite` file or an `atune://host:port` server). `journal_max_records`
+/// and `journal_max_bytes` set a `*.atj` destination's caps as
+/// `create_study`'s do: positive integers, `None` keeps the defaults
+/// (1,048,576 records and 128 MiB), any other spec raises before it is opened
+/// or created, and they are not recorded. Every study in the journal is imported, each with
 /// contiguous zero-based trial numbers, in one atomic batch: an error leaves
 /// the destination without any of them. Categorical choices keep their JSON
 /// scalar type and are labelled as Python's `str()` labels them; `[False,
@@ -85,7 +89,13 @@ fn import_options(
     max_line_bytes=None,
     max_operations=None,
     max_model_entries=None,
+    journal_max_records=None,
+    journal_max_bytes=None,
 ))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one keyword of the Python function"
+)]
 pub(crate) fn import_optuna_journal(
     py: Python<'_>,
     path: PathBuf,
@@ -94,6 +104,8 @@ pub(crate) fn import_optuna_journal(
     max_line_bytes: Option<usize>,
     max_operations: Option<usize>,
     max_model_entries: Option<usize>,
+    journal_max_records: Option<NonZeroUsize>,
+    journal_max_bytes: Option<NonZeroUsize>,
 ) -> PyResult<OptunaImportReport> {
     let options = import_options(
         max_source_bytes,
@@ -109,7 +121,8 @@ pub(crate) fn import_optuna_journal(
             path.display()
         ))
     })?;
-    let backend = study_factory::open_backend(storage, None, None)?;
+    // The destination's journal caps, as `create_study` takes them.
+    let backend = study_factory::open_backend(storage, journal_max_records, journal_max_bytes)?;
     let report = py
         .detach(|| {
             optuna_compat::import_journal_with_options(

@@ -56,7 +56,7 @@ def test_release_jobs_are_parallel_and_keep_the_existing_x64_check() -> None:
         "cargo clippy",
         "cargo test",
         "Optuna 5 interop round trips",
-        "Optuna adapter and CPU training callbacks",
+        "Optuna adapter, facade and CPU training callbacks",
         "cargo test --doc",
         "cargo test -p atune_core --features conformance --doc",
         "cargo test -p atune_core --no-default-features",

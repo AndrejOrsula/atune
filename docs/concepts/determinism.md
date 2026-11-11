@@ -101,11 +101,13 @@ upper bound *grows while it runs* — the growth trajectory is inside the compar
 block, so the two languages must widen at the same trials to the same bounds —
 and `resume` compares a study *reopened from a file* in both languages, so the
 reopen path is upstream of every compared field.
-Five examples are unpaired, and the manifest (`examples/parity.toml`) records
+Six examples are unpaired, and the manifest (`examples/parity.toml`) records
 *why* for each: `custom_sampler` is Rust by nature — a Python object cannot
 implement the sampler trait, so there is nothing to compare against and never
 will be; `migrate.py` exercises the Python-only Optuna source mapping, so it
-has no Rust twin either; and `lightning_callback.py`, `sb3_callback.py` and
+has no Rust twin either; `optuna_dropin.py` shows the one-import Optuna
+facade, a statement about two Python libraries' surfaces; and
+`lightning_callback.py`, `sb3_callback.py` and
 `cleanrl_loop.py` show a Python training library's own loop reporting to
 atune, a statement with no Rust arm to agree with.
 
@@ -135,7 +137,7 @@ is worth keeping, and every affected component states its own standing:
 
 | What | Standing |
 |---|---|
-| History-dependent samplers (`Tpe`, `Dehb`, `Nsga2`, `Cmaes`, `GpEi`, `Carbs`) | Single worker with a fixed seed: fully reproducible. Several workers: replayable — which trials have finished when a decision is taken is thread scheduling. |
+| History-dependent samplers (`Tpe`, `Dehb`, `Nsga2`, `Nsga3`, `Cmaes`, `GpEi`, `Carbs`) | Single worker with a fixed seed: fully reproducible. Several workers: replayable — which trials have finished when a decision is taken is thread scheduling. |
 | Every real scheduler | The same, for the same reason: it decides from the trials it can see. |
 | Enqueued trials | The values are exactly what you enqueued; *which trial number* they land on is decided by which worker claims them. |
 | Retried trials | Two runs agree on the multiset of configurations retried, not necessarily on which number carries which. |

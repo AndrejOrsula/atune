@@ -1411,13 +1411,16 @@ def create_trial(*, state: str | TrialState = "complete", value: float | None = 
     destination numbers and timestamps. The returned object stays immutable.
     """
 
-def import_optuna_journal(path: str | PathLike[str], storage: str, *, max_source_bytes: int | None = None, max_line_bytes: int | None = None, max_operations: int | None = None, max_model_entries: int | None = None) -> OptunaImportReport:
+def import_optuna_journal(path: str | PathLike[str], storage: str, *, max_source_bytes: int | None = None, max_line_bytes: int | None = None, max_operations: int | None = None, max_model_entries: int | None = None, journal_max_records: int | None = None, journal_max_bytes: int | None = None) -> OptunaImportReport:
     """Replays the Optuna journal file at `path` into the atune storage `storage`.
 
     The binding of `atune import`: `storage` is a spec string as
     `create_study(storage=...)` takes it (`":memory:"`, a `*.atj` journal, a
-    `*.db` `SQLite` file or an `atune://host:port` server); a `*.atj` destination opens with the default journal
-    caps. Every study in the journal is imported, each with
+    `*.db` `SQLite` file or an `atune://host:port` server). `journal_max_records`
+    and `journal_max_bytes` set a `*.atj` destination's caps as
+    `create_study`'s do: positive integers, `None` keeps the defaults
+    (1,048,576 records and 128 MiB), any other spec raises before it is opened
+    or created, and they are not recorded. Every study in the journal is imported, each with
     contiguous zero-based trial numbers, in one atomic batch: an error leaves
     the destination without any of them. Categorical choices keep their JSON
     scalar type and are labelled as Python's `str()` labels them; `[False,

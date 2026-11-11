@@ -28,6 +28,18 @@ if best is not None:
     print(best.value, best.params)
 ```
 
+Existing Optuna 5 code can run unchanged apart from its import:
+
+```python
+import atune.optuna as optuna  # was: import optuna
+```
+
+The facade maps Optuna's names onto this package. A study that needs
+something atune lacks runs on an installed Optuna and warns
+(`OptunaFallbackWarning`); `atune.optuna.set_fallback(False)` turns that into
+an error. See
+[Migrate from Optuna](https://andrejorsula.github.io/atune/latest/howto/migrate-from-optuna/).
+
 ## Security boundary
 
 Python objective callbacks are arbitrary operator code in the atune process.

@@ -19,10 +19,21 @@ full.
   `atune.optuna.to_optuna_study`, verified with Optuna 5.0.0's history,
   importance and Pareto plots; CPU Lightning, Stable-Baselines3 and
   CleanRL-style callback examples.
+- **Optuna facade**: `import atune.optuna as optuna` runs Optuna 5 scripts on
+  atune with one changed import. Optuna's study, trial, sampler, pruner,
+  distribution, storage, logging and exception names map onto the native
+  binding, including several open asks, `"auto"` Hyperband/ASHA resources,
+  custom pruners and named in-memory studies. A study that needs something
+  atune lacks (a custom sampler, an option with no atune equivalent, an
+  Optuna database) runs on an installed Optuna with an
+  `OptunaFallbackWarning`; `atune.optuna.set_fallback(False)` makes it an
+  error. Optuna-only names such as `integration` are forwarded to Optuna, and
+  plots delegate through a snapshot.
 - **Studies**: ask/tell, budgets, bounded retries, typed failure records,
   thread-parallel optimization, multi-objective Pareto fronts with exact
   hypervolume, constraints, a cooperative stop handle, and a target value.
-- **Search spaces**: `#[derive(Space)]`, a TOML `[space]` overlay, and
+- **Search spaces**: `#[derive(Space)]`, the text DSL (`(name, spec)` pairs,
+  for example from a TOML table the caller reads), and
   define-by-run `suggest_*` calls, including open ranges that grow within
   explicit limits.
 - **Samplers**: Random, Grid, QMC (optionally scrambled), TPE, CMA-ES, GP-EI,
@@ -88,6 +99,14 @@ full.
   `open_storage_read_only_with_options` in Rust. A journal does not record its
   caps, so every opener of a journal grown past the defaults passes the same
   values; a cap given for a spec other than a `*.atj` journal is refused.
+- A pruned trial keeps an imported objective vector. Optuna imports
+  of multi-objective pruned trials keep their values, which Optuna export
+  and the Pareto and objective views read. The journal writes such a
+  terminal only as a v8 record, raising the header from v7 in the same
+  fenced rename; v8 readers keep reading v7, and a build that predates v8
+  refuses a v8 journal. SQLite schema v8 adds a migration rung from v7 with
+  no table change. The remote protocol negotiates atomic-import V2 within
+  wire v5 and refuses value-bearing pruned imports to V1-only peers.
 - Sampler defaults: `Tpe::new()` is multivariate, with discrete
   kernels, log-space scoring, the linear good-set split, Optuna's bandwidths,
   and sharpening on (it stands aside once an open range grows);

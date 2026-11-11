@@ -75,7 +75,8 @@ pub fn parse_named(entry: &str) -> Result<NamedDistribution> {
 
 /// Parses an ordered sequence of `(name, spec)` pairs into a [`SpaceSchema`].
 ///
-/// This is the entry point the CLI and the TOML overlay call: a TOML table or a
+/// This is the entry point the CLI and TOML-driven consumers (for example
+/// Oniro's `oniro_tuning`) call: a TOML table or a
 /// `--param name=spec` list is exactly a sequence of `(name, spec-string)` pairs.
 /// **Declaration order is preserved** (the schema keeps a `Vec` plus a name
 /// index), and duplicate names are rejected.

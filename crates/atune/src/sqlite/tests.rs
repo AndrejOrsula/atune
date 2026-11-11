@@ -3242,7 +3242,7 @@ fn sqlite_atomic_import_rolls_back_when_it_panics() {
     drop(panicked);
 }
 
-/// An error from an atomic import's `COMMIT` leaves the import's
+/// an error from an atomic import's `COMMIT` leaves the import's
 /// outcome unknown, because `SQLite` may report one after the transaction
 /// became durable. It is the typed `OutcomeUncertain`, not `Storage` text a
 /// caller could read as "nothing happened" and resubmit.

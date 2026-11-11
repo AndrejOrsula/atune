@@ -486,7 +486,7 @@ jobs:
       # Installed-wheel adoption gate: dependencies and the CPU torch build
       # are hash-pinned. All owned outputs disappear with the venv; needs
       # no Actions cache or artifact upload for these local assertions.
-      - name: Optuna adapter and CPU training callbacks
+      - name: Optuna adapter, facade and CPU training callbacks
         timeout-minutes: 15
         shell: bash
         env:
@@ -512,7 +512,8 @@ jobs:
           "${adoption_python}" -m pip install --no-deps "${wheels[0]}"
           export PYTHONPATH=""
           export TMPDIR="${adoption_dir}"
-          "${adoption_python}" -m pytest crates/atune_py/tests/test_optuna_adapter.py -q
+          "${adoption_python}" -m pytest crates/atune_py/tests/test_optuna_adapter.py \
+            crates/atune_py/tests/test_optuna_dropin.py crates/atune_py/tests/test_optuna_corpus.py -q
           "${adoption_python}" examples/python/lightning_callback.py
           "${adoption_python}" examples/python/sb3_callback.py
           "${adoption_python}" examples/python/cleanrl_loop.py

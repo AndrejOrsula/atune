@@ -18,7 +18,7 @@ draws on the heatmap: with a brush selected, a click or drag appends Gaussian
 valleys or hills to the formula, so the drawing stays an editable, shareable
 expression. The page's link carries the formula in its `f` query key.
 
-Any of the nine catalog samplers (Random, Grid, QMC, TPE, CMA-ES, GP-EI,
+Nine of the ten catalog samplers (all but NSGA-III: Random, Grid, QMC, TPE, CMA-ES, GP-EI,
 NSGA-II, DEHB, CARBS) runs under any of the schedulers (none, Median, ASHA,
 Hyperband, Wilcoxon, Patient, PBT, PB2, Freeze-thaw), from a seed and a budget
 of at least 4 trials the visitor sets, with no upper limit, at one of six

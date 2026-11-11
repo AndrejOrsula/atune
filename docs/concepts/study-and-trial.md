@@ -23,7 +23,7 @@ Concretely, a study handle binds all of this:
 | Storage | Where trials are written and read back from | In memory — the study dies with the process |
 | A sampler | Proposes the parameters of the next trial | Random search |
 | A scheduler | Watches a running trial's intermediate reports and may stop, pause or fork it | A scheduler that never intervenes |
-| A clock | The time source budgets and timestamps are read from | The system clock |
+| A clock | The time source budgets and timestamps are read from | The system clock (with the `system` feature; otherwise a manual clock frozen at 0) |
 | A budget | When to stop creating trials | Unbounded |
 | A degree of parallelism | How many trials are evaluated at once | One |
 

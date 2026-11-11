@@ -109,8 +109,11 @@ From Python, {{ api("atune.import_optuna_journal") }} is the same import:
 returned {{ api("atune.OptunaImportReport") }} carries the counts and the
 skip notes `atune import` prints. Its keyword-only `max_source_bytes`,
 `max_line_bytes`, `max_operations` and `max_model_entries` set the importer's
-finite admission limits (`None` keeps each default). Open the result with
-`atune.load_study(storage)`.
+finite admission limits (`None` keeps each default). Keyword-only
+`journal_max_records` and `journal_max_bytes` set a `*.atj` destination's
+journal caps as `create_study` takes them, and raise for any other storage
+spec. Open the result with `atune.load_study(storage)`, passing the same caps
+again when the journal has grown past the defaults.
 
 The importer also reads **rustuna 0.1.1** journals. Its `user_attr_str` values
 remain strings; `system_attr_str` constraint values parse as decimal numbers.
@@ -131,6 +134,13 @@ than silent:
 
 - **Timestamps become import-time.** Optuna's own timestamps are not carried
   across.
+- **A pruned trial keeps its objective values, except across older remote
+  peers.** Values Optuna recorded on a pruned trial survive import, every atune
+  backend and both exports. Over `atune://` storage a server that offers only
+  atomic-import V1 refuses such a batch with `Unsupported` before writing
+  anything, and remote lifecycle writes refuse a value-bearing pruned terminal;
+  outbox reads over remote report it as plain `Pruned` while the trial keeps its
+  values. See [Storage](../concepts/storage.md).
 - **A paused trial exports as `RUNNING`.** atune's `Paused` state has no Optuna
   equivalent, so it degrades to the nearest one rather than being dropped.
 - **Worker attribution, retry counts, and multi-seed parent/fan structure are

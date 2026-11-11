@@ -21,7 +21,7 @@ yet ([Install](../tutorial/install.md)).
 
 The model layer — studies, trials, spaces, the four plugin seams, the stateless
 samplers — is a Rust crate with a small dependency set that compiles to
-`wasm32-unknown-unknown`. That is not an aspiration: the release gate runs
+`wasm32-unknown-unknown`. That is not an aspiration: CI's `wasm` job runs
 `cargo check -p atune_core --target wasm32-unknown-unknown --no-default-features`
 on every change, so anything that reaches for a clock, a file or a thread inside
 the core fails the build. Everything that needs an operating system lives behind

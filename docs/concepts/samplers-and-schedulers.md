@@ -64,7 +64,7 @@ default sampler stays `Random` whether or not you know the helper exists.
 
 ## The scheduler
 
-A scheduler is handed each intermediate report and answers with one of four
+A scheduler is handed each intermediate report and answers with one of five
 decisions:
 
 | Decision | Effect |
@@ -73,8 +73,9 @@ decisions:
 | `Prune` | The trial stops now and is recorded as pruned. |
 | `Pause` | The trial suspends, holding a checkpoint reference, and may be resumed later. |
 | `Fork` | A *new* trial is created from this one's parameters and checkpoint. The reporting trial is not stopped. |
+| `Restart` | Like `Fork`, but the child restarts: `Fresh` (no parent checkpoint; any parameter may change) or `ShrinkPerturb` (from the parent's checkpoint; scalar perturbations only). The reporting trial is not stopped. |
 
-Which of those four a scheduler is capable of answering is the fastest way to sort
+Which of those five a scheduler is capable of answering is the fastest way to sort
 the catalogue, because it decides what the scheduler can do to your budget. The
 [scheduler catalogue](../reference/catalog.md#schedulers) carries each one's
 description and, for the ones that need it, the cargo feature; the choice between
@@ -84,7 +85,7 @@ them is this:
 |---|---|---|
 | **Comparative stopping** — `MedianPruner`, `AshaPruner`, `HyperbandPruner` | `Prune` | A trial can be judged against its peers at the same step. `MedianPruner` needs no ladder and starts working as soon as a few trials have passed the step in question; the two halving pruners want a **rung ladder** and pay for it with a prune rate you can predict from the reduction factor instead of from the shape of your metric. Hyperband is Asha hedged — several ladders at once, so a badly chosen first rung costs a fraction of the budget rather than all of it. |
 | **Statistical stopping** — `WilcoxonPruner` | `Prune` | The reports are *paired independent* observations of the same quantity — several seeds, several folds, several evaluation episodes — and not successive points on one learning curve. Handing it a learning curve is the one way to misuse it. |
-| **Population** — `Pbt`, `Pb2` | `Fork` | Budget should be redirected rather than reclaimed. An underperformer's report copies a *top* performer's parameters and checkpoint, with the scalar ones perturbed, and nothing is pruned — so the population has to be large enough for "top" to mean something. |
+| **Population** — `Pbt`, `Pb2` | `Fork` (or `Restart`) | Budget should be redirected rather than reclaimed. An underperformer's report copies a *top* performer's parameters and checkpoint, with the scalar ones perturbed, and nothing is pruned — so the population has to be large enough for "top" to mean something. |
 | **Curve extrapolation** — `FreezeThaw` | `Pause` | A trial that looks bad early might still win. It fits each curve, suspends the ones whose *asymptote* is not competitive, and wakes the most promising later — reversible, where a prune is not. |
 | **Neither** — `NopScheduler`, `Patient` | — | `NopScheduler` is the default and never intervenes. `Patient` is a **decorator**: it wraps another scheduler and swallows its prunes until a trial has gone *n* reports without improving on itself, which is the retrofit for a metric noisy enough to dip. |
 

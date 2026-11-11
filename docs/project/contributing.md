@@ -84,6 +84,7 @@ order that fails fastest.
 | 13 | Rust and Python agree, bit for bit | `cargo dev check-parity` |
 | 14 | The site builds with no warning | `uv run --with-requirements docs/requirements.txt mkdocs build --strict` |
 | 15 | The `docs.rs` build succeeds | `CARGO_TARGET_DIR=target/docsrs RUSTDOCFLAGS='--cfg docsrs' cargo +nightly doc -p <crate> --all-features --no-deps`, once per published crate (`atune_core`, `atune_derive`, `atune`, `atune_cli`) — **one invocation each, not one over four**: docs.rs builds crates alone, and a unified build is strictly weaker than the thing this gate predicts |
+| 16 | The docs build's own tests pass | `ATUNE_TEST_PYTHON="$VIRTUAL_ENV/bin/python" uv run --with-requirements docs/requirements.txt pytest docs/_build -q`, inside the venv where gate 11's wheel is installed by `maturin build --release` and `uv pip install` (the lifecycle probes refuse a source-checkout import, so `maturin develop` does not suffice) |
 
 The Rust workflow also runs these checks, which are not numbered local gates:
 
@@ -197,7 +198,7 @@ and CPU torch for Linux x86_64 / CPython 3.10 (glibc 2.28 or newer). Both locks
 live under `.github/release/`, include transitive hashes, and are refresh-checked
 by the same tool. Install with `--require-hashes --only-binary=:all:` and
 `--extra-index-url https://download.pytorch.org/whl/cpu`, then run
-`python -m pytest crates/atune_py/tests/test_optuna_adapter.py -q` and the
+`python -m pytest crates/atune_py/tests/test_optuna_adapter.py crates/atune_py/tests/test_optuna_dropin.py crates/atune_py/tests/test_optuna_corpus.py -q` and the
 [three callback examples](../howto/training-callbacks.md). Missing or wrong
 Optuna fails this gate; the optional dependency test uses an actual clean
 environment rather than skipping. Gate 11 needs these inputs for every example.

@@ -124,14 +124,21 @@ pub(in crate::generators) fn introspect() -> Result<Vec<ModuleSurface>> {
         // Pure Python owns its inline annotations, not a fifth hand-written
         // stub. Load the shipped source beside the embedded native API so its
         // exports still get coverage and generated API links without a
-        // wheel or the optional Optuna dependency.
-        let source = CString::new(include_str!("../../../../atune_py/python/atune/optuna.py"))
-            .map_err(|error| {
-                super::python_stub::unclassifiable(format!("adapter source contains NUL: {error}"))
-            })?;
-        PyModule::from_code(py, &source, c"atune/optuna.py", c"atune.optuna").map_err(|error| {
-            super::python_stub::unclassifiable(format!("cannot load adapter source: {error}"))
+        // wheel or the optional Optuna dependency. The `atune.optuna` package
+        // also carries the Optuna-compatible facade, whose surface is
+        // Optuna's own API rather than atune's; the generator covers only the
+        // self-contained adapter module, loaded under the package's name.
+        let source = CString::new(include_str!(
+            "../../../../atune_py/python/atune/optuna/_adapter.py"
+        ))
+        .map_err(|error| {
+            super::python_stub::unclassifiable(format!("adapter source contains NUL: {error}"))
         })?;
+        PyModule::from_code(py, &source, c"atune/optuna/_adapter.py", c"atune.optuna").map_err(
+            |error| {
+                super::python_stub::unclassifiable(format!("cannot load adapter source: {error}"))
+            },
+        )?;
         surfaces.push(module_surface(py, "atune.optuna")?);
         canonicalize_aliases(&mut surfaces);
         Ok(surfaces)

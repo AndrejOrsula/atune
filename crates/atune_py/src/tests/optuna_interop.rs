@@ -275,6 +275,88 @@ for path, storage, limits in cases:
     );
 }
 
+/// `journal_max_records` and `journal_max_bytes` reach a `*.atj`
+/// destination as `create_study`'s do. A records or byte cap too small for
+/// the batch refuses the whole import, so the destination holds no study until
+/// a later import with roomy caps commits it; any other storage spec and a
+/// zero cap raise before the destination exists.
+#[test]
+fn import_journal_caps_reach_a_journal_destination() {
+    crate::init_python();
+    let dir = crate::test_support::TempDir::new("optuna-import-journal-caps");
+    let source = dir.join("optuna.log");
+    std::fs::write(&source, mixed_journal()).unwrap();
+    let capped = dir.join("capped.atj");
+    let db = dir.join("never.db");
+    let zero = dir.join("zero.atj");
+    Python::attach(|py| {
+        let globals = PyDict::new(py);
+        globals.set_item("source", &source).unwrap();
+        globals.set_item("capped", &capped).unwrap();
+        globals.set_item("db", &db).unwrap();
+        globals.set_item("zero", &zero).unwrap();
+        run_python(
+            py,
+            &globals,
+            cr#"
+import atune
+def refusal(call):
+    try:
+        call()
+    except BaseException as error:
+        return (type(error).__name__, str(error))
+    return ("accepted", "")
+small = [
+    refusal(lambda: atune.import_optuna_journal(source, str(capped), journal_max_records=1)),
+    refusal(lambda: atune.import_optuna_journal(source, str(capped), journal_max_bytes=64)),
+]
+empty = refusal(lambda: atune.load_study(str(capped), study_name="surviving"))
+report = atune.import_optuna_journal(
+    source, str(capped), journal_max_records=1_000_000, journal_max_bytes=1 << 20
+)
+committed = report.committed
+trials = len(atune.load_study(str(capped), study_name="surviving").trials)
+other = [
+    refusal(lambda: atune.import_optuna_journal(source, ":memory:", journal_max_records=4)),
+    refusal(lambda: atune.import_optuna_journal(source, str(db), journal_max_bytes=4096)),
+]
+zero_cap = refusal(lambda: atune.import_optuna_journal(source, str(zero), journal_max_records=0))
+"#,
+        );
+        let small: Vec<(String, String)> = global(&globals, "small");
+        assert_eq!(small.len(), 2);
+        for ((kind, message), resource) in small.iter().zip(["journal records", "journal bytes"]) {
+            assert_eq!(kind, "AtuneError", "{message}");
+            assert!(message.contains(resource), "{message:?} names {resource:?}");
+        }
+        let (kind, message): (String, String) = global(&globals, "empty");
+        assert_eq!(kind, "AtuneError", "{message}");
+        assert!(
+            message.contains("no study"),
+            "a refused batch leaves no study: {message}"
+        );
+        let committed: usize = global(&globals, "committed");
+        let trials: usize = global(&globals, "trials");
+        assert!(committed > 0);
+        assert_eq!(
+            committed, trials,
+            "the roomy import committed every trial once"
+        );
+        let other: Vec<(String, String)> = global(&globals, "other");
+        for (kind, message) in &other {
+            assert_eq!(kind, "AtuneError", "{message}");
+            assert!(message.contains("is not one"), "{message}");
+        }
+        let (kind, _): (String, String) = global(&globals, "zero_cap");
+        assert_eq!(kind, "ValueError", "a zero cap is refused");
+    });
+    assert!(
+        !db.exists(),
+        "a refused spec must not create the SQLite file"
+    );
+    assert!(!zero.exists(), "a zero cap must not create the journal");
+}
+
 /// The exports are live `Study` operations: from a thread other than the
 /// one that created the study they raise and write nothing.
 #[test]
