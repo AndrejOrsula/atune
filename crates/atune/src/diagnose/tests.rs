@@ -23,9 +23,12 @@
 )]
 
 use super::{Diagnosis, Finding, Fix, INERT_THRESHOLD, MIN_TRIALS_FOR_INERT, Rule, Unchecked};
+use crate::auto_sampler;
 use crate::auto_sampler::SamplerChoice;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
-use atune_core::space::{Distribution, ParamSpec, ParamValue, Side, SpaceSchema};
+use atune_core::space::{
+    Distribution, ParamSpec, ParamValue, Scale, Side, SpacePolicy, SpaceSchema,
+};
 use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyView};
 use atune_core::trial::{FrozenTrial, TrialState};
 
@@ -84,7 +87,7 @@ fn snapshot_diagnosis_uses_the_hydrated_population() {
         .unwrap();
     study
         .optimize(|ctx| {
-            let x = ctx.suggest_f64("x", 0.0..=1.0, atune_core::space::Scale::Linear)?;
+            let x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
             ctx.record_constraints(&[-1.0])?;
             Ok(x.into())
         })
@@ -149,11 +152,11 @@ fn empty_diagnosis_when_nothing_is_wrong() {
     // rather than hard-coding a specific `SamplerChoice`.
     let mut expected_space = SpaceSchema::new();
     expected_space.declare("x", dist).unwrap();
-    let configured = crate::auto_sampler::auto_sampler_choice(
+    let configured = auto_sampler::auto_sampler_choice(
         &expected_space,
         &Budget::new_with_trials(40),
         &[Direction::Minimize],
-        &atune_core::space::SpacePolicy::new(),
+        &SpacePolicy::new(),
     )
     .unwrap();
 

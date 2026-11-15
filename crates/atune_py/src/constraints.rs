@@ -6,6 +6,9 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::errors::{self, AtuneError};
+use atune_facade::constraint_order;
+use pyo3::exceptions::PyValueError;
+use pyo3::types::PyFloat;
 
 /// Binding-owned metadata, portable through the existing user-attribute seam.
 pub(crate) const KEYS_ATTR: &str = "atune_py.constraint_keys";
@@ -15,7 +18,7 @@ pub(crate) const KEYS_ATTR: &str = "atune_py.constraint_keys";
 /// ([`compare_keys`](atune_facade::constraint_order::compare_keys)).
 pub(crate) fn ordered(values: &BTreeMap<String, f64>) -> (Vec<String>, Vec<f64>) {
     let mut entries: Vec<_> = values.iter().collect();
-    entries.sort_by(|(a, _), (b, _)| atune_facade::constraint_order::compare_keys(a, b));
+    entries.sort_by(|(a, _), (b, _)| constraint_order::compare_keys(a, b));
     entries
         .into_iter()
         .map(|(key, value)| (key.clone(), *value))
@@ -28,11 +31,11 @@ pub(crate) fn ordered(values: &BTreeMap<String, f64>) -> (Vec<String>, Vec<f64>)
 pub(crate) fn finite_float(value: &Bound<'_, PyAny>) -> PyResult<f64> {
     let number = value
         .py()
-        .get_type::<pyo3::types::PyFloat>()
+        .get_type::<PyFloat>()
         .call1((value,))?
         .extract::<f64>()?;
     if !number.is_finite() {
-        return Err(pyo3::exceptions::PyValueError::new_err(
+        return Err(PyValueError::new_err(
             "constraint value must be finite; NaN and infinity are not allowed",
         ));
     }

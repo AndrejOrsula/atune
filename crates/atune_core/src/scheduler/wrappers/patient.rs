@@ -8,6 +8,7 @@ use crate::scheduler::forwarding::SchedulerForwarder;
 use crate::scheduler::{Command, Decision, Scheduler, SchedulerState, ScriptedSchedulerCapability};
 use crate::trial::{FrozenTrial, TrialMeta};
 use crate::view::StudyView;
+use core::fmt;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -65,8 +66,8 @@ pub struct Patient {
     trackers: Mutex<BTreeMap<TrialId, PatientTracker>>,
 }
 
-impl core::fmt::Debug for Patient {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Debug for Patient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Patient")
             .field("patience", &self.patience)
             .field("obj", &self.obj)
@@ -262,6 +263,7 @@ mod poison_tests {
     use crate::view::StudyView;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{slice, thread};
 
     #[derive(Debug)]
     struct CallbackSpy {
@@ -300,7 +302,7 @@ mod poison_tests {
     }
 
     fn poison(patient: Arc<Patient>) {
-        let join = std::thread::spawn(move || {
+        let join = thread::spawn(move || {
             let _guard = patient.trackers.lock().unwrap();
             panic!("poison Patient tracker mutex");
         })
@@ -390,7 +392,7 @@ mod poison_tests {
         );
         let report = PopulationReport::new(trial, 1, vec![1.0]);
         let decisions = population_patient
-            .on_population_report(&view, std::slice::from_ref(&report))
+            .on_population_report(&view, slice::from_ref(&report))
             .unwrap();
         assert_eq!(decisions[0].decision, Decision::Continue);
         let decisions = population_patient

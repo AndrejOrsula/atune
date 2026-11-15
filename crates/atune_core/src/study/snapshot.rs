@@ -13,10 +13,12 @@ use crate::seed_protocol::{FAN_BLOB_KIND, FAN_STATE, ReplicateFan};
 use crate::space::{Open, SpacePolicy};
 use crate::storage::trial_state::TrialStateSpec;
 use crate::storage::{
-    OutboxRecord, Scope, SnapshotConsistency, SnapshotRequest, Storage, StorageSnapshot,
+    OutboxRecord, Scope, SnapshotConsistency, SnapshotRequest, StateBlob, Storage, StorageSnapshot,
+    lifecycle,
 };
 use crate::telemetry::{Metric, OperationId, Outcome};
 use crate::trial::FrozenTrial;
+use crate::{pareto, telemetry};
 use core::cmp::Ordering;
 use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,81 +116,14 @@ impl StudySnapshot {
             .keys()
             .filter(|scope| scope_belongs_to_study(scope, study, &trial_ids))
             .count();
-        let mut constraint_values = BTreeMap::new();
-        let mut constraint_arity = None;
-        for trial in &trials {
-            let Some(blob) = states.get(&CONSTRAINT_STATE.scope(study, trial.id)) else {
-                continue;
-            };
-            let values = CONSTRAINT_STATE.decode::<TrialConstraints>(blob)?.values;
-            validate_constraint_arity(&mut constraint_arity, trial.number, &values)?;
-            constraint_values.insert(trial.id, values);
-        }
-
         let origins =
             decode_per_trial::<ForkOrigin>(&states, super::lineage::LINEAGE_STATE, study, &trials)?;
         let estimates =
             decode_per_trial::<TrialEstimates>(&states, ESTIMATE_STATE, study, &trials)?;
-
-        let mut fans = BTreeMap::new();
-        for mut trial in trials {
-            if let Some(values) = constraint_values.remove(&trial.id) {
-                trial.constraints = values;
-            }
-
-            // Canonical state is authoritative when present; validate the
-            // resulting effective row as well as the decoded state rows above
-            // so inline legacy/custom snapshots cannot leave ragged widths in
-            // the hydrated view.
-            validate_constraint_arity(&mut constraint_arity, trial.number, &trial.constraints)?;
-
-            if let Some(fan) = decode_fan(&states, study, trial.id, config.directions().len())? {
-                trial.replicates.clone_from(&fan.tune);
-                fans.insert(trial.id, fan);
-            }
-            view.upsert(trial);
-        }
-
-        let mut policies = SpacePolicy::new();
-        for (scope, blob) in states {
-            let Scope::Named(owner, key) = scope else {
-                continue;
-            };
-            if owner != study {
-                continue;
-            }
-            let Some(name) = key.strip_prefix(SPACE_POLICY_SCOPE_PREFIX) else {
-                continue;
-            };
-            let open: Open = space_policy::decode(name, blob)?;
-            policies = policies.insert(name, open)?;
-        }
-
-        let mut pending_finalizations: Vec<OutboxRecord> = outboxes
-            .into_iter()
-            .filter(|record| !record.phase.is_done() && trial_ids.contains(&record.key.trial_id()))
-            .collect();
-        pending_finalizations.sort_by_key(|record| record.key);
-
-        let as_metric_value = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
-        crate::telemetry::record(
-            Metric::SnapshotTrials,
-            Outcome::Ok,
-            as_metric_value(view.len()),
-            OperationId::NONE,
-        );
-        crate::telemetry::record(
-            Metric::SnapshotStateEntries,
-            Outcome::Ok,
-            as_metric_value(state_entry_count),
-            OperationId::NONE,
-        );
-        crate::telemetry::record(
-            Metric::SnapshotPendingOutbox,
-            Outcome::Ok,
-            as_metric_value(pending_finalizations.len()),
-            OperationId::NONE,
-        );
+        let fans = attach_trial_state(&mut view, &states, study, config, trials)?;
+        let policies = decode_policies(states, study)?;
+        let pending_finalizations = pending_outboxes(&view, outboxes)?;
+        record_snapshot_metrics(view.len(), state_entry_count, pending_finalizations.len());
 
         Ok(Self {
             view,
@@ -231,7 +166,7 @@ impl StudySnapshot {
             // Use equal tie-break inputs: the front is a set of all trials
             // tied under the canonical relation, not the total trial-number
             // order used when selecting one best trial.
-            crate::pareto::quality_cmp(candidate, 0, incumbent, 0, directions)
+            pareto::quality_cmp(candidate, 0, incumbent, 0, directions)
         })
     }
 
@@ -396,6 +331,115 @@ where
     front
 }
 
+/// Each trial's decoded constraint values and the one arity they share.
+type DecodedConstraints = (BTreeMap<TrialId, Vec<f64>>, Option<usize>);
+
+/// Decodes each trial's canonical constraint state, checking one arity.
+fn decode_constraints(
+    states: &BTreeMap<Scope, StateBlob>,
+    study: StudyId,
+    trials: &[FrozenTrial],
+) -> Result<DecodedConstraints> {
+    let mut constraint_values = BTreeMap::new();
+    let mut constraint_arity = None;
+    for trial in trials {
+        let Some(blob) = states.get(&CONSTRAINT_STATE.scope(study, trial.id)) else {
+            continue;
+        };
+        let values = CONSTRAINT_STATE.decode::<TrialConstraints>(blob)?.values;
+        validate_constraint_arity(&mut constraint_arity, trial.number, &values)?;
+        constraint_values.insert(trial.id, values);
+    }
+    Ok((constraint_values, constraint_arity))
+}
+
+/// Attaches constraints and tune fans to each trial in `view`; returns the fans.
+fn attach_trial_state(
+    view: &mut StudyView,
+    states: &BTreeMap<Scope, StateBlob>,
+    study: StudyId,
+    config: &StudyConfig,
+    trials: Vec<FrozenTrial>,
+) -> Result<BTreeMap<TrialId, ReplicateFan>> {
+    let (mut constraint_values, mut constraint_arity) = decode_constraints(states, study, &trials)?;
+    let mut fans = BTreeMap::new();
+    for mut trial in trials {
+        if let Some(values) = constraint_values.remove(&trial.id) {
+            trial.constraints = values;
+        }
+
+        // Canonical state is authoritative when present; validate the
+        // resulting effective row as well as the decoded state rows above
+        // so inline legacy/custom snapshots cannot leave ragged widths in
+        // the hydrated view.
+        validate_constraint_arity(&mut constraint_arity, trial.number, &trial.constraints)?;
+
+        if let Some(fan) = decode_fan(states, study, trial.id, config.directions().len())? {
+            trial.replicates.clone_from(&fan.tune);
+            fans.insert(trial.id, fan);
+        }
+        view.upsert(trial);
+    }
+    Ok(fans)
+}
+
+/// Decodes this study's open-space policies from its named state.
+fn decode_policies(states: BTreeMap<Scope, StateBlob>, study: StudyId) -> Result<SpacePolicy> {
+    let mut policies = SpacePolicy::new();
+    for (scope, blob) in states {
+        let Scope::Named(owner, key) = scope else {
+            continue;
+        };
+        if owner != study {
+            continue;
+        }
+        let Some(name) = key.strip_prefix(SPACE_POLICY_SCOPE_PREFIX) else {
+            continue;
+        };
+        let open: Open = space_policy::decode(name, blob)?;
+        policies = policies.insert(name, open)?;
+    }
+    Ok(policies)
+}
+
+/// This study's unfinished outboxes in key order.
+///
+/// Every outbox of a hydrated trial must agree with it, so recovery never
+/// finalizes values the view does not hold; records of other studies'
+/// trials are dropped unchecked.
+fn pending_outboxes(view: &StudyView, outboxes: Vec<OutboxRecord>) -> Result<Vec<OutboxRecord>> {
+    let trials: BTreeMap<TrialId, &FrozenTrial> =
+        view.all().map(|trial| (trial.id, trial)).collect();
+    let mut pending = Vec::new();
+    for record in outboxes {
+        let Some(trial) = trials.get(&record.key.trial_id()) else {
+            continue;
+        };
+        lifecycle::validate_outbox_trial(&record, trial)?;
+        if !record.phase.is_done() {
+            pending.push(record);
+        }
+    }
+    pending.sort_by_key(|record| record.key);
+    Ok(pending)
+}
+
+fn record_snapshot_metrics(trials: usize, state_entries: usize, pending_outboxes: usize) {
+    let as_metric_value = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
+    for (metric, count) in [
+        (Metric::SnapshotTrials, trials),
+        (Metric::SnapshotStateEntries, state_entries),
+        (Metric::SnapshotPendingOutbox, pending_outboxes),
+    ] {
+        telemetry::record(
+            metric,
+            Outcome::Ok,
+            as_metric_value(count),
+            OperationId::NONE,
+        );
+    }
+}
+
 fn scope_belongs_to_study(scope: &Scope, study: StudyId, trial_ids: &BTreeSet<TrialId>) -> bool {
     match scope {
         Scope::Study(owner)
@@ -424,7 +468,7 @@ fn snapshot_request(study: StudyId, policy_names: &BTreeSet<String>) -> Snapshot
 
 /// Decodes one per-trial resource for every trial that stored it.
 fn decode_per_trial<T: DeserializeOwned>(
-    states: &BTreeMap<Scope, crate::storage::StateBlob>,
+    states: &BTreeMap<Scope, StateBlob>,
     spec: TrialStateSpec,
     study: StudyId,
     trials: &[FrozenTrial],
@@ -439,7 +483,7 @@ fn decode_per_trial<T: DeserializeOwned>(
 }
 
 fn decode_fan(
-    states: &BTreeMap<Scope, crate::storage::StateBlob>,
+    states: &BTreeMap<Scope, StateBlob>,
     study: StudyId,
     trial: TrialId,
     objective_arity: usize,
@@ -470,9 +514,13 @@ fn decode_fan(
 mod tests {
     use super::{CONSTRAINT_BLOB_KIND, CONSTRAINT_STATE, StudySnapshot, scalar_pareto_front};
     use crate::id::{StudyId, TrialId, TrialNumber};
-    use crate::storage::{Cursor, Scope, SnapshotConsistency, StateBlob, StorageSnapshot};
+    use crate::pareto::TrialConstraints;
+    use crate::storage::{
+        Cursor, Scope, SnapshotConsistency, StateBlob, StorageSnapshot, TerminalOutcome,
+    };
     use crate::study::{Direction, StudyConfig, StudyView};
     use crate::trial::{FrozenTrial, TrialDelta, TrialState};
+    use crate::{error, pareto};
     use std::collections::BTreeMap;
 
     #[test]
@@ -710,7 +758,7 @@ mod tests {
         )
         .expect_err("ragged effective inline constraints must be rejected");
         assert!(
-            matches!(error, crate::error::Error::Conflict(message) if message.contains("arity mismatch"))
+            matches!(error, error::Error::Conflict(message) if message.contains("arity mismatch"))
         );
     }
 
@@ -723,12 +771,8 @@ mod tests {
         let second = trial(1, TrialState::Complete, Some(vec![-1.0]), vec![-1.0, -1.0]);
         let states = BTreeMap::from([(
             CONSTRAINT_STATE.scope(StudyId::new(1), second.id),
-            StateBlob::encode(
-                CONSTRAINT_BLOB_KIND,
-                1,
-                &crate::pareto::TrialConstraints::new(vec![-1.0]),
-            )
-            .expect("encode canonical override"),
+            StateBlob::encode(CONSTRAINT_BLOB_KIND, 1, &TrialConstraints::new(vec![-1.0]))
+                .expect("encode canonical override"),
         )]);
         let hydrated = StudySnapshot::try_new_with_storage(
             StudyId::new(1),
@@ -869,7 +913,7 @@ mod tests {
         let mut comparisons = 0;
         let front = scalar_pareto_front(&view, |candidate, incumbent| {
             comparisons += 1;
-            crate::pareto::quality_cmp(candidate, 0, incumbent, 0, &directions)
+            pareto::quality_cmp(candidate, 0, incumbent, 0, &directions)
         });
         assert_eq!(comparisons, 63, "one canonical comparison per later trial");
         assert_eq!(numbers(front), [63]);
@@ -885,19 +929,15 @@ mod tests {
         let states = BTreeMap::from([
             (
                 CONSTRAINT_STATE.scope(StudyId::new(1), first.id),
-                StateBlob::encode(
-                    CONSTRAINT_BLOB_KIND,
-                    1,
-                    &crate::pareto::TrialConstraints::new(vec![1.0]),
-                )
-                .expect("encode first constraints"),
+                StateBlob::encode(CONSTRAINT_BLOB_KIND, 1, &TrialConstraints::new(vec![1.0]))
+                    .expect("encode first constraints"),
             ),
             (
                 CONSTRAINT_STATE.scope(StudyId::new(1), second.id),
                 StateBlob::encode(
                     CONSTRAINT_BLOB_KIND,
                     1,
-                    &crate::pareto::TrialConstraints::new(vec![1.0, 2.0]),
+                    &TrialConstraints::new(vec![1.0, 2.0]),
                 )
                 .expect("encode second constraints"),
             ),
@@ -915,7 +955,175 @@ mod tests {
         )
         .expect_err("ragged hydrated constraints must be rejected");
         assert!(
-            matches!(error, crate::error::Error::Conflict(message) if message.contains("arity mismatch"))
+            matches!(error, error::Error::Conflict(message) if message.contains("arity mismatch"))
         );
+    }
+
+    /// Hydrates one finished trial with one pending outbox record.
+    fn hydrate_with_outbox(
+        trial: FrozenTrial,
+        terminal: TerminalOutcome,
+    ) -> error::Result<StudySnapshot> {
+        use crate::id::WorkerId;
+        use crate::storage::{FinalizationIntent, OutboxKey, OutboxPhase, OutboxRecord};
+        let record = OutboxRecord {
+            key: OutboxKey::new(trial.id, WorkerId::new(1), 1),
+            terminal,
+            phase: OutboxPhase::Initial,
+            intent: FinalizationIntent::new(),
+            completed_effects: Vec::new(),
+        };
+        StudySnapshot::try_new_with_storage(
+            StudyId::new(1),
+            &StudyConfig::new("outbox"),
+            StorageSnapshot::new(
+                vec![TrialDelta::new(1, trial)],
+                Cursor::new(1),
+                BTreeMap::new(),
+                vec![record],
+                SnapshotConsistency::Atomic,
+            ),
+        )
+    }
+
+    #[test]
+    fn hydrated_snapshot_refuses_outbox_values_that_disagree_with_their_trial() {
+        use crate::storage::TerminalOutcome;
+        for (state, values, terminal) in [
+            (
+                TrialState::Complete,
+                Some(vec![1.0]),
+                TerminalOutcome::Complete(vec![2.0]),
+            ),
+            (
+                TrialState::Complete,
+                None,
+                TerminalOutcome::Complete(vec![1.0]),
+            ),
+            (
+                TrialState::Pruned,
+                Some(vec![1.0]),
+                TerminalOutcome::Pruned(Some(vec![3.0])),
+            ),
+            (
+                TrialState::Pruned,
+                None,
+                TerminalOutcome::Pruned(Some(vec![3.0])),
+            ),
+            (
+                TrialState::Failed,
+                None,
+                TerminalOutcome::Complete(vec![1.0]),
+            ),
+            (
+                TrialState::Complete,
+                Some(vec![1.0, 2.0]),
+                TerminalOutcome::Complete(vec![1.0]),
+            ),
+            (
+                TrialState::Complete,
+                Some(vec![f64::NAN]),
+                TerminalOutcome::Complete(vec![1.0]),
+            ),
+            (
+                TrialState::Complete,
+                Some(vec![1.0]),
+                TerminalOutcome::Complete(vec![f64::NAN]),
+            ),
+        ] {
+            let error = hydrate_with_outbox(
+                trial(0, state, values.clone(), Vec::new()),
+                terminal.clone(),
+            )
+            .expect_err("a disagreeing outbox must be refused");
+            assert!(
+                matches!(&error, error::Error::Conflict(message) if message.contains("with trial")),
+                "{state:?} {values:?} {terminal:?}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hydrated_snapshot_keeps_outbox_that_agrees_with_its_trial() {
+        use crate::storage::TerminalOutcome;
+        for (state, values, terminal) in [
+            (
+                TrialState::Complete,
+                Some(vec![1.0]),
+                TerminalOutcome::Complete(vec![1.0]),
+            ),
+            (
+                TrialState::Complete,
+                Some(vec![f64::NAN]),
+                TerminalOutcome::Complete(vec![f64::NAN]),
+            ),
+            (
+                TrialState::Pruned,
+                Some(vec![1.0]),
+                TerminalOutcome::Pruned(None),
+            ),
+            (TrialState::Pruned, None, TerminalOutcome::Pruned(None)),
+            (
+                TrialState::Pruned,
+                Some(vec![-0.0]),
+                TerminalOutcome::Pruned(Some(vec![-0.0])),
+            ),
+            (
+                TrialState::Complete,
+                Some(vec![0.0]),
+                TerminalOutcome::Complete(vec![-0.0]),
+            ),
+            (
+                TrialState::Failed,
+                None,
+                TerminalOutcome::Failed("boom".into()),
+            ),
+        ] {
+            let hydrated = hydrate_with_outbox(
+                trial(0, state, values.clone(), Vec::new()),
+                terminal.clone(),
+            )
+            .unwrap_or_else(|error| panic!("{state:?} {values:?} {terminal:?}: {error:?}"));
+            assert_eq!(hydrated.pending_finalizations.len(), 1);
+            assert_eq!(
+                format!("{:?}", hydrated.pending_finalizations[0].terminal),
+                format!("{terminal:?}")
+            );
+        }
+    }
+
+    #[test]
+    fn hydrated_snapshot_drops_foreign_outboxes_unchecked() {
+        use crate::id::WorkerId;
+        use crate::storage::{
+            FinalizationIntent, OutboxKey, OutboxPhase, OutboxRecord, TerminalOutcome,
+        };
+        let record = |trial: TrialId, values: Vec<f64>| OutboxRecord {
+            key: OutboxKey::new(trial, WorkerId::new(1), 1),
+            terminal: TerminalOutcome::Complete(values),
+            phase: OutboxPhase::Initial,
+            intent: FinalizationIntent::new(),
+            completed_effects: Vec::new(),
+        };
+        let own = trial(0, TrialState::Complete, Some(vec![1.0]), Vec::new());
+        let hydrated = StudySnapshot::try_new_with_storage(
+            StudyId::new(1),
+            &StudyConfig::new("outbox"),
+            StorageSnapshot::new(
+                vec![TrialDelta::new(1, own.clone())],
+                Cursor::new(1),
+                BTreeMap::new(),
+                // A record whose trial is not in this study's view: neither
+                // checked against a trial nor pending here.
+                vec![
+                    record(TrialId::new(99), vec![5.0]),
+                    record(own.id, vec![1.0]),
+                ],
+                SnapshotConsistency::Atomic,
+            ),
+        )
+        .expect("a foreign outbox must not fail this study's hydration");
+        assert_eq!(hydrated.pending_finalizations.len(), 1);
+        assert_eq!(hydrated.pending_finalizations[0].key.trial_id(), own.id);
     }
 }

@@ -19,12 +19,13 @@
 //!   from [`Storage::try_transition`](crate::storage::Storage::try_transition);
 //!   this variant exists for the paths where the loss is not expressible as a
 //!   boolean.
+use core::{error, result};
 
 // Library failures use the `Result` alias; the immutable-finished-trial rule
 // is documented in `docs/concepts/storage.md`.
 
 /// The crate-wide result alias.
-pub type Result<T> = core::result::Result<T, Error>;
+pub type Result<T> = result::Result<T, Error>;
 
 /// Everything that can go wrong inside `atune`.
 ///
@@ -215,7 +216,7 @@ pub enum Error {
     /// The original error is preserved as the source of the chain so that a
     /// failed trial's record keeps the real cause.
     #[error("objective failed: {0}")]
-    Objective(#[source] Box<dyn core::error::Error + Send + Sync>),
+    Objective(#[source] Box<dyn error::Error + Send + Sync>),
 }
 
 impl Error {
@@ -230,7 +231,7 @@ impl Error {
     /// ```
     pub fn objective<E>(source: E) -> Self
     where
-        E: core::error::Error + Send + Sync + 'static,
+        E: error::Error + Send + Sync + 'static,
     {
         Self::Objective(Box::new(source))
     }
@@ -272,6 +273,8 @@ impl Error {
 #[cfg(test)]
 mod tests {
     use super::{Error, Result};
+    use core::error;
+    use std::io;
 
     const fn assert_send_sync<T: Send + Sync + 'static>() {}
 
@@ -316,8 +319,8 @@ mod tests {
 
     #[test]
     fn objective_wraps_a_source() {
-        let err = Error::objective(std::io::Error::other("boom"));
-        let source = core::error::Error::source(&err).map(ToString::to_string);
+        let err = Error::objective(io::Error::other("boom"));
+        let source = error::Error::source(&err).map(ToString::to_string);
         assert_eq!(source.as_deref(), Some("boom"));
         assert_eq!(err.to_string(), "objective failed: boom");
     }

@@ -169,8 +169,9 @@ limits.
   validates and appends it without evaluation or consuming that queue. Use
   atune's distribution description dicts (the shape `FrozenTrial.distributions`
   returns), not Optuna distribution objects. Only complete, pruned, and failed
-  trials are supported. Pruned values come from the last intermediate report;
-  failed trials have no values. Destination numbers and timestamps are assigned
+  trials are supported. A pruned trial keeps explicit values; without them its
+  value comes from the last intermediate report. Failed trials have no values.
+  Destination numbers and timestamps are assigned
   by the backend; the memory backend's default clock is deterministic.
   `add_trials` appends in iterable order and is not an atomic batch.
   `MaxTrialsCallback(n_trials, states=("complete",))` returns an opaque callable

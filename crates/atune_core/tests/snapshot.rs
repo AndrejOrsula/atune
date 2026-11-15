@@ -7,28 +7,45 @@
     reason = "integration assertions use explicit panic messages"
 )]
 
-use atune_core::Error;
+use atune_core::attrs::UserAttrs;
+use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::pareto::TrialConstraints;
 use atune_core::seed_protocol::{FAN_BLOB_KIND, FAN_BLOB_VERSION, ReplicateFan, ReplicateResult};
 use atune_core::space::{Assignment, Distribution, Open, ParamSpec, ParamValue, SpaceSchema};
 #[cfg(feature = "system")]
 use atune_core::storage::JournalStorage;
 use atune_core::storage::{
-    ClaimRequest, ClaimTarget, Cursor, FinalizationIntent, MemStorage, OutboxAdvanceRequest,
-    OutboxPhase, Scope, SnapshotConsistency, SnapshotRequest, StateBlob, Storage, StorageSnapshot,
-    TerminalOutcome, TerminalRequest,
+    AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FencedMutationRequest,
+    FinalizationIntent, LeaseObservation, MemStorage, OutboxAdvanceRequest, OutboxKey, OutboxPhase,
+    OutboxRecord, RenewRequest, ReservationOutcome, ReserveAndCreateRequest, Scope,
+    SnapshotConsistency, SnapshotRequest, StateBlob, Storage, StorageSnapshot, StudyCatalog,
+    TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
 };
-use atune_core::study::{StudyBuilder, StudyConfig, StudyReader};
-use atune_core::trial::{TrialState, TrialTemplate};
+use atune_core::study::{Direction, StudyBuilder, StudyConfig, StudyReader};
+use atune_core::telemetry::{Metric, OperationId, Outcome};
+use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use atune_core::{Error, pareto, seed_protocol, telemetry};
+#[cfg(feature = "system")]
+use std::env;
+use std::fmt;
 #[cfg(feature = "system")]
 use std::fs;
+#[cfg(feature = "system")]
+use std::io;
+#[cfg(feature = "system")]
+use std::path::PathBuf;
+#[cfg(feature = "system")]
+use std::process;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Record};
+use tracing::{span, subscriber};
 
 #[cfg(feature = "system")]
 #[derive(Debug)]
 struct TempDir {
-    path: std::path::PathBuf,
+    path: PathBuf,
 }
 
 #[cfg(feature = "system")]
@@ -37,24 +54,23 @@ impl TempDir {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         loop {
             let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("atune-snapshot-{}-{sequence}", std::process::id()));
+            let path = env::temp_dir().join(format!("atune-snapshot-{}-{sequence}", process::id()));
             match Self::try_new(path) {
                 Ok(directory) => return directory,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => panic!("create temporary directory: {error}"),
             }
         }
     }
 
-    fn try_new(path: std::path::PathBuf) -> std::io::Result<Self> {
+    fn try_new(path: PathBuf) -> io::Result<Self> {
         // Own cleanup only after exclusively creating this directory. A stale
         // path or another live fixture must never acquire a second owner.
         fs::create_dir(&path)?;
         Ok(Self { path })
     }
 
-    fn file(&self) -> std::path::PathBuf {
+    fn file(&self) -> PathBuf {
         self.path.join("study.atj")
     }
 }
@@ -73,29 +89,21 @@ fn temporary_directory_does_not_adopt_an_occupied_path() {
     fs::write(owner.file(), b"owned fixture").expect("write owned fixture");
     let error = TempDir::try_new(owner.path.clone())
         .expect_err("an existing directory must never receive a second cleanup owner");
-    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
     let file_error = TempDir::try_new(owner.file())
         .expect_err("an existing file must not be adopted as a directory");
-    assert_eq!(file_error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(file_error.kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(
         fs::read(owner.file()).expect("original fixture remains"),
         b"owned fixture"
     );
 }
 
-fn complete_trial(
-    storage: &dyn Storage,
-    study: atune_core::id::StudyId,
-    value: f64,
-) -> atune_core::id::TrialId {
+fn complete_trial(storage: &dyn Storage, study: StudyId, value: f64) -> TrialId {
     complete_trial_values(storage, study, &[value])
 }
 
-fn complete_trial_values(
-    storage: &dyn Storage,
-    study: atune_core::id::StudyId,
-    values: &[f64],
-) -> atune_core::id::TrialId {
+fn complete_trial_values(storage: &dyn Storage, study: StudyId, values: &[f64]) -> TrialId {
     let record = storage
         .create_trial(study, Some(TrialTemplate::default()))
         .expect("create trial");
@@ -113,11 +121,7 @@ fn complete_trial_values(
     record.id
 }
 
-fn prune_trial_values(
-    storage: &dyn Storage,
-    study: atune_core::id::StudyId,
-    values: &[f64],
-) -> atune_core::id::TrialId {
+fn prune_trial_values(storage: &dyn Storage, study: StudyId, values: &[f64]) -> TrialId {
     let record = storage
         .create_trial(study, Some(TrialTemplate::default()))
         .expect("create trial");
@@ -137,36 +141,26 @@ fn prune_trial_values(
     record.id
 }
 
-fn put_constraints(
-    storage: &dyn Storage,
-    study: atune_core::id::StudyId,
-    trial: atune_core::id::TrialId,
-    values: Vec<f64>,
-) {
+fn put_constraints(storage: &dyn Storage, study: StudyId, trial: TrialId, values: Vec<f64>) {
     storage
         .put_state(
-            atune_core::pareto::constraint_scope(study, trial),
+            pareto::constraint_scope(study, trial),
             StateBlob::encode("atune.constraints", 1, &TrialConstraints::new(values))
                 .expect("encode constraints"),
         )
         .expect("store constraints");
 }
 
-fn put_fan(
-    storage: &dyn Storage,
-    study: atune_core::id::StudyId,
-    trial: atune_core::id::TrialId,
-    fan: &ReplicateFan,
-) {
+fn put_fan(storage: &dyn Storage, study: StudyId, trial: TrialId, fan: &ReplicateFan) {
     storage
         .put_state(
-            atune_core::seed_protocol::fan_scope(study, trial),
+            seed_protocol::fan_scope(study, trial),
             StateBlob::encode(FAN_BLOB_KIND, FAN_BLOB_VERSION, fan).expect("encode fan"),
         )
         .expect("store fan");
 }
 
-fn put_policy(storage: &dyn Storage, study: atune_core::id::StudyId, name: &str, policy: &Open) {
+fn put_policy(storage: &dyn Storage, study: StudyId, name: &str, policy: &Open) {
     storage
         .put_state(
             Scope::Named(study, format!("atune.space_policy.{name}")),
@@ -175,28 +169,21 @@ fn put_policy(storage: &dyn Storage, study: atune_core::id::StudyId, name: &str,
         .expect("store policy");
 }
 
-fn create_pending(
-    storage: &dyn Storage,
-    study: atune_core::id::StudyId,
-    worker: u64,
-    value: f64,
-) -> atune_core::storage::OutboxKey {
+fn create_pending(storage: &dyn Storage, study: StudyId, worker: u64, value: f64) -> OutboxKey {
     let lifecycle = storage.trial_lifecycle().expect("lifecycle capability");
     let reservation = match lifecycle
-        .reserve_and_create_if_budget(atune_core::storage::ReserveAndCreateRequest::new(
-            study, None,
-        ))
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
         .expect("reserve trial")
     {
-        atune_core::storage::ReservationOutcome::Created(reservation) => reservation,
-        atune_core::storage::ReservationOutcome::Exhausted => {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => {
             panic!("unbounded budget cannot be exhausted")
         }
     };
     let token = lifecycle
         .claim(ClaimRequest::new(
             ClaimTarget::Reservation(reservation),
-            atune_core::id::WorkerId::new(worker),
+            WorkerId::new(worker),
             1,
         ))
         .expect("claim trial");
@@ -208,7 +195,7 @@ fn create_pending(
         .expect("commit terminal intent")
 }
 
-fn finish_outbox(storage: &dyn Storage, key: atune_core::storage::OutboxKey) {
+fn finish_outbox(storage: &dyn Storage, key: OutboxKey) {
     let lifecycle = storage.trial_lifecycle().expect("lifecycle capability");
     for phase in [
         OutboxPhase::Initial,
@@ -226,20 +213,14 @@ fn finish_outbox(storage: &dyn Storage, key: atune_core::storage::OutboxKey) {
     }
 }
 
-fn assert_empty_reader(reader: &StudyReader, study: atune_core::id::StudyId) {
+fn assert_empty_reader(reader: &StudyReader, study: StudyId) {
     assert_eq!(reader.id(), study);
     assert_eq!(reader.config().name(), "empty");
     assert!(reader.view().is_empty());
     assert_eq!(reader.snapshot().best_trial(), None);
-    assert_eq!(
-        reader.snapshot().pareto_front(),
-        [] as [&atune_core::trial::FrozenTrial; 0]
-    );
+    assert_eq!(reader.snapshot().pareto_front(), [] as [&FrozenTrial; 0]);
     assert_eq!(reader.snapshot().nadir_point(), None);
-    assert_eq!(
-        reader.trial_fan(atune_core::id::TrialId::new(0)).unwrap(),
-        None
-    );
+    assert_eq!(reader.trial_fan(TrialId::new(0)).unwrap(), None);
     assert_eq!(reader.pending_finalizations(), []);
     assert!(reader.snapshot().policies().is_empty());
     assert_eq!(reader.consistency(), SnapshotConsistency::Atomic);
@@ -425,10 +406,7 @@ fn journal_snapshot_accepts_explicit_empty_constraints_as_undeclared() {
 
 fn assert_constrained_multi_objective_without_feasible_trial(storage: Arc<dyn Storage>) {
     let config = StudyConfig::new("multi-no-feasible")
-        .with_directions([
-            atune_core::study::Direction::Minimize,
-            atune_core::study::Direction::Maximize,
-        ])
+        .with_directions([Direction::Minimize, Direction::Maximize])
         .expect("valid directions");
     let study = storage.create_study(config).expect("create study");
     let high_violation = complete_trial_values(storage.as_ref(), study, &[0.0, 100.0]);
@@ -749,7 +727,7 @@ fn reader_refresh_failure_preserves_previous_snapshot() {
 
     storage
         .put_state(
-            atune_core::pareto::constraint_scope(study, trial),
+            pareto::constraint_scope(study, trial),
             StateBlob::new("atune.constraints", 1, serde_json::json!(null)),
         )
         .expect("store malformed constraints");
@@ -871,25 +849,22 @@ impl ReaderStorageSpy {
 }
 
 impl Storage for ReaderStorageSpy {
-    fn create_study(&self, _cfg: StudyConfig) -> atune_core::Result<atune_core::id::StudyId> {
+    fn create_study(&self, _cfg: StudyConfig) -> atune_core::Result<StudyId> {
         self.forbidden("create_study")
     }
 
-    fn study_config(&self, study: atune_core::id::StudyId) -> atune_core::Result<StudyConfig> {
+    fn study_config(&self, study: StudyId) -> atune_core::Result<StudyConfig> {
         self.record_read("study_config");
         self.inner.study_config(study)
     }
 
-    fn study_user_attrs(
-        &self,
-        _study: atune_core::id::StudyId,
-    ) -> atune_core::Result<atune_core::attrs::UserAttrs> {
+    fn study_user_attrs(&self, _study: StudyId) -> atune_core::Result<UserAttrs> {
         self.forbidden("study_user_attrs")
     }
 
     fn set_study_user_attr(
         &self,
-        _study: atune_core::id::StudyId,
+        _study: StudyId,
         _key: &str,
         _value: serde_json::Value,
     ) -> atune_core::Result<()> {
@@ -898,15 +873,15 @@ impl Storage for ReaderStorageSpy {
 
     fn create_trial(
         &self,
-        _study: atune_core::id::StudyId,
+        _study: StudyId,
         _template: Option<TrialTemplate>,
-    ) -> atune_core::Result<atune_core::trial::TrialRecord> {
+    ) -> atune_core::Result<TrialRecord> {
         self.forbidden("create_trial")
     }
 
     fn try_transition(
         &self,
-        _trial: atune_core::id::TrialId,
+        _trial: TrialId,
         _from: TrialState,
         _to: TrialState,
     ) -> atune_core::Result<bool> {
@@ -915,38 +890,25 @@ impl Storage for ReaderStorageSpy {
 
     fn write_params(
         &self,
-        _trial: atune_core::id::TrialId,
+        _trial: TrialId,
         _batch: &[(String, Distribution, ParamValue)],
     ) -> atune_core::Result<()> {
         self.forbidden("write_params")
     }
 
-    fn report(
-        &self,
-        _trial: atune_core::id::TrialId,
-        _step: u64,
-        _values: &[f64],
-    ) -> atune_core::Result<()> {
+    fn report(&self, _trial: TrialId, _step: u64, _values: &[f64]) -> atune_core::Result<()> {
         self.forbidden("report")
     }
 
-    fn set_values(
-        &self,
-        _trial: atune_core::id::TrialId,
-        _values: &[f64],
-    ) -> atune_core::Result<()> {
+    fn set_values(&self, _trial: TrialId, _values: &[f64]) -> atune_core::Result<()> {
         self.forbidden("set_values")
     }
 
-    fn set_error(&self, _trial: atune_core::id::TrialId, _message: &str) -> atune_core::Result<()> {
+    fn set_error(&self, _trial: TrialId, _message: &str) -> atune_core::Result<()> {
         self.forbidden("set_error")
     }
 
-    fn heartbeat(
-        &self,
-        _trial: atune_core::id::TrialId,
-        _now_millis: u64,
-    ) -> atune_core::Result<()> {
+    fn heartbeat(&self, _trial: TrialId, _now_millis: u64) -> atune_core::Result<()> {
         self.forbidden("heartbeat")
     }
 
@@ -970,7 +932,7 @@ impl Storage for ReaderStorageSpy {
         self.inner.read_snapshot(request)
     }
 
-    fn trial_lifecycle(&self) -> Option<&dyn atune_core::storage::TrialLifecycleStorage> {
+    fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
         self.forbidden_calls
             .lock()
             .expect("spy forbidden calls lock")
@@ -978,7 +940,7 @@ impl Storage for ReaderStorageSpy {
         None
     }
 
-    fn study_catalog(&self) -> Option<&dyn atune_core::storage::StudyCatalog> {
+    fn study_catalog(&self) -> Option<&dyn StudyCatalog> {
         self.forbidden_calls
             .lock()
             .expect("spy forbidden calls lock")
@@ -988,22 +950,19 @@ impl Storage for ReaderStorageSpy {
 
     fn sync(
         &self,
-        _study: atune_core::id::StudyId,
+        _study: StudyId,
         _cursor: Cursor,
-    ) -> atune_core::Result<(Vec<atune_core::trial::TrialDelta>, Cursor)> {
+    ) -> atune_core::Result<(Vec<TrialDelta>, Cursor)> {
         self.forbidden("sync")
     }
 
-    fn get_trial(
-        &self,
-        _trial: atune_core::id::TrialId,
-    ) -> atune_core::Result<atune_core::trial::FrozenTrial> {
+    fn get_trial(&self, _trial: TrialId) -> atune_core::Result<FrozenTrial> {
         self.forbidden("get_trial")
     }
 
     fn set_trial_user_attr(
         &self,
-        _trial: atune_core::id::TrialId,
+        _trial: TrialId,
         _key: &str,
         _value: serde_json::Value,
     ) -> atune_core::Result<()> {
@@ -1155,7 +1114,7 @@ fn snapshot_canonical_fan_errors_never_fall_back_to_legacy() {
             .expect("store legacy fan");
         storage
             .put_state(
-                atune_core::seed_protocol::fan_scope(study, trial),
+                seed_protocol::fan_scope(study, trial),
                 StateBlob::new(
                     if unknown_kind {
                         "third-party.fan"
@@ -1227,10 +1186,10 @@ struct SnapshotMetric {
     operation: Option<u64>,
 }
 
-impl tracing::field::Visit for SnapshotMetric {
-    fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+impl Visit for SnapshotMetric {
+    fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
 
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+    fn record_str(&mut self, field: &Field, value: &str) {
         match field.name() {
             "metric" => value.clone_into(&mut self.metric),
             "outcome" => value.clone_into(&mut self.outcome),
@@ -1238,7 +1197,7 @@ impl tracing::field::Visit for SnapshotMetric {
         }
     }
 
-    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+    fn record_u64(&mut self, field: &Field, value: u64) {
         match field.name() {
             "value" => self.value = Some(value),
             "operation" => self.operation = Some(value),
@@ -1252,16 +1211,16 @@ struct SnapshotMetricCapture(Arc<Mutex<Vec<SnapshotMetric>>>);
 
 impl tracing::Subscriber for SnapshotMetricCapture {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.target() == atune_core::telemetry::METRICS_TARGET
+        metadata.target() == telemetry::METRICS_TARGET
     }
 
-    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
+    fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
     }
 
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record(&self, _span: &span::Id, _values: &Record<'_>) {}
 
-    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
 
     fn event(&self, event: &tracing::Event<'_>) {
         let mut metric = SnapshotMetric::default();
@@ -1269,9 +1228,9 @@ impl tracing::Subscriber for SnapshotMetricCapture {
         self.0.lock().expect("metric capture lock").push(metric);
     }
 
-    fn enter(&self, _span: &tracing::span::Id) {}
+    fn enter(&self, _span: &span::Id) {}
 
-    fn exit(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &span::Id) {}
 }
 
 /// Opens tracing's process-global interest gate before any snapshot metric is
@@ -1286,24 +1245,24 @@ fn open_global_metrics_gate() {
             true
         }
 
-        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
+        fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
         }
 
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record(&self, _span: &span::Id, _values: &Record<'_>) {}
 
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
 
         fn event(&self, _event: &tracing::Event<'_>) {}
 
-        fn enter(&self, _span: &tracing::span::Id) {}
+        fn enter(&self, _span: &span::Id) {}
 
-        fn exit(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &span::Id) {}
     }
 
     static OPEN: Once = Once::new();
     OPEN.call_once(|| {
-        let _ = tracing::subscriber::set_global_default(Permissive);
+        let _ = subscriber::set_global_default(Permissive);
     });
 }
 
@@ -1315,12 +1274,7 @@ fn snapshot_emits_structural_counts_once_per_read() {
     open_global_metrics_gate();
     // Warm the callsite through the process-global gate before the scoped
     // capture is installed.
-    atune_core::telemetry::record(
-        atune_core::telemetry::Metric::SnapshotTrials,
-        atune_core::telemetry::Outcome::Ok,
-        0,
-        atune_core::telemetry::OperationId::NONE,
-    );
+    telemetry::record(Metric::SnapshotTrials, Outcome::Ok, 0, OperationId::NONE);
     let events = Arc::new(Mutex::new(Vec::new()));
     let capture = SnapshotMetricCapture(Arc::clone(&events));
 
@@ -1334,7 +1288,7 @@ fn snapshot_emits_structural_counts_once_per_read() {
     put_fan(storage.as_ref(), study, first, &fan);
     let _pending = create_pending(storage.as_ref(), study, 7, 2.0);
 
-    tracing::subscriber::with_default(capture, || {
+    subscriber::with_default(capture, || {
         StudyReader::try_new(Arc::<MemStorage>::clone(&storage), study).expect("read study");
     });
 
@@ -1369,12 +1323,7 @@ fn snapshot_emits_structural_counts_once_per_read() {
 fn journal_snapshot_emits_structural_counts_once_per_read() {
     open_global_metrics_gate();
     // Exercise the same order-independent gate as the in-memory snapshot.
-    atune_core::telemetry::record(
-        atune_core::telemetry::Metric::SnapshotTrials,
-        atune_core::telemetry::Outcome::Ok,
-        0,
-        atune_core::telemetry::OperationId::NONE,
-    );
+    telemetry::record(Metric::SnapshotTrials, Outcome::Ok, 0, OperationId::NONE);
     let events = Arc::new(Mutex::new(Vec::new()));
     let capture = SnapshotMetricCapture(Arc::clone(&events));
 
@@ -1389,7 +1338,7 @@ fn journal_snapshot_emits_structural_counts_once_per_read() {
     put_fan(storage.as_ref(), study, first, &fan);
     let _pending = create_pending(storage.as_ref(), study, 7, 2.0);
 
-    tracing::subscriber::with_default(capture, || {
+    subscriber::with_default(capture, || {
         StudyReader::try_new(storage, study).expect("read journal study");
     });
 
@@ -1446,68 +1395,53 @@ impl CountingLifecycle {
     }
 }
 
-impl atune_core::storage::TrialLifecycleStorage for CountingLifecycle {
+impl TrialLifecycleStorage for CountingLifecycle {
     fn reserve_and_create_if_budget(
         &self,
-        request: atune_core::storage::ReserveAndCreateRequest,
-    ) -> atune_core::Result<atune_core::storage::ReservationOutcome> {
+        request: ReserveAndCreateRequest,
+    ) -> atune_core::Result<ReservationOutcome> {
         self.inner
             .trial_lifecycle()
             .expect("lifecycle capability")
             .reserve_and_create_if_budget(request)
     }
 
-    fn abandon(&self, request: atune_core::storage::AbandonRequest) -> atune_core::Result<bool> {
+    fn abandon(&self, request: AbandonRequest) -> atune_core::Result<bool> {
         self.inner
             .trial_lifecycle()
             .expect("lifecycle capability")
             .abandon(request)
     }
 
-    fn observe(
-        &self,
-        trial: atune_core::id::TrialId,
-    ) -> atune_core::Result<atune_core::storage::LeaseObservation> {
+    fn observe(&self, trial: TrialId) -> atune_core::Result<LeaseObservation> {
         self.inner
             .trial_lifecycle()
             .expect("lifecycle capability")
             .observe(trial)
     }
 
-    fn claim(
-        &self,
-        request: ClaimRequest,
-    ) -> atune_core::Result<atune_core::storage::TrialOwnerToken> {
+    fn claim(&self, request: ClaimRequest) -> atune_core::Result<TrialOwnerToken> {
         self.inner
             .trial_lifecycle()
             .expect("lifecycle capability")
             .claim(request)
     }
 
-    fn renew(
-        &self,
-        request: atune_core::storage::RenewRequest,
-    ) -> atune_core::Result<atune_core::storage::LeaseObservation> {
+    fn renew(&self, request: RenewRequest) -> atune_core::Result<LeaseObservation> {
         self.inner
             .trial_lifecycle()
             .expect("lifecycle capability")
             .renew(request)
     }
 
-    fn fail_stale(
-        &self,
-        request: atune_core::storage::FailStaleRequest,
-    ) -> atune_core::Result<bool> {
+    fn fail_stale(&self, request: FailStaleRequest) -> atune_core::Result<bool> {
         self.inner
             .trial_lifecycle()
             .expect("lifecycle capability")
             .fail_stale(request)
     }
 
-    fn fenced_mutate(
-        &self,
-        request: atune_core::storage::FencedMutationRequest,
-    ) -> atune_core::Result<()> {
+    fn fenced_mutate(&self, request: FencedMutationRequest) -> atune_core::Result<()> {
         self.inner
             .trial_lifecycle()
             .expect("lifecycle capability")
@@ -1525,14 +1459,14 @@ impl atune_core::storage::TrialLifecycleStorage for CountingLifecycle {
         &self,
         request: TerminalRequest,
         intent: FinalizationIntent,
-    ) -> atune_core::Result<atune_core::storage::OutboxKey> {
+    ) -> atune_core::Result<OutboxKey> {
         self.inner
             .trial_lifecycle()
             .expect("lifecycle capability")
             .terminal_with_intent(request, intent)
     }
 
-    fn list_outbox(&self) -> atune_core::Result<Vec<atune_core::storage::OutboxRecord>> {
+    fn list_outbox(&self) -> atune_core::Result<Vec<OutboxRecord>> {
         self.list_outbox_reads.fetch_add(1, Ordering::Relaxed);
         self.inner
             .trial_lifecycle()
@@ -1580,26 +1514,26 @@ impl DefaultOnlyStorage {
 }
 
 impl Storage for DefaultOnlyStorage {
-    fn create_study(&self, cfg: StudyConfig) -> atune_core::Result<atune_core::id::StudyId> {
+    fn create_study(&self, cfg: StudyConfig) -> atune_core::Result<StudyId> {
         self.inner.create_study(cfg)
     }
 
-    fn study_config(&self, study: atune_core::id::StudyId) -> atune_core::Result<StudyConfig> {
+    fn study_config(&self, study: StudyId) -> atune_core::Result<StudyConfig> {
         self.config_reads.fetch_add(1, Ordering::Relaxed);
         self.inner.study_config(study)
     }
 
     fn create_trial(
         &self,
-        study: atune_core::id::StudyId,
+        study: StudyId,
         template: Option<TrialTemplate>,
-    ) -> atune_core::Result<atune_core::trial::TrialRecord> {
+    ) -> atune_core::Result<TrialRecord> {
         self.inner.create_trial(study, template)
     }
 
     fn try_transition(
         &self,
-        trial: atune_core::id::TrialId,
+        trial: TrialId,
         from: TrialState,
         to: TrialState,
     ) -> atune_core::Result<bool> {
@@ -1608,30 +1542,25 @@ impl Storage for DefaultOnlyStorage {
 
     fn write_params(
         &self,
-        trial: atune_core::id::TrialId,
+        trial: TrialId,
         batch: &[(String, Distribution, ParamValue)],
     ) -> atune_core::Result<()> {
         self.inner.write_params(trial, batch)
     }
 
-    fn report(
-        &self,
-        trial: atune_core::id::TrialId,
-        step: u64,
-        values: &[f64],
-    ) -> atune_core::Result<()> {
+    fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> atune_core::Result<()> {
         self.inner.report(trial, step, values)
     }
 
-    fn set_values(&self, trial: atune_core::id::TrialId, values: &[f64]) -> atune_core::Result<()> {
+    fn set_values(&self, trial: TrialId, values: &[f64]) -> atune_core::Result<()> {
         self.inner.set_values(trial, values)
     }
 
-    fn set_error(&self, trial: atune_core::id::TrialId, message: &str) -> atune_core::Result<()> {
+    fn set_error(&self, trial: TrialId, message: &str) -> atune_core::Result<()> {
         self.inner.set_error(trial, message)
     }
 
-    fn heartbeat(&self, trial: atune_core::id::TrialId, now_millis: u64) -> atune_core::Result<()> {
+    fn heartbeat(&self, trial: TrialId, now_millis: u64) -> atune_core::Result<()> {
         self.inner.heartbeat(trial, now_millis)
     }
 
@@ -1646,22 +1575,19 @@ impl Storage for DefaultOnlyStorage {
 
     fn sync(
         &self,
-        study: atune_core::id::StudyId,
+        study: StudyId,
         cursor: Cursor,
-    ) -> atune_core::Result<(Vec<atune_core::trial::TrialDelta>, Cursor)> {
+    ) -> atune_core::Result<(Vec<TrialDelta>, Cursor)> {
         self.trial_list_reads.fetch_add(1, Ordering::Relaxed);
         self.inner.sync(study, cursor)
     }
 
-    fn get_trial(
-        &self,
-        trial: atune_core::id::TrialId,
-    ) -> atune_core::Result<atune_core::trial::FrozenTrial> {
+    fn get_trial(&self, trial: TrialId) -> atune_core::Result<FrozenTrial> {
         self.trial_reads.fetch_add(1, Ordering::Relaxed);
         self.inner.get_trial(trial)
     }
 
-    fn trial_lifecycle(&self) -> Option<&dyn atune_core::storage::TrialLifecycleStorage> {
+    fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
         Some(&self.lifecycle)
     }
 }
@@ -1687,25 +1613,25 @@ impl LineageStorageSpy {
 }
 
 impl Storage for LineageStorageSpy {
-    fn create_study(&self, cfg: StudyConfig) -> atune_core::Result<atune_core::id::StudyId> {
+    fn create_study(&self, cfg: StudyConfig) -> atune_core::Result<StudyId> {
         self.inner.create_study(cfg)
     }
 
-    fn study_config(&self, study: atune_core::id::StudyId) -> atune_core::Result<StudyConfig> {
+    fn study_config(&self, study: StudyId) -> atune_core::Result<StudyConfig> {
         self.inner.study_config(study)
     }
 
     fn create_trial(
         &self,
-        study: atune_core::id::StudyId,
+        study: StudyId,
         template: Option<TrialTemplate>,
-    ) -> atune_core::Result<atune_core::trial::TrialRecord> {
+    ) -> atune_core::Result<TrialRecord> {
         self.inner.create_trial(study, template)
     }
 
     fn try_transition(
         &self,
-        trial: atune_core::id::TrialId,
+        trial: TrialId,
         from: TrialState,
         to: TrialState,
     ) -> atune_core::Result<bool> {
@@ -1714,30 +1640,25 @@ impl Storage for LineageStorageSpy {
 
     fn write_params(
         &self,
-        trial: atune_core::id::TrialId,
+        trial: TrialId,
         batch: &[(String, Distribution, ParamValue)],
     ) -> atune_core::Result<()> {
         self.inner.write_params(trial, batch)
     }
 
-    fn report(
-        &self,
-        trial: atune_core::id::TrialId,
-        step: u64,
-        values: &[f64],
-    ) -> atune_core::Result<()> {
+    fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> atune_core::Result<()> {
         self.inner.report(trial, step, values)
     }
 
-    fn set_values(&self, trial: atune_core::id::TrialId, values: &[f64]) -> atune_core::Result<()> {
+    fn set_values(&self, trial: TrialId, values: &[f64]) -> atune_core::Result<()> {
         self.inner.set_values(trial, values)
     }
 
-    fn set_error(&self, trial: atune_core::id::TrialId, message: &str) -> atune_core::Result<()> {
+    fn set_error(&self, trial: TrialId, message: &str) -> atune_core::Result<()> {
         self.inner.set_error(trial, message)
     }
 
-    fn heartbeat(&self, trial: atune_core::id::TrialId, now_millis: u64) -> atune_core::Result<()> {
+    fn heartbeat(&self, trial: TrialId, now_millis: u64) -> atune_core::Result<()> {
         self.inner.heartbeat(trial, now_millis)
     }
 
@@ -1756,20 +1677,17 @@ impl Storage for LineageStorageSpy {
 
     fn sync(
         &self,
-        study: atune_core::id::StudyId,
+        study: StudyId,
         cursor: Cursor,
-    ) -> atune_core::Result<(Vec<atune_core::trial::TrialDelta>, Cursor)> {
+    ) -> atune_core::Result<(Vec<TrialDelta>, Cursor)> {
         self.inner.sync(study, cursor)
     }
 
-    fn get_trial(
-        &self,
-        trial: atune_core::id::TrialId,
-    ) -> atune_core::Result<atune_core::trial::FrozenTrial> {
+    fn get_trial(&self, trial: TrialId) -> atune_core::Result<FrozenTrial> {
         self.inner.get_trial(trial)
     }
 
-    fn trial_lifecycle(&self) -> Option<&dyn atune_core::storage::TrialLifecycleStorage> {
+    fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
         // Writable load needs the current lifecycle capabilities. Snapshot
         // reads still exercise DefaultOnlyStorage's counted fallback above.
         self.inner.inner.trial_lifecycle()

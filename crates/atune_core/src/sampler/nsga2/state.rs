@@ -4,6 +4,7 @@ use crate::error::{Error, Result};
 use crate::pareto::{self, Point};
 use crate::sampler::genetic::{self, FitnessCache, Individual, RestoredPopulation};
 use crate::space::SpaceSchema;
+use core::mem;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -147,7 +148,7 @@ impl Nsga2State {
     /// splitting front resolves to the incumbent — a deterministic rule that does
     /// not depend on the order children happened to finish in.
     pub(super) fn survive(&mut self, directions: &[Direction]) {
-        let mut pool = core::mem::take(&mut self.elite);
+        let mut pool = mem::take(&mut self.elite);
         pool.append(&mut self.offspring);
         let points: Vec<Point<'_>> = pool
             .iter()

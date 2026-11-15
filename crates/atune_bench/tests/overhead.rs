@@ -3,13 +3,14 @@
 
 use serde_json::Value;
 use std::collections::BTreeSet;
+use std::fs;
 use std::process::Command;
 
 #[test]
 fn tiny_storage_arm_reaches_counts_and_removes_files() {
     let directory = tempfile::tempdir().unwrap();
     let scratch = directory.path().join("scratch");
-    std::fs::create_dir(&scratch).unwrap();
+    fs::create_dir(&scratch).unwrap();
     let out = directory.path().join("out.json");
     let output = Command::new(env!("CARGO_BIN_EXE_atune-overhead"))
         .args([
@@ -34,7 +35,7 @@ fn tiny_storage_arm_reaches_counts_and_removes_files() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let report: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    let report: Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
     assert_eq!(report["schema"], "atune.overhead");
     assert_eq!(report["version"], 1);
     assert_eq!(report["protocol"], "random-ask-suggest-tell-zero-v1");
@@ -71,7 +72,7 @@ fn tiny_storage_arm_reaches_counts_and_removes_files() {
         assert!(row["total_wall_ns"].as_f64().unwrap() >= q3);
     }
     assert_eq!(String::from_utf8_lossy(&output.stdout).lines().count(), 13);
-    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
 }
 
 #[test]
@@ -98,7 +99,7 @@ fn tiny_tpe_scale_arm_times_the_last_window_of_each_count() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let report: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    let report: Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
     assert_eq!(report["schema"], "atune.overhead");
     assert_eq!(report["protocol"], "tpe-ask-suggest-tell-square-v1");
     let rows = report["rows"].as_array().unwrap();

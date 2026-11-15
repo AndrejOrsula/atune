@@ -5,6 +5,7 @@ use super::support;
 use crate::checkpoint::{CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION};
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, WorkerId};
+use crate::pareto::constraint;
 use crate::pareto::constraint::{CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION};
 use crate::seed_protocol::{
     FAN_BLOB_KIND, FAN_BLOB_VERSION, ReplicateFan, ReplicateResult, SeedProtocol,
@@ -13,9 +14,11 @@ use crate::storage::{
     ClaimRequest, ClaimTarget, Cursor, FencedMutation, FencedMutationRequest,
     FinalizedStateRequest, Scope, StateBlob, Storage, TrialLifecycleStorage,
 };
-use crate::study::{RetryPolicy, Study};
+use crate::study::{RetryPolicy, RetryRecord, Study};
 use crate::study_data::{Budget, StudyConfig};
 use crate::trial::TrialState;
+use crate::{checkpoint, seed_protocol};
+use core::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -113,9 +116,9 @@ pub fn check_trial_side_resources_are_independently_keyed(
     let study = support::single_objective(CHECK, storage.as_ref(), "trial-side-state");
     let trial = support::new_trial(CHECK, storage.as_ref(), study);
     let retry = Scope::Named(study, format!("atune.retry.{}", trial.get()));
-    let fan = crate::seed_protocol::fan_scope(study, trial);
-    let constraints = crate::pareto::constraint::constraint_scope(study, trial);
-    let checkpoints = crate::checkpoint::checkpoint_scope(study, trial);
+    let fan = seed_protocol::fan_scope(study, trial);
+    let constraints = constraint::constraint_scope(study, trial);
+    let checkpoints = checkpoint::checkpoint_scope(study, trial);
 
     let resources = [
         (
@@ -278,7 +281,7 @@ fn public_reader_rejects_incompatible<T, S, R>(
     scope_of: S,
     read: R,
 ) where
-    T: core::fmt::Debug,
+    T: fmt::Debug,
     S: Fn(StudyId, TrialId) -> Scope,
     R: Fn(&Study, TrialId) -> Result<T>,
 {
@@ -611,7 +614,7 @@ pub fn check_typed_trial_interfaces_preserve_incompatible_state(
         let storage: Arc<dyn Storage> = Arc::from(new_storage());
         let study_id = support::single_objective(CHECK, storage.as_ref(), "typed-legacy-retry");
         let trial = support::new_trial(CHECK, storage.as_ref(), study_id);
-        let legacy = crate::study::RetryRecord {
+        let legacy = RetryRecord {
             attempt: 1,
             retry_of: TrialId::new(0),
         };
@@ -643,21 +646,21 @@ pub fn check_typed_trial_interfaces_preserve_incompatible_state(
         CHECK,
         new_storage,
         FAN_BLOB_KIND,
-        crate::seed_protocol::fan_scope,
+        seed_protocol::fan_scope,
         Study::trial_fan,
     );
     public_reader_rejects_incompatible(
         CHECK,
         new_storage,
         CONSTRAINT_BLOB_KIND,
-        crate::pareto::constraint::constraint_scope,
+        constraint::constraint_scope,
         Study::trial_constraints,
     );
     public_reader_rejects_incompatible(
         CHECK,
         new_storage,
         CHECKPOINT_BLOB_KIND,
-        crate::checkpoint::checkpoint_scope,
+        checkpoint::checkpoint_scope,
         Study::trial_checkpoints,
     );
     public_reader_rejects_incompatible(
@@ -693,7 +696,7 @@ pub fn check_typed_trial_interfaces_preserve_incompatible_state(
             )
         };
         let trial = ctx.meta().id;
-        let scope = crate::checkpoint::checkpoint_scope(study.id(), trial);
+        let scope = checkpoint::checkpoint_scope(study.id(), trial);
         let token = support::expect_ok(
             CHECK,
             "TrialCtx must expose its owner fence",
@@ -757,7 +760,7 @@ pub fn check_typed_trial_interfaces_preserve_incompatible_state(
             )
         };
         let trial = ctx.meta().id;
-        let scope = crate::pareto::constraint::constraint_scope(study.id(), trial);
+        let scope = constraint::constraint_scope(study.id(), trial);
         let token = support::expect_ok(
             CHECK,
             "TrialCtx must expose its owner fence",
@@ -825,7 +828,7 @@ pub fn check_typed_trial_interfaces_preserve_incompatible_state(
             )
         };
         let trial = ctx.meta().id;
-        let scope = crate::seed_protocol::fan_scope(study.id(), trial);
+        let scope = seed_protocol::fan_scope(study.id(), trial);
         let token = support::expect_ok(
             CHECK,
             "TrialCtx must expose its owner fence",
@@ -885,7 +888,7 @@ pub fn check_typed_trial_interfaces_preserve_incompatible_state(
             )
         };
         let trial = ctx.meta().id;
-        let scope = crate::seed_protocol::fan_scope(study.id(), trial);
+        let scope = seed_protocol::fan_scope(study.id(), trial);
         let token = support::expect_ok(
             CHECK,
             "TrialCtx must expose its owner fence",
@@ -977,7 +980,7 @@ pub fn check_typed_trial_interfaces_preserve_incompatible_state(
         let replacement = StateBlob::encode(
             "atune.retry",
             1,
-            &crate::study::RetryRecord {
+            &RetryRecord {
                 attempt: 1,
                 retry_of: trial,
             },
@@ -1014,7 +1017,7 @@ pub fn check_per_seed_sub_results_round_trip(new_storage: &dyn Fn() -> Box<dyn S
 
     let fan = ReplicateFan {
         tune: vec![
-            ReplicateResult::new(0, 0xABCD, vec![0.25]),
+            ReplicateResult::new(0, 0xabcd, vec![0.25]),
             ReplicateResult {
                 replicate: 1,
                 seed: 0x1234,
@@ -1033,13 +1036,13 @@ pub fn check_per_seed_sub_results_round_trip(new_storage: &dyn Fn() -> Box<dyn S
     support::expect_ok(
         CHECK,
         "put_state must accept a replicate fan on a finished trial's scope",
-        storage.put_state(crate::seed_protocol::fan_scope(study, trial), blob),
+        storage.put_state(seed_protocol::fan_scope(study, trial), blob),
     );
 
     let got = support::expect_ok(
         CHECK,
         "get_state must return the stored fan blob",
-        storage.get_state(crate::seed_protocol::fan_scope(study, trial)),
+        storage.get_state(seed_protocol::fan_scope(study, trial)),
     );
     let Some(blob) = got else {
         support::fail(

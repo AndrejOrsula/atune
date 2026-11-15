@@ -7,23 +7,51 @@
 //! in arrival order against memory and publishing their records as one
 //! extent with one sync for the group, until its own job is answered. Every
 //! other caller waits on its own channel for its answer, or for the word that
-//! it leads next. A leader that returns or unwinds hands the lead to the job
-//! then at the front of the queue, so a queued job always has a leader, and a
-//! job a panicking leader drops disconnects its caller's channel instead of
-//! leaving it waiting.
+//! it leads next. With healthy bookkeeping, a leader that returns or unwinds
+//! hands the lead to the job then at the front of the queue, so a queued job
+//! always has a leader, and a job a panicking leader drops disconnects its
+//! caller's channel instead of leaving it waiting.
+//!
+//! Poison terminates use of the queue. Waiting callers detect it independently
+//! and return an error instead of relying on handoff or queue draining. An
+//! admitted request with no known answer has an uncertain outcome: publication
+//! already in progress can still finish.
 
 use super::record::Op;
 use super::state::JournalState;
 use crate::error::{Error, Result};
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::mpsc::{Sender, TryRecvError, channel};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+#[cfg(test)]
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+use std::{fmt, mem};
+
+/// The interval for checking poison, which does not notify per-request channels.
+const POISON_POLL: Duration = Duration::from_millis(100);
+
+/// The admission error for terminal queue bookkeeping.
+fn poisoned_queue() -> Error {
+    Error::Storage("journal: writer queue is poisoned".into())
+}
+
+/// The unknown outcome of an admitted request after terminal queue bookkeeping.
+fn unresolved_poisoned_queue() -> Error {
+    Error::OutcomeUncertain(
+        "journal: writer queue is poisoned; this submitted call has no known answer".into(),
+    )
+}
 
 #[cfg(test)]
 std::thread_local! {
     /// Durable publications that carried a record of this thread's calls,
     /// whichever thread led them.
-    static CARRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CARRIED: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The durable publications that carried a record of this thread's calls
@@ -100,7 +128,7 @@ struct Request<T, P> {
     record_kept: bool,
     /// The publications that carried this job's records, for its caller.
     #[cfg(test)]
-    carried: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    carried: Arc<atomic::AtomicUsize>,
 }
 
 impl<T, P> Job for Request<T, P>
@@ -165,9 +193,8 @@ where
 
     #[cfg(test)]
     fn carried(&mut self, published: bool) {
-        if std::mem::take(&mut self.record_kept) && published {
-            self.carried
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if mem::take(&mut self.record_kept) && published {
+            self.carried.fetch_add(1, atomic::Ordering::Relaxed);
         }
     }
 }
@@ -178,7 +205,8 @@ struct Queue {
     /// Jobs in arrival order. A job leaves the queue when a round takes it,
     /// and returns to its front when the round leaves it unfinished.
     jobs: VecDeque<Queued>,
-    /// Whether a caller leads. Nobody leads only while the queue is empty.
+    /// Whether a caller leads. With healthy bookkeeping, only an empty queue
+    /// has no leader.
     leading: bool,
 }
 
@@ -189,21 +217,28 @@ pub(super) struct Writers {
     queue: Mutex<Queue>,
 }
 
-impl std::fmt::Debug for Writers {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let queue = self.lock();
-        f.debug_struct("Writers")
-            .field("queued", &queue.jobs.len())
-            .field("leading", &queue.leading)
-            .finish()
+impl fmt::Debug for Writers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.lock() {
+            Ok(queue) => f
+                .debug_struct("Writers")
+                .field("queued", &queue.jobs.len())
+                .field("leading", &queue.leading)
+                .finish(),
+            Err(_) => f
+                .debug_struct("Writers")
+                .field("queue", &"poisoned")
+                .finish(),
+        }
     }
 }
 
 impl Writers {
-    /// Locks the queue. Nothing that can panic runs under it, and its state
-    /// stays consistent between statements, so poisoning is ignored.
-    fn lock(&self) -> MutexGuard<'_, Queue> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Locks the queue only while it is healthy.
+    ///
+    /// Poison is terminal; its protected value is never recovered.
+    fn lock(&self) -> Result<MutexGuard<'_, Queue>> {
+        self.queue.lock().map_err(|_| poisoned_queue())
     }
 
     /// Runs `plans` as one job: the result of one call per plan in order,
@@ -213,9 +248,11 @@ impl Writers {
     ///
     /// # Errors
     ///
-    /// The first plan's refusal, or a copy of the error that failed the
-    /// round that planned the job; [`Error::Storage`] if the leader that took
-    /// the job panicked before answering it.
+    /// The first plan's refusal, a round failure, or [`Error::Storage`] if the
+    /// queue refuses admission or the leader drops the job unanswered.
+    /// An admitted request with no known answer when queue poison is observed
+    /// returns [`Error::OutcomeUncertain`]: another leader may already be
+    /// publishing it.
     pub(super) fn submit<T, P>(&self, plans: VecDeque<P>, lead_round: impl Fn()) -> Result<Vec<T>>
     where
         T: Send + 'static,
@@ -223,7 +260,7 @@ impl Writers {
     {
         let (reply, answers) = channel();
         #[cfg(test)]
-        let carried = std::sync::Arc::default();
+        let carried = Arc::default();
         let job = Request {
             plans,
             values: Vec::new(),
@@ -235,53 +272,106 @@ impl Writers {
             #[cfg(test)]
             record_kept: false,
             #[cfg(test)]
-            carried: std::sync::Arc::clone(&carried),
+            carried: Arc::clone(&carried),
         };
         #[cfg(test)]
         let _credit = Credit(carried);
-        if !self.enqueue(Box::new(job)) {
-            match answers.recv() {
-                Ok(Message::Answer(answer)) => return answer,
-                Ok(Message::Lead) => {}
-                Err(_) => return Err(abandoned()),
+        if !self.enqueue(Box::new(job))
+            && let Some(answer) = self.await_lead(&answers)
+        {
+            return answer;
+        }
+        self.lead(&answers, lead_round)
+    }
+
+    /// Waits for a follower's answer or for the lead, whichever comes first;
+    /// `None` means the caller now leads.
+    fn await_lead<T>(&self, answers: &Receiver<Message<Vec<T>>>) -> Option<Result<Vec<T>>> {
+        loop {
+            match answers.recv_timeout(POISON_POLL) {
+                Ok(Message::Answer(answer)) => return Some(answer),
+                Ok(Message::Lead) => return None,
+                Err(RecvTimeoutError::Disconnected) => return Some(Err(abandoned())),
+                Err(RecvTimeoutError::Timeout) if self.queue.is_poisoned() => {
+                    return Some(Err(unresolved_poisoned_queue()));
+                }
+                Err(RecvTimeoutError::Timeout) => {}
             }
         }
+    }
+
+    /// Runs `lead_round` until the leader's own job is answered, handing the
+    /// lead off when it returns.
+    fn lead<T>(
+        &self,
+        answers: &Receiver<Message<Vec<T>>>,
+        lead_round: impl Fn(),
+    ) -> Result<Vec<T>> {
         let _leadership = Leadership(self);
         loop {
-            lead_round();
             match answers.try_recv() {
                 Ok(Message::Answer(answer)) => return answer,
                 Ok(Message::Lead) | Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => return Err(abandoned()),
             }
+            if self.queue.is_poisoned() {
+                return Err(unresolved_poisoned_queue());
+            }
+            lead_round();
         }
     }
 
     /// Queues `job` and returns whether its caller leads.
+    ///
+    /// On poison, answers the still-local job with a storage error and returns
+    /// `false`, so the caller receives that answer instead of leading.
     fn enqueue(&self, job: Queued) -> bool {
-        let mut queue = self.lock();
+        let mut queue = match self.lock() {
+            Ok(queue) => queue,
+            Err(error) => {
+                job.answer(Some(&error));
+                return false;
+            }
+        };
         queue.jobs.push_back(job);
-        !std::mem::replace(&mut queue.leading, true)
+        !mem::replace(&mut queue.leading, true)
     }
 
-    /// Takes every queued job, for the round that starts.
+    /// Takes every queued job for a round, or none if the queue is poisoned.
+    ///
+    /// The submitting leader independently observes poison before another round.
     pub(super) fn take_all(&self) -> VecDeque<Queued> {
-        std::mem::take(&mut self.lock().jobs)
+        match self.lock() {
+            Ok(mut queue) => mem::take(&mut queue.jobs),
+            Err(_) => VecDeque::new(),
+        }
     }
 
-    /// Returns `jobs`, which a round took and left unfinished, to the front
-    /// of the queue, ahead of the jobs that arrived during the round.
+    /// Returns unfinished jobs ahead of new arrivals.
+    ///
+    /// If the queue is poisoned, refuses these detached jobs instead. No
+    /// protected jobs are retrieved from the poisoned queue.
     pub(super) fn put_back(&self, jobs: VecDeque<Queued>) {
-        let mut queue = self.lock();
-        let arrived = std::mem::replace(&mut queue.jobs, jobs);
-        queue.jobs.extend(arrived);
+        match self.lock() {
+            Ok(mut queue) => {
+                let arrived = mem::replace(&mut queue.jobs, jobs);
+                queue.jobs.extend(arrived);
+            }
+            Err(error) => {
+                for job in jobs {
+                    job.answer(Some(&error));
+                }
+            }
+        }
     }
 
     /// Passes the lead to the caller of the job at the front of the queue,
     /// dropping jobs whose callers are gone, or leaves nobody leading an
-    /// empty queue.
+    /// empty queue. Does nothing if the queue is terminal.
     fn hand_off(&self) {
-        let mut queue = self.lock();
+        let Ok(mut queue) = self.lock() else {
+            return;
+        };
         while let Some(job) = queue.jobs.front() {
             if job.lead() {
                 return;
@@ -291,27 +381,27 @@ impl Writers {
         queue.leading = false;
     }
 
-    /// The jobs queued now.
+    /// The jobs queued now, or zero if unavailable. Test observation only.
     #[cfg(test)]
     pub(super) fn queued(&self) -> usize {
-        self.lock().jobs.len()
+        self.lock().map_or(0, |queue| queue.jobs.len())
     }
 }
 
 /// Credits the caller's thread, when its call returns, with the
 /// publications that carried its records.
 #[cfg(test)]
-struct Credit(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+struct Credit(Arc<atomic::AtomicUsize>);
 
 #[cfg(test)]
 impl Drop for Credit {
     fn drop(&mut self) {
-        let carried = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        let carried = self.0.load(atomic::Ordering::Relaxed);
         CARRIED.set(CARRIED.get() + carried);
     }
 }
 
-/// The lead of one caller; dropping it, on return or unwind, hands it off.
+/// The lead of one caller; dropping it hands it off while bookkeeping is healthy.
 struct Leadership<'writers>(&'writers Writers);
 
 impl Drop for Leadership<'_> {
@@ -354,8 +444,11 @@ mod tests {
     use crate::error::Result;
     use crate::storage::journal::record::Op;
     use crate::storage::journal::state::JournalState;
+    use std::cell::Cell;
     use std::collections::VecDeque;
+    use std::sync::Arc;
     use std::sync::mpsc::{Receiver, channel};
+    use std::{mem, thread};
 
     /// A plan that records nothing and answers `value`.
     type Plan = fn(&JournalState, u64) -> Result<(Option<Op>, u8)>;
@@ -376,7 +469,7 @@ mod tests {
             reply,
             record_pending: false,
             record_kept: false,
-            carried: std::sync::Arc::default(),
+            carried: Arc::default(),
         };
         (Box::new(job), answers)
     }
@@ -394,7 +487,7 @@ mod tests {
         writers.hand_off();
         assert!(matches!(lead.try_recv(), Ok(Message::Lead)));
         assert_eq!(writers.queued(), 1);
-        assert!(writers.lock().leading);
+        assert!(writers.lock().unwrap().leading);
     }
 
     /// A hand-off that finds only callers that are gone leaves nobody
@@ -453,10 +546,7 @@ mod tests {
             (Error::Storage("s".into()), "storage: s"),
         ] {
             let copy = replicate(&error);
-            assert_eq!(
-                std::mem::discriminant(&copy),
-                std::mem::discriminant(&error)
-            );
+            assert_eq!(mem::discriminant(&copy), mem::discriminant(&error));
             assert_eq!(copy.to_string(), expected);
         }
         let other = replicate(&Error::Conflict("c".into()));
@@ -464,5 +554,38 @@ mod tests {
             matches!(&other, Error::Storage(message) if message == "conflict: c"),
             "{other:?}"
         );
+    }
+
+    /// A poisoned queue refuses admission without running a leader round.
+    #[test]
+    fn a_poisoned_queue_refuses_a_new_writer() {
+        let writers = Writers::default();
+        thread::scope(|scope| {
+            let writers = &writers;
+            let poisoner = scope.spawn(move || {
+                let _guard = writers.queue.lock().unwrap();
+                panic!("injected queue poison");
+            });
+            assert!(poisoner.join().is_err(), "the poisoner panics");
+        });
+
+        let led = Cell::new(false);
+        let plans: VecDeque<Plan> =
+            VecDeque::from([(|_: &JournalState, _: u64| Ok((None, 7))) as Plan]);
+        let result = writers.submit(plans, || {
+            led.set(true);
+            // Answers whatever a poison-blind queue admitted, so the old code
+            // fails this test instead of hanging it.
+            for job in writers.take_all() {
+                job.answer(None);
+            }
+        });
+
+        assert!(
+            matches!(&result, Err(Error::Storage(detail)) if detail.contains("poisoned")),
+            "{result:?}"
+        );
+        assert!(!led.get(), "a refused writer must not lead");
+        assert!(format!("{writers:?}").contains("poisoned"), "{writers:?}");
     }
 }

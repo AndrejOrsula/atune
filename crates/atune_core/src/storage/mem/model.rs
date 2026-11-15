@@ -6,6 +6,8 @@ use crate::storage::{
 };
 use crate::study_data::StudyConfig;
 use crate::trial::FrozenTrial;
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Everything one study owns.
@@ -55,7 +57,7 @@ pub(super) struct LifecycleEntry {
 }
 
 #[cfg(test)]
-std::thread_local! { static OUTBOX_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+std::thread_local! { static OUTBOX_VISITS: Cell<usize> = const { Cell::new(0) }; }
 
 /// Returns and resets how many outbox records this thread's study-scoped
 /// lookups have visited.

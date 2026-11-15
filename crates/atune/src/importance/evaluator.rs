@@ -1,8 +1,10 @@
 use atune_core::error::{Error, Result};
+use atune_core::pareto;
 use atune_core::pareto::Point;
 use atune_core::space::{Distribution, ParamValue};
 use atune_core::study::{Direction, Study, StudySnapshot, StudyView};
 use atune_core::trial::FrozenTrial;
+use std::cmp;
 use std::collections::BTreeMap;
 
 /// `target_quantile` (`gamma'` in the paper): the fraction of trials that form
@@ -510,21 +512,21 @@ fn canonical_quality(
     left: &(&FrozenTrial, f64),
     right: &(&FrozenTrial, f64),
     direction: Direction,
-) -> std::cmp::Ordering {
+) -> cmp::Ordering {
     let directions = [direction];
     let left_values = [left.1];
     let right_values = [right.1];
     let left_point = Point::new(&left_values, left.0.declared_constraints().unwrap_or(&[]));
     let right_point = Point::new(&right_values, right.0.declared_constraints().unwrap_or(&[]));
-    if atune_core::pareto::constrained_dominates(left_point, right_point, &directions) {
-        std::cmp::Ordering::Less
-    } else if atune_core::pareto::constrained_dominates(right_point, left_point, &directions) {
-        std::cmp::Ordering::Greater
+    if pareto::constrained_dominates(left_point, right_point, &directions) {
+        cmp::Ordering::Less
+    } else if pareto::constrained_dominates(right_point, left_point, &directions) {
+        cmp::Ordering::Greater
     } else if equal_infeasible_violation(left.0, right.0) {
         // Deb's rule stops at total violation for two infeasible points. Equal
         // violation is a semantic tie: the objective must not select one
         // before the deterministic trial-number fallback in `top_quantile`.
-        std::cmp::Ordering::Equal
+        cmp::Ordering::Equal
     } else {
         objective_order(left.1, right.1, direction)
     }
@@ -539,20 +541,20 @@ fn equal_infeasible_violation(left: &FrozenTrial, right: &FrozenTrial) -> bool {
     else {
         return false;
     };
-    !atune_core::pareto::is_feasible(left_constraints)
-        && !atune_core::pareto::is_feasible(right_constraints)
-        && atune_core::pareto::compare_violations(left_constraints, right_constraints).is_eq()
+    !pareto::is_feasible(left_constraints)
+        && !pareto::is_feasible(right_constraints)
+        && pareto::compare_violations(left_constraints, right_constraints).is_eq()
 }
 
 /// Orders finite objective values in the study's direction. A `NaN` is worse
 /// than every ordinary value in either direction and two `NaN`s remain tied;
 /// this keeps the fallback deterministic even when the private helper is used
 /// directly by a test with hostile input.
-fn objective_order(left: f64, right: f64, direction: Direction) -> std::cmp::Ordering {
+fn objective_order(left: f64, right: f64, direction: Direction) -> cmp::Ordering {
     match (left.is_nan(), right.is_nan()) {
-        (true, true) => std::cmp::Ordering::Equal,
-        (true, false) => std::cmp::Ordering::Greater,
-        (false, true) => std::cmp::Ordering::Less,
+        (true, true) => cmp::Ordering::Equal,
+        (true, false) => cmp::Ordering::Greater,
+        (false, true) => cmp::Ordering::Less,
         (false, false) => match direction {
             Direction::Minimize => left.total_cmp(&right),
             Direction::Maximize => right.total_cmp(&left),

@@ -9,6 +9,7 @@
 //! observed range.
 
 use atune_core::study::StudyView;
+use atune_core::trial::FrozenTrial;
 
 /// One vertical axis: a parameter (or the trailing objective), with the value
 /// range it spans.
@@ -46,7 +47,7 @@ pub(crate) struct ParallelCoords {
 /// Builds the parallel-coordinates plot for objective `obj`.
 pub(crate) fn parallel_coords(view: &StudyView, obj: usize) -> ParallelCoords {
     let objective_count = view.directions().len();
-    let trials: Vec<&atune_core::trial::FrozenTrial> = view
+    let trials: Vec<&FrozenTrial> = view
         .completed()
         .filter(|t| {
             t.objective_value().is_some_and(|values| {
@@ -110,7 +111,7 @@ pub(crate) fn parallel_coords(view: &StudyView, obj: usize) -> ParallelCoords {
 }
 
 /// The parameter names present on every trial, in name order.
-fn intersection_params(trials: &[&atune_core::trial::FrozenTrial]) -> Vec<String> {
+fn intersection_params(trials: &[&FrozenTrial]) -> Vec<String> {
     let Some(first) = trials.first() else {
         return Vec::new();
     };
@@ -123,7 +124,7 @@ fn intersection_params(trials: &[&atune_core::trial::FrozenTrial]) -> Vec<String
 }
 
 /// A trial's objective-`obj` value, if finite.
-fn objective(trial: &atune_core::trial::FrozenTrial, obj: usize) -> Option<f64> {
+fn objective(trial: &FrozenTrial, obj: usize) -> Option<f64> {
     trial
         .objective_value()
         .and_then(|v| v.get(obj))
@@ -139,6 +140,7 @@ fn objective(trial: &atune_core::trial::FrozenTrial, obj: usize) -> Option<f64> 
 mod tests {
     use super::parallel_coords;
     use crate::demo;
+    use crate::geometry::parallel::ParallelLine;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
     use atune_core::space::ParamValue;
     use atune_core::study::{Direction, StudyView};
@@ -182,7 +184,7 @@ mod tests {
             pc.axes.len() >= 3,
             "several hyperparameters plus the objective"
         );
-        assert_ne!(pc.lines, [] as [crate::geometry::parallel::ParallelLine; 0]);
+        assert_ne!(pc.lines, [] as [ParallelLine; 0]);
     }
 
     #[test]

@@ -12,13 +12,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::connection::Connection;
 use super::paging::PageWalkKey;
+use atune_core::telemetry;
+use std::{process, time};
 
 /// A duration as whole microseconds, saturating.
 ///
 /// Milliseconds are too coarse for a loopback round trip — the case an
 /// operator most needs to see is the one that is fast until it is not — and
 /// `u128` is not a metric value.
-pub(super) fn micros(elapsed: std::time::Duration) -> u64 {
+pub(super) fn micros(elapsed: time::Duration) -> u64 {
     u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
 }
 
@@ -31,7 +33,7 @@ pub(super) fn new_client_namespace() -> u64 {
         .map_or(0, |duration| {
             duration.as_secs().rotate_left(29) ^ u64::from(duration.subsec_nanos())
         });
-    let process = u64::from(std::process::id());
+    let process = u64::from(process::id());
     (timestamp ^ process.rotate_left(32) ^ ordinal.rotate_left(17)).max(1)
 }
 
@@ -47,7 +49,7 @@ pub(super) fn is_page_restart(error: &Error) -> bool {
 /// error returned to the caller rather than becoming unbounded telemetry.
 pub(super) fn record_page_restart() {
     let operation = OperationId::next();
-    atune_core::telemetry::record(Metric::RemotePageRestart, Outcome::Ok, 1, operation);
+    telemetry::record(Metric::RemotePageRestart, Outcome::Ok, 1, operation);
     tracing::debug!(
         target: "atune::remote",
         event = "page_session_restart",

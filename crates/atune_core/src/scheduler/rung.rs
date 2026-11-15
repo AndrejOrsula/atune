@@ -38,6 +38,7 @@ use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialNumber};
 use crate::trial::{FrozenTrial, TrialState};
 use crate::view::StudyView;
+use core::cmp;
 use serde::{Deserialize, Serialize};
 
 /// The smallest reduction factor that makes a ladder grow.
@@ -303,7 +304,7 @@ pub fn is_promotable(
 
 /// Orders two objective values best-first for `direction`, with `NaN` always
 /// last (worst).
-fn rank_best_first(a: f64, b: f64, direction: Direction) -> core::cmp::Ordering {
+fn rank_best_first(a: f64, b: f64, direction: Direction) -> cmp::Ordering {
     use core::cmp::Ordering::{Equal, Greater, Less};
     match (a.is_nan(), b.is_nan()) {
         (true, true) => Equal,
@@ -382,14 +383,14 @@ impl RungTable {
 /// bracket assignment — never as a cryptographic hash.
 #[must_use]
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFF_u32;
+    let mut crc = 0xffff_ffff_u32;
     for &byte in bytes {
         crc ^= u32::from(byte);
         for _ in 0..8 {
             // 0 when the low bit is clear, all-ones when set — a branchless
             // conditional xor of the polynomial.
             let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
         }
     }
     !crc
@@ -651,7 +652,7 @@ mod tests {
     /// `crc32`, so the bracket golden below is reproducible with any zlib.
     #[test]
     fn crc32_matches_the_standard_check_value() {
-        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
         assert_eq!(crc32_ieee(b""), 0);
     }
 

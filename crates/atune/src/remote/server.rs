@@ -83,7 +83,7 @@ fn new_server_incarnation() -> u64 {
         .map_or(0, |duration| {
             duration.as_secs().rotate_left(23) ^ u64::from(duration.subsec_nanos())
         });
-    (timestamp ^ ordinal.rotate_left(41) ^ u64::from(std::process::id())).max(1)
+    (timestamp ^ ordinal.rotate_left(41) ^ u64::from(process::id())).max(1)
 }
 
 fn new_import_owner() -> u64 {
@@ -103,6 +103,7 @@ use connection_handlers::{
 use paging_handlers::page_snapshot;
 #[cfg(test)]
 use request_handlers::execute_lifecycle;
+use std::process;
 
 #[cfg(test)]
 mod tests;

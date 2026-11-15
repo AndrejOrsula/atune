@@ -2,11 +2,13 @@
 
 use super::python_stub::{GENERATOR, MODULES, SKIPPED_DUNDERS};
 use crate::error::Result;
+use crate::markdown;
 use pyo3::prelude::*;
-use pyo3::types::PyModule;
+use pyo3::types::{PyDict, PyModule, PyString, PyType};
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fmt::Write as _;
+use std::mem;
 
 // ---------------------------------------------------------------------------
 // The live module
@@ -172,17 +174,17 @@ fn module_surface(py: Python<'_>, dotted: &'static str) -> Result<ModuleSurface>
         })?;
         let doc = docstring(&value)?;
         let live_type_identity = value
-            .is_instance_of::<pyo3::types::PyType>()
+            .is_instance_of::<PyType>()
             .then(|| value.as_ptr() as usize);
         let kind = if value.is_instance_of::<PyModule>() {
             MemberKind::Submodule
-        } else if value.is_instance_of::<pyo3::types::PyType>() {
+        } else if value.is_instance_of::<PyType>() {
             if is_enum_class(&value) {
                 enum_kind(&value, &format!("{dotted}.{name}"))?
             } else {
                 class_kind(&value, &format!("{dotted}.{name}"))?
             }
-        } else if value.is_instance_of::<pyo3::types::PyString>() {
+        } else if value.is_instance_of::<PyString>() {
             // A module-level constant. `__version__` is the only one today, and
             // the annotation still comes from the table — the value is *not*
             // rendered into the stub, because a stub that pins the version would
@@ -478,7 +480,7 @@ fn callable_kind(value: &Bound<'_, PyAny>, dotted: &str) -> Result<MemberKind> {
         for param in parameters {
             let param =
                 param.map_err(|error| super::python_stub::unclassifiable(error.to_string()))?;
-            let kwargs = pyo3::types::PyDict::new(value.py());
+            let kwargs = PyDict::new(value.py());
             kwargs
                 .set_item("annotation", &empty)
                 .map_err(|error| super::python_stub::unclassifiable(error.to_string()))?;
@@ -633,7 +635,7 @@ pub(super) fn split_top_level(input: &str) -> Vec<String> {
                 current.push(character);
             }
             (None, ',') if depth == 0 => {
-                parts.push(std::mem::take(&mut current));
+                parts.push(mem::take(&mut current));
             }
             // Everything else is a literal character: an ordinary one outside a
             // quote, or any character inside one. The arms above that could also
@@ -711,6 +713,6 @@ fn docstring(value: &Bound<'_, PyAny>) -> Result<Option<String>> {
     // this). `markdown::strip_intra_doc_links` is the same fail-closed rewrite
     // the three Markdown generators use, so all four treat a doc comment the
     // same way.
-    let doc = crate::markdown::strip_intra_doc_links(GENERATOR, &code_span_labels(doc.trim_end()))?;
+    let doc = markdown::strip_intra_doc_links(GENERATOR, &code_span_labels(doc.trim_end()))?;
     Ok((!doc.is_empty()).then_some(doc))
 }

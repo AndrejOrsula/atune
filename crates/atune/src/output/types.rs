@@ -82,6 +82,7 @@ pub(super) enum DestinationState {
 /// The file returned by [`file_mut`](Self::file_mut) is the temporary file,
 /// not the destination. [`path`](Self::path) likewise returns that temporary
 /// path, which allows path-based writers such as `SQLite` to open it directly.
+#[must_use = "dropping the guard discards the staged output"]
 #[derive(Debug)]
 pub struct StagedOutput {
     pub(super) temp: NamedTempFile,

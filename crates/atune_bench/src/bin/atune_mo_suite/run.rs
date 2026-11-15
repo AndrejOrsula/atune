@@ -2,9 +2,11 @@
 
 use super::cell::Cell;
 use super::cli::Config;
+use atune_bench::nsga2_bench;
 use atune_bench::nsga2_bench::{MoProblem, MoSearcher};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 use std::time::Instant;
 
 /// Runs one cell.
@@ -21,14 +23,9 @@ fn run_cell(
     let context =
         |err: atune_core::Error| format!("{} {} seed {seed}: {err}", problem.name(), arm.label());
     let started = Instant::now();
-    let report = atune_bench::nsga2_bench::run_with_population(
-        arm,
-        problem,
-        config.evaluations,
-        seed,
-        config.population,
-    )
-    .map_err(context)?;
+    let report =
+        nsga2_bench::run_with_population(arm, problem, config.evaluations, seed, config.population)
+            .map_err(context)?;
     let hypervolume = report.hypervolume(problem.reference()).map_err(context)?;
     let hypervolume_wide = report
         .hypervolume(&problem.wide_reference())
@@ -65,7 +62,7 @@ pub(super) fn run_all(config: &Config) -> Result<Vec<Cell>, String> {
         Mutex::new((0..total).map(|_| None).collect());
     let started = Instant::now();
 
-    std::thread::scope(|scope| -> Result<(), String> {
+    thread::scope(|scope| -> Result<(), String> {
         let mut workers = Vec::new();
         for _ in 0..config.jobs.min(total.max(1)) {
             workers.push(scope.spawn(|| -> Result<(), String> {

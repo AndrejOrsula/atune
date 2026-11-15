@@ -19,10 +19,15 @@
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(feature = "remote")]
+use crate::remote::RemoteStorage;
+#[cfg(feature = "sqlite")]
+use crate::sqlite::SqliteStorage;
 use atune_core::error::Error;
 #[cfg(feature = "system")]
 use atune_core::storage::{JournalOptions, JournalStorage};
 use atune_core::storage::{MemStorage, Storage};
+use std::ffi::OsStr;
 
 /// Opens the storage backend named by `spec`.
 ///
@@ -202,7 +207,7 @@ fn require_journal_spec(spec: &str) -> crate::Result<()> {
 fn file_extension(spec: &str) -> Option<String> {
     Path::new(spec)
         .extension()
-        .and_then(std::ffi::OsStr::to_str)
+        .and_then(OsStr::to_str)
         .map(str::to_ascii_lowercase)
 }
 
@@ -242,15 +247,13 @@ fn open_journal(spec: &str) -> crate::Result<Arc<dyn Storage>> {
 /// The `SQLite` arm, when `sqlite` is available: create-or-open the database.
 #[cfg(feature = "sqlite")]
 fn open_sqlite(spec: &str) -> crate::Result<Arc<dyn Storage>> {
-    Ok(Arc::new(crate::sqlite::SqliteStorage::try_new(spec)?))
+    Ok(Arc::new(SqliteStorage::try_new(spec)?))
 }
 
 /// The `SQLite` read arm, when `sqlite` is available: existing file only.
 #[cfg(feature = "sqlite")]
 fn open_sqlite_read_only(spec: &str) -> crate::Result<Arc<dyn Storage>> {
-    Ok(Arc::new(crate::sqlite::SqliteStorage::try_new_read_only(
-        spec,
-    )?))
+    Ok(Arc::new(SqliteStorage::try_new_read_only(spec)?))
 }
 
 /// The `SQLite` read arm, when `sqlite` is off: a typed error naming the feature.
@@ -278,7 +281,7 @@ fn open_sqlite(spec: &str) -> crate::Result<Arc<dyn Storage>> {
 #[cfg(feature = "remote")]
 fn open_remote(spec: &str) -> crate::Result<Arc<dyn Storage>> {
     let addr = spec.strip_prefix("atune://").unwrap_or(spec);
-    Ok(Arc::new(crate::remote::RemoteStorage::try_new(addr)?))
+    Ok(Arc::new(RemoteStorage::try_new(addr)?))
 }
 
 /// The `atune://` read arm, when `remote` is available: negotiate the
@@ -286,9 +289,7 @@ fn open_remote(spec: &str) -> crate::Result<Arc<dyn Storage>> {
 #[cfg(feature = "remote")]
 fn open_remote_read_only(spec: &str) -> crate::Result<Arc<dyn Storage>> {
     let addr = spec.strip_prefix("atune://").unwrap_or(spec);
-    Ok(Arc::new(
-        crate::remote::RemoteStorage::try_new_with_observer(addr)?,
-    ))
+    Ok(Arc::new(RemoteStorage::try_new_with_observer(addr)?))
 }
 
 /// The `atune://` read arm, when `remote` is off: [`Error::Unsupported`] because
@@ -413,10 +414,47 @@ mod tests {
 
     #[cfg(any(feature = "system", feature = "sqlite"))]
     use crate::test_support::TempDir;
+    use atune_core::error;
+    #[cfg(any(feature = "sqlite", feature = "system"))]
+    use atune_core::id::WorkerId;
+    #[cfg(any(feature = "sqlite", feature = "system"))]
+    use atune_core::storage::ClaimRequest;
+    #[cfg(any(feature = "sqlite", feature = "system"))]
+    use atune_core::storage::ClaimTarget;
+    #[cfg(any(feature = "sqlite", feature = "system"))]
+    use atune_core::storage::FinalizationIntent;
+    #[cfg(any(feature = "sqlite", feature = "system"))]
+    use atune_core::storage::OutboxPhase;
+    #[cfg(any(feature = "sqlite", feature = "system"))]
+    use atune_core::storage::ReservationOutcome;
+    #[cfg(any(feature = "sqlite", feature = "system"))]
+    use atune_core::storage::ReserveAndCreateRequest;
+    #[cfg(any(feature = "sqlite", feature = "system"))]
+    use atune_core::storage::TerminalOutcome;
+    #[cfg(any(feature = "sqlite", feature = "system"))]
+    use atune_core::storage::TerminalRequest;
+    #[cfg(feature = "system")]
+    use atune_core::trial::TrialState;
+    #[cfg(any(feature = "system", feature = "sqlite"))]
+    use std::ffi::OsString;
+    #[cfg(any(feature = "sqlite", feature = "system"))]
+    use std::fs;
+    #[cfg(feature = "system")]
+    use std::fs::File;
+    #[cfg(all(feature = "system", unix))]
+    use std::fs::Permissions;
+    #[cfg(feature = "remote")]
+    use std::net::TcpListener;
+    #[cfg(any(feature = "sqlite", feature = "system"))]
+    use std::path::Path;
+    #[cfg(all(feature = "system", unix))]
+    use std::path::PathBuf;
+    #[cfg(feature = "remote")]
+    use std::thread;
 
     #[cfg(all(feature = "system", unix))]
     struct FileModeGuard {
-        path: std::path::PathBuf,
+        path: PathBuf,
         mode: u32,
     }
 
@@ -424,19 +462,18 @@ mod tests {
     impl Drop for FileModeGuard {
         fn drop(&mut self) {
             use std::os::unix::fs::PermissionsExt as _;
-            let _ =
-                std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+            let _ = fs::set_permissions(&self.path, Permissions::from_mode(self.mode));
         }
     }
 
     #[cfg(all(feature = "system", unix))]
-    fn read_only_file_mode(path: &std::path::Path, mode: u32) -> FileModeGuard {
+    fn read_only_file_mode(path: &Path, mode: u32) -> FileModeGuard {
         use std::os::unix::fs::PermissionsExt as _;
-        let previous = std::fs::metadata(path)
+        let previous = fs::metadata(path)
             .expect("read journal permissions")
             .permissions()
             .mode();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        fs::set_permissions(path, Permissions::from_mode(mode))
             .expect("set journal read-only permissions");
         FileModeGuard {
             path: path.to_path_buf(),
@@ -445,8 +482,8 @@ mod tests {
     }
 
     #[cfg(any(feature = "system", feature = "sqlite"))]
-    fn storage_directory_entries(path: &std::path::Path) -> Vec<std::ffi::OsString> {
-        let mut entries: Vec<_> = std::fs::read_dir(path)
+    fn storage_directory_entries(path: &Path) -> Vec<OsString> {
+        let mut entries: Vec<_> = fs::read_dir(path)
             .expect("read journal directory")
             .map(|entry| entry.expect("directory entry").file_name())
             .collect();
@@ -580,7 +617,7 @@ mod tests {
         let dir = TempDir::new("journal-read-only-missing");
         let path = dir.join("missing.atj");
         let spec = path.to_str().expect("utf-8 temp path");
-        let expected_error = std::fs::File::open(&path)
+        let expected_error = File::open(&path)
             .expect_err("the observer target must start missing")
             .to_string();
         let error = open_storage_read_only(spec)
@@ -603,14 +640,14 @@ mod tests {
             .expect("create journal")
             .create_study(StudyConfig::new("observer"))
             .expect("create study");
-        let before = std::fs::read(&path).expect("read journal before observer");
+        let before = fs::read(&path).expect("read journal before observer");
         let observed = open_storage_read_only(spec).expect("open existing journal read-only");
         assert_eq!(
             observed.study_config(id).expect("read study"),
             StudyConfig::new("observer")
         );
         assert_eq!(
-            std::fs::read(&path).expect("read journal after observer"),
+            fs::read(&path).expect("read journal after observer"),
             before
         );
     }
@@ -629,33 +666,28 @@ mod tests {
             .trial_lifecycle()
             .expect("journal lifecycle capability");
         let reservation = match lifecycle
-            .reserve_and_create_if_budget(atune_core::storage::ReserveAndCreateRequest::new(
-                study, None,
-            ))
+            .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
             .expect("reserve trial")
         {
-            atune_core::storage::ReservationOutcome::Created(reservation) => reservation,
-            atune_core::storage::ReservationOutcome::Exhausted => {
+            ReservationOutcome::Created(reservation) => reservation,
+            ReservationOutcome::Exhausted => {
                 panic!("unbounded budget cannot be exhausted")
             }
         };
         let token = lifecycle
-            .claim(atune_core::storage::ClaimRequest::new(
-                atune_core::storage::ClaimTarget::Reservation(reservation),
-                atune_core::id::WorkerId::new(1),
+            .claim(ClaimRequest::new(
+                ClaimTarget::Reservation(reservation),
+                WorkerId::new(1),
                 1,
             ))
             .expect("claim trial");
         let key = lifecycle
             .terminal_with_intent(
-                atune_core::storage::TerminalRequest::new(
-                    token,
-                    atune_core::storage::TerminalOutcome::Complete(vec![0.5]),
-                ),
-                atune_core::storage::FinalizationIntent::new(),
+                TerminalRequest::new(token, TerminalOutcome::Complete(vec![0.5])),
+                FinalizationIntent::new(),
             )
             .expect("commit pending finalization");
-        let before = std::fs::read(&path).expect("read journal before observer");
+        let before = fs::read(&path).expect("read journal before observer");
         let before_entries = storage_directory_entries(dir.path());
 
         // Keep the writable facade handle alive: the observer must not need
@@ -665,18 +697,18 @@ mod tests {
         assert_eq!(reader.view().len(), 1);
         assert_eq!(
             reader.view().all().next().expect("completed trial").state,
-            atune_core::trial::TrialState::Complete
+            TrialState::Complete
         );
         assert_eq!(reader.pending_finalizations().len(), 1);
         assert_eq!(reader.pending_finalizations()[0].key, key);
         assert_eq!(
             reader.pending_finalizations()[0].phase,
-            atune_core::storage::OutboxPhase::Initial
+            OutboxPhase::Initial
         );
         reader.refresh().expect("refresh active journal");
         assert_eq!(reader.pending_finalizations().len(), 1);
         assert_eq!(
-            std::fs::read(&path).expect("read journal after observer"),
+            fs::read(&path).expect("read journal after observer"),
             before
         );
         assert_eq!(storage_directory_entries(dir.path()), before_entries);
@@ -692,7 +724,7 @@ mod tests {
             .expect("create journal")
             .create_study(StudyConfig::new("observer"))
             .expect("create study");
-        let before = std::fs::read(&path).expect("read journal before observer");
+        let before = fs::read(&path).expect("read journal before observer");
         let before_entries = storage_directory_entries(dir.path());
         let _restore_mode = read_only_file_mode(&path, 0o444);
 
@@ -701,7 +733,7 @@ mod tests {
         assert_eq!(reader.config().name(), "observer");
         assert!(reader.view().all().next().is_none());
         assert_eq!(
-            std::fs::read(&path).expect("read journal after observer"),
+            fs::read(&path).expect("read journal after observer"),
             before
         );
         assert_eq!(storage_directory_entries(dir.path()), before_entries);
@@ -711,17 +743,17 @@ mod tests {
     fn read_only_memory_and_remote_are_typed_errors() {
         assert!(matches!(
             open_storage_read_only(":memory:"),
-            Err(atune_core::error::Error::Unsupported(_))
+            Err(error::Error::Unsupported(_))
         ));
         #[cfg(not(feature = "remote"))]
         assert!(matches!(
             open_storage_read_only("atune://127.0.0.1:9999"),
-            Err(atune_core::error::Error::Unsupported(_))
+            Err(error::Error::Unsupported(_))
         ));
         #[cfg(feature = "remote")]
         assert!(matches!(
             open_storage_read_only(&closed_remote_spec()),
-            Err(atune_core::error::Error::Storage(_))
+            Err(error::Error::Storage(_))
         ));
     }
 
@@ -730,7 +762,7 @@ mod tests {
     /// process on the host may own.
     #[cfg(feature = "remote")]
     fn closed_remote_spec() -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         format!("atune://127.0.0.1:{port}")
@@ -749,7 +781,7 @@ mod tests {
             .expect("create study before serving");
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback server");
         let address = listener.local_addr().expect("read loopback address");
-        std::thread::spawn(move || remote::serve_with(backend, listener, ServeConfig::default()));
+        thread::spawn(move || remote::serve_with(backend, listener, ServeConfig::default()));
 
         let spec = format!("atune://{address}");
         let observed = open_storage_read_only(&spec).expect("observer facade opens remote");
@@ -759,7 +791,7 @@ mod tests {
         );
         assert!(matches!(
             observed.set_study_user_attr(study, "blocked", serde_json::json!(true)),
-            Err(atune_core::error::Error::Unsupported(_))
+            Err(error::Error::Unsupported(_))
         ));
     }
 
@@ -823,35 +855,30 @@ mod tests {
             .trial_lifecycle()
             .expect("SQLite lifecycle capability");
         let reservation = match lifecycle
-            .reserve_and_create_if_budget(atune_core::storage::ReserveAndCreateRequest::new(
-                study, None,
-            ))
+            .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
             .expect("reserve trial")
         {
-            atune_core::storage::ReservationOutcome::Created(reservation) => reservation,
-            atune_core::storage::ReservationOutcome::Exhausted => {
+            ReservationOutcome::Created(reservation) => reservation,
+            ReservationOutcome::Exhausted => {
                 panic!("unbounded budget cannot be exhausted")
             }
         };
         let trial = reservation.trial_id();
         let token = lifecycle
-            .claim(atune_core::storage::ClaimRequest::new(
-                atune_core::storage::ClaimTarget::Reservation(reservation),
-                atune_core::id::WorkerId::new(1),
+            .claim(ClaimRequest::new(
+                ClaimTarget::Reservation(reservation),
+                WorkerId::new(1),
                 1,
             ))
             .expect("claim trial");
         let key = lifecycle
             .terminal_with_intent(
-                atune_core::storage::TerminalRequest::new(
-                    token,
-                    atune_core::storage::TerminalOutcome::Complete(vec![0.5]),
-                ),
-                atune_core::storage::FinalizationIntent::new(),
+                TerminalRequest::new(token, TerminalOutcome::Complete(vec![0.5])),
+                FinalizationIntent::new(),
             )
             .expect("commit pending finalization");
         let before_trial = writer.get_trial(trial).expect("read trial before observer");
-        let before = std::fs::read(&path).expect("read database before observer");
+        let before = fs::read(&path).expect("read database before observer");
         let before_entries = storage_directory_entries(dir.path());
 
         // Keep the writable facade handle alive. SQLite may manage WAL/SHM
@@ -868,7 +895,7 @@ mod tests {
         assert_eq!(reader.pending_finalizations()[0].key, key);
         assert_eq!(
             reader.pending_finalizations()[0].phase,
-            atune_core::storage::OutboxPhase::Initial
+            OutboxPhase::Initial
         );
         reader.refresh().expect("refresh active database");
         assert_eq!(reader.pending_finalizations().len(), 1);
@@ -877,7 +904,7 @@ mod tests {
             before_trial
         );
         assert_eq!(
-            std::fs::read(&path).expect("read database after observer"),
+            fs::read(&path).expect("read database after observer"),
             before
         );
         assert_eq!(storage_directory_entries(dir.path()), before_entries);

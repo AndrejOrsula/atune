@@ -3,6 +3,7 @@
 use super::{
     Aggregate, Pairing, ReplicateFan, ReplicateResult, SeedProtocol, TEST_REPLICATE_OFFSET,
 };
+use crate::seed;
 use crate::seed::Stream;
 use crate::storage::StateBlob;
 use crate::study::Direction;
@@ -255,7 +256,7 @@ fn paired_seeds_are_common_across_trials_independent_ones_are_not() {
         // …and it is exactly seed_for(study_seed, PAIRED_TRIAL_SLOT, Replicate(j)).
         assert_eq!(
             paired.tune_seed(study_seed, 3, replicate),
-            crate::seed::seed_for(
+            seed::seed_for(
                 study_seed,
                 super::PAIRED_TRIAL_SLOT,
                 Stream::Replicate(replicate)
@@ -270,7 +271,7 @@ fn paired_seeds_are_common_across_trials_independent_ones_are_not() {
         );
         assert_eq!(
             independent.tune_seed(study_seed, 3, replicate),
-            crate::seed::seed_for(study_seed, 3, Stream::Replicate(replicate)),
+            seed::seed_for(study_seed, 3, Stream::Replicate(replicate)),
         );
     }
 
@@ -302,7 +303,7 @@ fn seeds_are_disjoint_from_tune_seeds() {
     }
     assert_eq!(
         protocol.test_seed(study_seed, 5, 0),
-        crate::seed::seed_for(
+        seed::seed_for(
             study_seed,
             super::PAIRED_TRIAL_SLOT,
             Stream::Replicate(TEST_REPLICATE_OFFSET)

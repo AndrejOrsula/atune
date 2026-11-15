@@ -4,12 +4,9 @@ use super::mo_report::MoReport;
 use super::mo_searcher::MoSearcher;
 use atune_core::Result;
 use atune_core::clock::ManualClock;
-use atune_core::objective::Outcome;
-use atune_core::objective::TrialCtx;
+use atune_core::objective::{Outcome, TrialCtx};
 use atune_core::space::Assignment;
-use atune_core::study::Budget;
-use atune_core::study::Study;
-use atune_core::study::StudyConfig;
+use atune_core::study::{Budget, Study, StudyConfig};
 use std::sync::Arc;
 
 // ====================================================================== the driver

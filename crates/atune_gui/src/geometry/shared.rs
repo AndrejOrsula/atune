@@ -1,9 +1,11 @@
+use atune_core::space::ParamValue;
+
 /// Encodes a typed value to the scalar its axis is normalized over.
 #[expect(
     clippy::cast_precision_loss,
     reason = "parameter magnitudes shown in a GUI are far within f64's exact-integer range"
 )]
-pub(crate) fn encode(value: &atune_core::space::ParamValue) -> f64 {
+pub(crate) fn encode(value: &ParamValue) -> f64 {
     use atune_core::space::ParamValue;
     match value {
         ParamValue::F64(x) => *x,

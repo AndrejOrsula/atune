@@ -5,12 +5,12 @@
 use atune_core::id::TrialNumber;
 use atune_gui::StudyObservation;
 
-use super::paint;
 use super::{
     Colors, LANDSCAPE_SLICE, LEARNER_LANDSCAPE, LandscapeJob, MODEL_SLICE, ModelJob, ModelKey,
-    Observed, Session,
+    Observed, Session, paint,
 };
-use crate::belief::Belief;
+use crate::belief;
+use crate::belief::{Belief, ModelMap};
 use crate::controller::TrialOutcome;
 use crate::heatmap::{self, Field, Ramp, Sampling};
 use crate::model_job::{self, ModelRaster, ModelReply, ModelRequest};
@@ -173,7 +173,7 @@ impl Session {
                 return false;
             }
         }
-        if map == crate::belief::ModelMap::Off {
+        if map == ModelMap::Off {
             return false;
         }
         let state = &mut self.model;
@@ -306,21 +306,21 @@ impl Session {
                 }
             }
         }
-        if want.map == crate::belief::ModelMap::Off {
+        if want.map == ModelMap::Off {
             state.shown = Some(want);
             state.picture = None;
             return;
         }
         if state.shown != Some(want) && state.in_flight.is_none() {
-            let (inputs, targets) = crate::belief::training_data(&self.controller);
-            if inputs.len() < crate::belief::MIN_POINTS {
+            let data = belief::training_data(&self.controller);
+            if data.inputs.len() < belief::MIN_POINTS {
                 state.shown = Some(want);
                 state.picture = None;
             } else if service
                 .request(ModelRequest::Fit {
                     key: want,
-                    inputs,
-                    targets,
+                    inputs: data.inputs,
+                    targets: data.targets,
                 })
                 .is_ok()
             {
@@ -331,7 +331,7 @@ impl Session {
         }
     }
 
-    pub(super) fn model_prediction(&mut self, unit: [f64; 2]) -> Option<(f64, f64)> {
+    pub(super) fn model_prediction(&mut self, unit: [f64; 2]) -> Option<belief::Prediction> {
         let state = &mut self.model;
         let key = state.shown?;
         let picture = state.picture.as_ref()?;

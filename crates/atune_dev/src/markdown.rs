@@ -16,6 +16,7 @@
 
 use crate::error::{Error, Result};
 use std::fmt::Write as _;
+use std::path::Path;
 
 /// Splits prose into paragraphs, each collapsed onto one line.
 ///
@@ -441,12 +442,12 @@ const INLINE_LINK_OPEN: &str = "](";
 
 /// Is `path` a Markdown page?
 ///
-/// Read through [`Path`](std::path::Path) rather than compared as a suffix, so the
+/// Read through [`Path`] rather than compared as a suffix, so the
 /// question is answered the same way in the three places that ask it — here, in the
 /// generator driver, and in `check-guide-links`.
 #[must_use]
 pub fn is_markdown(path: &str) -> bool {
-    std::path::Path::new(path)
+    Path::new(path)
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
 }

@@ -36,7 +36,7 @@
 
 use super::kernel::{MAX_EPSILON, TvKernel};
 use crate::gp::linalg::Cholesky;
-use crate::gp::{HALF_LN_2PI, euclidean_distance, standardize_labeled};
+use crate::gp::{self, HALF_LN_2PI, linalg};
 use atune_core::error::{Error, Result};
 
 /// The signal variance `σ_f²` after standardization (unit-variance targets).
@@ -72,7 +72,7 @@ const NOISE_GRID: [f64; 6] = [NOISE_VARIANCE, 1e-3, 1e-2, 0.1, 0.3, 1.0];
 /// representable. The same transform [`Gp`](crate::gp::Gp) uses, with
 /// `pb2 tv-gp` naming this caller in its errors.
 fn standardize(targets: &[f64]) -> Result<(f64, f64, Vec<f64>)> {
-    standardize_labeled(targets, "pb2 tv-gp")
+    gp::standardize_labeled(targets, "pb2 tv-gp")
 }
 
 /// The median-heuristic lengthscale over the `θ` (spatial) inputs, with the
@@ -85,7 +85,7 @@ fn heuristic_lengthscale(thetas: &[Vec<f64>]) -> f64 {
     let mut distances = Vec::with_capacity(n.saturating_mul(n.saturating_sub(1)) / 2);
     for (i, xi) in thetas.iter().enumerate() {
         for xj in thetas.iter().skip(i + 1) {
-            distances.push(euclidean_distance(xi, xj));
+            distances.push(gp::euclidean_distance(xi, xj));
         }
     }
     if distances.is_empty() {
@@ -430,7 +430,7 @@ impl TvGp {
 
     /// The standardized posterior mean from a [cross-covariance row](Self::cross_covariance).
     fn mean_from(&self, cross: &[f64]) -> f64 {
-        crate::gp::linalg::dot(cross, &self.alpha)
+        linalg::dot(cross, &self.alpha)
     }
 
     /// The standardized posterior variance from a
@@ -438,7 +438,7 @@ impl TvGp {
     /// solve, which a mean-only query skips.
     fn variance_from(&self, cross: &[f64]) -> f64 {
         let whitened = self.chol.solve_lower(cross);
-        (self.kernel.signal_variance() - crate::gp::linalg::dot(&whitened, &whitened)).max(0.0)
+        (self.kernel.signal_variance() - linalg::dot(&whitened, &whitened)).max(0.0)
     }
 
     /// The **GP-UCB** acquisition `μ(t, θ) + β·σ(t, θ)` in standardized space,
@@ -530,9 +530,9 @@ fn log_marginal_likelihood(
     let covariance = covariance_matrix(times, thetas, kernel, noise_variance);
     let chol = Cholesky::factor(&covariance, n, 0.0)?;
     let alpha = chol.solve(targets);
-    let quad = crate::gp::linalg::dot(targets, &alpha);
+    let quad = linalg::dot(targets, &alpha);
     let logdet = chol.log_det();
-    Some(0.5f64.mul_add(-quad, -0.5 * logdet) - crate::gp::linalg::count_as_f64(n) * HALF_LN_2PI)
+    Some(0.5f64.mul_add(-quad, -0.5 * logdet) - linalg::count_as_f64(n) * HALF_LN_2PI)
 }
 
 #[cfg(test)]
@@ -543,6 +543,8 @@ fn log_marginal_likelihood(
 #[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::TvGp;
+    use crate::gp;
+    use std::f64::consts;
 
     fn close(got: f64, want: f64, tol: f64, what: &str) {
         assert!(
@@ -623,7 +625,7 @@ mod tests {
             }
             let quad: f64 = z.iter().map(|v| v * v).sum();
             let logdet: f64 = (0..n).map(|i| 2.0 * l[i][i].ln()).sum();
-            -0.5 * quad - 0.5 * logdet - 2.5 * (2.0 * std::f64::consts::PI).ln()
+            -0.5 * quad - 0.5 * logdet - 2.5 * (2.0 * consts::PI).ln()
         };
         let mut best = (0.0, 0.0, f64::NEG_INFINITY);
         for noise in [1e-6, 1e-3, 1e-2, 0.1, 0.3, 1.0] {
@@ -914,7 +916,7 @@ mod tests {
         let targets = [1.0, 2.0, 4.0];
         assert_eq!(
             super::standardize(&targets).unwrap(),
-            crate::gp::standardize_labeled(&targets, "gp").unwrap()
+            gp::standardize_labeled(&targets, "gp").unwrap()
         );
     }
 }

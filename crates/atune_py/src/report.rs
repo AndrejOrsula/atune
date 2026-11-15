@@ -10,7 +10,13 @@
 
 use std::collections::BTreeMap;
 
+use crate::enums;
+use atune_facade::id::TrialNumber;
+use atune_facade::study;
+use atune_facade::study::{FinalReport, LineageEntry};
+use atune_facade::trial::TrialState;
 use pyo3::prelude::*;
+use pyo3::types::PyList;
 
 /// One configuration's tune-vs-test comparison, an entry of a [`ReevalReport`].
 #[pyclass(name = "ReevalEntry", frozen, module = "atune")]
@@ -32,7 +38,7 @@ pub(crate) struct ReevalEntry {
 
 impl ReevalEntry {
     /// Wraps a core [`ReevalEntry`](atune_facade::study::ReevalEntry).
-    pub(crate) const fn new(entry: &atune_facade::study::ReevalEntry) -> Self {
+    pub(crate) const fn new(entry: &study::ReevalEntry) -> Self {
         Self {
             number: entry.number.get(),
             tune_value: entry.tune_value,
@@ -64,24 +70,21 @@ pub(crate) struct ReevalReport {
     #[pyo3(get)]
     best: Option<u64>,
     /// One [`ReevalEntry`] per re-evaluated configuration, in tune-ranked order.
-    entries: Py<pyo3::types::PyList>,
+    entries: Py<PyList>,
 }
 
 impl ReevalReport {
     /// Builds the report from a core
     /// [`FinalReport`](atune_facade::study::FinalReport).
-    pub(crate) fn try_new(
-        py: Python<'_>,
-        report: &atune_facade::study::FinalReport,
-    ) -> PyResult<Self> {
+    pub(crate) fn try_new(py: Python<'_>, report: &FinalReport) -> PyResult<Self> {
         let direction = report.direction.as_str();
-        let entries = pyo3::types::PyList::empty(py);
+        let entries = PyList::empty(py);
         for entry in &report.entries {
             entries.append(Bound::new(py, ReevalEntry::new(entry))?)?;
         }
         Ok(Self {
             direction,
-            best: report.best.map(atune_facade::id::TrialNumber::get),
+            best: report.best.map(TrialNumber::get),
             entries: entries.unbind(),
         })
     }
@@ -91,7 +94,7 @@ impl ReevalReport {
 impl ReevalReport {
     /// One [`ReevalEntry`] per re-evaluated configuration, in tune-ranked order.
     #[getter]
-    fn entries<'py>(&self, py: Python<'py>) -> Bound<'py, pyo3::types::PyList> {
+    fn entries<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
         self.entries.bind(py).clone()
     }
 
@@ -144,10 +147,7 @@ pub(crate) struct LineageNode {
 impl LineageNode {
     /// Wraps a core [`LineageEntry`](atune_facade::study::LineageEntry), with the
     /// parent [`TrialId`](atune_facade::id::TrialId) already resolved to a number.
-    pub(crate) fn new(
-        entry: &atune_facade::study::LineageEntry,
-        parent_number: Option<u64>,
-    ) -> Self {
+    pub(crate) fn new(entry: &LineageEntry, parent_number: Option<u64>) -> Self {
         let origin = entry.origin;
         Self {
             number: entry.number.get(),
@@ -181,7 +181,7 @@ pub(crate) struct LedgerEntry {
     /// The trial's per-study number.
     #[pyo3(get)]
     number: u64,
-    state: atune_facade::trial::TrialState,
+    state: TrialState,
     /// The resource this trial trained itself and is charged for: its highest
     /// reported step less the step of the checkpoint it started from.
     #[pyo3(get)]
@@ -205,7 +205,7 @@ impl LedgerEntry {
     /// replaced members are charged like any other.
     #[getter]
     fn state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        crate::enums::state_member(py, self.state)
+        enums::state_member(py, self.state)
     }
 
     /// A short repr naming the trial number and its three amounts.
@@ -229,17 +229,14 @@ pub(crate) struct ResourceLedger {
     #[pyo3(get)]
     total: u64,
     /// One [`LedgerEntry`] per trial, in trial-number order.
-    entries: Py<pyo3::types::PyList>,
+    entries: Py<PyList>,
 }
 
 impl ResourceLedger {
     /// Builds the ledger from a core
     /// [`ResourceLedger`](atune_facade::study::ResourceLedger).
-    pub(crate) fn try_new(
-        py: Python<'_>,
-        ledger: &atune_facade::study::ResourceLedger,
-    ) -> PyResult<Self> {
-        let entries = pyo3::types::PyList::empty(py);
+    pub(crate) fn try_new(py: Python<'_>, ledger: &study::ResourceLedger) -> PyResult<Self> {
+        let entries = PyList::empty(py);
         for entry in &ledger.trials {
             let evaluations = entry
                 .evaluations
@@ -270,7 +267,7 @@ impl ResourceLedger {
 impl ResourceLedger {
     /// One [`LedgerEntry`] per trial, in trial-number order.
     #[getter]
-    fn trials<'py>(&self, py: Python<'py>) -> Bound<'py, pyo3::types::PyList> {
+    fn trials<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
         self.entries.bind(py).clone()
     }
 

@@ -364,6 +364,7 @@ fn scale_pow2(mut value: f64, mut exponent: i32) -> f64 {
 mod tests {
     use super::{Scaled, Volume, needs_scaling};
     use crate::study::Direction;
+    use core::cmp;
 
     #[test]
     fn scaled_spans_preserve_extreme_exponent_differences() {
@@ -378,11 +379,11 @@ mod tests {
         let zero = Scaled::zero();
         let tiny = Scaled::from_f64(1.0e-200);
         let negative_tiny = Scaled::from_f64(-1.0e-200);
-        assert_eq!(zero.compare(tiny), core::cmp::Ordering::Less);
-        assert_eq!(tiny.compare(zero), core::cmp::Ordering::Greater);
-        assert_eq!(negative_tiny.compare(zero), core::cmp::Ordering::Less);
-        assert_eq!(zero.compare(negative_tiny), core::cmp::Ordering::Greater);
-        assert_eq!(zero.compare(zero), core::cmp::Ordering::Equal);
+        assert_eq!(zero.compare(tiny), cmp::Ordering::Less);
+        assert_eq!(tiny.compare(zero), cmp::Ordering::Greater);
+        assert_eq!(negative_tiny.compare(zero), cmp::Ordering::Less);
+        assert_eq!(zero.compare(negative_tiny), cmp::Ordering::Greater);
+        assert_eq!(zero.compare(zero), cmp::Ordering::Equal);
     }
 
     #[test]

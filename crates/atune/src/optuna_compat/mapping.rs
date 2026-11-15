@@ -273,10 +273,10 @@ fn optuna_choices(choices: &CatChoices) -> Vec<Json> {
 /// compare by numeric value, so each keys as the exact decimal integer it
 /// equals; an integral float formats exactly at `{:.0}`.
 #[derive(PartialEq, Eq, Hash)]
-enum PythonKey<'a> {
+enum PythonKey<'choice> {
     Integer(String),
     Float(u64),
-    Text(&'a str),
+    Text(&'choice str),
 }
 
 fn python_key(value: &CatChoiceValue) -> PythonKey<'_> {

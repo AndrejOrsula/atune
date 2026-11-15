@@ -13,7 +13,8 @@ use crate::storage::{
 use crate::study::StudyLocator;
 use crate::study_data::{ResourceUnit, StudyConfig};
 use crate::trial::TrialState;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
+use std::thread;
 
 // =========================================================================
 // studies
@@ -158,12 +159,12 @@ pub fn check_study_catalog_create_if_empty_is_atomic(new_storage: &dyn Fn() -> B
     if storage.study_catalog().is_none() {
         return;
     }
-    let barrier = Arc::new(std::sync::Barrier::new(16));
+    let barrier = Arc::new(Barrier::new(16));
     let mut workers = Vec::new();
     for _ in 0..16 {
         let storage = Arc::clone(&storage);
         let barrier = Arc::clone(&barrier);
-        workers.push(std::thread::spawn(move || {
+        workers.push(thread::spawn(move || {
             barrier.wait();
             StudyLocator::new(storage.as_ref()).create_if_empty(StudyConfig::new("race"))
         }));
@@ -255,7 +256,7 @@ pub fn check_study_creation_and_config_round_trip(new_storage: &dyn Fn() -> Box<
         .with_pairing(Pairing::Independent)
         .with_aggregate(Aggregate::MeanMinusStd(0.5));
     let cfg = StudyConfig::new("round-trip")
-        .with_seed(0xDEAD_BEEF)
+        .with_seed(0xdead_beef)
         .with_space(space)
         .with_resource_unit(ResourceUnit::Episodes)
         .with_directions([Direction::Minimize, Direction::Maximize])

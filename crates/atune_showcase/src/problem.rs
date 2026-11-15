@@ -409,13 +409,15 @@ impl Problem {
 #[cfg(test)]
 mod tests {
     use super::Problem;
+    use crate::cartpole;
+    use core::f64::consts;
 
     #[test]
     fn rastrigin_matches_its_closed_form() {
         let at = |x: f64, y: f64| {
             20.0 + x * x + y * y
-                - 10.0 * (2.0 * core::f64::consts::PI * x).cos()
-                - 10.0 * (2.0 * core::f64::consts::PI * y).cos()
+                - 10.0 * (2.0 * consts::PI * x).cos()
+                - 10.0 * (2.0 * consts::PI * y).cos()
         };
         for (x, y) in [(0.0, 0.0), (1.0, -2.0), (-5.12, 5.12), (0.5, 0.25)] {
             let got = Problem::Rastrigin.evaluate(&[x, y]);
@@ -555,7 +557,7 @@ mod tests {
         assert!((problem.ceiling() - 500.0).abs() < 1e-12);
         assert_eq!(
             problem.evaluate(&[-1.5, -1.5]).to_bits(),
-            crate::cartpole::objective(-1.5, -1.5).to_bits()
+            cartpole::objective(-1.5, -1.5).to_bits()
         );
         assert!(problem.evaluate(&[0.0]).is_nan());
         let description = problem.description();

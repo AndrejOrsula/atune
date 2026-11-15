@@ -2,6 +2,7 @@
 
 use crate::direction::Direction;
 use crate::error::{Error, Result};
+use core::cmp;
 
 /// The highest objective count [`hypervolume`] computes **exactly**.
 ///
@@ -295,7 +296,7 @@ pub(super) fn hv_3d<V: super::arithmetic::Volume>(points: &[Vec<f64>], reference
     let mut sorted: Vec<&[f64]> = points.iter().map(Vec::as_slice).collect();
     sorted.sort_by(|a, b| match (a.get(2), b.get(2)) {
         (Some(x), Some(y)) => x.total_cmp(y),
-        _ => core::cmp::Ordering::Equal,
+        _ => cmp::Ordering::Equal,
     });
 
     let mut total = V::zero();

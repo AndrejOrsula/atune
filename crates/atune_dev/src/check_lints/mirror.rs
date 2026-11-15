@@ -1,6 +1,9 @@
 use super::{ratchet, unsafe_inventory};
 use crate::error::{Error, Result};
+use crate::generated_doc;
+use core::result;
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::Path;
 use toml_edit::DocumentMut;
 
@@ -84,7 +87,7 @@ pub(super) const OPERATIONS: [Operation; 4] = [
         file: "ownership/borrowed_ctx.rs",
         kind: Kind::Block,
         what: "erase_ctx_lifetime — `transmute::<TrialCtx<'_>, TrialCtx<'static>>`",
-        identity: "erase_ctx_lifetime: core::mem::transmute::<TrialCtx<'_>, TrialCtx<'static>>(ctx)",
+        identity: "erase_ctx_lifetime: mem::transmute::<TrialCtx<'_>, TrialCtx<'static>>(ctx)",
         reason: "`ParkedTrial` in `ownership/parked.rs` stores the context in `slot` before the \
                  `finalizer` `Arc` owning the core study it borrows, so the slot is dropped first",
         safety: "`ParkedTrial::try_new` stores the returned context in a field that is dropped \
@@ -164,8 +167,8 @@ pub(super) struct Relaxation {
 /// One [`Error::Unclassifiable`] per drifted lint, plus [`Error::Io`] if either
 /// manifest cannot be read and [`Error::Unclassifiable`] if either cannot be
 /// parsed or is missing a table this check is about.
-pub(crate) fn run() -> core::result::Result<(), Vec<Error>> {
-    let root = crate::generated_doc::repo_root();
+pub(crate) fn run() -> result::Result<(), Vec<Error>> {
+    let root = generated_doc::repo_root();
     let workspace_path = root.join("Cargo.toml");
     let mirror_path = root.join(MIRROR_CRATE);
 
@@ -233,7 +236,7 @@ pub(crate) fn run() -> core::result::Result<(), Vec<Error>> {
 
 /// Reads and parses a manifest.
 fn document(path: &Path) -> Result<DocumentMut> {
-    let text = std::fs::read_to_string(path).map_err(|source| Error::io(path, source))?;
+    let text = fs::read_to_string(path).map_err(|source| Error::io(path, source))?;
     text.parse::<DocumentMut>().map_err(|err| {
         Error::unclassifiable(
             "check-lints",
@@ -409,7 +412,7 @@ fn check_relaxation(entry: &Relaxation, want: &str, have: &str) -> Vec<Error> {
 
 /// Renders a path relative to the repository root where possible.
 pub(super) fn display(path: &Path) -> String {
-    path.strip_prefix(crate::generated_doc::repo_root())
+    path.strip_prefix(generated_doc::repo_root())
         .unwrap_or(path)
         .display()
         .to_string()

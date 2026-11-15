@@ -110,8 +110,7 @@ pub use pow3::{MIN_ALPHA, Pow3Fit, REMAINING_FACTOR, fit_pow3};
 #[expect(clippy::cast_precision_loss, reason = "tests cast small counts")]
 #[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
-    use super::pow3;
-    use super::{FREEZE_THAW_BLOB_KIND, FREEZE_THAW_BLOB_VERSION};
+    use super::{FREEZE_THAW_BLOB_KIND, FREEZE_THAW_BLOB_VERSION, pow3};
     use crate::direction::Direction;
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::scheduler::{Command, Decision, FreezeThaw, Pow3Fit, Scheduler};
@@ -165,7 +164,7 @@ mod tests {
 
         assert!(matches!(
             Scheduler::on_report(&ft, &v, &reporter, 1, &[0.5]),
-            Err(crate::error::Error::InvalidSpace(_))
+            Err(error::Error::InvalidSpace(_))
         ));
         assert!(ft.state().unwrap().is_none());
     }
@@ -661,7 +660,7 @@ mod tests {
         );
         assert!(matches!(
             ft.restore_state(&wrong_kind),
-            Err(crate::error::Error::Incompatible { .. })
+            Err(error::Error::Incompatible { .. })
         ));
         assert_eq!(ft.state().unwrap(), Some(before.clone()));
 
@@ -672,7 +671,7 @@ mod tests {
         );
         assert!(matches!(
             ft.restore_state(&wrong_version),
-            Err(crate::error::Error::Incompatible { .. })
+            Err(error::Error::Incompatible { .. })
         ));
         assert_eq!(ft.state().unwrap(), Some(before));
     }
@@ -689,7 +688,7 @@ mod tests {
 
         assert!(matches!(
             ft.restore_state(&malformed),
-            Err(crate::error::Error::Storage(_))
+            Err(error::Error::Storage(_))
         ));
         assert_eq!(ft.state().unwrap(), Some(before));
     }
@@ -706,7 +705,7 @@ mod tests {
 
         assert!(matches!(
             ft.restore_state(&malformed),
-            Err(crate::error::Error::Storage(_))
+            Err(error::Error::Storage(_))
         ));
         assert_eq!(ft.state().unwrap(), Some(before));
     }
@@ -915,17 +914,17 @@ mod tests {
 
         let view = view(Direction::Maximize);
         let reporter = meta(9, 9);
-        let poisoned = |result: crate::error::Result<()>| {
+        let poisoned = |result: error::Result<()>| {
             assert!(matches!(
                 result,
-                Err(crate::error::Error::Scheduler(message))
+                Err(error::Error::Scheduler(message))
                     if message == "FreezeThaw curve store mutex is poisoned"
             ));
         };
 
         assert!(matches!(
             ft.curve_of(TrialId::new(9)),
-            Err(crate::error::Error::Scheduler(_))
+            Err(error::Error::Scheduler(_))
         ));
         poisoned(ft.on_report(&view, &reporter, 1, &[0.5]).map(|_| ()));
         poisoned(ft.state().map(|_| ()));
@@ -941,6 +940,7 @@ mod tests {
     // ---- end to end through the real study loop -----------------------------
 
     use crate::clock::ManualClock;
+    use crate::error;
     use crate::objective::{Outcome, TrialCtx};
     use crate::space::Scale;
     use crate::study::{Budget, Study, StudyConfig};
@@ -965,7 +965,7 @@ mod tests {
             .unwrap();
 
         study
-            .optimize(|ctx: &mut TrialCtx<'_>| -> crate::error::Result<Outcome> {
+            .optimize(|ctx: &mut TrialCtx<'_>| -> error::Result<Outcome> {
                 // The first trial is a winner (asymptote 0.95); the rest are
                 // deceptive (asymptote 0.60), so the field freezes them.
                 let _x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;

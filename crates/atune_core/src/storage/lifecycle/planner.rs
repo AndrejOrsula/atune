@@ -3,10 +3,10 @@
 
 #[cfg(test)]
 use super::TrialReservation;
-use super::validation;
 use super::{
     ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutation, FencedMutationRequest,
     FinalizedStateRequest, ParamWrite, TerminalOutcome, TerminalRequest, TrialOwnerToken,
+    validation,
 };
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, WorkerId};
@@ -16,6 +16,7 @@ use crate::storage::{
     OutboxKey, OutboxPhase, OutboxRecord, Scope, StateBlob,
 };
 use crate::trial::TrialState;
+use crate::{attrs, storage};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The bounded current trial facts needed by the pure lifecycle planner.
@@ -480,7 +481,7 @@ pub fn plan_lifecycle(
                 }
                 FencedMutation::Report { .. } => false,
                 FencedMutation::SetUserAttr { key, .. } => {
-                    crate::attrs::validate_user_attr_key(key)?;
+                    attrs::validate_user_attr_key(key)?;
                     false
                 }
                 FencedMutation::PutState { scope, blob } => {
@@ -738,14 +739,14 @@ pub fn plan_lifecycle(
                 .checked_add(1)
                 .ok_or_else(|| Error::Storage("trial id counter overflowed".into()))?;
             let metadata = StateBlob::new(
-                crate::storage::REPLACEMENT_BLOB_KIND,
-                crate::storage::REPLACEMENT_BLOB_VERSION,
+                storage::REPLACEMENT_BLOB_KIND,
+                storage::REPLACEMENT_BLOB_VERSION,
                 serde_json::json!({
                     "attempt": replacement.attempt,
                     "retry_of": replacement.retry_of,
                 }),
             );
-            let scope = crate::storage::replacement_scope(facts.trial.study, trial);
+            let scope = storage::replacement_scope(facts.trial.study, trial);
             validate_scope_state(facts, &scope, &metadata)?;
             // `record.phase` is deliberately not checked. Fail-over
             // writes a callback-free outbox and creates its replacement from

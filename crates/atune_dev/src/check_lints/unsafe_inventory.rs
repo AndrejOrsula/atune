@@ -6,6 +6,8 @@ use crate::error::{Error, Result};
 use proc_macro2::TokenTree;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::{fs, mem};
+use syn::visit;
 use syn::visit::Visit;
 
 /// Every `.rs` file under `dir`, in a stable order.
@@ -13,7 +15,7 @@ fn sources(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
-        let entries = std::fs::read_dir(&current).map_err(|source| Error::io(&current, source))?;
+        let entries = fs::read_dir(&current).map_err(|source| Error::io(&current, source))?;
         for entry in entries {
             let entry = entry.map_err(|source| Error::io(&current, source))?;
             let path = entry.path();
@@ -35,7 +37,7 @@ fn sources(dir: &Path) -> Result<Vec<PathBuf>> {
 pub(super) fn inventory(dir: &Path) -> Result<Counts> {
     let mut counts = Counts::default();
     for path in sources(dir)? {
-        let text = std::fs::read_to_string(&path).map_err(|source| Error::io(&path, source))?;
+        let text = fs::read_to_string(&path).map_err(|source| Error::io(&path, source))?;
         let file = syn::parse_file(&text).map_err(|err| {
             Error::unclassifiable(
                 "check-lints",
@@ -62,7 +64,7 @@ pub(super) fn inventory(dir: &Path) -> Result<Counts> {
         let safety = {
             let mut scan = Scan::new(name.clone(), &text, &mut counts);
             scan.visit_file(&file);
-            std::mem::take(&mut scan.safety_comments)
+            mem::take(&mut scan.safety_comments)
         };
         counts.safety_by_file.insert(name, safety);
     }
@@ -145,7 +147,7 @@ impl<'ast> Visit<'ast> for Scan<'_> {
             Kind::Block,
             format!("{}: {}", self.scope_name(), block_identity(node)),
         );
-        syn::visit::visit_expr_unsafe(self, node);
+        visit::visit_expr_unsafe(self, node);
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
@@ -154,7 +156,7 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         }
         self.scope
             .push(format!("impl {}", type_identity(&node.self_ty)));
-        syn::visit::visit_item_impl(self, node);
+        visit::visit_item_impl(self, node);
         self.scope.pop();
     }
 
@@ -162,31 +164,31 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         if node.unsafety.is_some() {
             self.record(Kind::Trait, format!("trait {}", node.ident));
         }
-        syn::visit::visit_item_trait(self, node);
+        visit::visit_item_trait(self, node);
     }
 
     fn visit_item_foreign_mod(&mut self, node: &'ast syn::ItemForeignMod) {
         if node.unsafety.is_some() {
             self.record(Kind::Extern, "extern block".to_owned());
         }
-        syn::visit::visit_item_foreign_mod(self, node);
+        visit::visit_item_foreign_mod(self, node);
     }
 
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
         self.scope.push(node.sig.ident.to_string());
-        syn::visit::visit_item_fn(self, node);
+        visit::visit_item_fn(self, node);
         self.scope.pop();
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
         self.scope.push(node.sig.ident.to_string());
-        syn::visit::visit_impl_item_fn(self, node);
+        visit::visit_impl_item_fn(self, node);
         self.scope.pop();
     }
 
     fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
         self.scope.push(node.sig.ident.to_string());
-        syn::visit::visit_trait_item_fn(self, node);
+        visit::visit_trait_item_fn(self, node);
         self.scope.pop();
     }
 
@@ -196,7 +198,7 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         if matches!(node.safety, syn::Safety::Unsafe(_)) {
             self.record(Kind::Fn, format!("fn {}", node.ident));
         }
-        syn::visit::visit_signature(self, node);
+        visit::visit_signature(self, node);
     }
 
     fn visit_attribute(&mut self, node: &'ast syn::Attribute) {
@@ -204,7 +206,7 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         if relaxes && !self.counts.blanket.contains(&self.file) {
             self.counts.blanket.push(self.file.clone());
         }
-        syn::visit::visit_attribute(self, node);
+        visit::visit_attribute(self, node);
     }
 }
 
@@ -743,6 +745,8 @@ mod tests {
     // ------------------------------------------------- the `unsafe` inventory
 
     use super::{Counts, Kind, OPERATIONS, Scan, compare_operations, safety_comments};
+    use crate::generated_doc;
+    use std::{env, fs, mem, process};
     use syn::visit::Visit as _;
 
     /// The counts one synthetic source file yields.
@@ -752,7 +756,7 @@ mod tests {
         let safety = {
             let mut scan = Scan::new(name.to_owned(), text, &mut counts);
             scan.visit_file(&parsed);
-            std::mem::take(&mut scan.safety_comments)
+            mem::take(&mut scan.safety_comments)
         };
         counts.safety_by_file.insert(name.to_owned(), safety);
         counts
@@ -760,7 +764,7 @@ mod tests {
 
     /// The live inventory, as the gate sees it.
     fn repository_counts() -> Counts {
-        super::inventory(&crate::generated_doc::repo_root().join(super::MIRROR_SRC))
+        super::inventory(&generated_doc::repo_root().join(super::MIRROR_SRC))
             .expect("the mirror crate's sources parse")
     }
 
@@ -839,8 +843,8 @@ mod tests {
         // A count-only inventory would accept this replacement: both entries
         // are `unsafe` blocks in `ownership/borrowed_ctx.rs`. The AST identity
         // must still reject it.
-        let source = std::fs::read_to_string(
-            crate::generated_doc::repo_root()
+        let source = fs::read_to_string(
+            generated_doc::repo_root()
                 .join(super::MIRROR_SRC)
                 .join("ownership/borrowed_ctx.rs"),
         )
@@ -863,8 +867,8 @@ mod tests {
 
     #[test]
     fn changing_a_local_safety_rationale_is_reported() {
-        let source = std::fs::read_to_string(
-            crate::generated_doc::repo_root()
+        let source = fs::read_to_string(
+            generated_doc::repo_root()
                 .join(super::MIRROR_SRC)
                 .join("ownership/borrowed_ctx.rs"),
         )
@@ -979,19 +983,18 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let root = std::env::temp_dir().join(format!(
+        let root = env::temp_dir().join(format!(
             "atune-unsafe-inventory-{}-{}",
-            std::process::id(),
+            process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let ownership = root.join("ownership");
         let elsewhere = root.join("elsewhere");
-        std::fs::create_dir_all(&ownership).expect("create ownership fixture directory");
-        std::fs::create_dir_all(&elsewhere).expect("create duplicate-basename fixture directory");
+        fs::create_dir_all(&ownership).expect("create ownership fixture directory");
+        fs::create_dir_all(&elsewhere).expect("create duplicate-basename fixture directory");
         let source = "// SAFETY: fixture proof.\nunsafe impl Send for BorrowedCtx {}\n";
-        std::fs::write(ownership.join("borrowed_ctx.rs"), source)
-            .expect("write recorded-path fixture");
-        std::fs::write(elsewhere.join("borrowed_ctx.rs"), source)
+        fs::write(ownership.join("borrowed_ctx.rs"), source).expect("write recorded-path fixture");
+        fs::write(elsewhere.join("borrowed_ctx.rs"), source)
             .expect("write duplicate-basename fixture");
 
         let counts = super::inventory(&root).expect("fixture sources parse");
@@ -1009,6 +1012,6 @@ mod tests {
             "a same-basename operation outside its recorded directory must fail: {failures:?}"
         );
 
-        std::fs::remove_dir_all(root).expect("remove inventory fixture");
+        fs::remove_dir_all(root).expect("remove inventory fixture");
     }
 }

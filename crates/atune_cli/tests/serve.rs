@@ -31,6 +31,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Barrier};
+use std::thread;
 use tempfile::TempDir;
 
 /// A spawned `atune serve` child, killed on drop, carrying its bound address.
@@ -219,8 +220,8 @@ fn two_workers_share_one_study_over_loopback() {
 
     let b = atune::open_storage(&server.url()).expect("client B connects");
     let a_worker = Arc::clone(&a);
-    let handle_a = std::thread::spawn(move || run_worker(a_worker.as_ref(), study, PER_WORKER));
-    let handle_b = std::thread::spawn(move || run_worker(b.as_ref(), study, PER_WORKER));
+    let handle_a = thread::spawn(move || run_worker(a_worker.as_ref(), study, PER_WORKER));
+    let handle_b = thread::spawn(move || run_worker(b.as_ref(), study, PER_WORKER));
 
     let mut observed = Vec::new();
     observed.extend(handle_a.join().unwrap());
@@ -273,7 +274,7 @@ fn cold_start_clients_race_one_study_on_a_fresh_journal() {
     for _ in 0..CLIENTS {
         let url = server.url();
         let barrier = Arc::clone(&barrier);
-        handles.push(std::thread::spawn(move || {
+        handles.push(thread::spawn(move || {
             let storage = atune::open_storage(&url).expect("racing client connects");
             barrier.wait();
             let mut numbers = Vec::new();

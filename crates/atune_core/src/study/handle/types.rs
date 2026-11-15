@@ -1,6 +1,7 @@
 //! Public retry policy and reevaluation report types.
 
 use crate::id::{TrialId, TrialNumber};
+use crate::study::Direction;
 use serde::{Deserialize, Serialize};
 
 /// What a failed trial is allowed to cost before the study gives up on it.
@@ -98,7 +99,7 @@ pub(super) struct ReplacementRecord {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FinalReport {
     /// The study's single objective direction (the stage is single-objective).
-    pub direction: crate::study::Direction,
+    pub direction: Direction,
     /// The **test-seed-ranked** best trial, by its per-study number; `None` if
     /// nothing was re-evaluated or every candidate was ineligible. Ranking is
     /// feasibility-first on the componentwise worst of each candidate's

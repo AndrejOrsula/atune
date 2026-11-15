@@ -14,10 +14,11 @@ use std::sync::{Arc, Mutex};
 
 use crate::space::{Open, SpacePolicy};
 use crate::study::{StudyEvent, StudyObserver};
-use std::sync::{OnceLock, Weak};
+use std::sync::{OnceLock, Weak, mpsc};
+use std::{thread, time};
 
 /// Diagnostic bound for a hung study, never a pass condition.
-const DIAGNOSTIC: std::time::Duration = std::time::Duration::from_mins(2);
+const DIAGNOSTIC: time::Duration = time::Duration::from_mins(2);
 
 /// The open seed range of `x`.
 fn seed() -> Distribution {
@@ -131,9 +132,9 @@ fn run_reentrant_growth() -> (usize, Option<Result<bool, String>>, usize) {
 /// neither deadlocks nor fails, and its trial is recorded.
 #[test]
 fn an_observer_may_ask_from_a_growth_decision() {
-    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
     // A deadlocked run would never return; the thread is left behind.
-    std::thread::spawn(move || {
+    thread::spawn(move || {
         let _ = done_tx.send(run_reentrant_growth());
     });
     let (decisions, reentered, outboxes) = done_rx

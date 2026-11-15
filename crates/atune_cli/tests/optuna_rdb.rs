@@ -30,6 +30,7 @@ use std::sync::Arc;
 use atune::space::Scale;
 use atune::storage::JournalStorage;
 use atune::study::{Direction, Study, StudyConfig};
+use std::fs;
 
 const STUDY_NAME: &str = "rdb-cli";
 
@@ -114,7 +115,7 @@ fn cli_writes_a_valid_optuna_rdb_file() {
         "stdout should be empty for --optuna-rdb only"
     );
     assert!(db.exists(), "the database file was not written");
-    assert_optuna_sqlite(&std::fs::read(&db).unwrap());
+    assert_optuna_sqlite(&fs::read(&db).unwrap());
 }
 
 #[test]
@@ -137,7 +138,7 @@ fn cli_can_write_both_journal_and_rdb() {
         .success();
 
     // Both outputs exist and are the right shape.
-    let journal_text = std::fs::read_to_string(&journal).unwrap();
+    let journal_text = fs::read_to_string(&journal).unwrap();
     assert!(
         journal_text
             .lines()
@@ -146,7 +147,7 @@ fn cli_can_write_both_journal_and_rdb() {
             .contains("\"op_code\":0"),
         "journal should open with CREATE_STUDY"
     );
-    assert_optuna_sqlite(&std::fs::read(&db).unwrap());
+    assert_optuna_sqlite(&fs::read(&db).unwrap());
 }
 
 #[test]

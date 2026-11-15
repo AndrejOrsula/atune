@@ -18,14 +18,16 @@ use atune::study::{Budget, Study, StudyConfig};
 use atune::trial::TrialState;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::env::consts;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
+use std::{env, fs, hint, result};
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Result<T> = result::Result<T, Box<dyn Error>>;
 const HELP: &str = "atune-overhead --trials N[,N...] [--backends mem,journal,sqlite] \
                     [--sampler random|tpe] [--seed U32] [--repeats N] --out PATH\n\
                     Full measurements require owner authorization. No implicit run.";
@@ -45,7 +47,7 @@ enum Arm {
 impl FromStr for Arm {
     type Err = String;
 
-    fn from_str(value: &str) -> std::result::Result<Self, String> {
+    fn from_str(value: &str) -> result::Result<Self, String> {
         match value {
             "random" => Ok(Self::Random),
             "tpe" => Ok(Self::Tpe),
@@ -127,7 +129,7 @@ impl Options {
                     options.trials = value
                         .split(',')
                         .map(str::parse)
-                        .collect::<std::result::Result<_, _>>()?;
+                        .collect::<result::Result<_, _>>()?;
                 }
                 "--backends" => options.backends = value.split(',').map(str::to_owned).collect(),
                 "--sampler" => options.arm = value.parse()?,
@@ -265,7 +267,7 @@ fn run_row(
     for number in 0..trials {
         let start = Instant::now();
         let mut trial = study.ask()?.ok_or("ask stopped before requested count")?;
-        let x = std::hint::black_box(trial.suggest_f64("x", -1.0..=1.0, Scale::Linear)?);
+        let x = hint::black_box(trial.suggest_f64("x", -1.0..=1.0, Scale::Linear)?);
         study.tell(trial, Outcome::from(arm.objective(x)))?;
         let elapsed = start.elapsed().as_nanos();
         if number >= trials - window {
@@ -317,8 +319,8 @@ fn run_row(
 fn run(options: &Options) -> Result<Report> {
     let identity = Identity {
         host: probe("hostname", &[]).filter(|s| !s.is_empty()),
-        os: std::env::consts::OS.into(),
-        arch: std::env::consts::ARCH.into(),
+        os: consts::OS.into(),
+        arch: consts::ARCH.into(),
         toolchain: probe("rustc", &["--version"]),
         commit: probe("git", &["rev-parse", "HEAD"]),
         dirty: probe("git", &["status", "--porcelain"]).map(|s| !s.is_empty()),
@@ -354,11 +356,11 @@ fn run(options: &Options) -> Result<Report> {
 }
 
 fn main() -> Result<()> {
-    let Some(options) = Options::parse(std::env::args().skip(1))? else {
+    let Some(options) = Options::parse(env::args().skip(1))? else {
         return Ok(());
     };
     let report = run(&options)?;
-    std::fs::write(&options.out, serde_json::to_string_pretty(&report)? + "\n")?;
+    fs::write(&options.out, serde_json::to_string_pretty(&report)? + "\n")?;
     println!("arm backend trials repeat seed window median_ns iqr_ns total_wall_ns");
     for row in report.rows {
         println!(

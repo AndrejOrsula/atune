@@ -7,12 +7,13 @@ use crate::gp::{
     DEPTH_PENDING, Gp, GpEi, GpKernel, HyperFit, INITIAL_REFINE_STEP, MAX_TRAIN,
     OPTUNA_LOCAL_STARTS, OPTUNA_STARTUP_TRIALS, Result, kernel, linalg,
 };
-use atune_core::pareto;
+use crate::{gp, sampler_utils};
 use atune_core::sampler::{Random, Sampler};
-use atune_core::seed;
 use atune_core::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use atune_core::study::{Direction, StudyView};
 use atune_core::trial::TrialMeta;
+use atune_core::{pareto, seed};
+use core::slice;
 use rand::RngExt;
 
 /// The largest number of running trials conditioned on (the most recent).
@@ -372,7 +373,7 @@ fn single_target(
     // A feasible believed value can become the incumbent; it is never a warm
     // start, since proposing a running trial's point again is what pending
     // points exist to prevent.
-    let objectives = core::slice::from_ref(objective);
+    let objectives = slice::from_ref(objective);
     for k in 0..fantasy_count(objectives) {
         if let Some(&believed) = believed_row(objectives, constraints, k)
             .as_ref()
@@ -567,10 +568,10 @@ impl Gp {
             Direction::Maximize => 1.0,
         };
         let u = sign * (mean - best) / sigma;
-        let ratio = if u <= crate::gp::NEG_INV_SQRT_EPS {
+        let ratio = if u <= gp::NEG_INV_SQRT_EPS {
             -u - 2.0 / u
         } else {
-            (crate::gp::log_std_normal_cdf(u) - crate::gp::log_h(u)).exp()
+            (gp::log_std_normal_cdf(u) - gp::log_h(u)).exp()
         };
         let gradient: Vec<f64> = dmean
             .iter()
@@ -742,7 +743,7 @@ impl GpEi {
         let directions = study.directions();
         let n_objectives = directions.len();
         if n_objectives == 0 || (n_objectives > 1 && !self.config.has(DEPTH_MULTI)) {
-            return crate::sampler_utils::warmup_draw(study, trial, space);
+            return sampler_utils::warmup_draw(study, trial, space);
         }
         let dim = space.len();
         let mut axes = if self.config.has(DEPTH_OPTUNA_SEARCH) {
@@ -752,12 +753,12 @@ impl GpEi {
         };
         let obs = observations(study, space, &axes, n_objectives);
         if !self.config.has(DEPTH_OPTUNA_SEARCH) && obs.inputs.len() < self.warmup(dim).max(2) {
-            return crate::sampler_utils::warmup_draw(study, trial, space);
+            return sampler_utils::warmup_draw(study, trial, space);
         }
         let seed = trial.sampler_seed;
 
         let Some(mut objectives) = self.fit_objectives(&obs, &axes, n_objectives, seed) else {
-            return crate::sampler_utils::warmup_draw(study, trial, space);
+            return sampler_utils::warmup_draw(study, trial, space);
         };
         let feasible: Vec<bool> = obs
             .constraints
@@ -765,7 +766,7 @@ impl GpEi {
             .map(|c| !self.config.has(DEPTH_CONSTRAINTS) || pareto::is_feasible(c))
             .collect();
         let Some(mut constraints) = self.fit_constraints(&obs, &axes, seed) else {
-            return crate::sampler_utils::warmup_draw(study, trial, space);
+            return sampler_utils::warmup_draw(study, trial, space);
         };
         if self.config.has(DEPTH_PENDING) {
             let pending = pending_points(study, space, &axes, trial);
@@ -795,14 +796,14 @@ impl GpEi {
                 seed,
                 &mut starts,
             ) else {
-                return crate::sampler_utils::warmup_draw(study, trial, space);
+                return sampler_utils::warmup_draw(study, trial, space);
             };
             target
         };
         if matches!(target, Target::FeasibilityOnly) {
             if constraints.is_empty() {
                 // A constant acquisition carries no information.
-                return crate::sampler_utils::warmup_draw(study, trial, space);
+                return sampler_utils::warmup_draw(study, trial, space);
             }
             if !self.config.has(DEPTH_OPTUNA_SEARCH)
                 && let Some(input) = least_violating(&obs)

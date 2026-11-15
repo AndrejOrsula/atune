@@ -53,10 +53,13 @@ use atune_core::storage::{
 };
 use atune_core::study::{StudyConfig, StudyLocator};
 use atune_core::trial::TrialState;
+#[cfg(unix)]
+use std::os::unix;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::{env, fs, process, thread};
 use support::TempDir;
 
 /// How many worker processes each contention test spawns.
@@ -79,7 +82,7 @@ fn worker_options(worker: u64) -> JournalOptions {
 
 /// Re-executes this binary as one worker child in the given `role`.
 fn spawn_worker(role: &str, path: &Path, worker: usize) -> Child {
-    let exe = std::env::current_exe().expect("current exe");
+    let exe = env::current_exe().expect("current exe");
     Command::new(&exe)
         .args(["--exact", "concurrency_worker_child", "--quiet"])
         .env("ATUNE_CONC_ROLE", role)
@@ -123,7 +126,7 @@ fn wait_for_catalog_ready(path: &Path) {
             progressed_at.elapsed() < STALL,
             "catalog workers did not all become ready: {ready} of {WORKERS}"
         );
-        std::thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -140,32 +143,31 @@ fn run_budget_worker(storage: &JournalStorage, study: StudyId, worker: u64) -> !
             Ok(ReservationOutcome::Created(_) | ReservationOutcome::Exhausted) => {}
             Err(err) => {
                 eprintln!("worker {worker} budget reservation failed: {err}");
-                std::process::exit(2);
+                process::exit(2);
             }
         }
     }
-    std::process::exit(0);
+    process::exit(0);
 }
 
 fn run_catalog_worker(storage: &JournalStorage, path: &Path, worker: u64) -> ! {
     let worker_index = usize::try_from(worker).expect("test worker index fits usize");
-    std::fs::write(catalog_ready_path(path, worker_index), b"ready")
-        .expect("publish catalog readiness");
+    fs::write(catalog_ready_path(path, worker_index), b"ready").expect("publish catalog readiness");
     let started = Instant::now();
     while !catalog_go_path(path).exists() {
         if started.elapsed() >= Duration::from_secs(30) {
             eprintln!("worker {worker} timed out waiting for catalog start");
-            std::process::exit(2);
+            process::exit(2);
         }
-        std::thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(5));
     }
     match StudyLocator::new(storage).create_if_empty(StudyConfig::new("catalog-race").with_seed(7))
     {
-        Ok(StudyCreateOutcome::Created(_)) => std::process::exit(0),
-        Ok(StudyCreateOutcome::Occupied) => std::process::exit(1),
+        Ok(StudyCreateOutcome::Created(_)) => process::exit(0),
+        Ok(StudyCreateOutcome::Occupied) => process::exit(1),
         Err(err) => {
             eprintln!("worker {worker} catalog create failed: {err}");
-            std::process::exit(2);
+            process::exit(2);
         }
     }
 }
@@ -178,18 +180,18 @@ fn run_catalog_worker(storage: &JournalStorage, path: &Path, worker: u64) -> ! {
 /// the parent reads a clean exit code.
 #[test]
 fn concurrency_worker_child() {
-    let Ok(role) = std::env::var("ATUNE_CONC_ROLE") else {
+    let Ok(role) = env::var("ATUNE_CONC_ROLE") else {
         return;
     };
-    let path = PathBuf::from(std::env::var("ATUNE_CONC_PATH").unwrap());
-    let worker: u64 = std::env::var("ATUNE_CONC_WORKER").unwrap().parse().unwrap();
+    let path = PathBuf::from(env::var("ATUNE_CONC_PATH").unwrap());
+    let worker: u64 = env::var("ATUNE_CONC_WORKER").unwrap().parse().unwrap();
     let study = StudyId::new(0); // every test's parent creates this first.
 
     let storage = match JournalStorage::try_new_with_options(&path, worker_options(worker)) {
         Ok(storage) => storage,
         Err(err) => {
             eprintln!("worker {worker} could not open the journal: {err}");
-            std::process::exit(3);
+            process::exit(3);
         }
     };
 
@@ -197,17 +199,17 @@ fn concurrency_worker_child() {
         "number" => {
             for _ in 0..PER_WORKER {
                 if storage.create_trial(study, None).is_err() {
-                    std::process::exit(2);
+                    process::exit(2);
                 }
             }
-            std::process::exit(0);
+            process::exit(0);
         }
         "transition" => {
             let trial = TrialId::new(0); // the single contended trial.
             match storage.try_transition(trial, TrialState::Waiting, TrialState::Running) {
-                Ok(true) => std::process::exit(0),  // won
-                Ok(false) => std::process::exit(1), // lost — normal
-                Err(_) => std::process::exit(2),    // a lost race must never error
+                Ok(true) => process::exit(0),  // won
+                Ok(false) => process::exit(1), // lost — normal
+                Err(_) => process::exit(2),    // a lost race must never error
             }
         }
         "lifecycle" => {
@@ -237,16 +239,16 @@ fn concurrency_worker_child() {
                     Some(())
                 })();
                 if ok.is_none() {
-                    std::process::exit(2);
+                    process::exit(2);
                 }
             }
-            std::process::exit(0);
+            process::exit(0);
         }
         "budget" => run_budget_worker(&storage, study, worker),
         "catalog" => run_catalog_worker(&storage, &path, worker),
         other => {
             eprintln!("unknown role {other}");
-            std::process::exit(4);
+            process::exit(4);
         }
     }
 }
@@ -303,7 +305,7 @@ impl Workers {
                 self.progressed_at = now;
             }
         }
-        let len = std::fs::metadata(&self.journal).ok().map(|m| m.len());
+        let len = fs::metadata(&self.journal).ok().map(|m| m.len());
         if len != self.journal_len {
             self.journal_len = len;
             self.progressed_at = now;
@@ -329,7 +331,7 @@ impl Workers {
 
     fn wait(mut self) -> Vec<i32> {
         while !self.poll() {
-            std::thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(5));
         }
         self.codes.into_iter().flatten().collect()
     }
@@ -348,7 +350,7 @@ fn processes_race_to_create_the_catalog() {
         .map(|worker| spawn_worker("catalog", &path, worker))
         .collect();
     wait_for_catalog_ready(&path);
-    std::fs::write(catalog_go_path(&path), b"go").unwrap();
+    fs::write(catalog_go_path(&path), b"go").unwrap();
 
     let codes = wait_all(children, &path);
     assert_eq!(
@@ -537,7 +539,7 @@ fn interleaved_process_writers_lose_nothing_and_become_visible() {
                 deltas.len()
             );
         }
-        std::thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(5));
     };
     assert!(
         observed >= total,
@@ -598,7 +600,7 @@ fn interleaved_process_writers_lose_nothing_and_become_visible() {
 /// auto-reclaimed.
 #[cfg(unix)]
 fn plant_lock(path: &Path, worker: u64, at_millis: u64) {
-    std::os::unix::fs::symlink(
+    unix::fs::symlink(
         format!("atune-journal-lock worker={worker} at={at_millis}"),
         path,
     )
@@ -664,7 +666,7 @@ fn a_legacy_lock_times_out_until_manually_removed() {
         .expect("a legacy lock must remain until manual cleanup");
 
     // Coordinated cleanup is explicit for the pre-lease representation.
-    std::fs::remove_file(&lock_path).unwrap();
+    fs::remove_file(&lock_path).unwrap();
     let record = storage
         .create_trial(study, None)
         .expect("manual legacy-lock cleanup permits progress");

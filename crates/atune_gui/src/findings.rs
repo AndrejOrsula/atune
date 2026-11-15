@@ -17,31 +17,33 @@
 //! engine's `Inert` rule runs PED-ANOVA, which has no business inside an
 //! immediate-mode redraw.
 
+use atune::diagnose;
+use atune::diagnose::Diagnosis;
+#[cfg(not(target_arch = "wasm32"))]
+use atune_core::study::StudySnapshot;
 use atune_core::study::StudyView;
 
 /// Renders the diagnosis of `view` as display lines — one finding per
 /// stanza (message, fix, optional paste-ready `try:`) or the all-clear line,
 /// then the rules that did not run; or the single too-few line.
 pub(crate) fn finding_lines(view: &StudyView) -> Vec<String> {
-    finding_lines_for(&atune::diagnose::Diagnosis::compute(view, None))
+    finding_lines_for(&Diagnosis::compute(view, None))
 }
 
 /// Renders findings from one canonical hydrated observer snapshot. The policy,
 /// constraints, and trial population therefore come from the same observation
 /// as the GUI's best, history, Pareto, and importance views.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn finding_lines_snapshot(snapshot: &atune_core::study::StudySnapshot) -> Vec<String> {
-    finding_lines_for(&atune::diagnose::Diagnosis::compute_snapshot(
-        snapshot, None,
-    ))
+pub(crate) fn finding_lines_snapshot(snapshot: &StudySnapshot) -> Vec<String> {
+    finding_lines_for(&Diagnosis::compute_snapshot(snapshot, None))
 }
 
-fn finding_lines_for(diagnosis: &atune::diagnose::Diagnosis) -> Vec<String> {
+fn finding_lines_for(diagnosis: &Diagnosis) -> Vec<String> {
     if diagnosis.insufficient_data {
         return vec![format!(
             "Too few trials to say anything yet ({} completed; the doctor needs at least {}).",
             diagnosis.completed,
-            atune::diagnose::MIN_TRIALS_TO_DIAGNOSE,
+            diagnose::MIN_TRIALS_TO_DIAGNOSE,
         )];
     }
     if diagnosis.findings.is_empty() && diagnosis.unchecked.is_empty() {

@@ -775,9 +775,8 @@ mod tests {
     use super::Open;
     use crate::error::Error;
     use crate::seed;
-    use crate::space::dsl;
     use crate::space::dsl::parser;
-    use crate::space::{Distribution, ParamValue, Sides};
+    use crate::space::{Distribution, ParamValue, Sides, ValueKind, dsl};
     use rand::RngExt;
     use rand_chacha::ChaCha8Rng;
 
@@ -877,7 +876,7 @@ mod tests {
     fn fixed_values_carry_the_literal_kind() {
         assert_eq!(
             parser::parse("uniform(0, 1)").unwrap().value_kind(),
-            crate::space::ValueKind::F64
+            ValueKind::F64
         );
         // int bound rejects a float literal, uniform accepts an int literal.
         let _ = parser::parse("int(2.5, 3)").unwrap_err();
@@ -939,7 +938,7 @@ mod tests {
     /// The headline guarantee: `parse(display(d)) == d` for every kind.
     #[test]
     fn display_round_trips_over_generated_distributions() {
-        let mut rng = seed::rng_from_seed(0xA71E_5EED);
+        let mut rng = seed::rng_from_seed(0xa71e_5eed);
         for _ in 0..4000 {
             let d = random_distribution(&mut rng);
             let text = d.to_string();
@@ -1290,7 +1289,7 @@ mod tests {
 
     #[test]
     fn growing_round_trips_through_render_growing() {
-        let mut rng = seed::rng_from_seed(0x6E0B_7157);
+        let mut rng = seed::rng_from_seed(0x6e0b_7157);
         for _ in 0..2000 {
             let seed = random_growable_distribution(&mut rng);
             let open = if rng.random_range(0..10_u8) < 7 {
@@ -1428,7 +1427,7 @@ mod tests {
         let charset: Vec<char> = "uniloguxchoiceb0123456789.,()= \t-+eE_ntsp🦀"
             .chars()
             .collect();
-        let mut rng = seed::rng_from_seed(0x5EED_F0FF);
+        let mut rng = seed::rng_from_seed(0x5eed_f0ff);
         for _ in 0..20_000 {
             let len = rng.random_range(0..40_usize);
             let mut s = String::new();

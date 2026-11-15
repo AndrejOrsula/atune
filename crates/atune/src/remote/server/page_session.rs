@@ -1,11 +1,13 @@
 //! Bounded, expiring page sessions: the immutable read snapshots retained while
 //! a client walks paged `GetTrial`, `Sync`, and snapshot reads.
 
-use crate::remote::wire::{PageToken, SnapshotRequestRepr};
+use crate::remote::wire::{PageLimit, PageToken, SnapshotRequestRepr};
 use atune_core::error::{Error, Result};
 use atune_core::id::StudyId;
-use atune_core::storage::StorageSnapshot;
+use atune_core::storage::{Cursor, Scope, StorageSnapshot};
+use atune_core::trial::{FrozenTrial, TrialDelta};
 use std::collections::{HashMap, VecDeque};
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -15,32 +17,34 @@ use std::time::{Duration, Instant};
 pub(super) enum PageSessionData {
     /// A trial read, including all intermediate reports.
     Trial {
-        trial: atune_core::trial::FrozenTrial,
-        limit: crate::remote::wire::PageLimit,
+        trial: FrozenTrial,
+        limit: PageLimit,
     },
-    /// A sync feed materialized at one backend read epoch. `active` identifies
-    /// a trial whose intermediate window is currently being completed through
-    /// the same token; this avoids duplicating the trial in a second cache
-    /// entry.
+    /// One step of a sync walk at a sequence-bound read epoch. The
+    /// walk serves trials whose latest change is at or before `epoch`, one
+    /// bounded backend read per page; between pages it retains only `deltas`,
+    /// an incomplete trial being finished through `GetTrial` and the
+    /// same-sequence tie mates a page could not carry. The next page must ask
+    /// for `resume_cursor`.
     Sync {
         study: StudyId,
-        start_cursor: atune_core::storage::Cursor,
-        limit: crate::remote::wire::PageLimit,
-        deltas: Vec<atune_core::trial::TrialDelta>,
-        cursor: atune_core::storage::Cursor,
+        limit: PageLimit,
+        epoch: Cursor,
+        resume_cursor: Cursor,
+        deltas: Vec<TrialDelta>,
     },
     /// A canonical storage snapshot. `active` identifies a trial delta whose
     /// intermediate reports are being completed through `GetTrial` before the
     /// next snapshot page can advance.
     Snapshot {
         snapshot: StorageSnapshot,
-        start_cursor: atune_core::storage::Cursor,
+        start_cursor: Cursor,
         request: SnapshotRequestRepr,
-        limit: crate::remote::wire::PageLimit,
+        limit: PageLimit,
         /// Stable key index for side-state paging. Looking up each key in the
         /// retained B-tree is logarithmic; repeatedly calling `nth` on the
         /// map would make a multi-page walk quadratic in the number of slots.
-        state_scopes: Vec<atune_core::storage::Scope>,
+        state_scopes: Vec<Scope>,
     },
 }
 
@@ -50,7 +54,6 @@ pub(super) enum PageSessionProgress {
         next_from: u64,
     },
     Sync {
-        resume_cursor: atune_core::storage::Cursor,
         next: usize,
         active: Option<ActiveTrialProgress>,
     },
@@ -114,7 +117,7 @@ pub(super) struct PageSessionBorrow {
     session: Arc<PageSession>,
 }
 
-impl std::ops::Deref for PageSessionBorrow {
+impl Deref for PageSessionBorrow {
     type Target = PageSession;
 
     fn deref(&self) -> &Self::Target {
@@ -367,8 +370,7 @@ impl PageSessionProgress {
     fn new(data: &PageSessionData) -> Self {
         match data {
             PageSessionData::Trial { .. } => Self::Trial { next_from: 0 },
-            PageSessionData::Sync { start_cursor, .. } => Self::Sync {
-                resume_cursor: *start_cursor,
+            PageSessionData::Sync { .. } => Self::Sync {
                 next: 0,
                 active: None,
             },

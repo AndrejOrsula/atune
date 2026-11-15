@@ -10,7 +10,11 @@ use crate::space::Scale;
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use crate::storage::{MemStorage, StateBlob, Storage};
 use crate::study::{Budget, Study, StudyConfig, StudyView};
+#[cfg(feature = "system")]
+use crate::test_support::TempDir;
 use crate::trial::{FrozenTrial, TrialMeta};
+#[cfg(feature = "system")]
+use std::sync::Barrier;
 use std::sync::{Arc, Mutex};
 
 // ------------------------------------------------------- the headline promise
@@ -94,7 +98,7 @@ fn a_define_by_run_space_that_widens_is_still_number_deterministic() {
         // so their asks provably all happen before any of them completes: that
         // is the window in which the inferred space is empty for one run and
         // populated for another, and therefore the window the bug lived in.
-        let barrier = (threads > 1).then(|| std::sync::Barrier::new(threads));
+        let barrier = (threads > 1).then(|| Barrier::new(threads));
         let overlapping = u64::try_from(threads).unwrap();
 
         let study = Study::builder()
@@ -327,7 +331,7 @@ fn a_stateful_sampler_resumes_over_a_journal_with_float_exact_state() {
 
     let reference = counter_reference(2 * COUNTER_N);
 
-    let dir = crate::test_support::TempDir::new("parallel-state");
+    let dir = TempDir::new("parallel-state");
     let path = dir.join("study.atj");
 
     // First handle: create + run half, persisting sampler state to the journal,

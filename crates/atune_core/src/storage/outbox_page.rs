@@ -9,6 +9,7 @@
 use crate::error::{Error, Result};
 use crate::id::StudyId;
 use crate::storage::outbox::{OutboxKey, OutboxRecord};
+use core::fmt;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -258,8 +259,8 @@ pub(crate) struct BorrowedOutboxRecord<'record> {
     pub(crate) record: &'record OutboxRecord,
 }
 
-impl core::fmt::Debug for BorrowedOutboxRecord<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Debug for BorrowedOutboxRecord<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BorrowedOutboxRecord")
             .field("terminal_seq", &self.terminal_seq)
             .field("key", &self.key)
@@ -482,8 +483,7 @@ mod tests {
         OutboxCursor, OutboxPageRequest, collect_bounded,
     };
     use crate::error::Error;
-    use crate::id::StudyId;
-    use crate::id::{TrialId, WorkerId};
+    use crate::id::{StudyId, TrialId, WorkerId};
     use crate::storage::{
         FinalizationIntent, OutboxKey, OutboxPhase, OutboxRecord, TerminalOutcome,
     };

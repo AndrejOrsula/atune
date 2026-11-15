@@ -5,6 +5,10 @@ use std::process::Command;
 
 use super::manifest::{self, Pair};
 use crate::error::{Error, Result};
+use crate::generated_doc;
+use core::result;
+use std::ffi::OsString;
+use std::{env, fs, io};
 
 /// Runs every example under `examples/rust/`.
 ///
@@ -19,8 +23,8 @@ use crate::error::{Error, Result};
 ///
 /// One entry per example that did not exit 0, collected. One entry, too, if the
 /// directory holds no example at all.
-pub fn run_examples() -> core::result::Result<(), Vec<Error>> {
-    let root = crate::generated_doc::repo_root();
+pub fn run_examples() -> result::Result<(), Vec<Error>> {
+    let root = generated_doc::repo_root();
     let mut names = match manifest::rust_sources(root) {
         Ok(found) => found
             .into_iter()
@@ -37,8 +41,8 @@ pub fn run_examples() -> core::result::Result<(), Vec<Error>> {
     if names.is_empty() {
         return Err(vec![Error::io(
             manifest::RUST_DIR,
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
+            io::Error::new(
+                io::ErrorKind::NotFound,
                 "holds no `.rs` example, so `run-examples` would pass by having nothing to \
                  run. Every example is executed on every push precisely so that none of them \
                  is merely compiled.",
@@ -93,7 +97,7 @@ const FACADE_MANIFEST: &str = "crates/atune/Cargo.toml";
 /// error: the caller is about to run `cargo`, which will produce a far better
 /// message than anything this function could invent.
 fn required_features(root: &Path, example: &str) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(root.join(FACADE_MANIFEST)) else {
+    let Ok(text) = fs::read_to_string(root.join(FACADE_MANIFEST)) else {
         return Vec::new();
     };
     let Ok(document) = text.parse::<toml_edit::DocumentMut>() else {
@@ -134,7 +138,7 @@ fn cargo_example(root: &Path, name: &str, args: &[String]) -> Result<String> {
             features.join(",")
         )
     };
-    let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    let mut command = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     command
         .current_dir(root)
         .args(["run", "-q", "-p", "atune", "--example", name]);
@@ -163,8 +167,8 @@ pub(super) fn run_python_arm(root: &Path, pair: &Pair) -> Result<String> {
 ///
 /// `PYTHON` first so a caller can point the gate at the interpreter that has the
 /// wheel installed without activating anything.
-fn python_program() -> std::ffi::OsString {
-    std::env::var_os("PYTHON").unwrap_or_else(|| "python3".into())
+fn python_program() -> OsString {
+    env::var_os("PYTHON").unwrap_or_else(|| "python3".into())
 }
 
 /// Runs a command, requiring exit 0 and returning its stdout.

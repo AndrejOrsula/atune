@@ -1,41 +1,46 @@
 //! Remote server protocol tests.
-use super::replay::{ReplayCache, ReplayEntry};
+use super::replay::{InFlight, ReplayCache, ReplayEntry};
 use super::{
     Admission, CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER, ClientRole, DEFAULT_MAX_CONNECTIONS,
-    DEFAULT_MAX_REPLAY_ENTRIES, EmbeddedServer, ImportSessionCache, PageSessionCache,
-    PageSessionData, Payload, REQUEST_ID_UNKNOWN, ReplayCoordinator, Request, SEQ_UNKNOWN,
-    ServeConfig, SnapshotRequestRepr, WireError, decode_request, dispatch_with_replay,
-    execute_lifecycle, handle_connection, page_snapshot, recover_request_id, recover_seq,
+    DEFAULT_MAX_REPLAY_ENTRIES, EmbeddedServer, ImportSessionCache, LifecycleRequestEnvelope,
+    LifecycleV1Request, LifecycleV1Response, PageSessionCache, PageSessionData, Payload,
+    REQUEST_ID_UNKNOWN, ReplayCoordinator, Request, SEQ_UNKNOWN, ServeConfig, SnapshotRequestRepr,
+    WireError, WireResult, decode_request, dispatch, dispatch_with_replay, execute_lifecycle,
+    handle_connection, page_snapshot, recover_request_id, recover_seq,
 };
-use super::{
-    LifecycleRequestEnvelope, LifecycleV1Request, LifecycleV1Response, WireResult, dispatch,
-};
-use crate::remote::RemoteStorage;
-use crate::remote::wire;
 use crate::remote::wire::{
-    ClientHello, LifecycleOutboxPhaseRepr, LifecycleResponseEnvelope, LifecycleV1RequestEnvelope,
-    OutboxPagesCapability, PageLimit, ServerHello, WIRE_VERSION,
+    ClientHello, LifecycleAttempt, LifecycleOperationId, LifecycleOutboxPhaseRepr,
+    LifecycleResponseEnvelope, LifecycleV1RequestEnvelope, OutboxPagesCapability, PageLimit,
+    RequestEnvelopeRef, ServerHello, WIRE_VERSION,
 };
-use crate::remote::wire::{LifecycleAttempt, LifecycleOperationId, RequestEnvelopeRef};
+use crate::remote::{RemoteStorage, wire};
 use atune_core::error::{Error, Result};
-use atune_core::id::{StudyId, TrialId};
-use atune_core::space::{CatChoiceValue, CatChoices, Distribution, ParamSpec, SpaceSchema};
+use atune_core::id::{StudyId, TrialId, TrialNumber, WorkerId};
+use atune_core::space::{
+    CatChoiceValue, CatChoices, Distribution, ParamSpec, ParamValue, SpaceSchema,
+};
 use atune_core::storage::{
     AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FencedMutation,
-    FencedMutationRequest, FinalizationIntent, MemStorage, OutboxAdvanceRequest,
+    FencedMutationRequest, FinalizationIntent, LeaseObservation, MemStorage, OutboxAdvanceRequest,
     OutboxEffectIntent, OutboxKey, OutboxPhase, RenewRequest, ReplacementSpec, ReservationOutcome,
     ReserveAndCreateRequest, Scope, StateBlob, Storage, TerminalOutcome, TerminalRequest,
     TrialLifecycleStorage, TrialOwnerToken,
 };
 use atune_core::study::StudyConfig;
+use atune_core::telemetry;
 use atune_core::telemetry::{Metric, OperationId};
 use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use core::fmt;
 use std::collections::BTreeMap;
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::{Arc, Mutex, Once, atomic, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Record};
+use tracing::{span, subscriber};
 
 /// How long a test waits for a server thread to notice something.
 const SETTLE: Duration = Duration::from_secs(10);
@@ -206,7 +211,7 @@ fn remote_full_outbox_list_falls_back_for_an_oversized_page_item() {
     let token = lifecycle
         .claim(ClaimRequest::new(
             ClaimTarget::Reservation(reservation),
-            atune_core::id::WorkerId::new(1),
+            WorkerId::new(1),
             10,
         ))
         .expect("the reservation is claimed");
@@ -265,7 +270,7 @@ impl Storage for NoLifecycleStorage {
     fn write_params(
         &self,
         _trial: TrialId,
-        _batch: &[(String, Distribution, atune_core::space::ParamValue)],
+        _batch: &[(String, Distribution, ParamValue)],
     ) -> Result<()> {
         unsupported()
     }
@@ -482,8 +487,8 @@ impl RemoteEventCapture {
     }
 }
 
-impl tracing::field::Visit for RemoteEventCapture {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn core::fmt::Debug) {
+impl Visit for RemoteEventCapture {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         self.events
             .lock()
             .expect("the test event capture mutex is not poisoned")
@@ -492,7 +497,7 @@ impl tracing::field::Visit for RemoteEventCapture {
             .insert(field.name().to_owned(), format!("{value:?}"));
     }
 
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+    fn record_str(&mut self, field: &Field, value: &str) {
         self.events
             .lock()
             .expect("the test event capture mutex is not poisoned")
@@ -501,7 +506,7 @@ impl tracing::field::Visit for RemoteEventCapture {
             .insert(field.name().to_owned(), value.to_owned());
     }
 
-    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+    fn record_u64(&mut self, field: &Field, value: u64) {
         self.events
             .lock()
             .expect("the test event capture mutex is not poisoned")
@@ -513,17 +518,16 @@ impl tracing::field::Visit for RemoteEventCapture {
 
 impl tracing::Subscriber for RemoteEventCapture {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.target() == "atune::remote"
-            || metadata.target() == atune_core::telemetry::METRICS_TARGET
+        metadata.target() == "atune::remote" || metadata.target() == telemetry::METRICS_TARGET
     }
 
-    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
+    fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
     }
 
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record(&self, _span: &span::Id, _values: &Record<'_>) {}
 
-    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
 
     fn event(&self, event: &tracing::Event<'_>) {
         self.events
@@ -533,9 +537,9 @@ impl tracing::Subscriber for RemoteEventCapture {
         event.record(&mut self.clone());
     }
 
-    fn enter(&self, _span: &tracing::span::Id) {}
+    fn enter(&self, _span: &span::Id) {}
 
-    fn exit(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &span::Id) {}
 }
 
 fn open_remote_event_gates() {
@@ -545,24 +549,24 @@ fn open_remote_event_gates() {
             true
         }
 
-        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
+        fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
         }
 
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record(&self, _span: &span::Id, _values: &Record<'_>) {}
 
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
 
         fn event(&self, _event: &tracing::Event<'_>) {}
 
-        fn enter(&self, _span: &tracing::span::Id) {}
+        fn enter(&self, _span: &span::Id) {}
 
-        fn exit(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &span::Id) {}
     }
 
-    static ONCE: std::sync::Once = std::sync::Once::new();
+    static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let _ = tracing::subscriber::set_global_default(Permissive);
+        let _ = subscriber::set_global_default(Permissive);
     });
 }
 

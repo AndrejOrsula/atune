@@ -1,12 +1,16 @@
 //! Native and browser startup paths for the viewer.
 
-use crate::app;
-use crate::demo;
-use crate::selection;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::data::StudyData;
+use crate::{app, demo, selection};
+use egui::style::ScrollAnimation;
+#[cfg(not(target_arch = "wasm32"))]
+use std::env;
+use std::error;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn visual_capture_requested() -> bool {
-    std::env::var_os("EFRAME_SCREENSHOT_TO").is_some()
+    env::var_os("EFRAME_SCREENSHOT_TO").is_some()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -67,7 +71,7 @@ fn configure_context(ctx: &egui::Context, visual_capture: bool) {
     ctx.set_pixels_per_point(1.0);
     ctx.style_mut_of(egui::Theme::Dark, |style| {
         style.animation_time = 0.0;
-        style.scroll_animation = egui::style::ScrollAnimation::none();
+        style.scroll_animation = ScrollAnimation::none();
     });
 }
 
@@ -116,10 +120,10 @@ fn keep_widget_look(ctx: &egui::Context) {
 /// Returns the storage/analysis error for an explicitly requested study, or
 /// [`eframe::Error`] if the windowing/GL backend cannot start.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn run_native(spec: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_native(spec: Option<&str>) -> Result<(), Box<dyn error::Error>> {
     let studies = studies_for_spec(spec)?;
     let selection = selection::Selection::from_native_env(&studies)
-        .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)?
+        .map_err(|error| Box::new(error) as Box<dyn error::Error>)?
         .unwrap_or_default();
     let visual_capture = visual_capture_requested();
 
@@ -179,18 +183,18 @@ mod native_readiness_tests {
 
 /// Resolves the native startup data without opening a window.
 #[cfg(not(target_arch = "wasm32"))]
-fn studies_for_spec(spec: Option<&str>) -> atune::Result<Vec<crate::data::StudyData>> {
+fn studies_for_spec(spec: Option<&str>) -> atune::Result<Vec<StudyData>> {
     match spec {
-        Some(spec) => Ok(vec![crate::data::StudyData::load(spec)?]),
+        Some(spec) => Ok(vec![StudyData::load(spec)?]),
         None if visual_capture_requested() => {
-            if let Some(fixture) = std::env::var_os("ATUNE_GUI_VISUAL_FIXTURE") {
+            if let Some(fixture) = env::var_os("ATUNE_GUI_VISUAL_FIXTURE") {
                 let fixture = fixture.to_str().ok_or_else(|| {
-                    atune_core::error::Error::Unsupported(
+                    atune_core::Error::Unsupported(
                         "ATUNE_GUI_VISUAL_FIXTURE is not valid UTF-8".to_owned(),
                     )
                 })?;
                 return demo::visual_edge_studies(fixture).ok_or_else(|| {
-                    atune_core::error::Error::Unsupported(format!(
+                    atune_core::Error::Unsupported(format!(
                         "unknown ATUNE_GUI_VISUAL_FIXTURE `{fixture}`"
                     ))
                 });
@@ -204,6 +208,8 @@ fn studies_for_spec(spec: Option<&str>) -> atune::Result<Vec<crate::data::StudyD
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::studies_for_spec;
+    use std::time::SystemTime;
+    use std::{env, process, time};
 
     #[test]
     fn explicit_storage_failure_is_not_replaced_with_demo_data() {
@@ -213,11 +219,11 @@ mod tests {
 
     #[test]
     fn missing_journal_is_not_created_by_the_read_loader() {
-        let path = std::env::temp_dir().join(format!(
+        let path = env::temp_dir().join(format!(
             "atune-gui-observer-missing-{}-{}.atj",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            process::id(),
+            SystemTime::now()
+                .duration_since(time::UNIX_EPOCH)
                 .expect("system clock")
                 .as_nanos()
         ));

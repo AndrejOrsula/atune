@@ -29,15 +29,9 @@
 //! `f₁`) are numerical roots, not closed forms; the tests re-derive each one by
 //! scanning the front's defining function, so a typo cannot survive.
 
-use super::mo_problem::FrontSurface;
-use super::mo_problem::Kind;
-use super::mo_problem::MoProblem;
-use super::mo_problem::TrueFront;
-use atune_core::Error;
-use atune_core::Result;
-use std::f64::consts::FRAC_PI_2;
-use std::f64::consts::FRAC_PI_4;
-use std::f64::consts::PI;
+use super::mo_problem::{FrontSurface, Kind, MoProblem, TrueFront};
+use atune_core::{Error, Result};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 /// The `f₁` intervals of ZDT3's true front: where `1 − √f₁ − f₁·sin(10πf₁)`
 /// reaches a new running minimum. Each interval ends at a local minimum of that
@@ -804,16 +798,10 @@ fn degenerate_arc(u: f64) -> Vec<f64> {
 #[cfg(test)]
 #[expect(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
-    use super::DTLZ7_SEGMENTS;
-    use super::MoProblem;
-    use super::SUITE;
-    use super::SuiteKind;
-    use super::ZDT3_SEGMENTS;
-    use super::ZDT6_F1_MIN;
+    use super::{DTLZ7_SEGMENTS, MoProblem, SUITE, SuiteKind, ZDT3_SEGMENTS, ZDT6_F1_MIN};
+    use crate::nsga2_bench;
     use crate::nsga2_bench::MoSearcher;
-    use atune_core::space::Assignment;
-    use atune_core::space::Distribution;
-    use atune_core::space::ParamValue;
+    use atune_core::space::{Assignment, Distribution, ParamValue};
     use std::f64::consts::PI;
 
     /// The assignment at problem coordinates `coords`.
@@ -1167,8 +1155,7 @@ mod tests {
             MoProblem::try_new_with_dtlz7(4).unwrap(),
         ] {
             let report =
-                crate::nsga2_bench::run_with_population(MoSearcher::Nsga2, &problem, 64, 3, 8)
-                    .unwrap();
+                nsga2_bench::run_with_population(MoSearcher::Nsga2, &problem, 64, 3, 8).unwrap();
             assert_eq!(report.evaluations(), 64, "{}", problem.name());
             assert!(report.front_size() > 0, "{}", problem.name());
             assert!(

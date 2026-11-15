@@ -15,6 +15,8 @@ use atune_core::trial::FrozenTrial;
 use crate::auto_sampler::{MIN_MODEL_TRIALS, SamplerChoice};
 
 use super::{Finding, Fix, INERT_THRESHOLD, MIN_TRIALS_FOR_INERT, Rule, Unchecked};
+use crate::{auto_sampler, importance};
+use atune_core::space;
 
 /// Runs the diagnosis rules and returns every applicable finding, in a fixed
 /// (rule group, then parameter name) order, plus the rules that could not be
@@ -34,7 +36,7 @@ pub(super) fn run(
     policy: &SpacePolicy,
 ) -> (Vec<Finding>, Vec<Unchecked>) {
     let space = super::diagnosis::realised_space(view);
-    let top = atune_core::space::top_set(view);
+    let top = space::top_set(view);
     // The growth rule replayed over this study: which sides moved,
     // which braked — `GrowthStopped`'s only source, and what stands
     // `BoundaryPressure` down on a braked side. Empty-policy studies build
@@ -286,7 +288,7 @@ fn boundary_pressure(
             if replay.braked(name, side).is_some() {
                 continue;
             }
-            let Ok(crowding) = atune_core::space::pressure(dist, side, &values, top.len()) else {
+            let Ok(crowding) = space::pressure(dist, side, &values, top.len()) else {
                 continue;
             };
             if crowding < 0.5 {
@@ -843,7 +845,7 @@ fn inert(
     let mut failed = Vec::new();
     let mut per_objective: Vec<BTreeMap<String, f64>> = Vec::with_capacity(directions.len());
     for objective in 0..directions.len() {
-        if let Ok(importances) = crate::importance::param_importances(view, objective) {
+        if let Ok(importances) = importance::param_importances(view, objective) {
             per_objective.push(importances.into_iter().collect());
         } else {
             failed.push(objective.to_string());
@@ -944,7 +946,7 @@ fn sampler_mismatch(
     // multi-objective under a policy — cannot arise on a study that exists
     // (create refuses it), so an error here reads as "no suggestion".
     let suggested =
-        crate::auto_sampler::auto_sampler_choice(space, &budget, view.directions(), policy).ok()?;
+        auto_sampler::auto_sampler_choice(space, &budget, view.directions(), policy).ok()?;
     if configured == suggested {
         return None;
     }
@@ -1011,7 +1013,7 @@ fn needed_trials(configured: Option<SamplerChoice>, dim: usize) -> Option<u64> {
         Some(SamplerChoice::GpEi) => Some(super::diagnosis::trial_count(dim).saturating_mul(4)),
         #[cfg(feature = "cmaes")]
         Some(SamplerChoice::Cmaes) => Some(super::diagnosis::trial_count(
-            crate::auto_sampler::cmaes_min_budget(dim),
+            auto_sampler::cmaes_min_budget(dim),
         )),
     }
 }

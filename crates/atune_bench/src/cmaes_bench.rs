@@ -71,6 +71,7 @@ use atune_core::objective::{Outcome, TrialCtx};
 use atune_core::sampler::{Qmc, Sampler, Tpe};
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use atune_core::study::{Budget, Direction, Study, StudyConfig};
+use std::f64::consts;
 use std::sync::Arc;
 
 /// The condition number every ill-conditioned fixture uses.
@@ -480,7 +481,7 @@ pub fn rotation_matrix(dim: usize) -> Vec<f64> {
         for j in 0..dim {
             // `2k + 1` and `2j + 1` stay far inside `u32` for any dimension
             // whose `dim × dim` matrix fits in memory, so `exact` is lossless.
-            let angle = std::f64::consts::PI * exact(2 * k + 1) * exact(2 * j + 1) / (4.0 * n);
+            let angle = consts::PI * exact(2 * k + 1) * exact(2 * j + 1) / (4.0 * n);
             if let Some(slot) = r.get_mut(k * dim + j) {
                 *slot = scale * angle.cos();
             }

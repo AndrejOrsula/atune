@@ -4,14 +4,15 @@
 
 use crate::cell::Cell;
 use crate::run::collect_results;
-use crate::stats;
+use crate::{cli, stats};
 use atune_bench::nsga2_bench::MoSearcher;
 use std::sync::Mutex;
+use std::thread;
 
 #[test]
 fn poisoned_cell_collector_returns_an_error() {
     let results = Mutex::new(Vec::<Option<Result<Cell, String>>>::new());
-    let joined = std::thread::scope(|scope| {
+    let joined = thread::scope(|scope| {
         scope
             .spawn(|| {
                 let _guard = results.lock().expect("fresh result slots");
@@ -208,14 +209,14 @@ fn the_default_comparisons_cover_the_plan_questions() {
 
 #[test]
 fn the_command_line_parses_defaults_and_rejects_nonsense() {
-    let config = crate::cli::parse(Vec::<String>::new()).unwrap().unwrap();
+    let config = cli::parse(Vec::<String>::new()).unwrap().unwrap();
     assert_eq!(config.problems.len(), 12);
     assert_eq!(config.arms, MoSearcher::MEASURED);
     assert_eq!((config.seed_start, config.seed_count), (20_260_725, 20));
     assert_eq!(config.evaluations, 200);
 
     let args = |line: &str| line.split(' ').map(str::to_owned).collect::<Vec<_>>();
-    let config = crate::cli::parse(args(
+    let config = cli::parse(args(
         "--problems zdt1:6,dtlz2 --arms nsga2,random --seeds 1,3",
     ))
     .unwrap()
@@ -235,7 +236,7 @@ fn the_command_line_parses_defaults_and_rejects_nonsense() {
         "--jobs",
         "--bogus 1",
     ] {
-        crate::cli::parse(args(bad)).expect_err(&format!("`{bad}` must be rejected"));
+        cli::parse(args(bad)).expect_err(&format!("`{bad}` must be rejected"));
     }
-    assert!(crate::cli::parse(args("--help")).unwrap().is_none());
+    assert!(cli::parse(args("--help")).unwrap().is_none());
 }

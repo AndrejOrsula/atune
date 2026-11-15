@@ -10,19 +10,20 @@
 //! deadline behind spacedeck's own `--timeout`; and a bound on the envelope it
 //! may print.
 
-use super::capped;
 use super::environment::{self, DEFAULT_PARAM_PREFIX, ENV_SPACEDECK_CLI};
 use super::process::{self, Wait};
-use super::result;
 use super::subprocess::{STDERR_IN_MESSAGE_LIMIT, SubprocessError};
 use super::template::CommandTemplate;
+use super::{capped, result};
 use crate::error::{Error, Result};
 use crate::objective::{Objective, Outcome, TrialCtx};
 use crate::space::SpaceSchema;
 use crate::study::Study;
+use crate::telemetry;
 use crate::telemetry::{Metric, OperationId, Outcome as Measured};
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::env;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -284,7 +285,7 @@ impl SpacedeckExecutor {
             names: schema.names().map(str::to_owned).collect(),
             template,
             target,
-            cli: std::env::var(ENV_SPACEDECK_CLI).unwrap_or_else(|_| DEFAULT_SPACEDECK_CLI.into()),
+            cli: env::var(ENV_SPACEDECK_CLI).unwrap_or_else(|_| DEFAULT_SPACEDECK_CLI.into()),
             timeout: None,
             pick: None,
             envelope_limit: SPACEDECK_ENVELOPE_LIMIT,
@@ -367,7 +368,7 @@ impl SpacedeckExecutor {
             Ok(command) => self.answer(command, ctx),
             Err(err) => (Measured::Failed, Err(err)),
         };
-        crate::telemetry::record(
+        telemetry::record(
             Metric::SubprocessOutcome,
             measured,
             super::subprocess::elapsed_millis(started),
@@ -472,6 +473,10 @@ impl SpacedeckExecutor {
     ///
     /// The trial's error, measured [`Lost`](Measured::Lost) when the local
     /// deadline killed spacedeck and [`Failed`](Measured::Failed) otherwise.
+    #[expect(
+        clippy::absolute_paths,
+        reason = "`result` names the sibling exec module, so std's `Result` stays qualified"
+    )]
     fn run_cli(
         &self,
         mut command: Command,
@@ -646,8 +651,17 @@ mod tests {
     use crate::exec::CommandTemplate;
     use crate::space::{Distribution, ParamSpec, SpaceSchema};
     use crate::study::{Budget, Study, StudyConfig};
+    use crate::telemetry::tests;
+    use crate::test_support::TempDir;
     use crate::trial::{FrozenTrial, TrialState};
+    use crate::{exec, telemetry};
+    use std::process::Command;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
+    use std::{fmt, fs};
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Record};
+    use tracing::{span, subscriber};
 
     fn schema() -> SpaceSchema {
         SpaceSchema::try_new([ParamSpec::try_new(
@@ -673,15 +687,15 @@ mod tests {
         exit: i32,
         configure: impl FnOnce(SpacedeckExecutor) -> SpacedeckExecutor,
     ) -> FrozenTrial {
-        let root = crate::test_support::TempDir::new(&format!("spacedeck-executor-{name}"));
+        let root = TempDir::new(&format!("spacedeck-executor-{name}"));
         let answer = root.join("envelope.json");
-        std::fs::write(&answer, envelope).unwrap();
+        fs::write(&answer, envelope).unwrap();
         let cli = root.join("spacedeck");
         // A child writes the script, not this process: a writable descriptor
         // held here is inherited by any child another test spawns meanwhile,
         // and executing the script while that child lives fails with
         // ETXTBSY ("Text file busy").
-        let written = std::process::Command::new("/bin/sh")
+        let written = Command::new("/bin/sh")
             .args([
                 "-c",
                 "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
@@ -995,20 +1009,20 @@ mod tests {
 
     /// A scoped subscriber keeping the outcome of every `subprocess_outcome`
     /// measurement.
-    struct Outcomes(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+    struct Outcomes(Arc<Mutex<Vec<String>>>);
 
     impl tracing::Subscriber for Outcomes {
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-            metadata.target() == crate::telemetry::METRICS_TARGET
+            metadata.target() == telemetry::METRICS_TARGET
         }
 
-        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
+        fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
         }
 
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record(&self, _span: &span::Id, _values: &Record<'_>) {}
 
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
 
         fn event(&self, event: &tracing::Event<'_>) {
             let mut fields = MetricFields::default();
@@ -1018,9 +1032,9 @@ mod tests {
             }
         }
 
-        fn enter(&self, _span: &tracing::span::Id) {}
+        fn enter(&self, _span: &span::Id) {}
 
-        fn exit(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &span::Id) {}
     }
 
     /// The two label fields of one measurement.
@@ -1030,10 +1044,10 @@ mod tests {
         outcome: String,
     }
 
-    impl tracing::field::Visit for MetricFields {
-        fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+    impl Visit for MetricFields {
+        fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
 
-        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        fn record_str(&mut self, field: &Field, value: &str) {
             match field.name() {
                 "metric" => value.clone_into(&mut self.metric),
                 "outcome" => value.clone_into(&mut self.outcome),
@@ -1051,12 +1065,11 @@ mod tests {
         envelope: &str,
         configure: impl FnOnce(SpacedeckExecutor) -> SpacedeckExecutor,
     ) -> (FrozenTrial, Vec<String>) {
-        crate::telemetry::tests::open_global_gates();
-        let outcomes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let trial =
-            tracing::subscriber::with_default(Outcomes(std::sync::Arc::clone(&outcomes)), || {
-                run_one_with(name, body, envelope, 0, configure)
-            });
+        tests::open_global_gates();
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let trial = subscriber::with_default(Outcomes(Arc::clone(&outcomes)), || {
+            run_one_with(name, body, envelope, 0, configure)
+        });
         let outcomes = outcomes.lock().unwrap().clone();
         (trial, outcomes)
     }
@@ -1072,7 +1085,7 @@ mod tests {
     /// `failed`.
     #[test]
     fn every_way_a_trial_can_end_is_measured_as_the_process_executor_measures_it() {
-        let pruned = format!(r#""failed","exit":{}"#, crate::exec::PRUNE_EXIT_CODE);
+        let pruned = format!(r#""failed","exit":{}"#, exec::PRUNE_EXIT_CODE);
         for (name, status, state, outcome) in [
             (
                 "clean",

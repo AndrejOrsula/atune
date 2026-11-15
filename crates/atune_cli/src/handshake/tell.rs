@@ -29,7 +29,7 @@ pub(crate) fn tell(args: &TellArgs) -> CliResult<()> {
     let session = pending.identity;
     pending_session::require_scripted_scheduler(&storage.study_config(session.study)?)?;
     let sampler = common::build_sampler(session.sampler, None)?;
-    pending_session::reject_stateful_script_sampler(&sampler)?;
+    pending_session::reject_stateful_script_sampler(sampler.as_ref())?;
     let study = Study::builder()
         .storage(Arc::<JournalStorage>::clone(&storage))
         .sampler(sampler)

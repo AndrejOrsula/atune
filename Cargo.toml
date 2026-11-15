@@ -199,6 +199,12 @@ single_option_map = "warn"
 str_to_string = "warn"
 use_self = "warn"
 useless_let_if_seq = "warn"
+# Google Rust Style Guide rules a lint can check: types are imported and
+# free functions called through their module, so no path in code has more than
+# two segments (`absolute_paths`); every `unsafe` block and impl carries its
+# `// SAFETY:` comment directly above it (`undocumented_unsafe_blocks`).
+absolute_paths = "warn"
+undocumented_unsafe_blocks = "warn"
 # Every lint suppression states its reason. Prefer `#[expect]`, which fails
 # once the lint stops firing; `#[allow]` is for code where whether the lint
 # fires depends on features, the target, the toolchain, test-only use, or (in a

@@ -1,5 +1,5 @@
 use std::fs::{self, Metadata};
-use std::path::{Path, PathBuf};
+use std::path::{self as std_path, Path, PathBuf};
 use std::sync::Arc;
 
 use tempfile::NamedTempFile;
@@ -33,7 +33,7 @@ impl OutputPlan {
 
         let mut planned = Vec::with_capacity(destinations.len());
         for requested in destinations {
-            let absolute = std::path::absolute(requested)
+            let absolute = std_path::absolute(requested)
                 .map_err(|error| Error::Storage(format!("resolving output path: {error}")))?;
             if protected.as_ref().is_some_and(|sources| {
                 sources

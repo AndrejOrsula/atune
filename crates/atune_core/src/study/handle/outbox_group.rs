@@ -20,6 +20,8 @@ use super::{
 use crate::storage::{OutboxRecord, StateBlob};
 use crate::study::finalization::FinalizationLease;
 use crate::telemetry::OperationId;
+use std::mem;
+use std::sync::atomic;
 
 /// Most records one recovery group commits together. It bounds the
 /// callbacks a crash before the group's commit makes replay run again, and
@@ -69,8 +71,7 @@ impl Study {
         if let Some(blob) = &baseline.scheduler {
             admission.call_with_baseline(true, || self.scheduler.restore_state(blob))?;
         }
-        self.seams_unrestored
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.seams_unrestored.store(false, atomic::Ordering::SeqCst);
         Ok(())
     }
 
@@ -272,10 +273,10 @@ impl Study {
         admission: &FinalizationLease<'_>,
     ) -> Result<()> {
         group.open = None;
-        let requests = std::mem::take(&mut group.requests);
+        let requests = mem::take(&mut group.requests);
         // Taken first: after a failed commit no member may be driven, which
         // would run its committed-looking callbacks again.
-        let members = std::mem::take(&mut group.members);
+        let members = mem::take(&mut group.members);
         self.commit_queued(requests, Ok(()), OperationId::NONE, admission)?;
         for (key, advanced) in members {
             self.drive_outbox(key, OperationId::NONE, admission, advanced)?;

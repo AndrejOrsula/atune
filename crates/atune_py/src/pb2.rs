@@ -5,10 +5,8 @@ use atune_facade::space::Assignment;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
-use crate::convert;
 use crate::errors::{self, AtuneError};
-use crate::history;
-use crate::state_blob;
+use crate::{convert, history, state_blob};
 
 /// Schedules members sharing one training run, without storage or callbacks.
 ///

@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
 
-use atune_core::space::SpacePolicy;
-use atune_core::space::{Distribution, GrowthReason, ParamSpec, ParamValue, Side, SpaceSchema};
+use atune_core::space::{
+    Distribution, GrowthReason, ParamSpec, ParamValue, Side, SpacePolicy, SpaceSchema,
+};
 use atune_core::study::{Study, StudySnapshot, StudyView};
 use serde::Serialize;
 
 use crate::auto_sampler::SamplerChoice;
+use atune_core::{error, space};
+use core::slice;
 
 /// Below this many completed trials, [`Diagnosis::compute`] reports
 /// [`Diagnosis::insufficient_data`] and emits no findings at all.
@@ -266,10 +269,7 @@ impl Diagnosis {
     /// # Errors
     ///
     /// Returns a storage error when the snapshot cannot be read.
-    pub fn compute_study(
-        study: &Study,
-        sampler: Option<SamplerChoice>,
-    ) -> atune_core::error::Result<Self> {
+    pub fn compute_study(study: &Study, sampler: Option<SamplerChoice>) -> error::Result<Self> {
         let snapshot = study.snapshot()?;
         Ok(Self::compute_snapshot(&snapshot, sampler))
     }
@@ -346,6 +346,5 @@ pub(super) fn in_band(dist: &Distribution, side: Side, value: ParamValue) -> boo
     // Reuses the public `pressure` as a one-value crowding test: a top set of
     // exactly one member is either fully in the band (`1.0`) or not (`0.0`),
     // so this needs no access to `growth`'s private membership helpers.
-    atune_core::space::pressure(dist, side, core::slice::from_ref(&value), 1)
-        .is_ok_and(|fraction| fraction >= 1.0)
+    space::pressure(dist, side, slice::from_ref(&value), 1).is_ok_and(|fraction| fraction >= 1.0)
 }

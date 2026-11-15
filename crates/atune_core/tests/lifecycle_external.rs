@@ -3,8 +3,8 @@
 use atune_core::error::Result;
 use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::storage::{
-    AbandonRequest, ClaimRequest, FailStaleRequest, FencedMutationRequest, LeaseObservation,
-    RenewRequest, ReservationOutcome, ReserveAndCreateRequest, TerminalRequest,
+    AbandonRequest, ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutationRequest,
+    LeaseObservation, RenewRequest, ReservationOutcome, ReserveAndCreateRequest, TerminalRequest,
     TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
 };
 use atune_core::trial::TrialState;
@@ -73,7 +73,7 @@ fn external_lifecycle_adapters_can_construct_capability_values() {
     assert_eq!(observation.state(), TrialState::Waiting);
     let token = adapter
         .claim(ClaimRequest::new(
-            atune_core::storage::ClaimTarget::Reservation(reservation),
+            ClaimTarget::Reservation(reservation),
             WorkerId::new(2),
             10,
         ))

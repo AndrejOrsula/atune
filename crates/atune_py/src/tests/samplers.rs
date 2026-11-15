@@ -3,6 +3,7 @@
 use pyo3::prelude::*;
 
 use super::support;
+use atune_facade::auto_sampler;
 
 /// 10. Each of `Qmc`/`Dehb`/`CmaEs` drives a small single-objective study, and
 ///     `Nsga2` a two-objective one, without error.
@@ -392,7 +393,7 @@ points_move = points[2 * POP:] != nsga3[2 * POP:]
 #[test]
 fn cma_warm_start_and_auto_cost_budget_bind() {
     assert_eq!(
-        atune_facade::auto_sampler::DEFAULT_GP_COST_BUDGET,
+        auto_sampler::DEFAULT_GP_COST_BUDGET,
         17_301_504,
         "the `Auto` docstring quotes this value"
     );

@@ -3,13 +3,14 @@
 use crate::error::Error;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
+use std::{fs, io};
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Item, Meta, Token};
 
 /// Maximum number of `#[expect(...)]` attributes.
-const EXPECT_CEILING: usize = 427;
+const EXPECT_CEILING: usize = 425;
 /// Maximum number of `too_many_lines` expectations.
 const TOO_MANY_LINES_CEILING: usize = 59;
 /// Maximum production `too_many_lines` expectations.
@@ -33,7 +34,7 @@ pub(super) fn check_tree(root: &Path) -> Result<Option<String>, Vec<Error>> {
     paths.sort();
     let mut sources = Vec::new();
     for path in paths {
-        match std::fs::read_to_string(&path) {
+        match fs::read_to_string(&path) {
             Ok(text) => {
                 sources.push((path.strip_prefix(root).unwrap_or(&path).to_path_buf(), text));
             }
@@ -43,8 +44,8 @@ pub(super) fn check_tree(root: &Path) -> Result<Option<String>, Vec<Error>> {
     check_sources(sources)
 }
 
-fn walk(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(path)? {
+fn walk(path: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    for entry in fs::read_dir(path)? {
         let path = entry?.path();
         if path.is_dir() {
             walk(&path, out)?;

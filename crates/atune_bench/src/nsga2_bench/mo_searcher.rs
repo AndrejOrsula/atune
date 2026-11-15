@@ -1,10 +1,7 @@
 use crate::crowdless_nsga2::CrowdlessNsga2;
 use crate::sampler::SamplerKind;
 use atune_core::Result;
-use atune_core::sampler::Nsga2;
-use atune_core::sampler::Nsga3;
-use atune_core::sampler::Sampler;
-use atune_core::sampler::Tpe;
+use atune_core::sampler::{Nsga2, Nsga3, Sampler, Tpe};
 use std::sync::Arc;
 
 // =================================================================== the searchers

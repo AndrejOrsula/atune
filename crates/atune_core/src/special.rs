@@ -211,6 +211,7 @@ pub fn erfcx(x: f64) -> f64 {
 )]
 mod tests {
     use super::{ERFCX_ASYMPTOTIC_THRESHOLD, erfcx, ln_norm_cdf, ln_norm_pdf, norm_cdf, norm_ppf};
+    use core::f64::consts;
 
     /// The rounding allowance for a function of `z` whose argument passes
     /// through one rounded `z/√2`: that error grows the result's relative error
@@ -300,7 +301,7 @@ mod tests {
             (-0.999, -1.839_496_910_164_778),
             (-0.5, -1.175_911_761_593_618_5),
             (-1e-3, -0.693_945_383_466_965_2),
-            (0.0, -core::f64::consts::LN_2),
+            (0.0, -consts::LN_2),
             (1e-3, -0.692_349_614_272_688_3),
             (1.0, -0.172_753_779_023_449_88),
             (3.0, -0.001_350_809_964_748_193_8),

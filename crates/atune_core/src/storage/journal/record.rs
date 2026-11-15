@@ -32,6 +32,8 @@ use std::collections::BTreeMap;
 
 use super::admission::{self, JournalLimits};
 use super::state::StateRepr;
+use crate::storage::TerminalOutcome;
+use core::{fmt, result, str};
 
 /// The newest journal format version this build understands.
 ///
@@ -132,7 +134,7 @@ impl JsonF64 {
 }
 
 impl Serialize for JsonF64 {
-    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> result::Result<S::Ok, S::Error> {
         if self.0.is_finite() {
             serializer.serialize_f64(self.0)
         } else if self.0.is_nan() {
@@ -146,18 +148,18 @@ impl Serialize for JsonF64 {
 }
 
 impl<'de> Deserialize<'de> for JsonF64 {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> result::Result<Self, D::Error> {
         /// Accepts a JSON number or one of the three non-finite spellings.
         struct AnyFloat;
 
         impl Visitor<'_> for AnyFloat {
             type Value = JsonF64;
 
-            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str(r#"a number, or "NaN", "Infinity" or "-Infinity""#)
             }
 
-            fn visit_f64<E: de::Error>(self, v: f64) -> core::result::Result<JsonF64, E> {
+            fn visit_f64<E: de::Error>(self, v: f64) -> result::Result<JsonF64, E> {
                 Ok(JsonF64(v))
             }
 
@@ -166,7 +168,7 @@ impl<'de> Deserialize<'de> for JsonF64 {
                 reason = "a JSON integer that large is already beyond f64's exact range; the \
                           alternative is refusing to read it at all"
             )]
-            fn visit_i64<E: de::Error>(self, v: i64) -> core::result::Result<JsonF64, E> {
+            fn visit_i64<E: de::Error>(self, v: i64) -> result::Result<JsonF64, E> {
                 Ok(JsonF64(v as f64))
             }
 
@@ -174,11 +176,11 @@ impl<'de> Deserialize<'de> for JsonF64 {
                 clippy::cast_precision_loss,
                 reason = "see visit_i64: the value is read as closely as f64 allows"
             )]
-            fn visit_u64<E: de::Error>(self, v: u64) -> core::result::Result<JsonF64, E> {
+            fn visit_u64<E: de::Error>(self, v: u64) -> result::Result<JsonF64, E> {
                 Ok(JsonF64(v as f64))
             }
 
-            fn visit_str<E: de::Error>(self, v: &str) -> core::result::Result<JsonF64, E> {
+            fn visit_str<E: de::Error>(self, v: &str) -> result::Result<JsonF64, E> {
                 match v {
                     "NaN" => Ok(JsonF64(f64::NAN)),
                     "Infinity" => Ok(JsonF64(f64::INFINITY)),
@@ -372,8 +374,8 @@ pub(super) enum TerminalOutcomeOp {
     },
 }
 
-impl From<crate::storage::TerminalOutcome> for TerminalOutcomeOp {
-    fn from(outcome: crate::storage::TerminalOutcome) -> Self {
+impl From<TerminalOutcome> for TerminalOutcomeOp {
+    fn from(outcome: TerminalOutcome) -> Self {
         use crate::storage::TerminalOutcome;
         match outcome {
             TerminalOutcome::Complete(values) => Self::Complete {
@@ -387,7 +389,7 @@ impl From<crate::storage::TerminalOutcome> for TerminalOutcomeOp {
     }
 }
 
-impl From<&TerminalOutcomeOp> for crate::storage::TerminalOutcome {
+impl From<&TerminalOutcomeOp> for TerminalOutcome {
     fn from(outcome: &TerminalOutcomeOp) -> Self {
         match outcome {
             TerminalOutcomeOp::Complete { values } => Self::Complete(JsonF64::unwrap_all(values)),
@@ -846,7 +848,7 @@ pub(super) fn encode_limited(line: &Line, limits: JournalLimits) -> Result<Vec<u
 /// [`Error::Storage`], naming the byte offset, if the line is not valid UTF-8
 /// or is otherwise not a journal record.
 pub(super) fn decode(bytes: &[u8], at_byte: u64) -> Result<Line> {
-    let text = core::str::from_utf8(bytes)
+    let text = str::from_utf8(bytes)
         .map_err(|err| Error::Storage(format!("journal: byte {at_byte} is not UTF-8: {err}")))?;
     serde_json::from_str(text).map_err(|err| {
         let detail = err.to_string();

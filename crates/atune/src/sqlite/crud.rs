@@ -5,9 +5,24 @@ use super::{
     OptionalExtension, ParamValue, PathBuf, Result, Scope, SnapshotRequest, SqliteStorage,
     StateBlob, Storage, StorageSnapshot, StudyCatalog, StudyConfig, StudyCreateOutcome, StudyId,
     StudyLoadOutcome, StudySummary, SyncPage, TrialDelta, TrialId, TrialLifecycleStorage,
-    TrialNumber, TrialRecord, TrialState, TrialTemplate, UserAttrs,
+    TrialNumber, TrialRecord, TrialState, TrialTemplate, UserAttrs, capability, encode, lifecycle,
+    read, snapshot,
 };
-use super::{capability, encode, lifecycle, read, snapshot};
+use atune_core::attrs;
+use atune_core::storage::finalization;
+
+/// The study's change sequence, the cursor a full `sync` lands on.
+fn study_head(tx: &rusqlite::Transaction<'_>, study: StudyId) -> Result<u64> {
+    let head: Option<i64> = tx
+        .query_row(
+            "SELECT seq FROM study WHERE id = ?1",
+            [encode::to_i64(study.get())],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| encode::sql("reading a study head", &err))?;
+    Ok(encode::to_u64(head.ok_or_else(|| encode::no_study(study))?))
+}
 
 impl Storage for SqliteStorage {
     fn backing_paths(&self) -> Option<Vec<PathBuf>> {
@@ -55,7 +70,7 @@ impl Storage for SqliteStorage {
         key: &str,
         value: serde_json::Value,
     ) -> Result<()> {
-        atune_core::attrs::validate_user_attr_key(key)?;
+        attrs::validate_user_attr_key(key)?;
         self.write(|tx| {
             let raw: String = tx
                 .query_row(
@@ -299,7 +314,7 @@ impl Storage for SqliteStorage {
         key: &str,
         value: serde_json::Value,
     ) -> Result<()> {
-        atune_core::attrs::validate_user_attr_key(key)?;
+        attrs::validate_user_attr_key(key)?;
         self.write(|tx| {
             let lock = capability::lock_trial(tx, trial, "set_trial_user_attr")?;
             lifecycle::put_trial_user_attr(tx, trial, key, value)?;
@@ -311,7 +326,7 @@ impl Storage for SqliteStorage {
         let data = encode::to_json("a state blob", &blob.data)?;
         self.write(|tx| {
             if let Scope::Named(study, _) = &scope
-                && atune_core::storage::finalization::is_reserved_finalization_scope(&scope, *study)
+                && finalization::is_reserved_finalization_scope(&scope, *study)
             {
                 return Err(Error::Unsupported(
                     "the finalization claim state is reserved for lifecycle ownership".into(),
@@ -327,7 +342,7 @@ impl Storage for SqliteStorage {
                 Scope::Sampler(study) | Scope::Scheduler(study) => {
                     capability::study_row(tx, *study)?;
                     let claim = lifecycle::finalization_blob(tx, *study)?;
-                    atune_core::storage::finalization::validate_guarded_access(
+                    finalization::validate_guarded_access(
                         claim.as_ref(),
                         *study,
                         None,
@@ -402,15 +417,7 @@ impl Storage for SqliteStorage {
 
     fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
         self.read(|tx| {
-            let head: Option<i64> = tx
-                .query_row(
-                    "SELECT seq FROM study WHERE id = ?1",
-                    [encode::to_i64(study.get())],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|err| encode::sql("reading a study head", &err))?;
-            let head = encode::to_u64(head.ok_or_else(|| encode::no_study(study))?);
+            let head = study_head(tx, study)?;
             let deltas = read::load_deltas(tx, study, cursor)?;
             // Monotone by contract, and equal to the input exactly when nothing
             // is new — including for a cursor from the future.
@@ -418,17 +425,13 @@ impl Storage for SqliteStorage {
         })
     }
 
+    fn sync_head(&self, study: StudyId) -> Result<Cursor> {
+        self.read(|tx| study_head(tx, study).map(Cursor::new))
+    }
+
     fn sync_limited(&self, study: StudyId, cursor: Cursor, max_trials: usize) -> Result<SyncPage> {
         self.read(|tx| {
-            let head: Option<i64> = tx
-                .query_row(
-                    "SELECT seq FROM study WHERE id = ?1",
-                    [encode::to_i64(study.get())],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|err| encode::sql("reading a study head", &err))?;
-            let head = encode::to_u64(head.ok_or_else(|| encode::no_study(study))?);
+            let head = study_head(tx, study)?;
             let (deltas, more) = read::load_deltas_limited(tx, study, cursor, max_trials)?;
             // A truncated page may only cover what it hands out, or the changes
             // the `LIMIT` left behind would be lost; an untruncated one is a

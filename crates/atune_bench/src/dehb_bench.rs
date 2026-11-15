@@ -92,6 +92,7 @@
 
 use crate::problem::Problem;
 use crate::sampler::SamplerKind;
+use crate::synthetic;
 use atune_core::Result;
 use atune_core::clock::ManualClock;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
@@ -815,10 +816,10 @@ fn ranks(values: &[f64]) -> Vec<f64> {
     reason = "the coordinate is clamped into [0, 1] before scaling, so the cast is in range"
 )]
 fn config_key(units: &[f64]) -> u64 {
-    let mut hash = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut hash = 0x9e37_79b9_7f4a_7c15_u64;
     for &u in units {
         let bucket = (u.clamp(0.0, 1.0) * f64::from(1_u32 << 20)) as u64;
-        hash = crate::synthetic::splitmix64(hash ^ bucket.wrapping_mul(0x0000_0100_0000_01B3));
+        hash = synthetic::splitmix64(hash ^ bucket.wrapping_mul(0x0000_0100_0000_01b3));
     }
     hash
 }
@@ -829,8 +830,8 @@ fn config_key(units: &[f64]) -> u64 {
     reason = "only the top 53 bits are taken, which form an exact f64 mantissa"
 )]
 fn unit_noise(config: u64, fidelity: u64, seed: u64) -> f64 {
-    let hashed = crate::synthetic::splitmix64(
-        config ^ crate::synthetic::splitmix64(fidelity ^ crate::synthetic::splitmix64(seed)),
+    let hashed = synthetic::splitmix64(
+        config ^ synthetic::splitmix64(fidelity ^ synthetic::splitmix64(seed)),
     );
     2.0_f64.mul_add((hashed >> 11) as f64 / ((1_u64 << 53) as f64), -1.0)
 }
@@ -842,9 +843,8 @@ fn unit_noise(config: u64, fidelity: u64, seed: u64) -> f64 {
     reason = "only the top 53 bits are taken, which form an exact f64 mantissa"
 )]
 fn unit_draw(seed: u64, index: u64) -> f64 {
-    let hashed = crate::synthetic::splitmix64(
-        seed ^ crate::synthetic::splitmix64(index.wrapping_add(0x9E37_79B9)),
-    );
+    let hashed =
+        synthetic::splitmix64(seed ^ synthetic::splitmix64(index.wrapping_add(0x9e37_79b9)));
     (hashed >> 11) as f64 / ((1_u64 << 53) as f64)
 }
 
@@ -853,11 +853,12 @@ fn unit_draw(seed: u64, index: u64) -> f64 {
 mod tests {
     use super::{DeKnobs, MultiFidelity};
     use crate::sampler::SamplerKind;
+    use atune_core::space::Assignment;
 
     #[test]
     fn the_full_budget_observation_is_exact_and_cheaper_ones_are_not() {
         let problem = MultiFidelity::try_new_with_bowl().unwrap();
-        let mut point = atune_core::space::Assignment::new();
+        let mut point = Assignment::new();
         for spec in problem.schema() {
             point.insert(spec.name(), spec.distribution().from_unit(0.3).unwrap());
         }

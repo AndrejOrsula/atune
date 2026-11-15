@@ -62,6 +62,7 @@ use atune_core::trial::{FrozenTrial, TrialMeta};
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
 use std::collections::BTreeMap;
+use std::mem;
 use std::sync::{Mutex, MutexGuard};
 
 /// The RNG tag — the real sampler's, so the two consume the same `z` stream.
@@ -414,7 +415,7 @@ impl EsState {
     /// Rank, recombine, cumulate, adapt `σ` — and nothing else.
     fn advance_generation(&mut self) {
         let dim = self.dim;
-        let mut ranked = std::mem::take(&mut self.population);
+        let mut ranked = mem::take(&mut self.population);
         ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
 
         let sigma = self.sigma;

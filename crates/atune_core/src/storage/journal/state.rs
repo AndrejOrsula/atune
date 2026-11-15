@@ -68,6 +68,8 @@ mod validation;
 pub(super) use snapshot_repr::StateRepr;
 pub(super) use state_model::JournalState;
 use state_model::{LifecycleEntry, StudyEntry, TrialEntry};
+#[cfg(test)]
+use std::cell::Cell;
 use validation::{
     apply_param_entries, canonical_state_scope, corrupt, finalization_blob,
     mutation_replaces_canonical_state, no_study, no_trial, outbox_write_kind, overflow,
@@ -76,7 +78,7 @@ use validation::{
 };
 
 #[cfg(test)]
-std::thread_local! { static SYNC_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+std::thread_local! { static SYNC_VISITS: Cell<usize> = const { Cell::new(0) }; }
 
 #[cfg(test)]
 pub(super) fn take_sync_visits() -> usize {
@@ -84,7 +86,7 @@ pub(super) fn take_sync_visits() -> usize {
 }
 
 #[cfg(test)]
-std::thread_local! { static OUTBOX_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+std::thread_local! { static OUTBOX_VISITS: Cell<usize> = const { Cell::new(0) }; }
 
 /// The outbox records this thread's page selections visited since the last
 /// call.

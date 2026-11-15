@@ -11,6 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cli::SamplerKind;
 use crate::common::{CliError, CliResult};
+use atune::storage::TrialOwnerToken;
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::{env, fs, io, process};
 
 /// Version of the durable scripted-operation session record.
 const SESSION_VERSION: u64 = 1;
@@ -31,8 +35,8 @@ pub(super) struct ScriptSession {
 
 impl ScriptSession {
     /// Reconstructs the opaque owner token; the backend revalidates every part.
-    pub(super) const fn token(&self) -> atune::storage::TrialOwnerToken {
-        atune::storage::TrialOwnerToken::new(self.trial, self.worker, self.epoch)
+    pub(super) const fn token(&self) -> TrialOwnerToken {
+        TrialOwnerToken::new(self.trial, self.worker, self.epoch)
     }
 }
 
@@ -83,9 +87,9 @@ pub(super) fn read_session(study: &Path) -> CliResult<Option<ScriptSession>> {
 
 /// The pointer file's text, `None` if there is none, refusing an empty claim.
 fn read_pointer(path: &Path) -> CliResult<Option<String>> {
-    let text = match std::fs::read_to_string(path) {
+    let text = match fs::read_to_string(path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     if text.is_empty() {
@@ -174,8 +178,8 @@ pub(super) fn write_session(study: &Path, session: &ScriptSession) -> CliResult<
     let target = session_path(study);
     let temp = temp_path(&target);
     if let Err(error) = write_and_publish(&temp, &target, &bytes) {
-        let _ = std::fs::remove_file(&temp);
-        if error.kind() == std::io::ErrorKind::AlreadyExists {
+        let _ = fs::remove_file(&temp);
+        if error.kind() == io::ErrorKind::AlreadyExists {
             return Err(CliError::Runtime(
                 "another `atune ask` published a current trial for this study first; rerun to join it"
                     .to_owned(),
@@ -193,25 +197,22 @@ fn temp_path(target: &Path) -> PathBuf {
         "{}.tmp-{}-{suffix}",
         target
             .file_name()
-            .and_then(std::ffi::OsStr::to_str)
+            .and_then(OsStr::to_str)
             .unwrap_or("atune.session"),
-        std::process::id()
+        process::id()
     ))
 }
 
 /// Writes and syncs `bytes` to the fresh `temp`, then publishes it as `target`.
-fn write_and_publish(temp: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_and_publish(temp: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
 
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(temp)?;
+    let mut file = OpenOptions::new().write(true).create_new(true).open(temp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     // The CLI tests' fault hook; release builds never read it.
-    if cfg!(debug_assertions) && std::env::var_os("ATUNE_SESSION_WRITE_FAIL").is_some() {
-        return Err(std::io::Error::other(
+    if cfg!(debug_assertions) && env::var_os("ATUNE_SESSION_WRITE_FAIL").is_some() {
+        return Err(io::Error::other(
             "injected scripted-session publish failure",
         ));
     }
@@ -222,15 +223,15 @@ fn write_and_publish(temp: &Path, target: &Path, bytes: &[u8]) -> std::io::Resul
 ///
 /// Debug builds honour `ATUNE_SESSION_NO_HARD_LINK`, the CLI tests' stand-in
 /// for a filesystem without hard links; release builds never read it.
-fn link_session(temp: &Path, target: &Path) -> std::io::Result<()> {
+fn link_session(temp: &Path, target: &Path) -> io::Result<()> {
     #[cfg(debug_assertions)]
-    if std::env::var_os("ATUNE_SESSION_NO_HARD_LINK").is_some() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
+    if env::var_os("ATUNE_SESSION_NO_HARD_LINK").is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
             "injected missing hard-link support",
         ));
     }
-    std::fs::hard_link(temp, target)
+    fs::hard_link(temp, target)
 }
 
 /// Publishes the complete record at `temp` as `target`, failing with
@@ -244,30 +245,30 @@ fn link_session(temp: &Path, target: &Path) -> std::io::Result<()> {
 fn publish_exclusive(
     temp: &Path,
     target: &Path,
-    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
-) -> std::io::Result<()> {
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     match link(temp, target) {
         // The pointer is published; the temporary name is only a leftover.
-        Ok(()) => drop(std::fs::remove_file(temp)),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+        Ok(()) => drop(fs::remove_file(temp)),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             return Err(error);
         }
         Err(_) => {
             drop(
-                std::fs::OpenOptions::new()
+                OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .open(target)?,
             );
-            if let Err(error) = std::fs::rename(temp, target) {
+            if let Err(error) = fs::rename(temp, target) {
                 // Only this publisher's claim is there: an empty pointer left
                 // behind would refuse every later `ask`.
-                let _ = std::fs::remove_file(target);
+                let _ = fs::remove_file(target);
                 return Err(error);
             }
         }
     }
-    std::fs::File::open(parent_directory(target))?.sync_all()
+    File::open(parent_directory(target))?.sync_all()
 }
 
 /// Directory whose entry must be synced after publishing `path`.
@@ -311,7 +312,7 @@ fn clear_session_after(study: &Path, session: &ScriptSession, after_check: impl 
 /// displaced record is dropped; that trial's owner lease then expires.
 fn retire_pointer(target: &Path, session: &ScriptSession) {
     let taken = temp_path(target);
-    if std::fs::rename(target, &taken).is_ok() {
+    if fs::rename(target, &taken).is_ok() {
         settle_taken(&taken, target, session);
     }
 }
@@ -319,14 +320,14 @@ fn retire_pointer(target: &Path, session: &ScriptSession) {
 /// Disposes of the record at `taken`, restoring it to `target` if it is
 /// another `ask`'s and no newer pointer took the name.
 fn settle_taken(taken: &Path, target: &Path, session: &ScriptSession) {
-    let text = std::fs::read_to_string(taken).unwrap_or_default();
+    let text = fs::read_to_string(taken).unwrap_or_default();
     // An empty claim stays dropped: its `ask` publishes by rename whether or
     // not the claim is there, and a restore could overwrite that record.
     if text.is_empty()
         || names_session(&text, session)
         || publish_exclusive(taken, target, link_session).is_err()
     {
-        let _ = std::fs::remove_file(taken);
+        let _ = fs::remove_file(taken);
     }
 }
 
@@ -340,12 +341,13 @@ fn names_session(text: &str, session: &ScriptSession) -> bool {
 
 /// Stable journal identity recorded in the scripted session.
 pub(super) fn canonical_storage_identity(study: &Path) -> CliResult<String> {
-    Ok(std::fs::canonicalize(study)?.display().to_string())
+    Ok(fs::canonicalize(study)?.display().to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, io};
 
     fn session_for(study: &Path, trial: u64) -> ScriptSession {
         ScriptSession {
@@ -374,7 +376,7 @@ mod tests {
     fn a_published_pointer_is_never_replaced() {
         let dir = tempfile::TempDir::new().unwrap();
         let study = dir.path().join("study.atj");
-        std::fs::write(&study, b"").unwrap();
+        fs::write(&study, b"").unwrap();
         let first = session_for(&study, 1);
 
         write_session(&study, &first).unwrap();
@@ -382,7 +384,7 @@ mod tests {
 
         assert!(error.to_string().contains("rerun to join it"), "{error}");
         assert_eq!(read_session(&study).unwrap(), Some(first));
-        let names: Vec<_> = std::fs::read_dir(dir.path())
+        let names: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
@@ -390,8 +392,8 @@ mod tests {
     }
 
     /// A link primitive that always fails as a filesystem without hard links.
-    fn unsupported(_: &Path, _: &Path) -> std::io::Result<()> {
-        Err(std::io::ErrorKind::Unsupported.into())
+    fn unsupported(_: &Path, _: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     /// Without hard links, a second publisher is still refused.
@@ -401,14 +403,14 @@ mod tests {
         let target = dir.path().join("study.atj.session");
         let first = dir.path().join("first.tmp");
         let second = dir.path().join("second.tmp");
-        std::fs::write(&first, b"first").unwrap();
-        std::fs::write(&second, b"second").unwrap();
+        fs::write(&first, b"first").unwrap();
+        fs::write(&second, b"second").unwrap();
 
         publish_exclusive(&first, &target, unsupported).unwrap();
         let error = publish_exclusive(&second, &target, unsupported).unwrap_err();
 
-        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&target).unwrap(), b"first");
         assert!(!first.exists(), "the record itself became the pointer");
     }
 
@@ -422,7 +424,7 @@ mod tests {
         let error =
             publish_exclusive(&dir.path().join("missing.tmp"), &target, unsupported).unwrap_err();
 
-        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert!(!target.exists(), "the claim is gone");
     }
 
@@ -432,17 +434,17 @@ mod tests {
     fn clearing_keeps_a_pointer_republished_after_the_check() {
         let dir = tempfile::TempDir::new().unwrap();
         let study = dir.path().join("study.atj");
-        std::fs::write(&study, b"").unwrap();
+        fs::write(&study, b"").unwrap();
         let (old, new) = (session_for(&study, 1), session_for(&study, 2));
         write_session(&study, &old).unwrap();
 
         clear_session_after(&study, &old, || {
-            std::fs::remove_file(session_path(&study)).unwrap();
+            fs::remove_file(session_path(&study)).unwrap();
             write_session(&study, &new).unwrap();
         });
 
         assert_eq!(read_session(&study).unwrap(), Some(new));
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     /// A displaced record never replaces a pointer published while it was
@@ -451,11 +453,11 @@ mod tests {
     fn a_taken_record_yields_to_a_newer_pointer() {
         let dir = tempfile::TempDir::new().unwrap();
         let study = dir.path().join("study.atj");
-        std::fs::write(&study, b"").unwrap();
+        fs::write(&study, b"").unwrap();
         let newest = session_for(&study, 3);
         write_session(&study, &newest).unwrap();
         let taken = dir.path().join("taken");
-        std::fs::write(&taken, b"{\"displaced\":true}").unwrap();
+        fs::write(&taken, b"{\"displaced\":true}").unwrap();
 
         settle_taken(&taken, &session_path(&study), &session_for(&study, 1));
 
@@ -468,16 +470,16 @@ mod tests {
     fn clearing_tolerates_a_pointer_removed_after_the_check() {
         let dir = tempfile::TempDir::new().unwrap();
         let study = dir.path().join("study.atj");
-        std::fs::write(&study, b"").unwrap();
+        fs::write(&study, b"").unwrap();
         let old = session_for(&study, 1);
         write_session(&study, &old).unwrap();
 
         clear_session_after(&study, &old, || {
-            std::fs::remove_file(session_path(&study)).unwrap();
+            fs::remove_file(session_path(&study)).unwrap();
         });
 
         assert_eq!(read_session(&study).unwrap(), None);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     /// Content that is no session record is not this operation's to destroy.
@@ -485,15 +487,15 @@ mod tests {
     fn clearing_restores_an_unreadable_record_found_after_the_check() {
         let dir = tempfile::TempDir::new().unwrap();
         let study = dir.path().join("study.atj");
-        std::fs::write(&study, b"").unwrap();
+        fs::write(&study, b"").unwrap();
         let old = session_for(&study, 1);
         write_session(&study, &old).unwrap();
 
         clear_session_after(&study, &old, || {
-            std::fs::write(session_path(&study), b"{torn").unwrap();
+            fs::write(session_path(&study), b"{torn").unwrap();
         });
 
-        assert_eq!(std::fs::read(session_path(&study)).unwrap(), b"{torn");
+        assert_eq!(fs::read(session_path(&study)).unwrap(), b"{torn");
     }
 
     /// A rival's empty claim is dropped, not restored: its publishing rename
@@ -502,16 +504,16 @@ mod tests {
     fn clearing_drops_a_claim_found_after_the_check() {
         let dir = tempfile::TempDir::new().unwrap();
         let study = dir.path().join("study.atj");
-        std::fs::write(&study, b"").unwrap();
+        fs::write(&study, b"").unwrap();
         let old = session_for(&study, 1);
         write_session(&study, &old).unwrap();
 
         clear_session_after(&study, &old, || {
-            std::fs::write(session_path(&study), b"").unwrap();
+            fs::write(session_path(&study), b"").unwrap();
         });
 
         assert_eq!(read_session(&study).unwrap(), None);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     /// An empty pointer is a claim another `ask` has not filled yet: the reader
@@ -520,8 +522,8 @@ mod tests {
     fn an_empty_pointer_reads_as_a_publish_in_progress() {
         let dir = tempfile::TempDir::new().unwrap();
         let study = dir.path().join("study.atj");
-        std::fs::write(&study, b"").unwrap();
-        std::fs::write(session_path(&study), b"").unwrap();
+        fs::write(&study, b"").unwrap();
+        fs::write(session_path(&study), b"").unwrap();
 
         let error = read_session(&study).unwrap_err();
 
@@ -536,7 +538,7 @@ mod tests {
     fn clearing_keeps_a_pointer_that_names_another_operation() {
         let dir = tempfile::TempDir::new().unwrap();
         let study = dir.path().join("study.atj");
-        std::fs::write(&study, b"").unwrap();
+        fs::write(&study, b"").unwrap();
         let current = session_for(&study, 2);
         write_session(&study, &current).unwrap();
 

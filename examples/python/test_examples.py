@@ -21,6 +21,7 @@ import io
 import pathlib
 import runpy
 import sys
+import tempfile
 from contextlib import redirect_stdout
 
 import pytest
@@ -45,14 +46,25 @@ def test_examples_were_discovered() -> None:
 
 
 @pytest.mark.parametrize("name", EXAMPLES)
-def test_example_runs(name: str) -> None:
-    """Runs one example, capturing its output.
+def test_example_runs(
+    name: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Runs one example, capturing its output, and requires it to clean up.
 
     Output is captured rather than printed so a failure's traceback is not buried
     under a few hundred lines of trial summaries; on failure the captured text is
     attached to the assertion.
+
+    The example gets a private temporary directory and must leave none of its
+    own ``atune-*`` files there: a journal is a head file plus a ``.d/`` extent
+    directory, and an example that deletes only the head leaves the rest behind
+    on every run. Libraries' own scratch (Stable-Baselines3's default
+    logger folders, lazily created caches) is theirs and is not checked.
     """
     path = HERE / name
+    scratch = tmp_path / "tmp"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
     buffer = io.StringIO()
     try:
         with redirect_stdout(buffer):
@@ -66,6 +78,10 @@ def test_example_runs(name: str) -> None:
     assert (
         printed.strip()
     ), f"{name} printed nothing; an example with no output is not a guide"
+    left = sorted(
+        entry.name for entry in scratch.iterdir() if entry.name.startswith("atune-")
+    )
+    assert not left, f"{name} left {left} in its temporary directory"
 
 
 def test_atune_is_the_built_module() -> None:
@@ -88,3 +104,48 @@ def test_atune_is_the_built_module() -> None:
     assert (
         importlib.import_module("atune.schedulers") is sys.modules["atune.schedulers"]
     )
+
+
+def _resume_check() -> dict[str, object]:
+    """``resume.py``'s module namespace, loaded without running its study."""
+    return runpy.run_path(str(HERE / "resume.py"), run_name="resume_check")
+
+
+def _trial(number: int, value: float | None, **params: object) -> object:
+    """The three fields ``require_identical`` reads from a ``FrozenTrial``."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(number=number, value=value, params=params)
+
+
+def test_resume_check_accepts_the_same_answer() -> None:
+    """The comparison passes on bit-identical trials, NaN-free floats or not."""
+    check = _resume_check()["require_identical"]
+    check(_trial(3, 0.5, x=1.5, kind="a"), _trial(3, 0.5, x=1.5, kind="a"))
+
+
+@pytest.mark.parametrize(
+    ("resumed", "control", "message"),
+    [
+        (_trial(3, 0.5, x=1.5), _trial(4, 0.5, x=1.5), "best is #3"),
+        (_trial(3, 0.0, x=1.5), _trial(3, -0.0, x=1.5), "best values differ"),
+        (_trial(3, 0.5, x=1.5), _trial(3, 0.5, y=1.5), "has no `x`"),
+        (
+            _trial(3, 0.5, x=1.0),
+            _trial(3, 0.5, x=1.0000000000000002),
+            "parameter `x` differs",
+        ),
+        (_trial(3, None, x=1.5), _trial(3, 0.5, x=1.5), "has no objective value"),
+    ],
+)
+def test_resume_check_refuses_a_divergent_answer(
+    resumed: object, control: object, message: str
+) -> None:
+    """Each way a resumed study can disagree with its control is reported.
+
+    The example's own run only ever takes the agreeing path, so without this
+    the check could stop checking and every gate would stay green.
+    """
+    check = _resume_check()["require_identical"]
+    with pytest.raises(AssertionError, match=message):
+        check(resumed, control)

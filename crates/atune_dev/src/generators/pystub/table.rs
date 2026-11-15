@@ -3,7 +3,9 @@
 use super::introspection::{MemberKind, ModuleSurface};
 use super::python_stub::{GENERATOR, StubModule, TABLE};
 use crate::error::{Error, Result};
+use crate::generated_doc;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 
 // ---------------------------------------------------------------------------
 // The annotation table
@@ -48,8 +50,8 @@ struct LiveCoverage {
 impl TypeTable {
     /// Reads and validates [`TABLE`].
     pub(super) fn load() -> Result<Self> {
-        let path = crate::generated_doc::repo_root().join(TABLE);
-        let text = std::fs::read_to_string(&path).map_err(|source| Error::io(TABLE, source))?;
+        let path = generated_doc::repo_root().join(TABLE);
+        let text = fs::read_to_string(&path).map_err(|source| Error::io(TABLE, source))?;
         let document: toml_edit::DocumentMut = text.parse().map_err(|error| {
             super::python_stub::unclassifiable(format!("{TABLE} is not valid TOML: {error}"))
         })?;

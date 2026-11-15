@@ -189,6 +189,8 @@ mod tests {
     use super::lineage_tree;
     use crate::demo;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
+    use atune_core::space::Assignment;
+    use atune_core::study;
     use atune_core::study::{Direction, LineageEntry, StudyView};
     use atune_core::trial::{FrozenTrial, TrialState};
     use std::collections::BTreeMap;
@@ -215,7 +217,7 @@ mod tests {
                     TrialId::new(trial + 1),
                     TrialNumber::new(number as u64),
                     parent.map(|parent| TrialId::new(parent + 1)),
-                    atune_core::space::Assignment::new(),
+                    Assignment::new(),
                     None,
                     None,
                 )
@@ -272,7 +274,7 @@ mod tests {
         view.upsert(trial(1, Some(TrialId::new(1)), 3.0));
         view.upsert(trial(2, Some(TrialId::new(2)), 2.0));
         view.upsert(trial(3, Some(TrialId::new(1)), 4.0));
-        let tree = lineage_tree(&atune_core::study::fork_lineage(&view));
+        let tree = lineage_tree(&study::fork_lineage(&view));
 
         assert_eq!(tree.max_depth, 2);
         let depths: Vec<usize> = tree.nodes.iter().map(|n| n.depth).collect();
@@ -294,7 +296,7 @@ mod tests {
         let mut view = StudyView::new(StudyId::new(0), vec![Direction::Minimize], None);
         view.upsert(trial(0, None, 1.0));
         view.upsert(trial(1, None, 2.0));
-        let tree = lineage_tree(&atune_core::study::fork_lineage(&view));
+        let tree = lineage_tree(&study::fork_lineage(&view));
         assert_eq!(tree.max_depth, 0);
         assert_eq!(tree.edges, [] as [(usize, usize); 0]);
         assert!(tree.nodes.iter().all(|n| n.pos.y == 0.5));
@@ -303,7 +305,7 @@ mod tests {
     #[test]
     fn the_demo_pbt_study_has_a_fork_tree() {
         let data = &demo::demo_studies()[0];
-        let tree = lineage_tree(&atune_core::study::fork_lineage(&data.view));
+        let tree = lineage_tree(&study::fork_lineage(&data.view));
         assert!(
             tree.max_depth >= 1,
             "the demo forks at least one generation"

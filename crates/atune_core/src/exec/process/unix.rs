@@ -3,7 +3,9 @@
 
 use super::wait::Reader;
 use rustix::fd::AsFd;
-use std::io::{self, Read, Write};
+use rustix::process;
+use rustix::process::{Pid, Signal};
+use std::io::{self, Read};
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command};
 
@@ -19,6 +21,7 @@ pub(super) fn isolate_process_group(command: &mut Command) {
 
 /// Wakes `reader` through its private cancellation socket.
 pub(super) fn cancel_reader(reader: &Reader) {
+    use std::io::Write as _;
     let _ = (&reader.cancel).write_all(&[1]);
 }
 
@@ -70,9 +73,8 @@ pub(super) fn kill_process_group(child: &Child, own_process_group: bool) {
         // non-positive value, which a live child's pid never is. Best effort:
         // an `ESRCH` merely means the group is already gone.
         if let Ok(raw) = i32::try_from(child.id())
-            && let Some(pid) = rustix::process::Pid::from_raw(raw)
-            && let Err(err) =
-                rustix::process::kill_process_group(pid, rustix::process::Signal::KILL)
+            && let Some(pid) = Pid::from_raw(raw)
+            && let Err(err) = process::kill_process_group(pid, Signal::KILL)
         {
             tracing::debug!(
                 target: "atune_core::exec",
@@ -148,6 +150,11 @@ pub(super) fn await_exit(child: &mut Child) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
+    use std::path::PathBuf;
+
     /// The `poll` and `waitid` call sites convert rustix's `Errno` before
     /// retrying; `EINTR` must arrive as `Interrupted` for the retry to fire.
     #[test]
@@ -204,8 +211,8 @@ mod tests {
 
         // Linux only; other Unixes have no `/proc` of this shape, and the
         // `wait` below is the portable half of the same assertion.
-        let stat = std::path::PathBuf::from(format!("/proc/{pid}/stat"));
-        if let Ok(text) = std::fs::read_to_string(&stat) {
+        let stat = PathBuf::from(format!("/proc/{pid}/stat"));
+        if let Ok(text) = fs::read_to_string(&stat) {
             // `... ) <state> ...` — split after the comm field, which may itself
             // contain spaces and parentheses.
             let state = text

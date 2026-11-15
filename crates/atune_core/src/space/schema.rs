@@ -3,6 +3,7 @@
 use crate::error::{Error, Result};
 use crate::space::assignment::Assignment;
 use crate::space::distribution::Distribution;
+use core::slice;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -157,7 +158,7 @@ impl SpaceSchema {
     }
 
     /// The declarations, in declaration order.
-    pub fn iter(&self) -> core::slice::Iter<'_, ParamSpec> {
+    pub fn iter(&self) -> slice::Iter<'_, ParamSpec> {
         self.specs.iter()
     }
 
@@ -232,7 +233,7 @@ impl From<SpaceSchema> for Vec<ParamSpec> {
 
 impl<'a> IntoIterator for &'a SpaceSchema {
     type Item = &'a ParamSpec;
-    type IntoIter = core::slice::Iter<'a, ParamSpec>;
+    type IntoIter = slice::Iter<'a, ParamSpec>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()

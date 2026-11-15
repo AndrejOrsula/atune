@@ -18,17 +18,19 @@ use super::{
 };
 use crate::error::Error;
 use crate::id::{StudyId, TrialId, TrialNumber};
-use crate::pareto::crowding_distance;
-use crate::sampler::Sampler;
+use crate::pareto::{self, Point};
 use crate::sampler::genetic::{self, FitnessCache};
+use crate::sampler::{Random, Sampler};
 use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use crate::storage::StateBlob;
 use crate::study::Direction::{self, Maximize, Minimize};
 use crate::trial::{FrozenTrial, TrialMeta, TrialState};
 use crate::view::StudyView;
+use core::cmp;
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::collections::BTreeMap;
+use std::iter;
 
 const STUDY: StudyId = StudyId::new(1);
 
@@ -489,9 +491,9 @@ fn crowding_is_measured_within_each_front_not_over_the_pool() {
         [8.0, 8.0],
         [11.0, 6.0],
     ];
-    let points: Vec<crate::pareto::Point<'_>> = values
+    let points: Vec<Point<'_>> = values
         .iter()
-        .map(|v| crate::pareto::Point::new_with_unconstrained(v))
+        .map(|v| Point::new_with_unconstrained(v))
         .collect();
     let (ranks, crowding) = super::rank_and_crowd(&points, &[Minimize, Minimize]);
 
@@ -516,7 +518,7 @@ fn crowding_is_measured_within_each_front_not_over_the_pool() {
     }
 
     // …and the pooled answer, which this must *not* be.
-    let pooled = crowding_distance(&points, &[0, 1, 2, 3, 4, 5], 2);
+    let pooled = pareto::crowding_distance(&points, &[0, 1, 2, 3, 4, 5], 2);
     assert!((pooled[1] - 12.0 / 11.0).abs() < 1e-12, "{}", pooled[1]);
     assert!((pooled[4] - 8.0 / 11.0).abs() < 1e-12, "{}", pooled[4]);
     assert!(
@@ -582,9 +584,9 @@ fn breeding_one_child_is_the_hand_worked_composition() {
         let a = rng.random_range(0..4_usize);
         let b = rng.random_range(0..4_usize);
         let better = match ranks[a].cmp(&ranks[b]) {
-            core::cmp::Ordering::Less => true,
-            core::cmp::Ordering::Greater => false,
-            core::cmp::Ordering::Equal => crowding[a] > crowding[b],
+            cmp::Ordering::Less => true,
+            cmp::Ordering::Greater => false,
+            cmp::Ordering::Equal => crowding[a] > crowding[b],
         };
         if better { a } else { b }
     };
@@ -1141,7 +1143,7 @@ fn a_spaceless_or_drifted_study_falls_back_cleanly() {
         .sample_relative(&view(&one, vec![Minimize, Minimize]), &meta(1), &one)
         .unwrap();
     assert_eq!(drifted.len(), 1);
-    let expected = crate::sampler::Random::new()
+    let expected = Random::new()
         .draw(meta(1).sampler_seed, "x", one.distribution("x").unwrap())
         .unwrap();
     assert_eq!(
@@ -1514,7 +1516,7 @@ fn restore_validates_the_blob_shape() {
     assert!(matches!(
         corrupt(&|state| {
             let extra = state.elite[0].clone();
-            state.elite.extend(std::iter::repeat_n(extra, 4));
+            state.elite.extend(iter::repeat_n(extra, 4));
         }),
         Error::Sampler(_)
     ));

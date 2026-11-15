@@ -525,6 +525,7 @@ mod tests {
         CONTOURS, Field, GRID, LEARNER_GRID, Ramp, Sampling, contour_levels, lerp, param_point,
         raster, shaded, unit_point,
     };
+    use crate::cartpole;
     use crate::problem::Problem;
 
     #[test]
@@ -725,7 +726,7 @@ mod tests {
         let &[bx, by] = problem.bounds() else {
             panic!("two-dimensional");
         };
-        let value = crate::cartpole::objective(lerp(bx, 0.5 / 3.0), lerp(by, 1.0 - 0.5 / 3.0));
+        let value = cartpole::objective(lerp(bx, 0.5 / 3.0), lerp(by, 1.0 - 0.5 / 3.0));
         assert_eq!(partial.values[0].to_bits(), problem.shade(value).to_bits());
         assert_eq!(sampling.clone().finish(), None);
         while sampling.step() {}

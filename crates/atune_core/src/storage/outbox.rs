@@ -7,7 +7,7 @@
 
 use crate::id::{StudyId, TrialId, WorkerId};
 use crate::storage::trial_state::TrialStateSpec;
-use crate::storage::{Scope, StateBlob};
+use crate::storage::{Scope, StateBlob, TerminalOutcome, TrialOwnerToken, TrialReservation};
 use crate::study_data::RestartMode;
 use crate::trial::TrialTemplate;
 use serde::{Deserialize, Serialize};
@@ -56,7 +56,7 @@ impl OutboxKey {
 
     /// Constructs the key belonging to an owner token.
     #[must_use]
-    pub const fn from_token(token: crate::storage::TrialOwnerToken) -> Self {
+    pub const fn from_token(token: TrialOwnerToken) -> Self {
         Self::new(token.trial_id(), token.worker(), token.epoch())
     }
 
@@ -79,8 +79,8 @@ impl OutboxKey {
     }
 }
 
-impl From<crate::storage::TrialOwnerToken> for OutboxKey {
-    fn from(token: crate::storage::TrialOwnerToken) -> Self {
+impl From<TrialOwnerToken> for OutboxKey {
+    fn from(token: TrialOwnerToken) -> Self {
         Self::from_token(token)
     }
 }
@@ -416,7 +416,7 @@ pub struct OutboxRecord {
     /// The trial/owner-epoch key.
     pub key: OutboxKey,
     /// The terminal outcome that was committed with the intent.
-    pub terminal: crate::storage::TerminalOutcome,
+    pub terminal: TerminalOutcome,
     /// The current replay phase.
     pub phase: OutboxPhase,
     /// All callback state and effect intents discovered so far.
@@ -444,9 +444,9 @@ impl OutboxEffectCompletion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplacementOutcome {
     /// This call created and durably reserved the replacement.
-    Created(crate::storage::TrialReservation),
+    Created(TrialReservation),
     /// A previous replay already created the same replacement.
-    AlreadyCreated(crate::storage::TrialReservation),
+    AlreadyCreated(TrialReservation),
     /// The replacement's explicit budget is exhausted; the effect remains
     /// pending and may be retried after the budget changes.
     Exhausted,

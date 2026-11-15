@@ -26,6 +26,8 @@ use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialState};
 
 use crate::data::StudyData;
+use crate::findings;
+use atune::importance;
 
 /// The three bundled demo studies:
 /// `[single-objective PBT, two-objective Pareto, grown open range]`.
@@ -71,7 +73,7 @@ fn running_only_visual_fixture() -> StudyData {
         .into_iter()
         .collect();
     view.upsert(trial);
-    let findings = crate::findings::finding_lines(&view);
+    let findings = findings::finding_lines(&view);
     StudyData {
         name: "visual edge · running only".to_owned(),
         source: "native visual fixture".to_owned(),
@@ -91,7 +93,7 @@ fn policy_only_visual_fixture() -> Option<StudyData> {
     let policies = SpacePolicy::new()
         .insert("policy_only", Open::new_with_linear(0.0..=1.0))
         .ok()?;
-    let findings = crate::findings::finding_lines(&view);
+    let findings = findings::finding_lines(&view);
     Some(StudyData {
         name: "visual edge · policy only".to_owned(),
         source: "native visual fixture".to_owned(),
@@ -174,10 +176,10 @@ fn pbt_demo() -> StudyData {
         view.upsert(trial);
     }
 
-    let raw = atune::importance::param_importances(&view, 0).unwrap_or_default();
-    let importances = atune::importance::normalized(&raw);
+    let raw = importance::param_importances(&view, 0).unwrap_or_default();
+    let importances = importance::normalized(&raw);
 
-    let findings = crate::findings::finding_lines(&view);
+    let findings = findings::finding_lines(&view);
     StudyData {
         name: "demo · PBT (single-objective)".to_owned(),
         source: "bundled demo data".to_owned(),
@@ -286,7 +288,7 @@ fn pareto_demo() -> StudyData {
         trial.values = Some(vec![error, latency]);
         view.upsert(trial);
     }
-    let findings = crate::findings::finding_lines(&view);
+    let findings = findings::finding_lines(&view);
     StudyData {
         name: "demo · error vs latency (two-objective)".to_owned(),
         source: "bundled demo data".to_owned(),
@@ -350,7 +352,7 @@ fn growth_demo() -> StudyData {
         );
         view.upsert(trial);
     }
-    let findings = crate::findings::finding_lines(&view);
+    let findings = findings::finding_lines(&view);
     StudyData {
         name: "demo · open range (grown 10 to 80)".to_owned(),
         source: "bundled demo data".to_owned(),
@@ -376,6 +378,7 @@ fn base_trial(study: StudyId, number: u64, parent: Option<u64>) -> FrozenTrial {
 #[allow(clippy::float_cmp, reason = "the demo is built from exact constants")]
 mod tests {
     use super::{PBT_TRIALS, demo_studies};
+    use atune_core::space::Distribution;
     use atune_core::study::Direction;
 
     #[test]
@@ -420,7 +423,7 @@ mod tests {
             .view
             .completed()
             .filter_map(|t| match t.distributions.get("x") {
-                Some(atune_core::space::Distribution::Float { high, .. }) => Some(*high),
+                Some(Distribution::Float { high, .. }) => Some(*high),
                 _ => None,
             })
             .collect();

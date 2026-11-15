@@ -5,8 +5,9 @@ use super::{
     OperationId, PendingReplacement, Queued, Result, Study, StudyEvent, TrialId,
     TrialLifecycleStorage, TrialNumber, TrialOwnerToken, TrialReservation, TrialState, VecDeque,
 };
-use crate::study::finalization::RecoveryClaim;
-use std::sync::Arc;
+use crate::study::finalization::{RecoveryClaim, SeamCall};
+use crate::study::{finalization, observer};
+use std::sync::{Arc, MutexGuard};
 
 /// Keeps both the operation's cause and its recovery failure visible.
 ///
@@ -25,7 +26,7 @@ impl Study {
     /// observer, if any.
     pub(super) fn emit(&self, event: StudyEvent) {
         self.finalization
-            .with_user_callback(|| crate::study::observer::emit(self.observer.as_deref(), event));
+            .with_user_callback(|| observer::emit(self.observer.as_deref(), event));
     }
 
     /// Remembers the operation a trial entered `Running` under, so that the
@@ -69,7 +70,7 @@ impl Study {
 
     /// Locks the essential operation correlation map, reporting poisoning as
     /// a storage fault rather than silently losing event identity.
-    fn lock_operations(&self) -> Result<std::sync::MutexGuard<'_, BTreeMap<TrialId, OperationId>>> {
+    fn lock_operations(&self) -> Result<MutexGuard<'_, BTreeMap<TrialId, OperationId>>> {
         self.operations
             .lock()
             .map_err(|_| Error::Storage("the study operation map lock is poisoned".into()))
@@ -102,7 +103,7 @@ impl Study {
     ///
     /// Seams a hand-off load left unrestored are restored first, so the ask
     /// never samples from constructed state.
-    pub(super) fn enter_seam_scope(&self) -> Result<crate::study::finalization::SeamCall<'_>> {
+    pub(super) fn enter_seam_scope(&self) -> Result<SeamCall<'_>> {
         self.restore_seams_after_hand_off()?;
         self.finalization.enter_seam_wait()
     }
@@ -147,7 +148,7 @@ impl Study {
     pub(super) fn enter_finalization_for_load(&self) -> Result<Option<FinalizationLease<'_>>> {
         let local = self.finalization.enter_finalization()?;
         let lifecycle = self.lifecycle()?;
-        match crate::study::finalization::claim_finalization_for_recovery(lifecycle, self.id)? {
+        match finalization::claim_finalization_for_recovery(lifecycle, self.id)? {
             RecoveryClaim::Acquired(token) => {
                 FinalizationLease::start(local, Arc::clone(&self.storage), token).map(Some)
             }
@@ -160,8 +161,7 @@ impl Study {
         local: Finalization<'a>,
     ) -> Result<FinalizationLease<'a>> {
         let lifecycle = self.lifecycle()?;
-        let token =
-            crate::study::finalization::acquire_finalization_for_recovery(lifecycle, self.id)?;
+        let token = finalization::acquire_finalization_for_recovery(lifecycle, self.id)?;
         FinalizationLease::start(local, Arc::clone(&self.storage), token)
     }
 
@@ -277,23 +277,21 @@ impl Study {
     }
 
     /// Locks the template queue, reporting poisoning as a storage fault.
-    pub(super) fn lock_queue(&self) -> Result<std::sync::MutexGuard<'_, VecDeque<Queued>>> {
+    pub(super) fn lock_queue(&self) -> Result<MutexGuard<'_, VecDeque<Queued>>> {
         self.queue
             .lock()
             .map_err(|_| Error::Storage("the study queue lock is poisoned".into()))
     }
 
     /// Locks the durable replacement queue, reporting poisoning as storage.
-    pub(super) fn lock_replacements(
-        &self,
-    ) -> Result<std::sync::MutexGuard<'_, VecDeque<PendingReplacement>>> {
+    pub(super) fn lock_replacements(&self) -> Result<MutexGuard<'_, VecDeque<PendingReplacement>>> {
         self.replacements
             .lock()
             .map_err(|_| Error::Storage("the replacement queue lock is poisoned".into()))
     }
 
     /// Locks the resume queue, reporting poisoning as a storage fault.
-    pub(super) fn lock_resume_queue(&self) -> Result<std::sync::MutexGuard<'_, VecDeque<TrialId>>> {
+    pub(super) fn lock_resume_queue(&self) -> Result<MutexGuard<'_, VecDeque<TrialId>>> {
         self.resume_queue
             .lock()
             .map_err(|_| Error::Storage("the study resume queue lock is poisoned".into()))

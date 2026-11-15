@@ -20,11 +20,14 @@
 use super::acquisition::{Axes, optuna_candidates};
 use super::{Gp, GpEi, Kernel, OPTUNA_CANDIDATES, OPTUNA_STARTUP_TRIALS};
 use atune_core::id::{StudyId, TrialId, TrialNumber};
+use atune_core::sampler;
 use atune_core::sampler::{Qmc, Random, Sampler};
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
 use std::collections::BTreeSet;
+use std::convert::Infallible;
+use std::sync::Arc;
 
 const STUDY: StudyId = StudyId::new(1);
 
@@ -587,7 +590,7 @@ fn optuna_search_composes_with_the_other_model_depth_settings() {
 
 #[test]
 fn optuna_candidates_vary_uniform_fallback_axes() {
-    let dimensions = atune_core::sampler::SOBOL_DIMENSIONS + 1;
+    let dimensions = sampler::SOBOL_DIMENSIONS + 1;
     let space = SpaceSchema::try_new((0..dimensions).map(|axis| {
         ParamSpec::try_new(
             format!("p{axis}"),
@@ -742,7 +745,7 @@ fn every_kind_is_in_support_when_the_gp_drives() {
 /// The sampler is usable behind a trait object (object-safety of the seam).
 #[test]
 fn usable_behind_a_trait_object() {
-    let sampler: std::sync::Arc<dyn Sampler> = std::sync::Arc::new(GpEi::new());
+    let sampler: Arc<dyn Sampler> = Arc::new(GpEi::new());
     let space = unit_bowl_space();
     let view = populated_view(&space, 12);
     let assignment = sampler
@@ -821,7 +824,7 @@ fn optuna_search_roulette_uses_ei_weights_without_replacement() {
         calls: usize,
     }
     impl rand::TryRng for FixedRng {
-        type Error = std::convert::Infallible;
+        type Error = Infallible;
         fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
             self.calls += 1;
             Ok(7_u64 << 61) // random::<f64>() = 7/8.

@@ -11,8 +11,10 @@ use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialT
 use rusqlite::{Connection, Savepoint};
 use std::sync::{Mutex, MutexGuard};
 
-use super::{Distribution, ParamValue, SqliteStorage, StudyConfig, TrialId};
-use super::{capability, encode, lifecycle};
+use super::{
+    Distribution, ParamValue, SqliteStorage, StudyConfig, TrialId, capability, encode, lifecycle,
+};
+use atune_core::storage;
 
 impl SqliteStorage {
     /// Publishes one fully staged import under one outer `SQLite` transaction.
@@ -44,7 +46,7 @@ impl SqliteStorage {
                 storage: self,
                 transaction: &transaction,
             };
-            let result = atune_core::storage::apply_import_batch(&view, batch);
+            let result = storage::apply_import_batch(&view, batch);
             #[cfg(test)]
             assert!(
                 !super::tests::PANIC_INSIDE_IMPORT.with(|armed| armed.replace(false)),

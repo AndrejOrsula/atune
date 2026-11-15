@@ -12,6 +12,7 @@ use crate::pareto::{
 use crate::space::{Distribution, ParamValue};
 use crate::trial::FrozenTrial;
 use crate::view::StudyView;
+use core::slice;
 use serde::{Deserialize, Serialize};
 
 // ------------------------------------------------------------- vocabulary
@@ -156,7 +157,7 @@ fn best_quartile(mut candidates: Vec<&FrozenTrial>, direction: Direction) -> Vec
             a.number.get(),
             Point::new(b_values, b.declared_constraints().unwrap_or(&[])),
             b.number.get(),
-            core::slice::from_ref(&direction),
+            slice::from_ref(&direction),
         )
     });
     candidates.truncate(top_set_size(candidates.len()));

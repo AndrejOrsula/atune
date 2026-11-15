@@ -6,6 +6,8 @@ use std::path::Path;
 use tempfile::NamedTempFile;
 
 use crate::error::{Error, Result};
+#[cfg(all(test, target_os = "linux"))]
+use std::io;
 
 #[cfg(unix)]
 #[path = "access/unix.rs"]
@@ -63,7 +65,7 @@ pub(super) fn apply(temp: &mut NamedTempFile, access: &AccessMetadata) -> Result
 #[cfg(all(test, target_os = "linux"))]
 pub(super) const LINUX_ACCESS_ACL_XATTR: &str = imp::LINUX_ACCESS_ACL_XATTR;
 #[cfg(all(test, target_os = "linux"))]
-pub(super) fn capture_linux_acl(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+pub(super) fn capture_linux_acl(path: &Path) -> io::Result<Option<Vec<u8>>> {
     imp::capture_linux_acl(path)
 }
 

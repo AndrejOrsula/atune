@@ -6,11 +6,15 @@
 //! operation. Writable resume remains the responsibility of
 //! [`StudyBuilder::load`](super::StudyBuilder::load).
 
+use crate::attrs::UserAttrs;
 use crate::error::{Error, Result};
-use crate::id::StudyId;
+use crate::id::{StudyId, TrialId};
+use crate::seed_protocol::ReplicateFan;
 use crate::space::Open;
 use crate::storage::{OutboxRecord, SnapshotConsistency, Storage};
 use crate::study::{StudyConfig, StudySnapshot, StudyView};
+use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// A read-only snapshot of one study.
@@ -28,8 +32,8 @@ pub struct StudyReader {
     snapshot: StudySnapshot,
 }
 
-impl std::fmt::Debug for StudyReader {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for StudyReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StudyReader")
             .field("storage", &"<dyn Storage>")
             .field("id", &self.id)
@@ -44,7 +48,7 @@ impl StudyReader {
     ///
     /// See [`Storage::backing_paths`] for the unknown-provenance contract.
     #[must_use]
-    pub fn backing_paths(&self) -> Option<Vec<std::path::PathBuf>> {
+    pub fn backing_paths(&self) -> Option<Vec<PathBuf>> {
         self.storage.backing_paths()
     }
 
@@ -119,7 +123,7 @@ impl StudyReader {
     ///
     /// A backend read error, including [`Error::Unsupported`] when study
     /// attributes are unavailable.
-    pub fn user_attrs(&self) -> Result<crate::attrs::UserAttrs> {
+    pub fn user_attrs(&self) -> Result<UserAttrs> {
         self.storage.study_user_attrs(self.id)
     }
 
@@ -141,10 +145,7 @@ impl StudyReader {
     ///
     /// Reserved for source compatibility with the former direct storage read;
     /// the immutable snapshot lookup itself is infallible.
-    pub fn trial_fan(
-        &self,
-        trial: crate::id::TrialId,
-    ) -> Result<Option<crate::seed_protocol::ReplicateFan>> {
+    pub fn trial_fan(&self, trial: TrialId) -> Result<Option<ReplicateFan>> {
         Ok(self.snapshot.trial_fan(trial).cloned())
     }
 

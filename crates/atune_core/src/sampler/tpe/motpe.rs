@@ -5,7 +5,8 @@
 use super::model::Obs;
 use crate::direction::Direction;
 use crate::error::Result;
-use crate::pareto::Point;
+use crate::pareto;
+use crate::pareto::{Point, ViolationRank};
 use std::borrow::Borrow;
 
 /// Splits a multi-objective observation set by nondomination rank, with HSSP
@@ -33,16 +34,12 @@ pub(super) fn split_multi_objective<T: Borrow<Obs>>(
     let feasible_indices: Vec<usize> = completed_indices
         .iter()
         .copied()
-        .filter(|&index| {
-            observations[index].borrow().violation == crate::pareto::ViolationRank::ZERO
-        })
+        .filter(|&index| observations[index].borrow().violation == ViolationRank::ZERO)
         .collect();
     let mut infeasible_indices: Vec<usize> = completed_indices
         .iter()
         .copied()
-        .filter(|&index| {
-            observations[index].borrow().violation > crate::pareto::ViolationRank::ZERO
-        })
+        .filter(|&index| observations[index].borrow().violation > ViolationRank::ZERO)
         .collect();
     infeasible_indices.sort_by(|&a, &b| {
         observations[a]
@@ -125,7 +122,7 @@ fn select_feasible<T: Borrow<Obs>>(
         } else {
             let rows = front_losses(observations, feasible_indices, front);
             let reference = motpe_reference(&rows, dims);
-            for index in crate::pareto::hssp(&rows, take, &reference, &directions)? {
+            for index in pareto::hssp(&rows, take, &reference, &directions)? {
                 if let Some(&local_index) = front.get(index) {
                     selected[feasible_indices[local_index]] = true;
                 }
@@ -162,7 +159,7 @@ pub(super) fn leading_ranks(
         let mut front: Vec<usize> = Vec::new();
         for &candidate in &remaining {
             let dominates = |a: usize, b: usize| {
-                crate::pareto::constrained_dominates(points[a], points[b], directions)
+                pareto::constrained_dominates(points[a], points[b], directions)
             };
             if front.iter().any(|&member| dominates(member, candidate)) {
                 continue;

@@ -6,6 +6,9 @@ use super::{
     StudyConfig, StudyId, StudyObserver, TrialId, VecDeque, WorkerId,
 };
 use crate::storage::Storage;
+use crate::study::StopHandle;
+use crate::study::runtime::Renewals;
+use std::sync::atomic::AtomicBool;
 
 /// A study: storage, sampler, scheduler, clock and configuration, bound.
 ///
@@ -102,11 +105,11 @@ pub struct Study {
     /// Set when a writable load left recovery to a live claim owner, so the
     /// sampler and scheduler still hold their constructed state; the next
     /// `ask` restores the stored state first. Cleared by every restore.
-    pub(super) seams_unrestored: std::sync::atomic::AtomicBool,
+    pub(super) seams_unrestored: AtomicBool,
     /// The one worker renewing every live trial lease of this handle.
-    pub(super) renewals: crate::study::runtime::Renewals,
+    pub(super) renewals: Renewals,
     /// This handle's cooperative stop flag, checked first by every `ask`.
-    pub(super) stop: crate::study::StopHandle,
+    pub(super) stop: StopHandle,
     /// The objective value that ends this handle's search once a feasible
     /// best trial reaches it.
     pub(super) target: Option<f64>,

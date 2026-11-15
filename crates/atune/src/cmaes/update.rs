@@ -6,6 +6,7 @@ use super::{
 };
 #[cfg(doc)]
 use atune_core::sampler::Sampler;
+use std::mem;
 
 impl CmaesState {
     /// The generation update: rank, recombine, cumulate, adapt.
@@ -16,7 +17,7 @@ impl CmaesState {
     pub(super) fn advance_generation(&mut self) {
         let constants = self.constants();
         let dim = self.dim;
-        let mut ranked = std::mem::take(&mut self.population);
+        let mut ranked = mem::take(&mut self.population);
         // A stable sort on a total order: equal losses keep arrival order, so a
         // flat landscape ranks deterministically instead of by sort internals.
         ranked.sort_by(|a, b| a.loss.total_cmp(&b.loss));

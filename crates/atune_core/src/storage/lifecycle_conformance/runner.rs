@@ -1,11 +1,9 @@
 //! Aggregate runners for lifecycle conformance checks.
 
-use super::finalization;
-use super::ownership;
-use super::state_compatibility;
+use super::{finalization, ownership, state_compatibility};
 use crate::storage::Storage;
 
-/// Runs the -OUTBOX and finalized-state checks against a fresh backend.
+/// Runs the outbox and finalized-state checks against a fresh backend.
 pub fn run_outbox_all(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     finalization::check_outbox_atomic_intent(new_storage);
     finalization::check_outbox_fault_order_and_replay(new_storage);

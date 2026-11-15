@@ -16,8 +16,7 @@ use atune_core::seed_protocol::SeedProtocol;
 use atune_core::space::{Assignment, Scale};
 use atune_core::study::{Budget, Study, StudyBuilder, StudyConfig, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Where every replicate segment ends.
 const FINAL_STEP: u64 = 30;

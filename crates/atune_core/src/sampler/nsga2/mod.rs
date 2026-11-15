@@ -112,12 +112,11 @@ mod state;
 
 #[cfg(test)]
 use crate::sampler::genetic::Individual;
-pub use api::Nsga2;
 #[cfg(test)]
 use api::Params;
 pub use api::{
     DEFAULT_CROSSOVER_ETA, DEFAULT_MUTATION_ETA, DEFAULT_POPULATION_SIZE, DEFAULT_SWAPPING_PROB,
-    MAX_POPULATION_SIZE, MIN_POPULATION_SIZE,
+    MAX_POPULATION_SIZE, MIN_POPULATION_SIZE, Nsga2,
 };
 #[cfg(test)]
 use state::MAX_PENDING_JOBS;

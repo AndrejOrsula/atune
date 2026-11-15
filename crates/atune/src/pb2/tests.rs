@@ -12,6 +12,7 @@
 #![allow(clippy::float_cmp, reason = "unit tests compare exact constants")]
 
 use super::Pb2;
+use crate::gp;
 use crate::scheduler::{
     Decision, FanReportMode, PopulationReport, PopulationReportMode, RestartMode, Scheduler,
     TieBreak,
@@ -23,6 +24,7 @@ use atune_core::seed_protocol::SeedProtocol;
 use atune_core::space::{Distribution, ParamValue};
 use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -956,7 +958,7 @@ fn lineage_observation_uses_parent_value_at_fork_when_parent_keeps_running() {
 #[test]
 fn lineage_observations_keep_the_newest_window() {
     let window = super::MAX_OBSERVATIONS;
-    assert_eq!(window, crate::gp::MAX_TRAIN, "GP-EI's window");
+    assert_eq!(window, gp::MAX_TRAIN, "GP-EI's window");
     let mut v = view(Direction::Maximize);
     v.upsert(trajectory(0, &[(1, 0.0)], 0.1, None));
     // Children 1..=601 fork from the root: two report at each step from 2 to
@@ -1173,5 +1175,5 @@ fn a_population_batch_fits_the_gp_once() {
             .all(|decision| matches!(decision.decision, Decision::Fork { .. })),
         "{decisions:?}"
     );
-    assert_eq!(super::FITS.with(std::cell::Cell::get), 1);
+    assert_eq!(super::FITS.with(Cell::get), 1);
 }

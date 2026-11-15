@@ -22,12 +22,12 @@
 
 #![expect(clippy::float_cmp, reason = "tests compare exact constants")]
 
-use super::helpers;
 use super::linalg::{self, MAX_CONDITION};
 use super::{
     Cmaes, Config, Constants, MAX_DIMENSION, MAX_POPULATION, MIN_POPULATION, STATE_KIND,
-    STATE_VERSION, Settings, box_muller, default_population_size, is_continuous,
+    STATE_VERSION, Settings, box_muller, default_population_size, helpers, is_continuous,
 };
+use crate::cmaes::state::Scored;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::sampler::Sampler;
 use atune_core::seed;
@@ -35,6 +35,8 @@ use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSc
 use atune_core::storage::StateBlob;
 use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
+use std::f64::consts;
+use std::thread;
 
 // ---- helpers ------------------------------------------------------------
 
@@ -318,7 +320,7 @@ fn a_known_covariance_gives_the_known_basis_and_scales() {
     assert!(e.repaired.is_none(), "a healthy spectrum is left alone");
     assert!((e.scales[0] - 1.0_f64.sqrt()).abs() < 1e-12);
     assert!((e.scales[1] - 3.0_f64.sqrt()).abs() < 1e-12);
-    let root_half = std::f64::consts::FRAC_1_SQRT_2;
+    let root_half = consts::FRAC_1_SQRT_2;
     // Column 0 is ±(1, −1)/√2, column 1 is ±(1, 1)/√2 (sign is arbitrary).
     assert!((linalg::at(&e.basis, 2, 0, 0).abs() - root_half).abs() < 1e-12);
     assert!(
@@ -1839,7 +1841,7 @@ fn the_sanitizer_scrubs_a_poisoned_state() {
     state.p_sigma = vec![0.0, f64::NEG_INFINITY];
     state.cov = vec![f64::NAN, 0.0, 0.0, 1.0];
     state.scales = vec![0.0, f64::NAN];
-    state.population = vec![super::state::Scored {
+    state.population = vec![Scored {
         loss: f64::NAN,
         x: vec![0.1, 0.2],
     }];
@@ -1998,7 +2000,7 @@ fn corruptions() -> Vec<Corruption> {
             "scored offspring",
             Box::new(|s: &mut super::CmaesState| {
                 s.population = vec![
-                    super::state::Scored {
+                    Scored {
                         loss: 1.0,
                         x: vec![0.5, 0.5],
                     };
@@ -2160,7 +2162,7 @@ fn a_trial_that_evaluated_other_parameters_is_not_scored() {
     }
     assert_eq!(cmaes.generation().unwrap(), 0, "no offspring may be scored");
     let state = cmaes.state.lock().unwrap();
-    assert_eq!(state.population, [] as [crate::cmaes::state::Scored; 0]);
+    assert_eq!(state.population, [] as [Scored; 0]);
     assert!(state.pending.is_empty(), "every job is still released");
 }
 
@@ -2180,7 +2182,7 @@ fn an_unusable_trial_still_releases_its_offspring() {
     }
     let state = cmaes.state.lock().unwrap();
     assert!(state.pending.is_empty(), "{} leaked", state.pending.len());
-    assert_eq!(state.population, [] as [crate::cmaes::state::Scored; 0]);
+    assert_eq!(state.population, [] as [Scored; 0]);
 }
 
 /// At the in-flight cap the sampler refuses the draw rather than forgetting an
@@ -2535,7 +2537,7 @@ fn poisoned_state_is_reported_by_getters_and_after_trial() {
     use atune_core::error::Error;
 
     let cmaes = legacy();
-    std::thread::scope(|scope| {
+    thread::scope(|scope| {
         scope
             .spawn(|| {
                 let _state = cmaes.state.lock().unwrap();

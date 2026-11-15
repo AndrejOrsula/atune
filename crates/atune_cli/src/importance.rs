@@ -12,6 +12,7 @@
 use crate::cli::ImportanceArgs;
 use crate::common::{self, CliResult};
 use crate::summary;
+use atune::importance;
 
 /// Runs `atune importance`.
 ///
@@ -27,7 +28,7 @@ use crate::summary;
 /// on a backend fault or an out-of-range `--objective`.
 pub(crate) fn importance(args: &ImportanceArgs) -> CliResult<()> {
     let study = common::load_study_read_only(&args.study, &args.journal)?;
-    let raw = atune::importance::param_importances_snapshot(study.snapshot(), args.objective)?;
+    let raw = importance::param_importances_snapshot(study.snapshot(), args.objective)?;
     let importances = if args.raw {
         raw
     } else {

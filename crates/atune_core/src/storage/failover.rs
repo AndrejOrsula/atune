@@ -9,6 +9,9 @@ use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, WorkerId};
 use crate::telemetry::{self, Metric, OperationId, Outcome};
 use crate::trial::{FrozenTrial, TrialDelta, TrialState, TrialTemplate};
+use core::borrow::Borrow;
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
@@ -399,7 +402,7 @@ pub fn fail_over_stale(
 }
 
 #[cfg(test)]
-std::thread_local! { static FAIL_REPLACEMENT_OF: std::cell::Cell<Option<TrialId>> = const { std::cell::Cell::new(None) }; }
+std::thread_local! { static FAIL_REPLACEMENT_OF: Cell<Option<TrialId>> = const { Cell::new(None) }; }
 
 /// The steps after `trial`'s stale failure committed: forget its probe and
 /// create its replacement when `requeue` is on.
@@ -417,7 +420,7 @@ fn finish_fail_over(
         return Ok(None);
     }
     #[cfg(test)]
-    if FAIL_REPLACEMENT_OF.with(std::cell::Cell::get) == Some(trial.id) {
+    if FAIL_REPLACEMENT_OF.with(Cell::get) == Some(trial.id) {
         return Err(Error::Storage(
             "injected: create_replacement faulted".into(),
         ));
@@ -656,7 +659,7 @@ fn latest_terminal_sequences(deltas: &[TrialDelta]) -> BTreeMap<TrialId, u64> {
 }
 
 /// The delta with the highest sequence number for each trial.
-fn newest_per_trial<D: core::borrow::Borrow<TrialDelta>>(
+fn newest_per_trial<D: Borrow<TrialDelta>>(
     deltas: impl IntoIterator<Item = D>,
 ) -> BTreeMap<TrialId, D> {
     let mut latest = BTreeMap::<TrialId, D>::new();
@@ -675,23 +678,29 @@ fn newest_per_trial<D: core::borrow::Borrow<TrialDelta>>(
 #[cfg(test)]
 mod tests {
     use super::{FailedOver, FailoverPolicy, fail_over_stale, latest_snapshots};
-    use crate::id::WorkerId;
+    use crate::error;
+    use crate::id::{StudyId, TrialId, WorkerId};
     use crate::space::{Assignment, ParamValue};
     use crate::storage::{
-        ClaimRequest, ClaimTarget, FailStaleRequest, FinalizationIntent, MemStorage,
+        ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FinalizationIntent, MemStorage,
         OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPhase, RenewRequest, ReplacementSpec,
         ReservationOutcome, ReserveAndCreateRequest, Storage, TrialOwnerToken,
     };
     use crate::study::StudyConfig;
+    use crate::telemetry::tests;
     use crate::trial::{TrialDelta, TrialState, TrialTemplate};
+    use std::fmt;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Record};
+    use tracing::{span, subscriber};
 
     fn running(
         storage: &MemStorage,
-        study: crate::id::StudyId,
+        study: StudyId,
         template: Option<TrialTemplate>,
         worker: WorkerId,
         heartbeat: u64,
-    ) -> crate::id::TrialId {
+    ) -> TrialId {
         let lifecycle = storage.trial_lifecycle().unwrap();
         let mut request = ReserveAndCreateRequest::new(study, None);
         if let Some(template) = template {
@@ -813,16 +822,12 @@ mod tests {
             &FailoverPolicy::new(1, WorkerId::new(7)).with_requeue(true),
         )
         .unwrap_err();
-        assert!(matches!(error, crate::error::Error::Unsupported(_)));
+        assert!(matches!(error, error::Error::Unsupported(_)));
         let frozen = storage.get_trial(trial).unwrap();
         assert_eq!(frozen.state, TrialState::Running);
         assert_eq!(frozen.error, None);
         assert_eq!(
-            storage
-                .sync(study, crate::storage::Cursor::BEGIN)
-                .unwrap()
-                .0
-                .len(),
+            storage.sync(study, Cursor::BEGIN).unwrap().0.len(),
             1,
             "fail-closed refusal creates no replacement or partial error write"
         );
@@ -866,7 +871,7 @@ mod tests {
                 .unwrap()
         );
         let error = fail_over_stale(&storage, study, 1, &policy).unwrap_err();
-        assert!(matches!(error, crate::error::Error::Unsupported(_)));
+        assert!(matches!(error, error::Error::Unsupported(_)));
         assert_eq!(
             storage.get_trial(managed).unwrap().state,
             TrialState::Running
@@ -880,11 +885,7 @@ mod tests {
         assert_eq!(outboxes.len(), 1);
         assert_eq!(outboxes[0].completed_effects, [] as [OutboxEffectKey; 0]);
         assert_eq!(
-            storage
-                .sync(study, crate::storage::Cursor::BEGIN)
-                .unwrap()
-                .0
-                .len(),
+            storage.sync(study, Cursor::BEGIN).unwrap().0.len(),
             3,
             "preflight refusal creates neither terminal nor replacement deltas"
         );
@@ -1004,16 +1005,16 @@ mod tests {
             trial: Option<u64>,
         }
 
-        impl tracing::field::Visit for Row {
-            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        impl Visit for Row {
+            fn record_debug(&mut self, _: &Field, _: &dyn fmt::Debug) {}
 
-            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            fn record_str(&mut self, field: &Field, value: &str) {
                 if field.name() == "event" && value == "stale_trial_failed_over" {
                     self.event = true;
                 }
             }
 
-            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            fn record_u64(&mut self, field: &Field, value: u64) {
                 if field.name() == "trial_id" {
                     self.trial = Some(value);
                 }
@@ -1025,13 +1026,13 @@ mod tests {
                 metadata.target() == "atune_core::storage"
             }
 
-            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
+            fn new_span(&self, _: &Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
             }
 
-            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record(&self, _: &span::Id, _: &Record<'_>) {}
 
-            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
 
             fn event(&self, event: &tracing::Event<'_>) {
                 let mut row = Row::default();
@@ -1044,12 +1045,12 @@ mod tests {
                 }
             }
 
-            fn enter(&self, _: &tracing::span::Id) {}
+            fn enter(&self, _: &span::Id) {}
 
-            fn exit(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &span::Id) {}
         }
 
-        crate::telemetry::tests::open_global_gates();
+        tests::open_global_gates();
         let storage = MemStorage::new();
         let study = storage.create_study(StudyConfig::new("failover")).unwrap();
         let first = running(&storage, study, None, WorkerId::new(2), 0);
@@ -1064,9 +1065,8 @@ mod tests {
         let logged = Arc::clone(&events.0);
         let disarm = Disarm;
         super::FAIL_REPLACEMENT_OF.with(|fail| fail.set(Some(second)));
-        let swept = tracing::subscriber::with_default(events, || {
-            fail_over_stale(&storage, study, 1_000, &policy)
-        });
+        let swept =
+            subscriber::with_default(events, || fail_over_stale(&storage, study, 1_000, &policy));
         drop(disarm);
         let _ = swept.expect_err("the injected fault must reach the caller");
         assert_eq!(*logged.lock().unwrap(), [first.get(), second.get()]);
@@ -1075,7 +1075,7 @@ mod tests {
         }
 
         fail_over_stale(&storage, study, 2_000, &policy).unwrap();
-        let (history, _) = storage.sync(study, crate::storage::Cursor::BEGIN).unwrap();
+        let (history, _) = storage.sync(study, Cursor::BEGIN).unwrap();
         let replacements = latest_snapshots(history)
             .into_iter()
             .filter(|trial| trial.state == TrialState::Waiting)

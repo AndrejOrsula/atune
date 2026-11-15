@@ -3,7 +3,7 @@
 use super::support;
 use crate::clock::ManualClock;
 use crate::error::Result;
-use crate::objective::{Outcome, TrialCtx};
+use crate::objective::{Objective, Outcome, TrialCtx};
 use crate::scheduler::{Decision, NopScheduler, Scheduler, ScriptedSchedulerCapability};
 use crate::space::Scale;
 use crate::storage::{MemStorage, Storage};
@@ -35,10 +35,9 @@ fn both_entry_points_agree_and_a_closure_needs_no_annotation() {
             .unwrap();
 
         if use_trait_object {
-            let objective: &dyn crate::objective::Objective =
-                &|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
-                    Ok(ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?.into())
-                };
+            let objective: &dyn Objective = &|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+                Ok(ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?.into())
+            };
             study.optimize_with(objective).unwrap();
         } else {
             // Note the bare `ctx` — this line is the regression test.

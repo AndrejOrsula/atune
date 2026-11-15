@@ -12,7 +12,10 @@
 //! or recursing. Source length, nesting depth, and stack depth are capped, so a
 //! hostile query string cannot exhaust the page.
 
+use core::f64::consts;
 use core::fmt;
+use core::str::FromStr;
+use std::error;
 
 /// The longest accepted source, in bytes.
 pub const MAX_LEN: usize = 4096;
@@ -65,7 +68,7 @@ impl fmt::Display for ParseError {
     }
 }
 
-impl std::error::Error for ParseError {}
+impl error::Error for ParseError {}
 
 /// One instruction of a compiled formula.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -513,8 +516,8 @@ impl Parser {
         match name {
             "x" => return self.emit(Op::X),
             "y" => return self.emit(Op::Y),
-            "pi" => return self.emit(Op::Const(core::f64::consts::PI)),
-            "e" => return self.emit(Op::Const(core::f64::consts::E)),
+            "pi" => return self.emit(Op::Const(consts::PI)),
+            "e" => return self.emit(Op::Const(consts::E)),
             _ => {}
         }
         let Some(function) = function(name) else {
@@ -667,7 +670,7 @@ impl Formula {
     }
 }
 
-impl core::str::FromStr for Formula {
+impl FromStr for Formula {
     type Err = ParseError;
 
     fn from_str(source: &str) -> Result<Self, Self::Err> {

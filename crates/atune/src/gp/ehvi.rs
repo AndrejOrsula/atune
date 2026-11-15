@@ -30,6 +30,8 @@
 use super::linalg;
 use atune_core::seed;
 use rand::RngExt;
+use std::f64::consts;
+use std::{cmp, iter};
 
 /// Optuna's `_EPS` floor on each box side, which keeps `ln` finite.
 const EPS: f64 = 1e-12;
@@ -80,7 +82,7 @@ impl NonDominatedBoxes {
                 .zip(b.iter())
                 .map(|(x, y)| x.total_cmp(y))
                 .find(|o| o.is_ne())
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .unwrap_or(cmp::Ordering::Equal)
         });
         front.dedup();
         let front: Vec<Vec<f64>> = front
@@ -92,10 +94,9 @@ impl NonDominatedBoxes {
         // Grid coordinates per objective: the reference and every front value.
         let coords: Vec<Vec<f64>> = (0..m)
             .map(|obj| {
-                let mut axis: Vec<f64> =
-                    std::iter::once(reference.get(obj).copied().unwrap_or(0.0))
-                        .chain(front.iter().filter_map(|p| p.get(obj).copied()))
-                        .collect();
+                let mut axis: Vec<f64> = iter::once(reference.get(obj).copied().unwrap_or(0.0))
+                    .chain(front.iter().filter_map(|p| p.get(obj).copied()))
+                    .collect();
                 axis.sort_by(f64::total_cmp);
                 axis.dedup();
                 axis
@@ -231,7 +232,7 @@ pub(crate) fn base_samples(seed: u64, n_objectives: usize) -> Vec<Vec<f64>> {
                     // Box–Muller; `1 − u` keeps the logarithm's argument in (0, 1].
                     let u1 = 1.0 - rng.random::<f64>();
                     let u2 = rng.random::<f64>();
-                    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+                    (-2.0 * u1.ln()).sqrt() * (consts::TAU * u2).cos()
                 })
                 .collect()
         })

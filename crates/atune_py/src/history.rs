@@ -11,10 +11,12 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::constraints::{self, KEYS_ATTR};
-use crate::convert;
-use crate::dto;
 use crate::errors::{self, AtuneError};
 use crate::frozen::FrozenTrial;
+use crate::{convert, dto};
+use atune_facade::atune_core::attrs;
+use atune_facade::space::{ParamSpec, SpaceSchema};
+use atune_facade::{storage, trial};
 
 fn required<'py>(dict: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
     dict.get_item(key)?
@@ -83,20 +85,18 @@ pub(crate) fn distribution_from_py(value: &Bound<'_, PyAny>) -> PyResult<Distrib
 }
 
 /// An insertion-ordered description dict as a fixed core space.
-pub(crate) fn space_from_py(
-    search_space: &Bound<'_, PyDict>,
-) -> PyResult<atune_facade::space::SpaceSchema> {
+pub(crate) fn space_from_py(search_space: &Bound<'_, PyDict>) -> PyResult<SpaceSchema> {
     let mut specs = Vec::with_capacity(search_space.len());
     for (name, description) in search_space {
         specs.push(
-            atune_facade::space::ParamSpec::try_new(
+            ParamSpec::try_new(
                 name.extract::<String>()?,
                 distribution_from_py(&description)?,
             )
             .map_err(errors::err_to_py)?,
         );
     }
-    atune_facade::space::SpaceSchema::try_new(specs).map_err(errors::err_to_py)
+    SpaceSchema::try_new(specs).map_err(errors::err_to_py)
 }
 
 pub(crate) fn parameter_from_py(
@@ -120,15 +120,112 @@ pub(crate) fn parameter_from_py(
     Ok(value)
 }
 
+/// The explicit objective vector a created terminal record may carry.
+fn terminal_values(
+    state: TrialState,
+    value: Option<f64>,
+    values: Option<Vec<f64>>,
+) -> PyResult<Option<Vec<f64>>> {
+    if !matches!(
+        state,
+        TrialState::Complete | TrialState::Pruned | TrialState::Failed
+    ) {
+        return Err(AtuneError::new_err(
+            "create_trial supports only complete, pruned, and failed terminal states",
+        ));
+    }
+    if value.is_some() && values.is_some() {
+        return Err(AtuneError::new_err(
+            "value= and values= are mutually exclusive",
+        ));
+    }
+    let values = value.map(|v| vec![v]).or(values);
+    let usable = |values: &[f64]| !values.is_empty() && !values.iter().any(|v| v.is_nan());
+    match (state, values.as_deref()) {
+        (TrialState::Complete, v) if !v.is_some_and(usable) => Err(AtuneError::new_err(
+            "a complete trial requires nonempty, non-NaN values",
+        )),
+        (TrialState::Pruned, Some(v)) if !usable(v) => Err(AtuneError::new_err(
+            "a pruned trial's explicit values must be nonempty, non-NaN",
+        )),
+        (TrialState::Failed, Some(_)) => Err(AtuneError::new_err(
+            "failed trials cannot carry explicit values",
+        )),
+        _ => Ok(values),
+    }
+}
+
+/// Fills distributions, then parameters checked against them; keys must match.
+fn fill_params(
+    trial: &mut trial::FrozenTrial,
+    params: Option<&Bound<'_, PyDict>>,
+    distributions: Option<&Bound<'_, PyDict>>,
+) -> PyResult<()> {
+    if let Some(distributions) = distributions {
+        for spec in &space_from_py(distributions)? {
+            trial
+                .distributions
+                .insert(spec.name().to_owned(), spec.distribution().clone());
+        }
+    }
+    let parameter_entries = params.into_iter().flatten();
+    for (name, value) in parameter_entries {
+        let name: String = name.extract()?;
+        let distribution = trial.distributions.get(&name).ok_or_else(|| {
+            AtuneError::new_err(format!("parameter {name:?} has no distribution"))
+        })?;
+        trial
+            .params
+            .insert(name, parameter_from_py(&value, distribution)?);
+    }
+    if trial.params.len() != trial.distributions.len() {
+        return Err(AtuneError::new_err(
+            "params and distributions must have identical keys",
+        ));
+    }
+    Ok(())
+}
+
+/// Step-ordered single-value intermediate reports from a `{step: value}` dict.
+fn intermediates_from_py(intermediates: &Bound<'_, PyDict>) -> PyResult<Vec<(u64, Vec<f64>)>> {
+    let mut sorted = BTreeMap::new();
+    for (step, value) in intermediates {
+        sorted.insert(step.extract::<u64>()?, vec![value.extract::<f64>()?]);
+    }
+    Ok(sorted.into_iter().collect())
+}
+
+/// Fills JSON user attributes, refusing the binding-owned constraint-key slot.
+fn fill_user_attrs(
+    trial: &mut trial::FrozenTrial,
+    user_attrs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<()> {
+    let Some(attrs) = user_attrs else {
+        return Ok(());
+    };
+    for (key, value) in attrs {
+        let key: String = key.extract()?;
+        attrs::validate_user_attr_key(&key).map_err(errors::err_to_py)?;
+        if key == KEYS_ATTR {
+            return Err(AtuneError::new_err(
+                "atune_py.constraint_keys is binding-owned metadata",
+            ));
+        }
+        trial.user_attrs.insert(key, dto::json_from_py(&value)?);
+    }
+    Ok(())
+}
+
 /// Creates immutable terminal history without evaluating an objective.
 ///
 /// `value` and `values` are mutually exclusive. Complete trials require a
 /// nonempty, non-NaN objective vector. `params` and `distributions` must have
 /// identical keys; distributions use atune description dicts, not Optuna
 /// objects. Named `constraints` are finite and use numeric-then-lexical order.
-/// Only complete, pruned, and failed states are supported. A pruned value is
-/// derived from the last intermediate; explicit values on pruned/failed
-/// records are refused. User attributes are JSON-compatible; there is no
+/// Only complete, pruned, and failed states are supported. A pruned trial
+/// keeps explicit values, checked as a complete trial's are; without
+/// them its value is derived from the last intermediate. A failed record
+/// refuses values. User attributes are JSON-compatible; there is no
 /// `system_attrs` junk drawer. The detached number is -1; adding assigns new
 /// destination numbers and timestamps. The returned object stays immutable.
 #[pyfunction]
@@ -150,86 +247,17 @@ pub(crate) fn create_trial(
     use atune_facade::clock::Clock;
 
     let state = convert::state_from_str(state)?;
-    if !matches!(
-        state,
-        TrialState::Complete | TrialState::Pruned | TrialState::Failed
-    ) {
-        return Err(AtuneError::new_err(
-            "create_trial supports only complete, pruned, and failed terminal states",
-        ));
-    }
-    if value.is_some() && values.is_some() {
-        return Err(AtuneError::new_err(
-            "value= and values= are mutually exclusive",
-        ));
-    }
-    let values = value.map(|v| vec![v]).or(values);
-    if state == TrialState::Complete {
-        if values
-            .as_ref()
-            .is_none_or(|v| v.is_empty() || v.iter().any(|v| v.is_nan()))
-        {
-            return Err(AtuneError::new_err(
-                "a complete trial requires nonempty, non-NaN values",
-            ));
-        }
-    } else if values.is_some() {
-        return Err(AtuneError::new_err(
-            "pruned/failed trials cannot carry explicit values; pruned values come from intermediate_values",
-        ));
-    }
+    let values = terminal_values(state, value, values)?;
     let now = SystemClock::new().now_millis();
-    let mut trial = atune_facade::trial::FrozenTrial::new(
-        TrialId::new(0),
-        TrialNumber::new(0),
-        StudyId::new(0),
-        now,
-    );
+    let mut trial =
+        trial::FrozenTrial::new(TrialId::new(0), TrialNumber::new(0), StudyId::new(0), now);
     trial.state = state;
     trial.values = values;
     trial.finished_at_millis = Some(now);
-    if let Some(distributions) = distributions {
-        for spec in &space_from_py(distributions)? {
-            trial
-                .distributions
-                .insert(spec.name().to_owned(), spec.distribution().clone());
-        }
-    }
-    if let Some(params) = params {
-        for (name, value) in params {
-            let name: String = name.extract()?;
-            let distribution = trial.distributions.get(&name).ok_or_else(|| {
-                AtuneError::new_err(format!("parameter {name:?} has no distribution"))
-            })?;
-            trial
-                .params
-                .insert(name, parameter_from_py(&value, distribution)?);
-        }
-    }
-    if trial.params.len() != trial.distributions.len() {
-        return Err(AtuneError::new_err(
-            "params and distributions must have identical keys",
-        ));
-    }
-    if let Some(attrs) = user_attrs {
-        for (key, value) in attrs {
-            let key: String = key.extract()?;
-            atune_facade::atune_core::attrs::validate_user_attr_key(&key)
-                .map_err(errors::err_to_py)?;
-            if key == KEYS_ATTR {
-                return Err(AtuneError::new_err(
-                    "atune_py.constraint_keys is binding-owned metadata",
-                ));
-            }
-            trial.user_attrs.insert(key, dto::json_from_py(&value)?);
-        }
-    }
+    fill_params(&mut trial, params, distributions)?;
+    fill_user_attrs(&mut trial, user_attrs)?;
     if let Some(intermediates) = intermediate_values {
-        let mut sorted = BTreeMap::new();
-        for (step, value) in intermediates {
-            sorted.insert(step.extract::<u64>()?, vec![value.extract::<f64>()?]);
-        }
-        trial.intermediates = sorted.into_iter().collect();
+        trial.intermediates = intermediates_from_py(intermediates)?;
     }
     let (keys, values) = constraints::ordered(&constraints::from_dict(constraints)?);
     if !keys.is_empty() {
@@ -243,7 +271,7 @@ pub(crate) fn create_trial(
 
 /// Named schema retained on a copied Python trial, or positional decimal keys
 /// for a canonical Rust/imported vector that carries no Python names.
-pub(crate) fn constraint_keys(trial: &atune_facade::trial::FrozenTrial) -> PyResult<Vec<String>> {
+pub(crate) fn constraint_keys(trial: &trial::FrozenTrial) -> PyResult<Vec<String>> {
     let keys = match trial.user_attrs.get(KEYS_ATTR) {
         Some(value) => serde_json::from_value::<Vec<String>>(value.clone())
             .map_err(|_| AtuneError::new_err("invalid trial constraint-key metadata"))?,
@@ -265,21 +293,23 @@ pub(crate) fn constraint_keys(trial: &atune_facade::trial::FrozenTrial) -> PyRes
 pub(crate) fn append(
     storage: &dyn Storage,
     study: StudyId,
-    trial: &atune_facade::trial::FrozenTrial,
+    trial: &trial::FrozenTrial,
 ) -> atune_facade::Result<()> {
-    atune_facade::storage::append_terminal_trial(storage, study, trial, &SystemClock::new())
+    storage::append_terminal_trial(storage, study, trial, &SystemClock::new())
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::TempDir;
     use pyo3::prelude::*;
     use pyo3::types::PyModule;
+    use std::ffi::CString;
 
     /// `add_trial`/`add_trials` through the real module on memory and journal
     /// storage: numbering, states, side data, durability, sequential batches.
     #[test]
     fn add_trials_appends_terminal_history() {
-        let dir = crate::test_support::TempDir::new("py-history");
+        let dir = TempDir::new("py-history");
         let journal = dir.join("h.atj");
         crate::init_python();
         for storage in [":memory:".to_owned(), journal.display().to_string()] {
@@ -313,7 +343,7 @@ else:
 assert len(batch.trials) == 1
 "#
             );
-            let code = std::ffi::CString::new(code).unwrap();
+            let code = CString::new(code).unwrap();
             Python::attach(|py| {
                 PyModule::from_code(py, &code, c"history_test.py", c"history_test")
                     .unwrap_or_else(|error| panic!("python raised:\n{error}"));

@@ -68,7 +68,7 @@ use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::space::{Distribution, ParamValue};
 use atune_core::storage::lifecycle::{
     AbandonRequest, ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutation,
-    FencedMutationRequest, FinalizedStateRequest, ParamWrite, RenewRequest,
+    FencedMutationRequest, FinalizedStateRequest, LeaseObservation, ParamWrite, RenewRequest,
     ReserveAndCreateRequest, TerminalOutcome, TerminalRequest, TrialOwnerToken, TrialReservation,
 };
 use atune_core::storage::{
@@ -84,6 +84,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
+use std::{fmt, fs};
 use support::TempDir;
 
 // =========================================================================
@@ -326,7 +327,7 @@ fn outcome<T>(result: Result<T, Error>, ok: impl FnOnce(T) -> Outcome) -> Outcom
 
 /// [`outcome`] for the lifecycle returns, which have no shared shape to project
 /// onto — see [`Outcome::Rendered`].
-fn rendered<T: std::fmt::Debug>(result: Result<T, Error>) -> Outcome {
+fn rendered<T: fmt::Debug>(result: Result<T, Error>) -> Outcome {
     match result {
         Ok(value) => Outcome::Rendered(format!("{value:?}")),
         Err(error) => Outcome::Err(label(&error)),
@@ -796,7 +797,7 @@ fn a_snapshot_cannot_drop_a_leased_trials_worker_by_renaming_its_json_key() -> R
     assert_eq!(reopened.get_trial(trial)?.worker, Some(worker));
     drop(reopened);
 
-    let original = std::fs::read(&snapshot_path).expect("read snapshot for corruption");
+    let original = fs::read(&snapshot_path).expect("read snapshot for corruption");
     let original_text = String::from_utf8(original).expect("snapshot is UTF-8 JSON");
     assert_eq!(
         original_text.matches(FIELD).count(),
@@ -821,7 +822,7 @@ fn a_snapshot_cannot_drop_a_leased_trials_worker_by_renaming_its_json_key() -> R
         1,
         "the corrupted snapshot must differ by exactly one byte"
     );
-    std::fs::write(&snapshot_path, corrupted_text.as_bytes()).expect("write corrupted snapshot");
+    fs::write(&snapshot_path, corrupted_text.as_bytes()).expect("write corrupted snapshot");
 
     match reopen(&path, &clock) {
         Err(Error::Storage(_)) => {}
@@ -829,7 +830,7 @@ fn a_snapshot_cannot_drop_a_leased_trials_worker_by_renaming_its_json_key() -> R
         Ok(_) => panic!("corrupt snapshot opened with a lease owner and no trial worker"),
     }
     assert_eq!(
-        std::fs::read(&snapshot_path).expect("read refused snapshot"),
+        fs::read(&snapshot_path).expect("read refused snapshot"),
         corrupted_text.as_bytes(),
         "a refused open must preserve the damaged snapshot for repair"
     );
@@ -1052,7 +1053,7 @@ proptest! {
             let span = full.len() - header_len + 1;
             let at = header_len + usize::from(*cut) * span / (usize::from(u16::MAX) + 1);
             let cut_path = work.join(&format!("cut-{nth}.jsonl"));
-            std::fs::write(&cut_path, &full[..at])?;
+            fs::write(&cut_path, &full[..at])?;
 
             let recovered = reopen(&cut_path, &clock)
                 .map_err(|err| TestCaseError::fail(format!(
@@ -1076,8 +1077,8 @@ proptest! {
                 "replaying the same cut file twice gave two different studies"
             );
             drop(again);
-            let _ = std::fs::remove_file(&cut_path);
-            let _ = std::fs::remove_file(work.join(&format!("cut-{nth}.jsonl.lock")));
+            let _ = fs::remove_file(&cut_path);
+            let _ = fs::remove_file(work.join(&format!("cut-{nth}.jsonl.lock")));
         }
     }
 
@@ -1146,8 +1147,8 @@ proptest! {
         let snapshot_path = journal.snapshot_path().to_path_buf();
         drop(journal);
 
-        let log = std::fs::read(&path)?;
-        let sidecar = std::fs::read(&snapshot_path).ok();
+        let log = fs::read(&path)?;
+        let sidecar = fs::read(&snapshot_path).ok();
 
         let work = TempDir::new("corrupt-work");
         for (nth, (offset, byte, hit_sidecar)) in faults.iter().enumerate() {
@@ -1177,12 +1178,12 @@ proptest! {
             let case_snapshot = work.join(&format!("case-{nth}.jsonl.snapshot"));
             journal_support::copy_data(&path, &case_log);
             if target_sidecar {
-                std::fs::write(&case_log, &log)?;
-                std::fs::write(&case_snapshot, &corrupted)?;
+                fs::write(&case_log, &log)?;
+                fs::write(&case_snapshot, &corrupted)?;
             } else {
-                std::fs::write(&case_log, &corrupted)?;
+                fs::write(&case_log, &corrupted)?;
                 if let Some(sidecar) = &sidecar {
-                    std::fs::write(&case_snapshot, sidecar)?;
+                    fs::write(&case_snapshot, sidecar)?;
                 }
             }
 
@@ -1206,9 +1207,9 @@ proptest! {
                     // refused would find it altered by the very call that told
                     // them it was broken, and hand repair would be impossible.
                     let on_disk = if target_sidecar {
-                        std::fs::read(&case_snapshot)?
+                        fs::read(&case_snapshot)?
                     } else {
-                        std::fs::read(&case_log)?
+                        fs::read(&case_log)?
                     };
                     prop_assert_eq!(
                         on_disk,
@@ -1237,9 +1238,9 @@ proptest! {
                     }
                 }
             }
-            let _ = std::fs::remove_file(&case_log);
-            let _ = std::fs::remove_file(&case_snapshot);
-            let _ = std::fs::remove_file(work.join(&format!("case-{nth}.jsonl.lock")));
+            let _ = fs::remove_file(&case_log);
+            let _ = fs::remove_file(&case_snapshot);
+            let _ = fs::remove_file(work.join(&format!("case-{nth}.jsonl.lock")));
         }
     }
 }
@@ -1654,7 +1655,7 @@ fn apply_life(storage: &dyn Storage, ctx: &mut LifeCtx, op: &LifeOp) -> Outcome 
             // A forged observation is a lost race, which must commit nothing —
             // the other half of the conditional's contract.
             let observation = if forge {
-                atune_core::storage::lifecycle::LeaseObservation::new(
+                LeaseObservation::new(
                     observation.trial_id(),
                     observation.state(),
                     observation.owner(),

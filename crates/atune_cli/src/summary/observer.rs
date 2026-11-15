@@ -1,5 +1,4 @@
-use core::fmt::Write as _;
-
+use crate::common;
 use atune::storage::{OutboxRecord, SnapshotConsistency};
 
 /// Formats one pending outbox record for text/UI renderers. Effect ids are
@@ -54,6 +53,7 @@ pub(crate) fn observer_status_text(
     consistency: SnapshotConsistency,
     pending: &[OutboxRecord],
 ) -> String {
+    use core::fmt::Write as _;
     let mut output = String::new();
     for line in observer_status_lines(consistency, pending) {
         let _ = writeln!(output, "observer: {line}");
@@ -65,6 +65,6 @@ pub(crate) fn observer_status_text(
 /// stdout and exported files unchanged.
 pub(crate) fn emit_observer_status(consistency: SnapshotConsistency, pending: &[OutboxRecord]) {
     for line in observer_status_lines(consistency, pending) {
-        crate::common::write_stderr_line(&format!("atune observer: {line}"));
+        common::write_stderr_line(&format!("atune observer: {line}"));
     }
 }

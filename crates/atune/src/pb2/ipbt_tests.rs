@@ -6,8 +6,11 @@ use super::{
     SpaceSchema, StateBlob, Stream, TrainingRow, improvement_means, rounded_count,
     sample_standardize,
 };
+use crate::gp::linalg;
+use atune_core::seed;
 use atune_core::space::{ParamSpec, ParamValue};
 use rand::RngExt;
+use std::f64::consts;
 
 fn space() -> SpaceSchema {
     SpaceSchema::try_new([ParamSpec::try_new(
@@ -102,8 +105,7 @@ fn initial_survivors_and_exploit_are_exact() {
     let params: Vec<Assignment> = (0..16).map(|i| p.params(i).unwrap().clone()).collect();
     for slot in 0..16 {
         p.report_start(slot, -1.0).unwrap();
-        p.report(slot, crate::gp::linalg::count_as_f64(slot), true)
-            .unwrap();
+        p.report(slot, linalg::count_as_f64(slot), true).unwrap();
     }
     let actions = p.decide().unwrap();
     let retired: Vec<usize> = actions
@@ -150,8 +152,7 @@ fn report_protocol_and_inactive_slots() {
     let _ = p.report(0, 0.0, true).unwrap_err();
     for slot in 1..16 {
         p.report_start(slot, 0.0).unwrap();
-        p.report(slot, crate::gp::linalg::count_as_f64(slot), true)
-            .unwrap();
+        p.report(slot, linalg::count_as_f64(slot), true).unwrap();
     }
     p.decide().unwrap();
     let _ = p.report(0, 0.0, true).unwrap_err();
@@ -170,7 +171,7 @@ fn last_two_steps_and_once_only_floor_split() {
     let mut steps = Vec::new();
     while let Some(round) = p.round() {
         steps.push(round.step);
-        drive(&mut p, crate::gp::linalg::count_as_f64(steps.len()));
+        drive(&mut p, linalg::count_as_f64(steps.len()));
     }
     assert_eq!(steps, [5.0, 5.0, 5.0, 4.0, 5.0]);
     assert_eq!(p.clock(), 24.0);
@@ -183,7 +184,7 @@ fn last_two_steps_and_once_only_floor_split() {
     let mut steps = Vec::new();
     while let Some(round) = p.round() {
         steps.push(round.step);
-        drive(&mut p, crate::gp::linalg::count_as_f64(steps.len()));
+        drive(&mut p, linalg::count_as_f64(steps.len()));
     }
     assert_eq!(steps, [5.0, 5.0, 5.0, 4.0, 4.0]);
 }
@@ -316,8 +317,7 @@ fn restart_random_parameter_prefix_and_weight_counts_follow_configuration() {
         .build()
         .unwrap();
     drive(&mut p, 1.0);
-    let mut rng =
-        atune_core::seed::rng_from_seed(atune_core::seed::seed_for(19, 2, Stream::Scheduler));
+    let mut rng = seed::rng_from_seed(seed::seed_for(19, 2, Stream::Scheduler));
     let rank = p.rank();
     let donors = p.donors(&rank);
     for i in 0..p.slots() {
@@ -437,7 +437,7 @@ fn improvement_gp_matches_independent_two_point_likelihood() {
                 let diagonal = signal + noise;
                 let determinant = diagonal * diagonal - c * c;
                 let quad = 2.0 * a * a / (diagonal - c);
-                let lml = -0.5 * quad - 0.5 * determinant.ln() - (2.0 * std::f64::consts::PI).ln();
+                let lml = -0.5 * quad - 0.5 * determinant.ln() - (2.0 * consts::PI).ln();
                 let posterior_last = a * (signal - c) / (diagonal - c);
                 if lml > best.0 {
                     best = (lml, posterior_last);
@@ -459,8 +459,7 @@ fn training_rows_use_campaign_time_previous_reward_and_trial_groups() {
     let mut p = population();
     for i in 0..16 {
         p.report_start(i, 1.0).unwrap();
-        p.report(i, crate::gp::linalg::count_as_f64(i) + 2.0, true)
-            .unwrap();
+        p.report(i, linalg::count_as_f64(i) + 2.0, true).unwrap();
     }
     p.decide().unwrap();
     let data = p.training_rows();
@@ -468,7 +467,7 @@ fn training_rows_use_campaign_time_previous_reward_and_trial_groups() {
     for (row, slot) in data.iter().zip(8..16) {
         assert_eq!(row.time, 2.0);
         assert_eq!(row.context, -1.0);
-        assert_eq!(row.y, -(crate::gp::linalg::count_as_f64(slot) + 1.0) / 2.0);
+        assert_eq!(row.y, -(linalg::count_as_f64(slot) + 1.0) / 2.0);
     }
     let anchor = p.state.members[8].fitness.unwrap();
     for i in p.active() {
@@ -593,19 +592,15 @@ fn determinism_report_order_and_direction_sign_invariance() {
             if a.state.evaluate_start {
                 a.report_start(slot, -1.0).unwrap();
             }
-            a.report(
-                slot,
-                f64::from(round) + crate::gp::linalg::count_as_f64(slot),
-                true,
-            )
-            .unwrap();
+            a.report(slot, f64::from(round) + linalg::count_as_f64(slot), true)
+                .unwrap();
         }
         for &slot in slots.iter().rev() {
             if b.state.evaluate_start {
                 b.report_start(slot, -1.0).unwrap();
                 minimize.report_start(slot, 1.0).unwrap();
             }
-            let fitness = f64::from(round) + crate::gp::linalg::count_as_f64(slot);
+            let fitness = f64::from(round) + linalg::count_as_f64(slot);
             b.report(slot, fitness, true).unwrap();
             minimize.report(slot, -fitness, true).unwrap();
         }
@@ -758,7 +753,7 @@ fn invalid_fitness_never_donates_archives_or_adds_rows() {
         let (fitness, feasible) = match slot {
             15 => (f64::NAN, true),
             14 => (1e6, false),
-            _ => (crate::gp::linalg::count_as_f64(slot), true),
+            _ => (linalg::count_as_f64(slot), true),
         };
         p.report(slot, fitness, feasible).unwrap();
     }
@@ -808,8 +803,8 @@ fn end_to_end_synthetic_learners_spend_budget_and_keep_best_checkpoint() {
     let mut archived = Vec::new();
     let mut charged = 0.0;
     while let Some(round) = p.round() {
-        charged += round.step * crate::gp::linalg::count_as_f64(round.slots.len())
-            / crate::gp::linalg::count_as_f64(p.members());
+        charged += round.step * linalg::count_as_f64(round.slots.len())
+            / linalg::count_as_f64(p.members());
         for &slot in &round.slots {
             if round.evaluate_start {
                 p.report_start(slot, weights[slot]).unwrap();
@@ -851,8 +846,7 @@ fn default_restart_has_exact_uniform_prefix_and_bo_box() {
     let (data, centre, context) = p.restart_data();
     assert_eq!(context, 0.0);
     assert_eq!(data.len(), 8);
-    let mut rng =
-        atune_core::seed::rng_from_seed(atune_core::seed::seed_for(7, 4, Stream::Scheduler));
+    let mut rng = seed::rng_from_seed(seed::seed_for(7, 4, Stream::Scheduler));
     let donors = p.donors(&p.rank());
     for i in 0..p.slots() {
         if !donors.contains(&i) {
@@ -874,8 +868,7 @@ fn no_improvement_rows_use_uniform_fallback_and_random_labels() {
     let mut p = population();
     for i in 0..16 {
         p.report_start(i, f64::NAN).unwrap();
-        p.report(i, crate::gp::linalg::count_as_f64(i), true)
-            .unwrap();
+        p.report(i, linalg::count_as_f64(i), true).unwrap();
     }
     let actions = p.decide().unwrap();
     assert_eq!(
@@ -924,8 +917,7 @@ fn odd_population_half_quantile_keeps_overlapping_top_and_bottom() {
         .unwrap();
     for slot in 0..3 {
         p.report_start(slot, 0.0).unwrap();
-        p.report(slot, crate::gp::linalg::count_as_f64(slot), true)
-            .unwrap();
+        p.report(slot, linalg::count_as_f64(slot), true).unwrap();
     }
     let actions = p.decide().unwrap();
     let copies: Vec<(usize, usize)> = actions

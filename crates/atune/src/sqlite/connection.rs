@@ -4,14 +4,15 @@
 
 use super::encode;
 use atune_core::error::{Error, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, ffi};
 use std::path::{Path, PathBuf};
+use std::{path, thread, time};
 
 /// How long to sleep between two attempts at the WAL conversion, at most.
 ///
 /// The retry backs off from 1 ms to this; the cap keeps a handle that lost the
 /// race from sitting idle long after the winner finished.
-pub(super) const WAL_RETRY_CAP: std::time::Duration = std::time::Duration::from_millis(20);
+pub(super) const WAL_RETRY_CAP: time::Duration = time::Duration::from_millis(20);
 
 /// The flags a read-only connection opens with: no `CREATE`, no write.
 pub(super) fn read_only_flags() -> rusqlite::OpenFlags {
@@ -28,7 +29,7 @@ pub(super) fn is_busy(err: &rusqlite::Error) -> bool {
     matches!(
         err,
         rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error {
+            ffi::Error {
                 code: rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked,
                 ..
             },
@@ -46,7 +47,7 @@ pub(super) fn is_read_only_fault(err: &rusqlite::Error) -> bool {
     matches!(
         err,
         rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error {
+            ffi::Error {
                 code: rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen,
                 ..
             },
@@ -115,7 +116,7 @@ fn probe_mode(read: rusqlite::Result<String>) -> Result<ModeProbe> {
 pub(super) fn select_wal(
     conn: &Connection,
     path: Option<&Path>,
-    budget: std::time::Duration,
+    budget: time::Duration,
 ) -> Result<()> {
     let negotiated = negotiate_wal(conn, path, budget);
     let restored = conn
@@ -125,23 +126,15 @@ pub(super) fn select_wal(
 }
 
 /// Caps the busy handler for the next statement at what is left of `budget`.
-fn wait_at_most(
-    conn: &Connection,
-    budget: std::time::Duration,
-    start: std::time::Instant,
-) -> Result<()> {
+fn wait_at_most(conn: &Connection, budget: time::Duration, start: time::Instant) -> Result<()> {
     conn.busy_timeout(budget.saturating_sub(start.elapsed()))
         .map_err(|err| encode::sql("setting the busy timeout", &err))
 }
 
 /// The retry loop of [`select_wal`], run under budget-capped busy waits.
-fn negotiate_wal(
-    conn: &Connection,
-    path: Option<&Path>,
-    budget: std::time::Duration,
-) -> Result<()> {
-    let start = std::time::Instant::now();
-    let mut backoff = std::time::Duration::from_millis(1);
+fn negotiate_wal(conn: &Connection, path: Option<&Path>, budget: time::Duration) -> Result<()> {
+    let start = time::Instant::now();
+    let mut backoff = time::Duration::from_millis(1);
     let mut last: Option<rusqlite::Error> = None;
 
     loop {
@@ -180,7 +173,7 @@ fn negotiate_wal(
         if start.elapsed() >= budget {
             break;
         }
-        std::thread::sleep(backoff.min(budget.saturating_sub(start.elapsed())));
+        thread::sleep(backoff.min(budget.saturating_sub(start.elapsed())));
         backoff = (backoff * 2).min(WAL_RETRY_CAP);
     }
 
@@ -209,7 +202,7 @@ pub(super) fn sqlite_backing_paths(path: Option<&Path>) -> Result<Vec<PathBuf>> 
     if path == Path::new(":memory:") {
         return Ok(Vec::new());
     }
-    let absolute = std::path::absolute(path)
+    let absolute = path::absolute(path)
         .map_err(|error| Error::Storage(format!("sqlite source path: {error}")))?;
     let mut roots = vec![absolute];
     if let Ok(canonical) = path.canonicalize()
@@ -234,11 +227,12 @@ mod tests {
     use super::{ModeProbe, probe_mode, select_wal};
     use crate::test_support::TempDir;
     use atune_core::error::Error;
-    use rusqlite::Connection;
+    use rusqlite::{Connection, ffi};
+    use std::ffi::c_int;
     use std::time::{Duration, Instant};
 
-    fn failure(code: std::ffi::c_int) -> rusqlite::Error {
-        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None)
+    fn failure(code: c_int) -> rusqlite::Error {
+        rusqlite::Error::SqliteFailure(ffi::Error::new(code), None)
     }
 
     #[test]
@@ -257,14 +251,13 @@ mod tests {
 
     #[test]
     fn contention_is_retried_and_any_other_fault_is_reported_as_itself() {
-        for code in [rusqlite::ffi::SQLITE_BUSY, rusqlite::ffi::SQLITE_LOCKED] {
+        for code in [ffi::SQLITE_BUSY, ffi::SQLITE_LOCKED] {
             assert!(matches!(
                 probe_mode(Err(failure(code))),
                 Ok(ModeProbe::Busy(_))
             ));
         }
-        let Err(Error::Storage(message)) = probe_mode(Err(failure(rusqlite::ffi::SQLITE_IOERR)))
-        else {
+        let Err(Error::Storage(message)) = probe_mode(Err(failure(ffi::SQLITE_IOERR))) else {
             panic!("an I/O fault must end the negotiation");
         };
         assert!(message.contains("reading the journal mode"), "{message}");

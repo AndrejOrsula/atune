@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use super::IncumbentPoint;
 use super::trials::Trials;
+use crate::pareto;
+use crate::pareto::ViolationRank;
+use core::slice;
 
 /// A consistent, incrementally maintained view of a study.
 ///
@@ -125,15 +128,7 @@ impl StudyView {
     pub(crate) fn scalar_float_history<'a>(
         &'a self,
         name: &'a str,
-    ) -> impl Iterator<
-        Item = (
-            u64,
-            TrialState,
-            Option<f64>,
-            crate::pareto::ViolationRank,
-            Option<f64>,
-        ),
-    > + 'a {
+    ) -> impl Iterator<Item = (u64, TrialState, Option<f64>, ViolationRank, Option<f64>)> + 'a {
         self.trials.scalar_float_history(name)
     }
 
@@ -204,7 +199,7 @@ impl StudyView {
             // Strict: a tie answers `false`, so the incumbent (the lower trial
             // number, since iteration is by number) keeps the slot.
             let better = best.is_none_or(|(incumbent_trial, incumbent)| {
-                crate::pareto::quality_cmp(
+                pareto::quality_cmp(
                     candidate,
                     trial.number.get(),
                     incumbent,
@@ -243,7 +238,7 @@ impl StudyView {
         let [direction] = self.directions.as_slice() else {
             return Vec::new();
         };
-        let directions = core::slice::from_ref(direction);
+        let directions = slice::from_ref(direction);
         let mut curve = Vec::new();
         let mut best: Option<(Point<'_>, f64)> = None;
         for trial in self.visible() {
@@ -255,7 +250,7 @@ impl StudyView {
             }
             let candidate = Point::new(values, trial.constraints.as_slice());
             if best.is_none_or(|(incumbent, _)| {
-                crate::pareto::constrained_dominates(candidate, incumbent, directions)
+                pareto::constrained_dominates(candidate, incumbent, directions)
             }) {
                 best = Some((candidate, *value));
             }
@@ -308,7 +303,7 @@ impl StudyView {
             .iter()
             .map(|(_, values, constraints)| Point::new(values, constraints))
             .collect();
-        crate::pareto::pareto_front_indices(&points, &self.directions)
+        pareto::pareto_front_indices(&points, &self.directions)
             .into_iter()
             .filter_map(|index| candidates.get(index).map(|(trial, _, _)| *trial))
             .collect()
@@ -330,7 +325,7 @@ impl StudyView {
             .into_iter()
             .map(|(_, values, _)| values.to_vec())
             .collect();
-        crate::pareto::nadir_point(&values, &self.directions)
+        pareto::nadir_point(&values, &self.directions)
     }
 
     /// The **hypervolume** the front covers, bounded by `reference`.
@@ -350,14 +345,10 @@ impl StudyView {
         let front: Vec<Vec<f64>> = self
             .pareto_front()
             .into_iter()
-            .filter(|trial| {
-                trial
-                    .declared_constraints()
-                    .is_none_or(crate::pareto::is_feasible)
-            })
+            .filter(|trial| trial.declared_constraints().is_none_or(pareto::is_feasible))
             .filter_map(|trial| trial.objective_value().map(<[f64]>::to_vec))
             .collect();
-        crate::pareto::hypervolume(&front, reference, &self.directions)
+        pareto::hypervolume(&front, reference, &self.directions)
     }
 
     /// The visible trials that carry a comparable objective vector, with their

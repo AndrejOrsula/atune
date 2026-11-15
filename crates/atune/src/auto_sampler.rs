@@ -93,6 +93,14 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "cmaes")]
+use crate::cmaes;
+#[cfg(feature = "cmaes")]
+use crate::cmaes::Cmaes;
+#[cfg(feature = "gp")]
+use crate::gp;
+#[cfg(feature = "gp")]
+use crate::gp::GpEi;
 use atune_core::error::{Error, Result};
 #[cfg(feature = "gp")]
 use atune_core::sampler::SamplerState;
@@ -259,7 +267,7 @@ pub fn auto_sampler_choice(
             && (CMAES_MIN_DIM..=CMAES_MAX_DIM).contains(&dim)
             && space
                 .iter()
-                .all(|spec| crate::cmaes::is_continuous(spec.distribution()))
+                .all(|spec| cmaes::is_continuous(spec.distribution()))
             && budget_at_least(budget, cmaes_min_budget(dim))
         {
             return Ok(SamplerChoice::Cmaes);
@@ -504,11 +512,11 @@ pub fn auto_sampler_with(
             SamplerChoice::Nsga2 => arc(Nsga2::new()),
             #[cfg(feature = "gp")]
             SamplerChoice::GpEi => match settings.gp_cost_budget {
-                None => arc(crate::gp::GpEi::default()),
+                None => arc(GpEi::default()),
                 Some(cost_budget) => arc(GpCostRouter::new(space.len(), cost_budget)),
             },
             #[cfg(feature = "cmaes")]
-            SamplerChoice::Cmaes => arc(crate::cmaes::Cmaes::new()),
+            SamplerChoice::Cmaes => arc(Cmaes::new()),
         },
     )
 }
@@ -533,7 +541,7 @@ fn arc<S: Sampler + 'static>(sampler: S) -> Arc<dyn Sampler> {
 struct GpCostRouter {
     /// The GP-EI delegate, with its default configuration (as the unrouted
     /// pick).
-    gp: crate::gp::GpEi,
+    gp: GpEi,
     /// The TPE delegate, with its default configuration (the ladder's non-GP
     /// continuous route).
     tpe: Tpe,
@@ -549,7 +557,7 @@ impl GpCostRouter {
     /// A router for a `dim`-dimensional space with per-ask cost `budget`.
     const fn new(dim: usize, budget: u64) -> Self {
         Self {
-            gp: crate::gp::GpEi::new(),
+            gp: GpEi::new(),
             tpe: Tpe::new(),
             dim,
             budget,
@@ -561,7 +569,7 @@ impl GpCostRouter {
     /// declared space's dimension (the construction dimension for a
     /// define-by-run study).
     fn routes_to_gp(&self, study: &StudyView) -> bool {
-        let completed = study.completed().count().min(crate::gp::MAX_TRAIN);
+        let completed = study.completed().count().min(gp::MAX_TRAIN);
         let dim = study.space().map_or(self.dim, SpaceSchema::len);
         let cost = gp_ask_cost(
             u64::try_from(completed).unwrap_or(u64::MAX),
@@ -656,9 +664,21 @@ mod tests {
         AutoSamplerSettings, DEFAULT_GP_COST_BUDGET, SamplerChoice, auto_sampler,
         auto_sampler_choice, auto_sampler_with, gp_ask_cost, gp_cost_trial_cap,
     };
-    use atune_core::space::SpacePolicy;
-    use atune_core::space::{Distribution, Scale, SpaceSchema};
-    use atune_core::study::{Budget, Direction};
+    #[cfg(feature = "gp")]
+    use crate::gp;
+    #[cfg(feature = "gp")]
+    use crate::gp::GpEi;
+    #[cfg(feature = "cmaes")]
+    use crate::study::Study;
+    #[cfg(feature = "cmaes")]
+    use crate::study::StudyConfig;
+    use atune_core::error;
+    use atune_core::id::StudyId;
+    use atune_core::sampler::Sampler;
+    use atune_core::space::{Assignment, Distribution, Scale, SpacePolicy, SpaceSchema};
+    use atune_core::study::{Budget, Direction, StudyView};
+    use atune_core::trial::TrialState;
+    use std::sync::Arc;
 
     fn floats(n: usize) -> SpaceSchema {
         let mut space = SpaceSchema::new();
@@ -815,10 +835,10 @@ mod tests {
             SamplerChoice::Tpe
         );
         let sampler = auto_sampler(&space, &budget, &MIN, &SpacePolicy::new()).unwrap();
-        let study = crate::study::Study::builder()
+        let study = Study::builder()
             .budget(Budget::new_with_trials(4))
             .sampler(sampler)
-            .create(crate::study::StudyConfig::new("integer-auto").with_space(space))
+            .create(StudyConfig::new("integer-auto").with_space(space))
             .unwrap();
         study
             .optimize(|ctx| {
@@ -855,7 +875,7 @@ mod tests {
                 &SpacePolicy::new(),
             )
             .unwrap();
-            let view = StudyView::new(atune_core::id::StudyId::new(0), MIN.to_vec(), Some(space));
+            let view = StudyView::new(StudyId::new(0), MIN.to_vec(), Some(space));
             sampler
                 .infer_relative_space(&view)
                 .expect("sampler must infer a relative space");
@@ -866,22 +886,17 @@ mod tests {
     /// on `floats(dim)` with `sampler`, minimizing a shifted sphere, and returns
     /// every trial's `(number, params, state, value)`.
     fn seeded_run(
-        sampler: std::sync::Arc<dyn atune_core::sampler::Sampler>,
+        sampler: Arc<dyn Sampler>,
         dim: usize,
         trials: u64,
-    ) -> Vec<(
-        u64,
-        atune_core::space::Assignment,
-        atune_core::trial::TrialState,
-        Option<f64>,
-    )> {
+    ) -> Vec<(u64, Assignment, TrialState, Option<f64>)> {
         use atune_core::clock::ManualClock;
         use atune_core::objective::{Outcome, TrialCtx};
         use atune_core::space::Scale;
         use atune_core::study::{Study, StudyConfig};
 
         let study = Study::builder()
-            .clock(std::sync::Arc::new(ManualClock::new(0)))
+            .clock(Arc::new(ManualClock::new(0)))
             .budget(Budget::new_with_trials(trials))
             .sampler(sampler)
             .create(
@@ -891,16 +906,14 @@ mod tests {
             )
             .unwrap();
         study
-            .optimize(
-                move |ctx: &mut TrialCtx<'_>| -> atune_core::error::Result<Outcome> {
-                    let mut total = 0.0;
-                    for i in 0..dim {
-                        let x = ctx.suggest_f64(&format!("f{i}"), 0.0..=1.0, Scale::Linear)?;
-                        total += (x - 0.3) * (x - 0.3);
-                    }
-                    Ok(total.into())
-                },
-            )
+            .optimize(move |ctx: &mut TrialCtx<'_>| -> error::Result<Outcome> {
+                let mut total = 0.0;
+                for i in 0..dim {
+                    let x = ctx.suggest_f64(&format!("f{i}"), 0.0..=1.0, Scale::Linear)?;
+                    total += (x - 0.3) * (x - 0.3);
+                }
+                Ok(total.into())
+            })
             .unwrap();
         study
             .view()
@@ -955,11 +968,7 @@ mod tests {
         let settings = AutoSamplerSettings::new().with_gp_cost_budget(0);
         let plain = auto_sampler(&space, &budget, &MIN, &policy).unwrap();
         let routed = auto_sampler_with(&space, &budget, &MIN, &policy, &settings).unwrap();
-        let view = atune_core::study::StudyView::new(
-            atune_core::id::StudyId::new(0),
-            MIN.to_vec(),
-            Some(space),
-        );
+        let view = StudyView::new(StudyId::new(0), MIN.to_vec(), Some(space));
         assert_eq!(
             plain.infer_relative_space(&view).unwrap(),
             routed.infer_relative_space(&view).unwrap()
@@ -1000,14 +1009,14 @@ mod tests {
     /// Builds a minimize view over `space` with `n` completed trials (QMC
     /// params, a sphere objective), as GP-EI's own tests do.
     #[cfg(feature = "gp")]
-    fn populated_view(space: &SpaceSchema, n: u64) -> atune_core::study::StudyView {
+    fn populated_view(space: &SpaceSchema, n: u64) -> StudyView {
         use atune_core::id::{StudyId, TrialId, TrialNumber};
         use atune_core::sampler::{Qmc, Sampler};
         use atune_core::space::ParamValue;
         use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
 
         let study = StudyId::new(1);
-        let mut view = atune_core::study::StudyView::new(study, MIN.to_vec(), Some(space.clone()));
+        let mut view = StudyView::new(study, MIN.to_vec(), Some(space.clone()));
         for number in 0..n {
             let meta = TrialMeta::new_with_study_seed(
                 TrialId::new(number + 1),
@@ -1051,7 +1060,7 @@ mod tests {
         let budget = gp_ask_cost(CAP, 2);
         assert_eq!(gp_cost_trial_cap(2, budget), CAP);
         let router = GpCostRouter::new(2, budget);
-        let gp = crate::gp::GpEi::new();
+        let gp = GpEi::new();
         let tpe = Tpe::new();
         for n in [0, 1, CAP - 1, CAP, CAP + 1, CAP + 2, 3 * CAP] {
             let view = populated_view(&space, n);
@@ -1108,11 +1117,7 @@ mod tests {
         let run = routed();
         assert_eq!(run.len(), 24);
         for (number, params, state, value) in &run {
-            assert_eq!(
-                *state,
-                atune_core::trial::TrialState::Complete,
-                "trial {number}"
-            );
+            assert_eq!(*state, TrialState::Complete, "trial {number}");
             assert!(value.is_some_and(f64::is_finite), "trial {number}");
             assert_eq!(params.len(), 2, "trial {number}");
             for spec in &space {
@@ -1224,8 +1229,9 @@ mod tests {
         // Below ten completed trials both GP-EI's default (Optuna) search and
         // TPE draw the same seeded random startup point, so the reroute shows
         // in the trace only from trial 10 on.
-        let startup = crate::gp::OPTUNA_STARTUP_TRIALS;
-        for (trial, (routed, plain)) in rerouted.iter().zip(&default).enumerate().skip(cap + 1) {
+        let startup = gp::OPTUNA_STARTUP_TRIALS;
+        let rerouted_trials = rerouted.iter().zip(&default).enumerate().skip(cap + 1);
+        for (trial, (routed, plain)) in rerouted_trials {
             if trial < startup {
                 assert_eq!(routed.1, plain.1, "shared random startup at trial {trial}");
             } else {

@@ -3,7 +3,7 @@
 use super::support;
 use crate::clock::ManualClock;
 use crate::error::{Error, Result};
-use crate::id::TrialId;
+use crate::id::{TrialId, TrialNumber};
 use crate::objective::{Outcome, TrialCtx};
 use crate::scheduler::{Command, Decision, Scheduler};
 use crate::space::{Assignment, Scale};
@@ -12,8 +12,11 @@ use crate::storage::{MemStorage, Storage};
 use crate::study::{Budget, Direction, RetryPolicy, Study, StudyConfig, StudyView};
 use crate::trial::{FrozenTrial, TrialMeta, TrialState};
 use std::collections::BTreeMap;
+use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "system")]
+use std::thread;
 
 // --------------------------------------------------------- failure and retry
 
@@ -38,7 +41,7 @@ fn a_failing_trial_is_recorded_invisible_and_retried_with_the_same_params() {
         .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
             let _ = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
             attempts.fetch_add(1, Ordering::SeqCst);
-            Err(Error::objective(std::io::Error::other("simulator crashed")))
+            Err(Error::objective(io::Error::other("simulator crashed")))
         })
         .unwrap();
 
@@ -106,7 +109,7 @@ fn a_sequential_retry_map_is_fixed() {
             .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
                 let x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
                 if x < 0.5 {
-                    return Err(Error::objective(std::io::Error::other("too small")));
+                    return Err(Error::objective(io::Error::other("too small")));
                 }
                 Ok(x.into())
             })
@@ -207,7 +210,7 @@ fn a_wrong_shaped_outcome_fails_only_its_trial() {
         .unwrap();
 
     let view = study.view().unwrap();
-    let trial = view.get(crate::id::TrialNumber::new(0)).unwrap();
+    let trial = view.get(TrialNumber::new(0)).unwrap();
     assert_eq!(trial.state, TrialState::Failed);
     assert!(
         trial
@@ -236,7 +239,7 @@ fn a_panicking_objective_leaves_running_trial_without_retry() {
         .unwrap();
     let attempts = AtomicUsize::new(0);
 
-    let joined = std::thread::scope(|scope| {
+    let joined = thread::scope(|scope| {
         scope
             .spawn(|| {
                 study.optimize(|_ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
@@ -315,7 +318,7 @@ fn a_resumed_retry_child_keeps_its_attempt() {
     study
         .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
             match ctx.meta().number.get() {
-                0 => Err(Error::objective(std::io::Error::other("first failure"))),
+                0 => Err(Error::objective(io::Error::other("first failure"))),
                 1 if child_runs.fetch_add(1, Ordering::SeqCst) == 0 => {
                     // The retry child: its report pauses it.
                     ctx.report(0, &[0.5])?;
@@ -323,7 +326,7 @@ fn a_resumed_retry_child_keeps_its_attempt() {
                 }
                 1 => {
                     *resumed_attempt.lock().unwrap() = Some(ctx.attempt());
-                    Err(Error::objective(std::io::Error::other("second failure")))
+                    Err(Error::objective(io::Error::other("second failure")))
                 }
                 _ => Ok(1.0.into()),
             }

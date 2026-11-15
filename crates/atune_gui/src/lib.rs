@@ -43,7 +43,7 @@ mod egui_charts;
 mod observation;
 mod startup;
 
-pub use egui_charts::EguiCharts;
+pub use egui_charts::EguiChartsExt;
 pub use observation::StudyObservation;
 
 #[cfg(not(target_arch = "wasm32"))]

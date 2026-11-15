@@ -1,10 +1,11 @@
 use crate::direction::Direction;
+use std::f64::consts;
 
 /// The default sliding window for [`Mabc::new_with_ucb`], in rounds.
 pub const DEFAULT_WINDOW: u32 = 32;
 
 /// The default UCB exploration constant `c` (the classic UCB1 value `√2`).
-pub const DEFAULT_EXPLORATION: f64 = std::f64::consts::SQRT_2;
+pub const DEFAULT_EXPLORATION: f64 = consts::SQRT_2;
 
 /// The largest [`Mabc`] window accepted — bounds the ring-buffer allocation so
 /// a user-supplied window can never size an unbounded allocation.

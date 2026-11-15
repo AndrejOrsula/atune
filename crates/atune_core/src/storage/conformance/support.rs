@@ -7,6 +7,13 @@ use crate::space::{Distribution, ParamValue};
 use crate::storage::Storage;
 use crate::study_data::StudyConfig;
 use crate::trial::TrialState;
+use core::fmt;
+#[cfg(all(feature = "system", not(target_family = "wasm")))]
+use std::panic;
+#[cfg(all(feature = "system", not(target_family = "wasm")))]
+use std::sync::Barrier;
+#[cfg(all(feature = "system", not(target_family = "wasm")))]
+use std::thread;
 
 /// Every state, in a fixed order, for exhaustive matrix checks.
 pub(super) const ALL_STATES: [TrialState; 6] = [
@@ -36,7 +43,7 @@ pub(super) fn expect_ok<T>(check: &str, invariant: &str, got: Result<T>) -> T {
     }
 }
 
-pub(super) fn expect_not_found<T: core::fmt::Debug>(check: &str, invariant: &str, got: Result<T>) {
+pub(super) fn expect_not_found<T: fmt::Debug>(check: &str, invariant: &str, got: Result<T>) {
     match got {
         Err(Error::NotFound(_)) => {}
         other => fail(
@@ -47,7 +54,7 @@ pub(super) fn expect_not_found<T: core::fmt::Debug>(check: &str, invariant: &str
     }
 }
 
-pub(super) fn expect_conflict<T: core::fmt::Debug>(check: &str, invariant: &str, got: Result<T>) {
+pub(super) fn expect_conflict<T: fmt::Debug>(check: &str, invariant: &str, got: Result<T>) {
     match got {
         Err(Error::Conflict(_)) => {}
         other => fail(
@@ -58,7 +65,7 @@ pub(super) fn expect_conflict<T: core::fmt::Debug>(check: &str, invariant: &str,
     }
 }
 
-pub(super) fn expect_incompatible<T: core::fmt::Debug>(
+pub(super) fn expect_incompatible<T: fmt::Debug>(
     check: &str,
     invariant: &str,
     got: Result<T>,
@@ -73,7 +80,7 @@ pub(super) fn expect_incompatible<T: core::fmt::Debug>(
     }
 }
 
-pub(super) fn expect_err<T: core::fmt::Debug>(check: &str, invariant: &str, got: Result<T>) {
+pub(super) fn expect_err<T: fmt::Debug>(check: &str, invariant: &str, got: Result<T>) {
     if let Ok(value) = got {
         fail(
             check,
@@ -83,11 +90,7 @@ pub(super) fn expect_err<T: core::fmt::Debug>(check: &str, invariant: &str, got:
     }
 }
 
-pub(super) fn expect_unsupported<T: core::fmt::Debug>(
-    check: &str,
-    invariant: &str,
-    got: Result<T>,
-) {
+pub(super) fn expect_unsupported<T: fmt::Debug>(check: &str, invariant: &str, got: Result<T>) {
     match got {
         Err(Error::Unsupported(_)) => {}
         other => fail(
@@ -236,8 +239,8 @@ pub(crate) fn on_every_handle<T: Send>(
     let handles: Vec<Box<dyn Storage>> = (0..count).map(|_| open()).collect();
     #[cfg(all(feature = "system", not(target_family = "wasm")))]
     {
-        let barrier = std::sync::Barrier::new(count);
-        std::thread::scope(|scope| {
+        let barrier = Barrier::new(count);
+        thread::scope(|scope| {
             let workers: Vec<_> = handles
                 .iter()
                 .map(|handle| {
@@ -253,7 +256,7 @@ pub(crate) fn on_every_handle<T: Send>(
                 .map(|worker| {
                     worker
                         .join()
-                        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+                        .unwrap_or_else(|payload| panic::resume_unwind(payload))
                 })
                 .collect()
         })

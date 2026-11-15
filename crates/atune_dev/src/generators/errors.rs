@@ -19,8 +19,9 @@
 
 use crate::error::{Error, Result};
 use crate::generated_doc::GeneratedDoc;
-use crate::markdown;
+use crate::{generated_doc, markdown};
 use std::fmt::Write as _;
+use std::fs;
 use syn::punctuated::Punctuated;
 use syn::{Attribute, Expr, ExprLit, Fields, Item, ItemEnum, Lit, Meta, Token, Variant};
 
@@ -47,7 +48,7 @@ impl GeneratedDoc for ErrorCatalog {
     }
 
     fn render(&self) -> Result<String> {
-        let source = std::fs::read_to_string(crate::generated_doc::repo_root().join(SOURCE))
+        let source = fs::read_to_string(generated_doc::repo_root().join(SOURCE))
             .map_err(|io| Error::io(SOURCE, io))?;
         let parsed = syn::parse_file(&source).map_err(|error| {
             Error::unclassifiable(GENERATOR, format!("{SOURCE} does not parse: {error}"))

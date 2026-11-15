@@ -12,11 +12,10 @@ use super::super::mapping::{
     OP_CREATE_STUDY, OP_CREATE_TRIAL, OP_SET_STUDY_USER_ATTR, STATE_COMPLETE, STATE_FAIL,
     STATE_PRUNED, STATE_RUNNING, direction_from_code,
 };
-use super::importer;
 use super::importer::{
     IMPORT_MODEL_BYTES_RESOURCE, IMPORT_MODEL_ENTRIES_RESOURCE, ImportOptions, ImportReport,
 };
-use super::input;
+use super::{importer, input};
 
 // Optuna `JournalOperation` op codes (verified against Optuna 5.0.0). The
 // codes the export also writes (0, 2, 4) are shared with `mapping`.

@@ -5,8 +5,10 @@ use super::parzen::{Bandwidth, CategoricalParzen, NumericParzen};
 use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::pareto::ViolationRank;
-use crate::sampler::Random;
+use crate::sampler::{Random, Sampler};
+use crate::seed;
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
+use crate::storage::StateBlob;
 use crate::trial::{FrozenTrial, TrialMeta};
 use crate::view::StudyView;
 use rand_chacha::ChaCha8Rng;
@@ -482,7 +484,7 @@ impl ParamEstimator {
     }
 }
 
-impl crate::sampler::Sampler for Tpe {
+impl Sampler for Tpe {
     /// [`with_constraints`](Tpe::with_constraints): only a feasibility-first
     /// split needs the recorded constraint values on its view.
     fn reads_constraints(&self) -> bool {
@@ -660,7 +662,7 @@ impl crate::sampler::Sampler for Tpe {
     /// # Errors
     ///
     /// Never.
-    fn state(&self) -> Result<Option<crate::storage::StateBlob>> {
+    fn state(&self) -> Result<Option<StateBlob>> {
         Ok(None)
     }
 
@@ -784,7 +786,7 @@ fn joint_rows<T: Borrow<Obs>>(
 /// the group's first parameter.
 pub(super) fn candidate_rng(params: &[Param<'_>], meta: &TrialMeta) -> ChaCha8Rng {
     let salt = params.first().map_or("__tpe__", |&(name, _)| name);
-    crate::seed::rng_from_seed(crate::seed::seed_for_name(
+    seed::rng_from_seed(seed::seed_for_name(
         meta.sampler_seed,
         &format!("__tpe_relative__{salt}"),
     ))

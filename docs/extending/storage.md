@@ -20,6 +20,13 @@ state is a typed, versioned blob rather than a junk drawer. Atomic lifecycle and
 study-catalog behavior are opt-in capabilities, so a backend can implement the
 base seam without pretending it can safely provide either.
 
+Two read methods are provided with correct but unbounded defaults:
+`sync_limited` (one bounded page of changed trials) and `sync_head` (the cursor
+a full `sync` would return) both fall back to reading the whole feed. A backend
+that keeps a per-study head should override both, because `atune serve` pins
+`sync_head` as the read epoch of a paged walk and then calls `sync_limited`
+once per page.
+
 **The base `Storage` trait alone is not enough to run the normal study loop.**
 It supports direct CRUD and observation, but every `Study`-driven trial requires
 the atomic `TrialLifecycleStorage` capability returned by
@@ -98,7 +105,7 @@ is exported at `atune_core`'s root and `atune::storage_conformance_tests!` does 
 resolve. The facade's own SQLite suite names `atune_core` for that reason.
 
 Pass a factory returning a *fresh, empty* `Box<dyn Storage>` to
-`atune_core::storage_conformance_tests!(factory)`. The macro expands to thirty-five
+`atune_core::storage_conformance_tests!(factory)`. The macro expands to thirty-six
 tests named for their invariants; put it in its own module because it defines
 fixed item names. Each check gets a fresh backend and reports the invariant and
 observed result on failure. `run_all` runs the same checks as one smoke test.
@@ -117,7 +124,7 @@ Every lifecycle check panics at its first call if `trial_lifecycle` returns
 
 | Capability | Suite | Tests |
 |---|---|---|
-| The base trait: CRUD, contiguous numbering, cursor reads, state blobs, and `StudyCatalog` when present | `atune_core::storage_conformance_tests!` | 35 |
+| The base trait: CRUD, contiguous numbering, cursor reads, state blobs, and `StudyCatalog` when present | `atune_core::storage_conformance_tests!` | 36 |
 | Budgeted reservation, claim and heartbeat renewal, abandon, `fail_stale`, fenced mutations, terminal writes, pause and epoch-advancing reclaim, and the state-compatibility matrix | `atune_core::lifecycle_conformance_tests!` | 11 |
 | Pause that atomically replaces both seam states (`FencedMutation::PauseWithState`) | `atune_core::lifecycle_state_conformance_tests!` | 1 |
 | The terminal-finalization outbox: `terminal_with_intent`, `advance_outbox`, outbox reads, `create_replacement`, `put_finalized_state`, and `fail_stale` outbox atomicity | `atune_core::outbox_conformance_tests!` | 4 |

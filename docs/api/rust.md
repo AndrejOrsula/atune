@@ -32,4 +32,5 @@ is published in two places on purpose.
     No version has been published, so the four `docs.rs` links above have nothing
     behind them. The in-site copy is a different matter: the deploy job builds and
     attaches it, so if you are reading this on the site it is there. From a clone,
-    `cargo doc --workspace --all-features --no-deps --open`.
+    `cargo +1.95.0 doc --workspace --all-features --no-deps --open` (the GUI
+    crates need Rust 1.95; on 1.92 add `--exclude atune_gui --exclude atune_showcase`).

@@ -1,14 +1,17 @@
 //! Public identity and configuration accessors for a study handle.
 
 use super::{RetryPolicy, Study, StudyBuilder};
+use crate::attrs::UserAttrs;
 use crate::error::Result;
 use crate::id::{StudyId, WorkerId};
 use crate::seed_protocol::SeedProtocol;
 use crate::study::{Budget, StudyConfig};
+use core::fmt;
+use std::path::PathBuf;
 
-impl core::fmt::Debug for Study {
+impl fmt::Debug for Study {
     /// The identity and the knobs; the seam handles are opaque by design.
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Study")
             .field("id", &self.id)
             .field("name", &self.config.name())
@@ -28,7 +31,7 @@ impl Study {
     ///
     /// See [`crate::storage::Storage::backing_paths`] for the unknown-provenance contract.
     #[must_use]
-    pub fn backing_paths(&self) -> Option<Vec<std::path::PathBuf>> {
+    pub fn backing_paths(&self) -> Option<Vec<PathBuf>> {
         self.storage.backing_paths()
     }
 
@@ -65,7 +68,7 @@ impl Study {
     ///
     /// Returns the backing storage's error if the study does not exist or its
     /// metadata cannot be read.
-    pub fn user_attrs(&self) -> Result<crate::attrs::UserAttrs> {
+    pub fn user_attrs(&self) -> Result<UserAttrs> {
         self.storage.study_user_attrs(self.id)
     }
 

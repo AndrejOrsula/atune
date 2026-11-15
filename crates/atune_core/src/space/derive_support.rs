@@ -10,7 +10,7 @@
 // The two-layer space model is described in `docs/concepts/search-spaces.md`.
 
 use crate::error::Result;
-use crate::space::{Assignment, SpaceSchema};
+use crate::space::{Assignment, SpacePolicy, SpaceSchema};
 
 /// A typed configuration that doubles as a search space.
 ///
@@ -169,7 +169,7 @@ pub trait Space: Sized {
     /// Whatever [`SpacePolicy::insert`](crate::space::SpacePolicy::insert)'s
     /// validation rejects — typically
     /// [`Error::InvalidSpace`](crate::error::Error::InvalidSpace).
-    fn policy() -> Result<crate::space::SpacePolicy> {
-        Ok(crate::space::SpacePolicy::new())
+    fn policy() -> Result<SpacePolicy> {
+        Ok(SpacePolicy::new())
     }
 }

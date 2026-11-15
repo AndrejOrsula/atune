@@ -8,7 +8,9 @@ use crate::error::Result;
 use crate::id::StudyId;
 use crate::storage::{Cursor, Storage};
 use crate::study::StudyView;
-use crate::trial::TrialState;
+use crate::trial::{TrialDelta, TrialState};
+#[cfg(all(feature = "system", not(target_family = "wasm")))]
+use std::thread;
 
 // =========================================================================
 // sync
@@ -497,7 +499,7 @@ fn fold_paged_sync(
     study: StudyId,
     page_size: usize,
     trials: usize,
-) -> (Vec<crate::trial::TrialDelta>, Cursor) {
+) -> (Vec<TrialDelta>, Cursor) {
     let mut cursor = Cursor::BEGIN;
     let mut folded = Vec::new();
     let mut pages = 0_usize;
@@ -548,7 +550,7 @@ fn check_exactly_full_pages_are_complete(
     check: &str,
     storage: &dyn Storage,
     study: StudyId,
-    full: &[crate::trial::TrialDelta],
+    full: &[TrialDelta],
     head: Cursor,
 ) {
     let exact = support::expect_ok(
@@ -681,6 +683,54 @@ pub fn check_sync_limited_pages_fold_to_one_full_sync(new_storage: &dyn Fn() -> 
     );
 }
 
+/// [`Storage::sync_head`] is exactly the cursor a full [`Storage::sync`]
+/// from [`Cursor::BEGIN`] returns, on an empty study, after writes and after a
+/// refused write, and a missing study is [`Error::NotFound`](crate::error::Error::NotFound).
+///
+/// A remote server pins this value as a walk's read epoch, so a head
+/// that ran behind the feed would hide changes and one ahead would end a walk
+/// at a cursor no page reached.
+pub fn check_sync_head_is_the_full_sync_cursor(new_storage: &dyn Fn() -> Box<dyn Storage>) {
+    const CHECK: &str = "check_sync_head_is_the_full_sync_cursor";
+    let storage = new_storage();
+    let study = support::single_objective(CHECK, storage.as_ref(), "sync-head");
+    let agrees = |stage: &str| {
+        let head = support::expect_ok(CHECK, "sync_head must succeed", storage.sync_head(study));
+        let (_, full) = support::expect_ok(CHECK, "full sync", storage.sync(study, Cursor::BEGIN));
+        support::expect_true(
+            CHECK,
+            "sync_head equals the cursor of a full sync",
+            head == full,
+            &format!("{stage}: sync_head {head}, full sync {full}"),
+        );
+    };
+    agrees("empty study");
+    let first = support::new_trial(CHECK, storage.as_ref(), study);
+    for index in 0..3_u8 {
+        let trial = support::new_trial(CHECK, storage.as_ref(), study);
+        support::expect_ok(
+            CHECK,
+            "report",
+            storage.report(trial, 1, &[f64::from(index)]),
+        );
+    }
+    support::expect_ok(CHECK, "report", storage.report(first, 2, &[1.0]));
+    agrees("after writes");
+    let refused = storage.try_transition(first, TrialState::Complete, TrialState::Running);
+    support::expect_true(
+        CHECK,
+        "a transition from the wrong state is refused",
+        !matches!(refused, Ok(true)),
+        &format!("{refused:?}"),
+    );
+    agrees("after a refused write");
+    support::expect_not_found(
+        CHECK,
+        "sync_head of a missing study is NotFound",
+        storage.sync_head(StudyId::new(u64::MAX)),
+    );
+}
+
 /// With several writers hammering one study, an incremental reader still ends
 /// up with exactly the study a full re-read reports.
 ///
@@ -707,7 +757,7 @@ pub fn check_sync_survives_interleaved_writers(new_storage: &dyn Fn() -> Box<dyn
             let storage = Arc::clone(&storage);
             let barrier = Arc::clone(&barrier);
             let done = Arc::clone(&done);
-            handles.push(std::thread::spawn(move || {
+            handles.push(thread::spawn(move || {
                 barrier.wait();
                 for _ in 0..PER_WRITER {
                     let trial = storage
@@ -748,7 +798,7 @@ pub fn check_sync_survives_interleaved_writers(new_storage: &dyn Fn() -> Box<dyn
                     "reader spun without the writers finishing",
                 );
             }
-            std::thread::yield_now();
+            thread::yield_now();
         }
         for handle in handles {
             handle.join().unwrap_or_else(|_| {

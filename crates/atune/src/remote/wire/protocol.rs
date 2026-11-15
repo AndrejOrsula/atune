@@ -84,8 +84,8 @@ pub(crate) enum Request {
         study: StudyId,
         cursor: Cursor,
         limit: PageLimit,
-        /// A token returned by an earlier v5 page, or `None` to materialize a
-        /// new immutable feed.
+        /// A token returned by an earlier v5 page, or `None` to start a new
+        /// walk at a freshly pinned epoch.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<PageToken>,
     },

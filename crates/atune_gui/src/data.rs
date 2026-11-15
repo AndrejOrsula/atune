@@ -8,6 +8,10 @@
 //! ranking. It is built once (from the bundled demo, or, natively, from a study
 //! file through the facade) and then only *read*; the GUI never writes a study.
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::findings;
+#[cfg(not(target_arch = "wasm32"))]
+use atune::importance;
 use atune_core::id::TrialNumber;
 use atune_core::space::SpacePolicy;
 use atune_core::storage::{OutboxRecord, SnapshotConsistency};
@@ -124,10 +128,10 @@ impl StudyData {
     ) -> atune::Result<Self> {
         let mut data = Self::observed(name, source, snapshot);
         if data.view.directions().len() == 1 {
-            let raw = atune::importance::param_importances_snapshot(snapshot, 0)?;
-            data.importances = atune::importance::normalized(&raw);
+            let raw = importance::param_importances_snapshot(snapshot, 0)?;
+            data.importances = importance::normalized(&raw);
         }
-        data.findings = crate::findings::finding_lines_snapshot(snapshot);
+        data.findings = findings::finding_lines_snapshot(snapshot);
         Ok(data)
     }
 
@@ -238,6 +242,7 @@ mod copies {
 pub(crate) mod test_support {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::{env, fs, io, process};
 
     /// A directory for one test's files, removed on drop.
     ///
@@ -263,11 +268,11 @@ pub(crate) mod test_support {
             static COUNTER: AtomicU64 = AtomicU64::new(0);
             loop {
                 let serial = COUNTER.fetch_add(1, Ordering::Relaxed);
-                let path = std::env::temp_dir()
-                    .join(format!("atune-gui-{tag}-{}-{serial}", std::process::id()));
-                match std::fs::create_dir(&path) {
+                let path =
+                    env::temp_dir().join(format!("atune-gui-{tag}-{}-{serial}", process::id()));
+                match fs::create_dir(&path) {
                     Ok(()) => return Self { path },
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(error) => panic!("create temporary directory {}: {error}", path.display()),
                 }
             }
@@ -281,7 +286,7 @@ pub(crate) mod test_support {
 
     impl Drop for TempDir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
+            let _ = fs::remove_dir_all(&self.path);
         }
     }
 
@@ -346,7 +351,7 @@ pub(crate) mod test_support {
     pub(crate) fn copy_fixture(name: &str) -> FixtureCopy {
         assert_manifest_bytes();
         let source = fixture_path(name);
-        let source_bytes = std::fs::read(&source).expect("read canonical fixture source");
+        let source_bytes = fs::read(&source).expect("read canonical fixture source");
         assert_eq!(
             source_bytes,
             fixture_bytes(name).expect("fixture is embedded in the canonical manifest"),
@@ -356,9 +361,9 @@ pub(crate) mod test_support {
         let dir = TempDir::new("canonical");
         let copied = dir.join(name);
         let embedded = fixture_bytes(name).expect("fixture is embedded in the canonical manifest");
-        std::fs::write(&copied, embedded).expect("copy embedded GUI fixture");
+        fs::write(&copied, embedded).expect("copy embedded GUI fixture");
         assert_eq!(
-            std::fs::read(&copied).expect("read copied canonical fixture"),
+            fs::read(&copied).expect("read copied canonical fixture"),
             embedded,
             "copied canonical fixture must retain identical bytes"
         );
@@ -372,7 +377,7 @@ pub(crate) mod test_support {
     /// Verifies the checked-in manifest is the exact embedded manifest.
     pub(crate) fn assert_manifest_bytes() {
         let source =
-            std::fs::read(fixture_path("manifest.json")).expect("read canonical fixture manifest");
+            fs::read(fixture_path("manifest.json")).expect("read canonical fixture manifest");
         assert_eq!(
             source, MANIFEST_BYTES,
             "checked-in canonical manifest differs from embedded bytes"
@@ -405,9 +410,14 @@ fn display_source(spec: &str) -> String {
 #[cfg(all(test, not(target_arch = "wasm32"), feature = "system"))]
 mod tests {
     use super::{StudyData, display_source};
+    use atune::id::TrialNumber;
+    use atune::importance;
     use atune::space::{Open, Scale, SpacePolicy};
     use atune::storage::JournalStorage;
     use atune::study::{Direction, Study, StudyConfig};
+    use atune_core::pareto::constraint;
+    use atune_core::storage::SnapshotConsistency;
+    use std::fs;
     use std::sync::Arc;
 
     #[test]
@@ -445,22 +455,16 @@ mod tests {
         );
         assert_eq!(data.source, format!("storage `{spec}`"));
         assert_eq!(
-            data.view
-                .get(atune::id::TrialNumber::new(0))
-                .unwrap()
-                .constraints,
+            data.view.get(TrialNumber::new(0)).unwrap().constraints,
             vec![5.0]
         );
         assert_eq!(
-            data.view
-                .get(atune::id::TrialNumber::new(1))
-                .unwrap()
-                .constraints,
+            data.view.get(TrialNumber::new(1)).unwrap().constraints,
             vec![-1.0]
         );
         assert!(
             data.view
-                .get(atune::id::TrialNumber::new(2))
+                .get(TrialNumber::new(2))
                 .unwrap()
                 .constraints
                 .is_empty(),
@@ -522,16 +526,13 @@ mod tests {
         use atune_core::trial::TrialState;
 
         let fixture = copy_fixture("single.atj");
-        let source_before = std::fs::read(fixture.source()).expect("read source before load");
-        let copied_before = std::fs::read(fixture.path()).expect("read copy before load");
+        let source_before = fs::read(fixture.source()).expect("read source before load");
+        let copied_before = fs::read(fixture.path()).expect("read copy before load");
         let data = StudyData::load(fixture.spec()).expect("load canonical single fixture");
 
         assert_eq!(data.name, "canonical-single");
         assert_eq!(data.source, format!("storage `{}`", fixture.spec()));
-        assert_eq!(
-            data.consistency,
-            atune_core::storage::SnapshotConsistency::Atomic
-        );
+        assert_eq!(data.consistency, SnapshotConsistency::Atomic);
         assert_eq!(data.view.len(), 45);
         assert_eq!(data.view.completed().count(), 44);
         assert_eq!(
@@ -586,8 +587,8 @@ mod tests {
         let reader =
             StudyReader::try_new(Arc::clone(&storage) as Arc<dyn Storage>, StudyId::new(0))
                 .expect("hydrate copied canonical fixture");
-        let expected_importances = atune::importance::normalized(
-            &atune::importance::param_importances_snapshot(reader.snapshot(), 0)
+        let expected_importances = importance::normalized(
+            &importance::param_importances_snapshot(reader.snapshot(), 0)
                 .expect("canonical importance"),
         );
         assert_eq!(data.importances, expected_importances);
@@ -608,12 +609,12 @@ mod tests {
         );
 
         assert_eq!(
-            std::fs::read(fixture.source()).expect("read source after load"),
+            fs::read(fixture.source()).expect("read source after load"),
             source_before,
             "GUI read loading must not mutate the checked-in fixture"
         );
         assert_eq!(
-            std::fs::read(fixture.path()).expect("read copy after load"),
+            fs::read(fixture.path()).expect("read copy after load"),
             copied_before,
             "GUI read loading must not mutate its copied fixture"
         );
@@ -657,7 +658,7 @@ mod tests {
             )
             .expect("read canonical constraint state");
         assert!(
-            raw.state(&atune_core::pareto::constraint::constraint_scope(
+            raw.state(&constraint::constraint_scope(
                 StudyId::new(0),
                 TrialId::new(42),
             ))
@@ -665,7 +666,7 @@ mod tests {
             "explicit empty state remains persisted"
         );
         assert!(
-            raw.state(&atune_core::pareto::constraint::constraint_scope(
+            raw.state(&constraint::constraint_scope(
                 StudyId::new(0),
                 TrialId::new(43),
             ))

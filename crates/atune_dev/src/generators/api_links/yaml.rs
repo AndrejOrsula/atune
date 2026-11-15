@@ -1,12 +1,14 @@
 //! YAML rendering for the generated API link map.
 
 use crate::error::{Error, Result};
+use crate::generated_doc;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::fs;
 
 /// `mkdocs.yml`'s `site_url`, with a guaranteed trailing slash.
 ///
-/// The one place the published site's own address is written down. puts it in
+/// The one place the published site's own address is written down. The generator puts it in
 /// the map so the resolver never reads it from a live config that `mike` has
 /// already rewritten; the map still has exactly one source, which is
 /// this file.
@@ -22,8 +24,8 @@ pub(crate) fn site_base() -> Result<String> {
     const CONFIG: &str = "mkdocs.yml";
     const KEY: &str = "site_url:";
 
-    let path = crate::generated_doc::repo_root().join(CONFIG);
-    let text = std::fs::read_to_string(&path).map_err(|source| Error::io(&path, source))?;
+    let path = generated_doc::repo_root().join(CONFIG);
+    let text = fs::read_to_string(&path).map_err(|source| Error::io(&path, source))?;
     let value = text
         .lines()
         .find_map(|line| line.strip_prefix(KEY))
@@ -55,7 +57,7 @@ pub(crate) fn site_base() -> Result<String> {
 ///
 /// The scan used to `trim().trim_matches(['"', '\''])`, which is right for a bare
 /// or a quoted value and wrong for a commented one: `site_url: https://… # the
-/// published base` yielded the URL *with the comment attached*, and bakes that
+/// published base` yielded the URL *with the comment attached*, and the generator stores that
 /// string into `policy.site_base` and thus into every self-hosted Rust link the
 /// moment somebody runs `--mode write`. Nothing downstream could see it —
 /// `check-api-links` resolves against the rustdoc tree rather than against the
@@ -132,9 +134,9 @@ pub(super) fn render_yaml(
          # a published crate, on a released site version, goes to docs.rs; everything\n\
          # else goes to that version's own `/api/rust/`, which is built for every site\n\
          # version so that the `publish = false` crates have a reference at all.\n\
-         # Nothing is released yet, so `dev` is the only version and every Rust link is\n\
-         # self-hosted today — publishing changes which branch the resolver takes, not a\n\
-         # byte of this file. The crate of a `rust:` path is its first segment, which is\n\
+         # Before a release, `dev` is the current version and Rust links are self-hosted.\n\
+         # A release selects the docs.rs branch for published crates without changing\n\
+         # this map structure. The crate of a `rust:` path is its first segment, which is\n\
          # how the resolver decides which list a symbol is on.\n\
          #\n\
          # `site_base` is read from `mkdocs.yml`'s `site_url` when this file is\n\

@@ -3,13 +3,14 @@
 use super::support::{BrokenScheduler, CommandingScheduler, FixedDecision, PruneAtStep};
 use crate::clock::ManualClock;
 use crate::error::{Error, Result};
+use crate::id::TrialNumber;
 use crate::objective::{Outcome, TrialCtx};
 use crate::scheduler::Decision;
 use crate::space::Scale;
 use crate::study::{Budget, Study, StudyConfig};
 use crate::trial::TrialState;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 // -------------------------------------------------------------- pruning
 
@@ -50,7 +51,7 @@ fn pruning_leaves_the_last_intermediate_as_the_objective_value() {
     );
 
     let view = study.view().unwrap();
-    let trial = view.get(crate::id::TrialNumber::new(0)).unwrap();
+    let trial = view.get(TrialNumber::new(0)).unwrap();
     assert_eq!(trial.state, TrialState::Pruned);
     assert_eq!(
         trial.values, None,
@@ -101,7 +102,7 @@ fn a_pruned_trial_is_pruned_whether_or_not_the_objective_propagates_it() {
             .unwrap();
 
         let view = study.view().unwrap();
-        let trial = view.get(crate::id::TrialNumber::new(0)).unwrap();
+        let trial = view.get(TrialNumber::new(0)).unwrap();
         assert_eq!(
             trial.state,
             TrialState::Pruned,
@@ -138,7 +139,7 @@ fn an_objectives_own_sentinel_prunes_or_pauses_its_trial() {
             .budget(Budget::new_with_trials(1))
             .create(StudyConfig::new("own-sentinel").with_seed(17))
             .unwrap();
-        let sentinel = std::sync::Mutex::new(Some(sentinel));
+        let sentinel = Mutex::new(Some(sentinel));
 
         study
             .optimize(|_: &mut TrialCtx<'_>| -> Result<Outcome> {
@@ -164,7 +165,7 @@ fn a_trial_pruned_without_reports_has_no_objective_value() {
     study.tell_pruned(ctx).unwrap();
 
     let view = study.view().unwrap();
-    let trial = view.get(crate::id::TrialNumber::new(0)).unwrap();
+    let trial = view.get(TrialNumber::new(0)).unwrap();
     assert_eq!(trial.state, TrialState::Pruned);
     assert_eq!(trial.objective_value(), None);
     assert_eq!(view.best(), None);
@@ -191,7 +192,7 @@ fn a_pause_decision_suspends_the_trial_and_keeps_its_checkpoint() {
         .unwrap();
 
     let view = study.view().unwrap();
-    let trial = view.get(crate::id::TrialNumber::new(0)).unwrap();
+    let trial = view.get(TrialNumber::new(0)).unwrap();
     assert_eq!(
         trial.state,
         TrialState::Paused,

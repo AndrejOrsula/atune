@@ -66,18 +66,18 @@
 //! [`fast_non_dominated_sort`]: atune_core::pareto::fast_non_dominated_sort
 
 use atune_core::error::{Error, Result};
-use atune_core::pareto;
 use atune_core::pareto::Point;
 use atune_core::sampler::nsga2::variation;
 use atune_core::sampler::nsga2::variation::GeneKind;
 use atune_core::sampler::{
     DEFAULT_CROSSOVER_ETA, DEFAULT_MUTATION_ETA, DEFAULT_SWAPPING_PROB, MAX_POPULATION_SIZE,
-    MIN_POPULATION_SIZE, Random, Sampler,
+    MIN_POPULATION_SIZE, Random, Sampler, SamplerState,
 };
-use atune_core::seed;
 use atune_core::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta};
+use atune_core::{pareto, seed};
+use core::mem;
 use rand_chacha::ChaCha8Rng;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
@@ -258,7 +258,7 @@ impl Sampler for CrowdlessNsga2 {
     /// # Errors
     ///
     /// Never.
-    fn state(&self) -> Result<Option<atune_core::sampler::SamplerState>> {
+    fn state(&self) -> Result<Option<SamplerState>> {
         Ok(None)
     }
 
@@ -371,7 +371,7 @@ impl Population {
     /// truncation still resolves to the incumbent — what is lost is only the
     /// preference for *isolated* members, which is the whole point.
     fn survive(&mut self, population_size: usize, directions: &[Direction]) {
-        let mut pool = core::mem::take(&mut self.elite);
+        let mut pool = mem::take(&mut self.elite);
         pool.append(&mut self.offspring);
         let points: Vec<Point<'_>> = pool
             .iter()

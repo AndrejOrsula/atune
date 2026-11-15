@@ -22,6 +22,11 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 
 use crate::errors::{self, AtuneError};
+use atune_facade::pb2::MAX_CANDIDATES;
+use atune_facade::scheduler;
+use atune_facade::scheduler::{
+    AshaPruner, FreezeThaw, HyperbandPruner, Patient, RestartMode, TieBreak, WilcoxonPruner,
+};
 
 /// An opaque, immutable handle to a configured core scheduler.
 ///
@@ -31,12 +36,12 @@ use crate::errors::{self, AtuneError};
 /// and, crucially, so [`Patient`](patient) can wrap another handle.
 #[pyclass(name = "Scheduler", frozen, module = "atune.schedulers")]
 pub(crate) struct Scheduler {
-    inner: Arc<dyn atune_facade::scheduler::Scheduler>,
+    inner: Arc<dyn scheduler::Scheduler>,
 }
 
 impl Scheduler {
     /// The wrapped core scheduler, cloned (an `Arc` bump).
-    pub(crate) fn inner(&self) -> Arc<dyn atune_facade::scheduler::Scheduler> {
+    pub(crate) fn inner(&self) -> Arc<dyn scheduler::Scheduler> {
         Arc::clone(&self.inner)
     }
 }
@@ -185,9 +190,8 @@ pub(crate) fn asha(
     max_resource: u64,
     reduction_factor: u32,
 ) -> PyResult<Scheduler> {
-    let pruner =
-        atune_facade::scheduler::AshaPruner::try_new(min_resource, max_resource, reduction_factor)
-            .map_err(errors::err_to_py)?;
+    let pruner = AshaPruner::try_new(min_resource, max_resource, reduction_factor)
+        .map_err(errors::err_to_py)?;
     Ok(Scheduler {
         inner: Arc::new(pruner),
     })
@@ -205,12 +209,8 @@ pub(crate) fn hyperband(
     max_resource: u64,
     reduction_factor: u32,
 ) -> PyResult<Scheduler> {
-    let pruner = atune_facade::scheduler::HyperbandPruner::try_new(
-        min_resource,
-        max_resource,
-        reduction_factor,
-    )
-    .map_err(errors::err_to_py)?;
+    let pruner = HyperbandPruner::try_new(min_resource, max_resource, reduction_factor)
+        .map_err(errors::err_to_py)?;
     Ok(Scheduler {
         inner: Arc::new(pruner),
     })
@@ -225,7 +225,7 @@ pub(crate) fn hyperband(
 #[pyfunction]
 #[pyo3(name = "Patient", signature = (patience, scheduler))]
 pub(crate) fn patient(patience: u32, scheduler: &Scheduler) -> Scheduler {
-    let inner = atune_facade::scheduler::Patient::new(patience, scheduler.inner());
+    let inner = Patient::new(patience, scheduler.inner());
     Scheduler {
         inner: Arc::new(inner),
     }
@@ -254,7 +254,7 @@ pub(crate) fn wilcoxon(
     // not a step count.
     min_pairs: usize,
 ) -> PyResult<Scheduler> {
-    let pruner = atune_facade::scheduler::WilcoxonPruner::new()
+    let pruner = WilcoxonPruner::new()
         .with_alpha(alpha)
         .map_err(errors::err_to_py)?
         .with_min_pairs(min_pairs);
@@ -425,10 +425,9 @@ pub(crate) fn pb2(
             "bottom_fraction= and top_fraction= must be finite",
         ));
     }
-    if candidates == 0 || candidates > atune_facade::pb2::MAX_CANDIDATES {
+    if candidates == 0 || candidates > MAX_CANDIDATES {
         return Err(AtuneError::new_err(format!(
-            "candidates= must be in 1..={}, got {candidates}",
-            atune_facade::pb2::MAX_CANDIDATES
+            "candidates= must be in 1..={MAX_CANDIDATES}, got {candidates}"
         )));
     }
     if start_fitness && !segments {
@@ -521,7 +520,7 @@ pub(crate) fn freeze_thaw(
     kappa: f64,
     objective: usize,
 ) -> PyResult<Scheduler> {
-    let scheduler = atune_facade::scheduler::FreezeThaw::try_new(interval)
+    let scheduler = FreezeThaw::try_new(interval)
         .map_err(errors::err_to_py)?
         .with_min_points(min_points)
         .with_reduction_factor(reduction_factor)
@@ -533,7 +532,7 @@ pub(crate) fn freeze_thaw(
 }
 
 /// `tie_break=`'s `"strict"` or `"seeded"`.
-fn tie_break_from(tie_break: &str) -> PyResult<atune_facade::scheduler::TieBreak> {
+fn tie_break_from(tie_break: &str) -> PyResult<TieBreak> {
     use atune_facade::scheduler::TieBreak;
     match tie_break {
         "strict" => Ok(TieBreak::Strict),
@@ -550,7 +549,7 @@ fn restart_mode(
     restart: Option<&str>,
     shrink: Option<f64>,
     noise: Option<f64>,
-) -> PyResult<Option<atune_facade::scheduler::RestartMode>> {
+) -> PyResult<Option<RestartMode>> {
     use atune_facade::scheduler::RestartMode;
 
     match restart {

@@ -14,7 +14,8 @@
 //!   that no generator has to know they exist.
 
 use crate::error::{Error, Result};
-use crate::markdown;
+use crate::{generated_doc, markdown};
+use std::fs;
 use std::path::Path;
 use syn::{Attribute, Expr, ExprLit, Item, Lit, Meta};
 
@@ -59,7 +60,7 @@ pub fn walk_all(generator: &'static str, directory: &str) -> Result<Vec<SourceFi
 fn parse(generator: &'static str, directory: &str, skip_tests: bool) -> Result<Vec<SourceFile>> {
     let mut relative: Vec<String> = Vec::new();
     collect(
-        crate::generated_doc::repo_root().join(directory).as_path(),
+        generated_doc::repo_root().join(directory).as_path(),
         directory,
         skip_tests,
         &mut relative,
@@ -68,7 +69,7 @@ fn parse(generator: &'static str, directory: &str, skip_tests: bool) -> Result<V
 
     let mut parsed = Vec::with_capacity(relative.len());
     for path in relative {
-        let source = std::fs::read_to_string(crate::generated_doc::repo_root().join(&path))
+        let source = fs::read_to_string(generated_doc::repo_root().join(&path))
             .map_err(|io| Error::io(&path, io))?;
         let file = syn::parse_file(&source).map_err(|error| {
             Error::unclassifiable(generator, format!("{path} does not parse: {error}"))
@@ -85,7 +86,7 @@ fn collect(
     skip_tests: bool,
     into: &mut Vec<String>,
 ) -> Result<()> {
-    let entries = std::fs::read_dir(absolute).map_err(|io| Error::io(relative, io))?;
+    let entries = fs::read_dir(absolute).map_err(|io| Error::io(relative, io))?;
     for entry in entries {
         let entry = entry.map_err(|io| Error::io(relative, io))?;
         let name = entry.file_name().to_string_lossy().into_owned();

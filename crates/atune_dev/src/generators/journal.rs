@@ -25,10 +25,11 @@
 
 use crate::error::{Error, Result};
 use crate::generated_doc::GeneratedDoc;
-use crate::markdown;
-use crate::rust_source;
 use crate::rust_source::SourceFile;
+use crate::{generated_doc, markdown, rust_source};
 use std::fmt::Write as _;
+use std::fs;
+use syn::punctuated::Punctuated;
 use syn::{Attribute, Expr, ExprLit, Fields, Item, ItemEnum, ItemStruct, Lit, Meta};
 
 /// This generator's name, for fail-closed error messages.
@@ -57,7 +58,7 @@ impl GeneratedDoc for JournalFormat {
     }
 
     fn render(&self) -> Result<String> {
-        let source = std::fs::read_to_string(crate::generated_doc::repo_root().join(SOURCE))
+        let source = fs::read_to_string(generated_doc::repo_root().join(SOURCE))
             .map_err(|io| Error::io(SOURCE, io))?;
         let parsed = SourceFile {
             path: SOURCE.to_owned(),
@@ -204,7 +205,7 @@ fn render_envelope(
 /// Document the actual bounded-head and extent field declarations.
 fn render_extent_layout(out: &mut String) -> Result<()> {
     const EXTENTS: &str = "crates/atune_core/src/storage/journal/extent.rs";
-    let source = std::fs::read_to_string(crate::generated_doc::repo_root().join(EXTENTS))
+    let source = fs::read_to_string(generated_doc::repo_root().join(EXTENTS))
         .map_err(|io| Error::io(EXTENTS, io))?;
     let file = syn::parse_file(&source)
         .map_err(|error| Error::unclassifiable(GENERATOR, error.to_string()))?;
@@ -304,10 +305,10 @@ fn render_floats(out: &mut String, parsed: &SourceFile) -> Result<()> {
 /// Quotes the committed byte golden, and checks it against the types above.
 fn render_golden(out: &mut String, version: u64, operations: &[Operation]) -> Result<()> {
     let path = format!("{GOLDENS}/journal_full_study_v{version}.jsonl");
-    let golden = std::fs::read_to_string(crate::generated_doc::repo_root().join(&path))
+    let golden = fs::read_to_string(generated_doc::repo_root().join(&path))
         .map_err(|io| Error::io(&path, io))?;
     let data_path = format!("{path}.d/data-0000000000000000-00000000-0000000000000000");
-    let data = std::fs::read_to_string(crate::generated_doc::repo_root().join(&data_path))
+    let data = fs::read_to_string(generated_doc::repo_root().join(&data_path))
         .map_err(|io| Error::io(&data_path, io))?;
     let lines: Vec<&str> = golden.lines().collect();
     let operation_lines: Vec<&str> = data
@@ -511,8 +512,7 @@ fn require_serde(declaration: &ItemEnum, tag: &str) -> Result<()> {
 fn serde_arguments(attrs: &[Attribute]) -> Vec<String> {
     let mut arguments = Vec::new();
     for attr in attrs.iter().filter(|attr| attr.path().is_ident("serde")) {
-        let Ok(list) = attr
-            .parse_args_with(syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated)
+        let Ok(list) = attr.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)
         else {
             continue;
         };

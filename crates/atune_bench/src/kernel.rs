@@ -31,6 +31,7 @@ mod tests {
     use crate::cmaes_bench::Landscape;
     use crate::problem::Problem;
     use atune_core::space::{Assignment, ParamValue};
+    use std::f64::consts;
 
     /// Points covering the origin, signs, the box edges, and a non-finite input.
     fn points() -> Vec<Vec<f64>> {
@@ -63,7 +64,7 @@ mod tests {
             let n = x.len() as f64;
             let rastrigin_ref = 10.0 * n
                 + x.iter()
-                    .map(|v| v.mul_add(*v, -10.0 * (2.0 * std::f64::consts::PI * v).cos()))
+                    .map(|v| v.mul_add(*v, -10.0 * (2.0 * consts::PI * v).cos()))
                     .sum::<f64>();
             assert_eq!(rastrigin(n, &x).to_bits(), rastrigin_ref.to_bits(), "{x:?}");
         }

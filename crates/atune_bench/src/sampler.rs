@@ -62,9 +62,9 @@
 //! Rules 4–7 land on [`Qmc`], [`Tpe`], [`GpEi`] or [`Cmaes`], each of which does
 //! have its own kind here.
 
-use atune::auto_sampler::AutoSamplerSettings;
-use atune::auto_sampler::DEFAULT_GP_COST_BUDGET;
+use atune::auto_sampler::{AutoSamplerSettings, DEFAULT_GP_COST_BUDGET};
 use atune::sampler::{Cmaes, GpEi};
+use atune::space::SpacePolicy;
 use atune_core::sampler::{Qmc, Random, Sampler, Tpe};
 use atune_core::space::SpaceSchema;
 use atune_core::study::{Budget, Direction};
@@ -205,10 +205,8 @@ impl SamplerKind {
             // fallible arm (multi-objective under a policy) is therefore
             // unreachable, closed with the robust default rather than a
             // panic.
-            Self::Auto => {
-                atune::auto_sampler(space, budget, directions, &atune::space::SpacePolicy::new())
-                    .unwrap_or_else(|_| Arc::new(Tpe::new()))
-            }
+            Self::Auto => atune::auto_sampler(space, budget, directions, &SpacePolicy::new())
+                .unwrap_or_else(|_| Arc::new(Tpe::new())),
         }
     }
 }
@@ -661,11 +659,15 @@ impl SamplerConfig {
             SamplerKind::Cmaes => Arc::new(self.cmaes()?),
             // As in `SamplerKind::build_for`: the bench harness carries no
             // growth policy, so the fallible arm is unreachable.
+            #[expect(
+                clippy::absolute_paths,
+                reason = "`auto_sampler` names both the module and its lifted entry point"
+            )]
             SamplerKind::Auto => atune::auto_sampler::auto_sampler_with(
                 space,
                 budget,
                 directions,
-                &atune::space::SpacePolicy::new(),
+                &SpacePolicy::new(),
                 &self.auto_settings(),
             )
             .unwrap_or_else(|_| Arc::new(Tpe::new())),
@@ -676,9 +678,13 @@ impl SamplerConfig {
 #[cfg(test)]
 mod tests {
     use super::{OptIn, SINGLE_OBJECTIVE, SamplerConfig, SamplerKind};
+    use crate::harness;
     use crate::problem::Problem;
-    use atune_core::space::SpaceSchema;
-    use atune_core::study::Budget;
+    use atune_core::id::StudyId;
+    use atune_core::sampler::Sampler;
+    use atune_core::space::{Assignment, SpaceSchema};
+    use atune_core::study::{Budget, StudyView};
+    use atune_core::trial::TrialState;
 
     /// How many variants [`SamplerKind`] has, stated where
     /// [`index_in_all_kinds`] is — so the two facts about the enum that the
@@ -945,28 +951,28 @@ mod tests {
     /// drives the same seam `optimize` does (`suggest` → evaluate → `record`)
     /// and keeps the assignments instead of the running minimum.
     fn suggested_points(
-        sampler: &dyn atune_core::sampler::Sampler,
+        sampler: &dyn Sampler,
         problem: &Problem,
         seed: u64,
         budget: usize,
-    ) -> Vec<atune_core::space::Assignment> {
+    ) -> Vec<Assignment> {
         let schema = problem.schema().unwrap();
-        let mut view = atune_core::study::StudyView::new(
-            atune_core::id::StudyId::new(0),
+        let mut view = StudyView::new(
+            StudyId::new(0),
             SINGLE_OBJECTIVE.to_vec(),
             Some(schema.clone()),
         );
         let mut points = Vec::with_capacity(budget);
         for n in 0..budget {
             let number = n as u64;
-            let params = crate::harness::suggest(sampler, &view, seed, number).unwrap();
+            let params = harness::suggest(sampler, &view, seed, number).unwrap();
             let value = problem.eval(&params);
-            crate::harness::record(
+            harness::record(
                 &mut view,
                 &schema,
                 number,
                 params.clone(),
-                atune_core::trial::TrialState::Complete,
+                TrialState::Complete,
                 Some(value),
             );
             points.push(params);

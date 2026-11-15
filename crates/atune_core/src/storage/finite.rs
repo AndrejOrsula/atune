@@ -22,6 +22,7 @@
 //! names are `&'static str`, indices are integers, and only map keys are
 //! rendered, into one reusable buffer. The pointer text is built only on a hit.
 
+use core::error;
 use core::fmt::{self, Display, Write as _};
 use serde::ser::{
     self, Impossible, Serialize, SerializeMap, SerializeSeq, SerializeStruct,
@@ -133,7 +134,7 @@ impl Display for Stop {
     }
 }
 
-impl core::error::Error for Stop {}
+impl error::Error for Stop {}
 
 impl ser::Error for Stop {
     fn custom<T: Display>(_msg: T) -> Self {

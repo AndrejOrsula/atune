@@ -1,16 +1,14 @@
 //! The subprocess objective executor.
 
-use super::PRUNE_EXIT_CODE;
-use super::capped;
-use super::environment;
 use super::process::{self, Wait};
-use super::result;
 use super::template::{self, CommandTemplate};
+use super::{PRUNE_EXIT_CODE, capped, environment, result};
 use crate::error::{Error, Result};
 use crate::id::StudyId;
 use crate::objective::{Objective, Outcome, TrialCtx};
 use crate::space::{ParamValue, SpaceSchema};
 use crate::study::Study;
+use crate::telemetry;
 use crate::telemetry::{Metric, OperationId, Outcome as Measured};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -413,7 +411,7 @@ impl Subprocess {
         // every path out of `run_child` — the branch that decides the outcome
         // cannot also forget to emit it, because it must return one.
         let (measured, result) = self.run_child(&mut command, ctx, started);
-        crate::telemetry::record(
+        telemetry::record(
             Metric::SubprocessOutcome,
             measured,
             elapsed_millis(started),
@@ -701,6 +699,37 @@ mod tests {
     use super::Subprocess;
     use crate::error::Error;
     use crate::space::{Distribution, ParamSpec, SpaceSchema};
+    use crate::telemetry::tests;
+    #[cfg(unix)]
+    use crate::test_support::TempDir;
+    #[cfg(unix)]
+    use rustix::process;
+    #[cfg(unix)]
+    use rustix::process::Pid;
+    #[cfg(unix)]
+    use rustix::process::Signal;
+    #[cfg(unix)]
+    use std::env;
+    use std::fmt;
+    #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
+    use std::io;
+    #[cfg(unix)]
+    use std::path::Path;
+    #[cfg(unix)]
+    use std::path::PathBuf;
+    #[cfg(unix)]
+    use std::process::Child;
+    use std::process::{Command, ExitStatus};
+    use std::sync::{Arc, Mutex};
+    #[cfg(unix)]
+    use std::thread;
+    #[cfg(unix)]
+    use std::time;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Record};
+    use tracing::{span, subscriber};
     fn schema() -> SpaceSchema {
         SpaceSchema::try_new([ParamSpec::try_new(
             "lr",
@@ -712,20 +741,20 @@ mod tests {
 
     #[cfg(unix)]
     struct TestProcessGroup {
-        child: Option<std::process::Child>,
+        child: Option<Child>,
     }
 
     #[cfg(unix)]
     impl TestProcessGroup {
-        fn new(child: std::process::Child) -> Self {
+        fn new(child: Child) -> Self {
             Self { child: Some(child) }
         }
 
         fn kill_group_id(group_id: u32) {
             if let Ok(raw) = i32::try_from(group_id)
-                && let Some(pid) = rustix::process::Pid::from_raw(raw)
+                && let Some(pid) = Pid::from_raw(raw)
             {
-                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                let _ = process::kill_process_group(pid, Signal::KILL);
             }
         }
 
@@ -737,7 +766,7 @@ mod tests {
             let _ = child.kill();
         }
 
-        fn wait_without_reaping(child: &mut std::process::Child) -> std::io::Result<()> {
+        fn wait_without_reaping(child: &mut Child) -> io::Result<()> {
             use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
 
             let Ok(raw) = i32::try_from(child.id()) else {
@@ -753,11 +782,11 @@ mod tests {
                 if waitid(WaitId::Pid(pid), options)?.is_some() {
                     return Ok(());
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                thread::sleep(time::Duration::from_millis(5));
             }
         }
 
-        fn wait_and_cleanup(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        fn wait_and_cleanup(&mut self) -> io::Result<ExitStatus> {
             let child = self
                 .child
                 .as_mut()
@@ -895,7 +924,7 @@ mod tests {
         let executor = Subprocess::try_new(schema(), template)
             .unwrap()
             .prune_exit_code(0);
-        let status = std::process::Command::new("true").status().unwrap();
+        let status = Command::new("true").status().unwrap();
         assert!(matches!(
             executor.interpret(status, b"0.5\n", b""),
             Err(Error::InvalidSpace(_))
@@ -975,8 +1004,8 @@ mod tests {
 
         const TEST_NAME: &str =
             "exec::subprocess::tests::ordinary_capped_runs_ignore_a_stale_parent_group_marker";
-        if std::env::var_os("ATUNE_EXEC_STALE_PARENT_GROUP_PROBE").is_none() {
-            let mut probe = Command::new(std::env::current_exe().unwrap());
+        if env::var_os("ATUNE_EXEC_STALE_PARENT_GROUP_PROBE").is_none() {
+            let mut probe = Command::new(env::current_exe().unwrap());
             probe
                 .args(["--exact", TEST_NAME, "--nocapture"])
                 .env("ATUNE_EXEC_STALE_PARENT_GROUP_PROBE", "1")
@@ -992,10 +1021,10 @@ mod tests {
         }
 
         assert_eq!(
-            std::env::var("ATUNE_EXEC_PARENT_GROUP").ok().as_deref(),
+            env::var("ATUNE_EXEC_PARENT_GROUP").ok().as_deref(),
             Some("1")
         );
-        let dir = crate::test_support::TempDir::new("exec-stale-parent-group");
+        let dir = TempDir::new("exec-stale-parent-group");
         let started = dir.join("descendant-started");
         let marker = dir.join("descendant-survived");
         let mut command = Command::new("/bin/sh");
@@ -1019,9 +1048,9 @@ mod tests {
         // A surviving descendant writes its marker two seconds after it
         // started, a second after the timeout, so cleanup at the timeout
         // cannot race it; three seconds leave headroom for a loaded host.
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while !marker.exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+        let deadline = time::Instant::now() + Duration::from_secs(3);
+        while !marker.exists() && time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
         }
         assert!(
             !marker.exists(),
@@ -1036,22 +1065,22 @@ mod tests {
         use std::process::Command;
         use std::time::Duration;
 
-        let mut args = std::env::args();
+        let mut args = env::args();
         while let Some(arg) = args.next() {
             if arg == "atune-parent-group-owner" {
-                let dir = std::path::PathBuf::from(args.next().unwrap());
+                let dir = PathBuf::from(args.next().unwrap());
                 parent_group_owner_child(&dir);
                 return;
             }
         }
 
-        let dir = crate::test_support::TempDir::new("exec-parent-group-mode");
+        let dir = TempDir::new("exec-parent-group-mode");
         let marker = dir.join("descendant-finished");
         let late_marker = dir.join("descendant-survived-owner-cleanup");
         let ready = dir.join("owner-ready");
         let release = dir.join("owner-release");
 
-        let mut owner = Command::new(std::env::current_exe().unwrap());
+        let mut owner = Command::new(env::current_exe().unwrap());
         owner
             .args([
                 "explicit_parent_group_mode_leaves_group_cleanup_to_its_owner",
@@ -1063,18 +1092,18 @@ mod tests {
         owner.process_group(0);
         let mut owner = TestProcessGroup::new(owner.spawn().unwrap());
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !ready.exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+        let deadline = time::Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
         }
         let owner_observed_descendant = marker.exists();
 
         // The owner is still live and its pid is still reserved by the unreaped
         // child handle, so this group id cannot be recycled before cleanup.
         owner.kill_group();
-        let _ = std::fs::write(&release, b"");
+        let _ = fs::write(&release, b"");
         let _ = owner.wait_and_cleanup();
-        std::thread::sleep(Duration::from_secs(5));
+        thread::sleep(Duration::from_secs(5));
         let descendant_was_cleaned = !late_marker.exists();
         let owner_ready = ready.exists();
 
@@ -1090,7 +1119,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn parent_group_owner_child(dir: &std::path::Path) {
+    fn parent_group_owner_child(dir: &Path) {
         use std::process::Command;
         use std::time::Duration;
 
@@ -1114,21 +1143,21 @@ mod tests {
         .unwrap();
         assert!(matches!(result, super::capped::CappedRun::TimedOut { .. }));
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(4);
-        while !marker.exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+        let deadline = time::Instant::now() + Duration::from_secs(4);
+        while !marker.exists() && time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
         }
         assert!(
             marker.exists(),
             "the nested descendant did not outlive its shell"
         );
-        std::fs::write(dir.join("owner-ready"), b"").unwrap();
+        fs::write(dir.join("owner-ready"), b"").unwrap();
         // Bounded: a parent that failed before releasing this owner
         // must not leave it waiting forever; the parent kills the group
         // first in the normal case.
-        let deadline = std::time::Instant::now() + Duration::from_mins(1);
-        while !dir.join("owner-release").exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+        let deadline = time::Instant::now() + Duration::from_mins(1);
+        while !dir.join("owner-release").exists() && time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -1139,14 +1168,14 @@ mod tests {
         event: String,
     }
 
-    impl tracing::field::Visit for ExecEventFields {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+    impl Visit for ExecEventFields {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
             if field.name() == "key" {
                 self.key = format!("{value:?}");
             }
         }
 
-        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        fn record_str(&mut self, field: &Field, value: &str) {
             if field.name() == "event" {
                 value.clone_into(&mut self.event);
             }
@@ -1156,7 +1185,7 @@ mod tests {
     /// A scoped subscriber recording every `atune_core::exec` event's level,
     /// `key`, and `event` fields.
     struct ExecEvents {
-        events: std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String, String)>>>,
+        events: Arc<Mutex<Vec<(tracing::Level, String, String)>>>,
     }
 
     impl tracing::Subscriber for ExecEvents {
@@ -1164,13 +1193,13 @@ mod tests {
             metadata.target() == "atune_core::exec"
         }
 
-        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
+        fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
         }
 
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record(&self, _span: &span::Id, _values: &Record<'_>) {}
 
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
 
         fn event(&self, event: &tracing::Event<'_>) {
             let mut fields = ExecEventFields::default();
@@ -1181,9 +1210,9 @@ mod tests {
                 .push((*event.metadata().level(), fields.key, fields.event));
         }
 
-        fn enter(&self, _span: &tracing::span::Id) {}
+        fn enter(&self, _span: &span::Id) {}
 
-        fn exit(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &span::Id) {}
     }
 
     /// A fixed variable inside the reserved parameter namespace is
@@ -1194,14 +1223,14 @@ mod tests {
         use std::ffi::{OsStr, OsString};
         use std::sync::{Arc, Mutex};
 
-        crate::telemetry::tests::open_global_gates();
+        tests::open_global_gates();
         let events = Arc::new(Mutex::new(Vec::new()));
         let fixed = [
             (OsString::from("ATUNE_PARAM_lr"), OsString::from("0.9")),
             (OsString::from("KEEP_ME"), OsString::from("1")),
         ];
-        let mut command = std::process::Command::new("never-spawned");
-        tracing::subscriber::with_default(
+        let mut command = Command::new("never-spawned");
+        subscriber::with_default(
             ExecEvents {
                 events: Arc::clone(&events),
             },

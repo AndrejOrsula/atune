@@ -8,9 +8,8 @@ use atune_facade::{Mabc as CoreMabc, OnlineTuner as CoreOnlineTuner, PbtLite as 
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
-use crate::enums;
 use crate::errors::{self, AtuneError};
-use crate::state_blob;
+use crate::{enums, state_blob};
 
 /// The clustered sliding-window UCB policy for `OnlineTuner`.
 #[pyclass(module = "atune")]

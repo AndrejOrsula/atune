@@ -14,6 +14,7 @@ use atune::optuna_compat;
 use crate::cli::ExportArgs;
 use crate::common::{self, CliError, CliResult};
 use crate::summary;
+use atune::output::OutputPlan;
 
 /// Runs `atune export` (`--optuna` and/or `--optuna-rdb`).
 ///
@@ -53,7 +54,7 @@ pub(crate) fn export(args: &ExportArgs) -> CliResult<()> {
         .into_iter()
         .chain(args.optuna_rdb.as_deref())
         .collect();
-    let plan = atune::output::OutputPlan::try_new(reader.backing_paths(), &destinations)?;
+    let plan = OutputPlan::try_new(reader.backing_paths(), &destinations)?;
     let mut journal = if let Some(path) = journal_path {
         let mut staged = plan.stage(path)?;
         optuna_compat::export_reader(&reader, staged.file_mut())?;

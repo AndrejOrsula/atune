@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::cli::{JournalArgs, SamplerKind};
+use std::io::StdoutLock;
+use std::{env, io};
 
 /// Sampler identity inherited by a scripted child of `atune run`.
 pub(crate) const ENV_SAMPLER: &str = "ATUNE_SAMPLER";
@@ -36,7 +38,7 @@ pub(crate) enum CliError {
     Atune(#[from] AtuneError),
     /// A filesystem error (reading or writing the session pointer).
     #[error("{0}")]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
     /// A failure rendering `--format json` output.
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
@@ -69,9 +71,9 @@ pub(crate) type CliResult<T> = Result<T, CliError>;
 pub(crate) fn write_stdout(text: &str) -> CliResult<()> {
     use std::io::Write as _;
 
-    match std::io::stdout().lock().write_all(text.as_bytes()) {
+    match io::stdout().lock().write_all(text.as_bytes()) {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         Err(error) => Err(error.into()),
     }
 }
@@ -81,7 +83,7 @@ pub(crate) fn write_stdout(text: &str) -> CliResult<()> {
 /// as [`write_stdout`] does. Wrap it in any buffering, not the reverse,
 /// so a closed pipe found while flushing is seen too.
 pub(crate) struct WatchedStdout {
-    stdout: std::io::StdoutLock<'static>,
+    stdout: StdoutLock<'static>,
     closed: bool,
 }
 
@@ -89,7 +91,7 @@ impl WatchedStdout {
     /// Locks stdout for one streamed payload.
     pub(crate) fn lock() -> Self {
         Self {
-            stdout: std::io::stdout().lock(),
+            stdout: io::stdout().lock(),
             closed: false,
         }
     }
@@ -99,9 +101,9 @@ impl WatchedStdout {
         self.closed
     }
 
-    fn watch<T>(&mut self, result: std::io::Result<T>) -> std::io::Result<T> {
+    fn watch<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
         if let Err(error) = &result
-            && error.kind() == std::io::ErrorKind::BrokenPipe
+            && error.kind() == io::ErrorKind::BrokenPipe
         {
             self.closed = true;
         }
@@ -109,14 +111,14 @@ impl WatchedStdout {
     }
 }
 
-impl std::io::Write for WatchedStdout {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let result = std::io::Write::write(&mut self.stdout, buf);
+impl io::Write for WatchedStdout {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let result = io::Write::write(&mut self.stdout, buf);
         self.watch(result)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        let result = std::io::Write::flush(&mut self.stdout);
+    fn flush(&mut self) -> io::Result<()> {
+        let result = io::Write::flush(&mut self.stdout);
         self.watch(result)
     }
 }
@@ -127,7 +129,7 @@ impl std::io::Write for WatchedStdout {
 pub(crate) fn write_stderr_line(text: &str) {
     use std::io::Write as _;
 
-    let _ = writeln!(std::io::stderr().lock(), "{text}");
+    let _ = writeln!(io::stderr().lock(), "{text}");
 }
 
 /// Opens (creating if absent) the journal at `path`.
@@ -389,7 +391,7 @@ pub(crate) fn escape_plain_text(value: &str) -> String {
 /// [`CliError::Usage`] if neither is present.
 pub(crate) fn resolve_study_path(explicit: Option<PathBuf>) -> CliResult<PathBuf> {
     explicit
-        .or_else(|| std::env::var_os("ATUNE_JOURNAL").map(PathBuf::from))
+        .or_else(|| env::var_os("ATUNE_JOURNAL").map(PathBuf::from))
         .ok_or_else(|| CliError::usage("no study given: pass --study <path> or set ATUNE_JOURNAL"))
 }
 

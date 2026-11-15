@@ -2,6 +2,9 @@ use super::{Error, Objective, Outcome, Result, Study, StudyEvent, TrialCtx};
 use crate::telemetry::OperationId;
 use crate::trial::TrialState;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+#[cfg(feature = "system")]
+use std::time;
 
 /// Maximum consecutive lost ask races tolerated by one optimize worker.
 const MAX_CONSECUTIVE_LOST_RACES: u32 = 64;
@@ -18,16 +21,16 @@ pub(super) fn evaluate(objective: &dyn Objective, ctx: &mut TrialCtx<'_>) -> Res
 const BACKPRESSURE_YIELDS: u32 = 8;
 /// The longest sleep between consecutive backpressure retries.
 #[cfg(feature = "system")]
-const BACKPRESSURE_MAX_SLEEP: std::time::Duration = std::time::Duration::from_millis(10);
+const BACKPRESSURE_MAX_SLEEP: time::Duration = time::Duration::from_millis(10);
 
 /// How long a worker waits before retrying an `ask` that met backpressure for
 /// the `retries`-th consecutive time: `None` yields, then the wait doubles from
 /// 50 µs up to [`BACKPRESSURE_MAX_SLEEP`].
 #[cfg(feature = "system")]
-fn backpressure_backoff(retries: u32) -> Option<std::time::Duration> {
+fn backpressure_backoff(retries: u32) -> Option<time::Duration> {
     let doublings = retries.checked_sub(BACKPRESSURE_YIELDS)?;
     let micros = 50_u64.saturating_mul(1_u64 << doublings.min(16));
-    Some(std::time::Duration::from_micros(micros).min(BACKPRESSURE_MAX_SLEEP))
+    Some(time::Duration::from_micros(micros).min(BACKPRESSURE_MAX_SLEEP))
 }
 
 /// Waits out one backpressure retry: a yield first, then a capped exponential
@@ -36,11 +39,11 @@ fn backpressure_backoff(retries: u32) -> Option<std::time::Duration> {
 fn back_off(retries: u32) {
     #[cfg(feature = "system")]
     if let Some(wait) = backpressure_backoff(retries) {
-        std::thread::sleep(wait);
+        thread::sleep(wait);
         return;
     }
     let _ = retries;
-    std::thread::yield_now();
+    thread::yield_now();
 }
 
 /// One worker's consecutive refused `ask`s since it last started a trial.
@@ -253,7 +256,7 @@ impl Study {
     fn optimize_scoped(&self, objective: &dyn Objective) -> Result<()> {
         let mut first_error = None;
         let stop = AtomicBool::new(false);
-        std::thread::scope(|scope| {
+        thread::scope(|scope| {
             let handles: Vec<_> = (0..self.parallelism)
                 .map(|_| {
                     let stop = &stop;
@@ -412,7 +415,7 @@ struct StopOnWorkerUnwind<'stop_flag>(&'stop_flag AtomicBool);
 #[cfg(feature = "system")]
 impl Drop for StopOnWorkerUnwind<'_> {
     fn drop(&mut self) {
-        if std::thread::panicking() {
+        if thread::panicking() {
             self.0.store(true, Ordering::SeqCst);
         }
     }

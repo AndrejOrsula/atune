@@ -51,11 +51,13 @@
 
 use atune::pb2::{TvGp, TvKernel};
 use atune_bench::pbt_bench::ScheduleProblem;
+use atune_bench::{pb2_bench, pbt_bench};
+use std::ops::RangeInclusive;
 
 /// The seeds every quality claim is checked over — a wide sweep, so the mean
 /// margin and win-rate are a real distribution with headroom below the asserted
 /// thresholds.
-const SEEDS: std::ops::RangeInclusive<u64> = 1..=32;
+const SEEDS: RangeInclusive<u64> = 1..=32;
 
 /// The matched trial budget for every arm.
 const BUDGET: u64 = 120;
@@ -140,23 +142,23 @@ fn sweep(run: impl Fn(u64) -> f64) -> Arm {
 /// regression-bite: PB2 with the GP turned off collapses to PBT's level.
 #[test]
 fn pb2_beats_random_pbt_because_of_the_gp_bandit() {
-    let problem = atune_bench::pb2_bench::drift_problem();
-    let gp = atune_bench::pb2_bench::tuned_pb2().unwrap();
-    let control = atune_bench::pb2_bench::control_pb2().unwrap(); // PB2 with the GP-UCB step OFF
-    let pbt = atune_bench::pbt_bench::tuned_pbt().unwrap();
+    let problem = pb2_bench::drift_problem();
+    let gp = pb2_bench::tuned_pb2().unwrap();
+    let control = pb2_bench::control_pb2().unwrap(); // PB2 with the GP-UCB step OFF
+    let pbt = pbt_bench::tuned_pbt().unwrap();
 
     let gp_arm = sweep(|seed| {
-        atune_bench::pb2_bench::run_pb2(&problem, &gp, BUDGET, seed)
+        pb2_bench::run_pb2(&problem, &gp, BUDGET, seed)
             .unwrap()
             .best_progress
     });
     let control_arm = sweep(|seed| {
-        atune_bench::pb2_bench::run_pb2(&problem, &control, BUDGET, seed)
+        pb2_bench::run_pb2(&problem, &control, BUDGET, seed)
             .unwrap()
             .best_progress
     });
     let pbt_arm = sweep(|seed| {
-        atune_bench::pbt_bench::run_pbt(&problem, &pbt, BUDGET, seed)
+        pbt_bench::run_pbt(&problem, &pbt, BUDGET, seed)
             .unwrap()
             .best_progress
     });
@@ -231,16 +233,16 @@ fn pb2_beats_random_pbt_because_of_the_gp_bandit() {
 #[test]
 fn on_slow_drift_the_gp_advantage_vanishes() {
     let problem = ScheduleProblem::default(); // slow drift
-    let gp = atune_bench::pb2_bench::tuned_pb2().unwrap();
-    let control = atune_bench::pb2_bench::control_pb2().unwrap();
+    let gp = pb2_bench::tuned_pb2().unwrap();
+    let control = pb2_bench::control_pb2().unwrap();
 
     let gp_arm = sweep(|seed| {
-        atune_bench::pb2_bench::run_pb2(&problem, &gp, BUDGET, seed)
+        pb2_bench::run_pb2(&problem, &gp, BUDGET, seed)
             .unwrap()
             .best_progress
     });
     let control_arm = sweep(|seed| {
-        atune_bench::pb2_bench::run_pb2(&problem, &control, BUDGET, seed)
+        pb2_bench::run_pb2(&problem, &control, BUDGET, seed)
             .unwrap()
             .best_progress
     });
@@ -267,10 +269,10 @@ fn on_slow_drift_the_gp_advantage_vanishes() {
 /// same lineage and the same discovered schedule — bit-for-bit on this platform.
 #[test]
 fn pb2_is_deterministic_same_seed() {
-    let problem = atune_bench::pb2_bench::drift_problem();
-    let pb2 = atune_bench::pb2_bench::tuned_pb2().unwrap();
-    let first = atune_bench::pb2_bench::run_pb2(&problem, &pb2, BUDGET, 3).unwrap();
-    let second = atune_bench::pb2_bench::run_pb2(&problem, &pb2, BUDGET, 3).unwrap();
+    let problem = pb2_bench::drift_problem();
+    let pb2 = pb2_bench::tuned_pb2().unwrap();
+    let first = pb2_bench::run_pb2(&problem, &pb2, BUDGET, 3).unwrap();
+    let second = pb2_bench::run_pb2(&problem, &pb2, BUDGET, 3).unwrap();
     assert_eq!(first, second, "single-worker PB2 must be reproducible");
     assert_eq!(first.best_number, second.best_number, "same winner");
     assert_eq!(
@@ -292,14 +294,8 @@ fn pb2_is_deterministic_same_seed() {
 /// end-to-end fork/checkpoint path is exercised, not mocked.
 #[test]
 fn pb2_forks_and_assembles_a_schedule() {
-    let problem = atune_bench::pb2_bench::drift_problem();
-    let report = atune_bench::pb2_bench::run_pb2(
-        &problem,
-        &atune_bench::pb2_bench::tuned_pb2().unwrap(),
-        BUDGET,
-        3,
-    )
-    .unwrap();
+    let problem = pb2_bench::drift_problem();
+    let report = pb2_bench::run_pb2(&problem, &pb2_bench::tuned_pb2().unwrap(), BUDGET, 3).unwrap();
     assert_eq!(report.members.len(), usize::try_from(BUDGET).unwrap());
     assert!(
         report.forks >= 20,
@@ -334,10 +330,10 @@ fn pb2_forks_and_assembles_a_schedule() {
 /// little to act on here.
 #[test]
 fn d104_fixes_are_measured_on_the_drift_problem() {
-    let problem = atune_bench::pb2_bench::drift_problem();
-    let base = atune_bench::pb2_bench::tuned_pb2().unwrap();
+    let problem = pb2_bench::drift_problem();
+    let base = pb2_bench::tuned_pb2().unwrap();
     let base_arm = sweep(|seed| {
-        atune_bench::pb2_bench::run_pb2(&problem, &base, BUDGET, seed)
+        pb2_bench::run_pb2(&problem, &base, BUDGET, seed)
             .unwrap()
             .best_progress
     });
@@ -370,7 +366,7 @@ fn d104_fixes_are_measured_on_the_drift_problem() {
     );
     for (name, pb2) in arms {
         let arm = sweep(|seed| {
-            atune_bench::pb2_bench::run_pb2(&problem, &pb2, BUDGET, seed)
+            pb2_bench::run_pb2(&problem, &pb2, BUDGET, seed)
                 .unwrap()
                 .best_progress
         });
@@ -386,12 +382,12 @@ fn d104_fixes_are_measured_on_the_drift_problem() {
             arm.values.len()
         );
         assert!(arm.values.iter().all(|v| v.is_finite()), "{name}: finite");
-        let again = atune_bench::pb2_bench::run_pb2(&problem, &pb2, BUDGET, 7)
+        let again = pb2_bench::run_pb2(&problem, &pb2, BUDGET, 7)
             .unwrap()
             .best_progress;
         assert_eq!(
             again.to_bits(),
-            atune_bench::pb2_bench::run_pb2(&problem, &pb2, BUDGET, 7)
+            pb2_bench::run_pb2(&problem, &pb2, BUDGET, 7)
                 .unwrap()
                 .best_progress
                 .to_bits(),

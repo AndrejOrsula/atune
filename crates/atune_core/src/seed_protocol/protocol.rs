@@ -1,4 +1,5 @@
 use super::{Aggregate, PAIRED_TRIAL_SLOT, TEST_REPLICATE_OFFSET};
+use crate::seed;
 use crate::seed::Stream;
 use serde::{Deserialize, Serialize};
 
@@ -163,7 +164,7 @@ impl SeedProtocol {
     /// is what makes the seed common across trials.
     #[must_use]
     pub const fn tune_seed(&self, study_seed: u64, trial_number: u64, replicate: u32) -> u64 {
-        crate::seed::seed_for(
+        seed::seed_for(
             study_seed,
             self.slot(trial_number),
             Stream::Replicate(replicate),
@@ -177,7 +178,7 @@ impl SeedProtocol {
     /// documentation](crate::seed_protocol)).
     #[must_use]
     pub const fn test_seed(&self, study_seed: u64, trial_number: u64, replicate: u32) -> u64 {
-        crate::seed::seed_for(
+        seed::seed_for(
             study_seed,
             self.slot(trial_number),
             Stream::Replicate(TEST_REPLICATE_OFFSET.saturating_add(replicate)),

@@ -6,8 +6,9 @@
 //! bounded `limit + 1` request without unchecked arithmetic.
 
 use crate::error::{Error, Result};
-use serde::Deserializer;
+use core::result;
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Deserializer, de};
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};
 
@@ -281,7 +282,7 @@ struct CollectionCounter {
 }
 
 impl CollectionCounter {
-    fn bump<E: serde::de::Error>(&mut self) -> core::result::Result<(), E> {
+    fn bump<E: de::Error>(&mut self) -> result::Result<(), E> {
         let Some(next) = self.count.checked_add(1) else {
             self.exceeded = true;
             return Err(E::custom("journal collection count overflowed"));
@@ -305,7 +306,7 @@ impl<'de> DeserializeSeed<'de> for CollectionSeed<'_> {
     fn deserialize<D: Deserializer<'de>>(
         self,
         deserializer: D,
-    ) -> core::result::Result<Self::Value, D::Error> {
+    ) -> result::Result<Self::Value, D::Error> {
         deserializer.deserialize_any(CollectionVisitor {
             counter: self.counter,
         })
@@ -323,46 +324,43 @@ impl<'de> Visitor<'de> for CollectionVisitor<'_> {
         formatter.write_str("any JSON value")
     }
 
-    fn visit_bool<E: serde::de::Error>(self, _value: bool) -> core::result::Result<(), E> {
+    fn visit_bool<E: de::Error>(self, _value: bool) -> result::Result<(), E> {
         Ok(())
     }
 
-    fn visit_i64<E: serde::de::Error>(self, _value: i64) -> core::result::Result<(), E> {
+    fn visit_i64<E: de::Error>(self, _value: i64) -> result::Result<(), E> {
         Ok(())
     }
 
-    fn visit_u64<E: serde::de::Error>(self, _value: u64) -> core::result::Result<(), E> {
+    fn visit_u64<E: de::Error>(self, _value: u64) -> result::Result<(), E> {
         Ok(())
     }
 
-    fn visit_f64<E: serde::de::Error>(self, _value: f64) -> core::result::Result<(), E> {
+    fn visit_f64<E: de::Error>(self, _value: f64) -> result::Result<(), E> {
         Ok(())
     }
 
-    fn visit_str<E: serde::de::Error>(self, _value: &str) -> core::result::Result<(), E> {
+    fn visit_str<E: de::Error>(self, _value: &str) -> result::Result<(), E> {
         Ok(())
     }
 
-    fn visit_borrowed_str<E: serde::de::Error>(
-        self,
-        _value: &'de str,
-    ) -> core::result::Result<(), E> {
+    fn visit_borrowed_str<E: de::Error>(self, _value: &'de str) -> result::Result<(), E> {
         Ok(())
     }
 
-    fn visit_string<E: serde::de::Error>(self, _value: String) -> core::result::Result<(), E> {
+    fn visit_string<E: de::Error>(self, _value: String) -> result::Result<(), E> {
         Ok(())
     }
 
-    fn visit_none<E: serde::de::Error>(self) -> core::result::Result<(), E> {
+    fn visit_none<E: de::Error>(self) -> result::Result<(), E> {
         Ok(())
     }
 
-    fn visit_unit<E: serde::de::Error>(self) -> core::result::Result<(), E> {
+    fn visit_unit<E: de::Error>(self) -> result::Result<(), E> {
         Ok(())
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> core::result::Result<(), A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> result::Result<(), A::Error> {
         while seq
             .next_element_seed(CollectionSeed {
                 counter: self.counter,
@@ -374,7 +372,7 @@ impl<'de> Visitor<'de> for CollectionVisitor<'_> {
         Ok(())
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> core::result::Result<(), A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> result::Result<(), A::Error> {
         while map
             .next_key_seed(CollectionSeed {
                 counter: self.counter,

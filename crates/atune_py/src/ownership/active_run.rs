@@ -165,12 +165,13 @@ pub(crate) fn active_run_error() -> PyErr {
 #[cfg(test)]
 mod tests {
     use super::ActiveRunSlot;
+    use std::thread;
 
     #[test]
     fn poisoned_active_run_is_reported_and_drop_skips_the_slot() {
         let slot = ActiveRunSlot::new();
         let guard = slot.acquire().expect("healthy slot can be claimed");
-        std::thread::scope(|scope| {
+        thread::scope(|scope| {
             let poisoner = scope.spawn(|| {
                 let _active = slot.active.lock().expect("slot starts healthy");
                 panic!("inject active-run poison");

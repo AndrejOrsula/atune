@@ -1,10 +1,11 @@
 use crate::attrs::UserAttrs;
 use crate::error::Error;
 use crate::id::{StudyId, TrialId};
+use crate::pareto;
 use crate::space::{Distribution, ParamValue};
 use crate::storage::{
     AtomicImportStorage, ImportBatch, ImportOutcome, ImportStudy, ImportTrial, ImportTrialOutcome,
-    ParamWrite, Storage,
+    MemStorage, ParamWrite, Storage,
 };
 use crate::study::StudyConfig;
 use crate::trial::TrialState;
@@ -62,7 +63,7 @@ fn param_write_keeps_the_legacy_three_element_tuple_shape() {
 
 #[test]
 fn mem_publication_returns_ordered_ids_and_trials() {
-    let storage = crate::storage::MemStorage::new();
+    let storage = MemStorage::new();
     let result = storage.import_batch(&batch()).unwrap();
     assert_eq!(result.study_ids, vec![StudyId::new(0)]);
     assert_eq!(result.outcomes, vec![ImportTrialOutcome::Committed]);
@@ -76,10 +77,7 @@ fn mem_publication_returns_ordered_ids_and_trials() {
     );
     assert!(
         storage
-            .get_state(crate::pareto::constraint_scope(
-                StudyId::new(0),
-                TrialId::new(0)
-            ))
+            .get_state(pareto::constraint_scope(StudyId::new(0), TrialId::new(0)))
             .unwrap()
             .is_some()
     );
@@ -92,7 +90,7 @@ fn mem_publication_returns_ordered_ids_and_trials() {
 
 #[test]
 fn late_batch_conflict_leaves_existing_destination_unchanged() {
-    let storage = crate::storage::MemStorage::new();
+    let storage = MemStorage::new();
     let mut existing = batch();
     existing.studies[0].config = StudyConfig::new("existing");
     existing.trials[0].intermediates = vec![(1, vec![0.25])];
@@ -100,10 +98,7 @@ fn late_batch_conflict_leaves_existing_destination_unchanged() {
     storage.import_batch(&existing).unwrap();
     let before = serde_json::to_string(&storage.get_trial(TrialId::new(0)).unwrap()).unwrap();
     let before_constraints = storage
-        .get_state(crate::pareto::constraint_scope(
-            StudyId::new(0),
-            TrialId::new(0),
-        ))
+        .get_state(pareto::constraint_scope(StudyId::new(0), TrialId::new(0)))
         .unwrap();
     let before_attrs = storage.study_user_attrs(StudyId::new(0)).unwrap();
 
@@ -130,10 +125,7 @@ fn late_batch_conflict_leaves_existing_destination_unchanged() {
     );
     assert_eq!(
         storage
-            .get_state(crate::pareto::constraint_scope(
-                StudyId::new(0),
-                TrialId::new(0)
-            ))
+            .get_state(pareto::constraint_scope(StudyId::new(0), TrialId::new(0)))
             .unwrap(),
         before_constraints
     );
@@ -159,7 +151,7 @@ fn mem_import_preserves_raw_duplicate_name_semantics() {
     // to the catalog API. Atomic import must not silently tighten that
     // existing backend contract.
     for duplicate_index in [0, 1] {
-        let storage = crate::storage::MemStorage::new();
+        let storage = MemStorage::new();
         let existing = storage.create_study(StudyConfig::new("existing")).unwrap();
         storage
             .set_study_user_attr(existing, "retained", serde_json::json!("original"))
@@ -208,7 +200,7 @@ fn incompatible_trial_is_reported_as_a_safe_skip() {
         constraints: None,
         outcome: ImportOutcome::Complete(vec![2.0]),
     });
-    let storage = crate::storage::MemStorage::new();
+    let storage = MemStorage::new();
     let result = storage.import_batch(&batch).unwrap();
     assert_eq!(result.outcomes.len(), 2);
     assert!(matches!(
@@ -277,7 +269,7 @@ fn pruned_outcomes_keep_legacy_json_bytes() {
 #[test]
 fn pruned_batch_values_are_arity_checked_before_publication() {
     for values in [vec![], vec![0.1, 0.2]] {
-        let storage = crate::storage::MemStorage::new();
+        let storage = MemStorage::new();
         let mut batch = batch();
         batch.trials[0].outcome = ImportOutcome::Pruned(Some(values));
         assert!(matches!(
@@ -344,7 +336,7 @@ fn pruned_terminal_values_are_arity_checked_before_mutation() {
 /// index, before any study is created.
 #[test]
 fn unknown_study_index_aborts_before_any_destination_creation() {
-    let storage = crate::storage::MemStorage::new();
+    let storage = MemStorage::new();
     let mut batch = batch();
     batch.trials[0].study = 1;
     let error = storage.import_batch(&batch).unwrap_err();
@@ -367,7 +359,7 @@ fn reserved_attr_keys_name_their_owner_and_abort_before_mutation() {
     let mut on_trial = batch();
     on_trial.trials[0].user_attrs = reserved();
     for (batch, owner) in [(on_study, "study 0: "), (on_trial, "trial 0: ")] {
-        let storage = crate::storage::MemStorage::new();
+        let storage = MemStorage::new();
         let error = storage.import_batch(&batch).unwrap_err();
         assert!(
             matches!(&error, Error::Conflict(reason)
@@ -384,7 +376,7 @@ fn reserved_attr_keys_name_their_owner_and_abort_before_mutation() {
 fn imported_terminal_trials_leave_only_done_outboxes() {
     use crate::storage::{OutboxPhase, TrialLifecycleStorage};
 
-    let storage = crate::storage::MemStorage::new();
+    let storage = MemStorage::new();
     let result = storage.import_batch(&batch()).unwrap();
     assert_eq!(result.outcomes, vec![ImportTrialOutcome::Committed]);
     let outboxes = storage.list_outbox().unwrap();

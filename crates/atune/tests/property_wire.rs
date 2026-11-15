@@ -41,11 +41,12 @@
     reason = "an integration test compares exact values"
 )]
 
+use atune::remote;
 use atune::storage::RemoteStorage;
 use atune_core::id::{StudyId, TrialId};
-use atune_core::space::{Distribution, ParamValue};
+use atune_core::space::{Assignment, Distribution, ParamValue};
 use atune_core::storage::{Cursor, MemStorage, Storage};
-use atune_core::study::StudyConfig;
+use atune_core::study::{Direction, StudyConfig};
 use atune_core::trial::{FrozenTrial, TrialState};
 use proptest::prelude::*;
 use std::io::{BufRead, BufReader, Write};
@@ -53,6 +54,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
+use std::{io, slice};
 
 // =========================================================================
 // case counts
@@ -354,7 +356,7 @@ impl Drop for MutatingProxy {
 /// 300-second I/O timeout. Everything that *is* newline-terminated keeps
 /// flowing, which is the interesting half — that is where a leftover or
 /// duplicated frame gets a chance to be mistaken for the next call's answer.
-fn pump(client: TcpStream, backend: TcpStream, recipe: &Recipe) -> std::io::Result<()> {
+fn pump(client: TcpStream, backend: TcpStream, recipe: &Recipe) -> io::Result<()> {
     let mut client_reader = BufReader::new(client.try_clone()?);
     let mut client_writer = client;
     let mut backend_reader = BufReader::new(backend.try_clone()?);
@@ -402,7 +404,7 @@ fn fixture(recipe: Recipe) -> (Arc<MemStorage>, MutatingProxy) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let backend_addr = listener.local_addr().unwrap();
     let served: Arc<dyn Storage> = Arc::<MemStorage>::clone(&backend);
-    thread::spawn(move || atune::remote::serve(served, listener));
+    thread::spawn(move || remote::serve(served, listener));
     (backend, MutatingProxy::spawn(backend_addr, recipe))
 }
 
@@ -508,7 +510,7 @@ proptest! {
         let created_study = client.create_study(StudyConfig::new("wire-prop").with_seed(3));
         let created_trial = client.create_trial(study, None);
         let transitioned = client.try_transition(trial, TrialState::Waiting, TrialState::Running);
-        let wrote_params = client.write_params(trial, std::slice::from_ref(&entry));
+        let wrote_params = client.write_params(trial, slice::from_ref(&entry));
         let reported = client.report(trial, 1, &[intermediate]);
         let set_values = client.set_values(trial, &[objective]);
         let read_trial = client.get_trial(trial);
@@ -640,7 +642,7 @@ proptest! {
         let client = RemoteStorage::try_new(proxy.addr())
             .map_err(|err| TestCaseError::fail(format!("an untouched handshake must succeed: {err}")))?;
 
-        let directions = vec![atune_core::study::Direction::Minimize; objectives.len()];
+        let directions = vec![Direction::Minimize; objectives.len()];
         let study = client.create_study(
             StudyConfig::new("wire-roundtrip")
                 .with_directions(directions)
@@ -651,7 +653,7 @@ proptest! {
         prop_assert!(client.try_transition(trial, TrialState::Waiting, TrialState::Running)?);
 
         let entry = wire_param(raw);
-        client.write_params(trial, std::slice::from_ref(&entry))?;
+        client.write_params(trial, slice::from_ref(&entry))?;
         for (step, values) in &reports {
             client.report(trial, *step, values)?;
         }
@@ -728,7 +730,7 @@ fn the_byte_flip_carve_out_is_still_load_bearing() {
         .expect("a fresh trial is creatable");
     let entry = wire_param(1); // 1/255 = 0.00392156862745098
     backend
-        .write_params(trial.id, std::slice::from_ref(&entry))
+        .write_params(trial.id, slice::from_ref(&entry))
         .expect("the parameter is writable");
 
     // Frame 3 is the `get_trial` answer in the script below. Take what the
@@ -760,7 +762,7 @@ fn the_byte_flip_carve_out_is_still_load_bearing() {
         1,
         "and exactly one byte differs, which is what `FlipByte` does"
     );
-    let reparsed: atune_core::space::Assignment =
+    let reparsed: Assignment =
         serde_json::from_str(&corrupted).expect("the corrupted frame still parses as valid JSON");
     let value = reparsed
         .get(&entry.0)

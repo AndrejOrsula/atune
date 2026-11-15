@@ -159,6 +159,7 @@ pub fn run_all(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     super::sync::check_sync_tolerates_a_cursor_from_the_future(new_storage);
     super::sync::check_sync_coalesces_latest_snapshot_per_changed_trial(new_storage);
     super::sync::check_sync_limited_pages_fold_to_one_full_sync(new_storage);
+    super::sync::check_sync_head_is_the_full_sync_cursor(new_storage);
     super::sync::check_sync_survives_interleaved_writers(new_storage);
     check_absurd_inputs_do_not_panic(new_storage);
 }

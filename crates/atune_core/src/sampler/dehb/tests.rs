@@ -10,13 +10,13 @@
 
 use super::sampler::STATE_VERSION;
 use super::state::{DehbState, MIN_DONORS, MIN_POP_SIZE, Schedule, ScheduleCursor};
-use super::{Dehb, MAX_TOTAL_POP_SIZE};
-use super::{sampler, state};
+use super::{Dehb, MAX_TOTAL_POP_SIZE, sampler, state};
 use crate::clock::ManualClock;
+use crate::error;
 use crate::error::Result;
 use crate::id::{StudyId, TrialId, TrialNumber};
 use crate::objective::{Outcome, TrialCtx};
-use crate::sampler::Sampler;
+use crate::sampler::{Random, Sampler};
 use crate::scheduler::HyperbandPruner;
 use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use crate::storage::{MemStorage, StateBlob, Storage};
@@ -24,6 +24,7 @@ use crate::study::{Budget, Direction, Study, StudyConfig};
 use crate::trial::{FrozenTrial, TrialMeta, TrialState, TrialTemplate};
 use crate::view::StudyView;
 use std::sync::Arc;
+use std::thread;
 
 // ---- helpers ------------------------------------------------------------
 
@@ -152,7 +153,7 @@ fn the_fidelity_ladder_is_the_rungs_plus_the_finish_line() {
 fn target_fidelity_returns_a_typed_error_for_poisoned_state() {
     let dehb = Dehb::try_new(1, 9).unwrap();
 
-    std::thread::scope(|scope| {
+    thread::scope(|scope| {
         let join = scope.spawn(|| {
             let _state = dehb.state.lock().unwrap();
             panic!("poison the DEHB state for this regression test");
@@ -165,7 +166,7 @@ fn target_fidelity_returns_a_typed_error_for_poisoned_state() {
 
     assert!(matches!(
         dehb.target_fidelity(0),
-        Err(crate::error::Error::Sampler(message))
+        Err(error::Error::Sampler(message))
             if message == "dehb state lock was poisoned"
     ));
 }
@@ -362,7 +363,7 @@ fn a_one_dimensional_space_is_clean() {
 fn a_single_fidelity_ladder_is_refused_not_silently_random_search() {
     let err = Dehb::try_new(5, 5).unwrap_err();
     assert!(
-        matches!(err, crate::error::Error::InvalidSpace(_)),
+        matches!(err, error::Error::InvalidSpace(_)),
         "a single-budget ladder must be an InvalidSpace error, got {err:?}"
     );
     assert!(
@@ -977,9 +978,7 @@ fn the_relative_space_is_the_declared_one_and_independent_falls_back_to_uniform(
     let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     assert_eq!(
         dehb.sample_independent(&dynamic, &m, "x", &dist).unwrap(),
-        crate::sampler::Random::new()
-            .draw(m.sampler_seed, "x", &dist)
-            .unwrap(),
+        Random::new().draw(m.sampler_seed, "x", &dist).unwrap(),
         "the fallback must be bit-identical to Random's draw"
     );
     // An empty relative space yields an empty assignment rather than an error.
@@ -1117,19 +1116,19 @@ fn restoring_a_foreign_blob_is_an_error() {
     let foreign = StateBlob::new("cmaes", 1, serde_json::json!({}));
     assert!(matches!(
         dehb.restore_state(&foreign),
-        Err(crate::error::Error::Incompatible { .. })
+        Err(error::Error::Incompatible { .. })
     ));
     let wrong_version = StateBlob::new("dehb", 99, serde_json::json!({}));
     assert!(matches!(
         dehb.restore_state(&wrong_version),
-        Err(crate::error::Error::Incompatible { .. })
+        Err(error::Error::Incompatible { .. })
     ));
     // A v1 blob predates the ladder identity, so it is refused by the version
     // gate rather than adopted with an unknown shape.
     let v1 = StateBlob::new("dehb", 1, serde_json::json!({}));
     assert!(matches!(
         dehb.restore_state(&v1),
-        Err(crate::error::Error::Incompatible { .. })
+        Err(error::Error::Incompatible { .. })
     ));
 }
 
@@ -1148,7 +1147,7 @@ fn assert_bad_restore_is_atomic(blob: &StateBlob) {
     let before = live.state().unwrap().unwrap();
     let error = live.restore_state(blob).unwrap_err();
     assert!(
-        matches!(error, crate::error::Error::Sampler(_)),
+        matches!(error, error::Error::Sampler(_)),
         "malformed same-ladder state must be a sampler error: {error:?}"
     );
     assert_eq!(live.state().unwrap().unwrap(), before);
@@ -1210,7 +1209,7 @@ fn exhausted_cursor_advance_is_a_typed_error_without_partial_mutation() {
     }
     let before = dehb.state.lock().unwrap().clone();
     let result = dehb.sample_relative(&v, &meta(1, 404), &space);
-    assert!(matches!(result, Err(crate::error::Error::Sampler(_))));
+    assert!(matches!(result, Err(error::Error::Sampler(_))));
     assert_eq!(*dehb.state.lock().unwrap(), before);
 }
 
@@ -1311,7 +1310,7 @@ fn restoring_a_state_from_another_ladder_is_an_error_not_a_panic() {
     let wide = Dehb::try_new(1, 27).unwrap();
     let err = wide.restore_state(&blob).unwrap_err();
     assert!(
-        matches!(err, crate::error::Error::Sampler(_)),
+        matches!(err, error::Error::Sampler(_)),
         "a ladder mismatch must be a typed sampler error, got {err:?}"
     );
     let message = format!("{err}");

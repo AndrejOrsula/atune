@@ -62,6 +62,14 @@ full.
 
 ### Changed
 
+- **Poisoned locks are terminal:** a panic while a lock is held no
+  longer lets later calls read the state that lock protected. On a journal
+  handle whose writer queue is poisoned, writes return `Error::Storage`; a
+  write the queue had already admitted, whose outcome is unknown, returns
+  `Error::OutcomeUncertain`. A trial's lease renewal treats poisoned
+  bookkeeping as a lost lease, and stopping its guard becomes best-effort, so
+  the backend's token fence decides ownership. `atune_gui`'s derived-view
+  cache, once poisoned, rebuilds each view instead of reading cached entries.
 - **Rust API migration:** fallible constructors use
   `try_new` names. `ParamWrite` now has named `name`, `distribution`, and
   `value` fields; migrate tuple construction to a struct literal. Its serde
@@ -107,6 +115,12 @@ full.
   refuses a v8 journal. SQLite schema v8 adds a migration rung from v7 with
   no table change. The remote protocol negotiates atomic-import V2 within
   wire v5 and refuses value-bearing pruned imports to V1-only peers.
+- A paged remote `sync` reads at a sequence-bound epoch. `atune serve`
+  pins the study head with the new provided `Storage::sync_head`, then reads
+  the backend one bounded `sync_limited` page at a time instead of
+  materializing the feed. A trial changed after the first page arrives in the
+  next `sync`. Wire v5 is unchanged; a third-party backend should override
+  `sync_head`, whose default reads the whole feed.
 - Sampler defaults: `Tpe::new()` is multivariate, with discrete
   kernels, log-space scoring, the linear good-set split, Optuna's bandwidths,
   and sharpening on (it stands aside once an open range grows);

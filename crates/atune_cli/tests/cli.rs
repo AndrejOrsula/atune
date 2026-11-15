@@ -18,15 +18,22 @@
 //! bowl whose minimum is at `x = 0.3`. A tuner that works drives the best trial
 //! toward it.
 
-use assert_cmd::Command;
-use atune::atune_core::scheduler::{Decision, Scheduler};
+use assert_cmd::{Command, cargo};
+use atune::atune_core::id::StudyId;
+use atune::atune_core::scheduler::{Decision, Scheduler, ScriptedSchedulerCapability};
 use atune::atune_core::storage::{JournalStorage, Storage};
 use atune::atune_core::study::{Study, StudyConfig, StudyView};
 use atune::atune_core::trial::TrialMeta;
+use predicates::str;
 use serde_json::Value;
+use std::env::consts;
+#[cfg(unix)]
+use std::fs::Permissions;
+use std::io::PipeWriter;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::OnceLock;
+use std::process::Stdio;
+use std::sync::{Arc, OnceLock};
+use std::{env, fs, io, process, time};
 use tempfile::TempDir;
 
 /// The source of the toy child, compiled at test time.
@@ -45,7 +52,8 @@ use std::time::Duration;
 
 fn main() {
     let mut x = 0.0_f64;
-    for arg in env::args().skip(1) {
+    let command_line_args = env::args().skip(1);
+    for arg in command_line_args {
         if let Some(value) = arg.strip_prefix("--x=") {
             x = value.parse().unwrap_or(0.0);
         }
@@ -86,13 +94,13 @@ fn child_bin() -> PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
         let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-        let pid = std::process::id();
+        let pid = process::id();
         sweep_dead_children(&tmp, pid);
         let src = tmp.join(format!("cli_child-{pid}.rs"));
-        std::fs::write(&src, CHILD_SRC).expect("write the child source");
-        let bin = tmp.join(format!("cli_child-{pid}{}", std::env::consts::EXE_SUFFIX));
-        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let status = std::process::Command::new(rustc)
+        fs::write(&src, CHILD_SRC).expect("write the child source");
+        let bin = tmp.join(format!("cli_child-{pid}{}", consts::EXE_SUFFIX));
+        let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let status = process::Command::new(rustc)
             .arg("--edition=2021")
             .arg("-O")
             .arg(&src)
@@ -101,7 +109,7 @@ fn child_bin() -> PathBuf {
             .status()
             .expect("run rustc (it must be on PATH)");
         assert!(status.success(), "compiling the test child failed");
-        let _ = std::fs::remove_file(&src);
+        let _ = fs::remove_file(&src);
         bin
     })
     .clone()
@@ -115,24 +123,25 @@ fn sweep_dead_children(tmp: &Path, self_pid: u32) {
     if !Path::new("/proc").is_dir() {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(tmp) else {
+    let Ok(entries) = fs::read_dir(tmp) else {
         return;
     };
-    for entry in entries.flatten() {
+    let readable_entries = entries.flatten();
+    for entry in readable_entries {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let Some(rest) = name.strip_prefix("cli_child-") else {
             continue;
         };
         let stem = rest
-            .strip_suffix(std::env::consts::EXE_SUFFIX)
+            .strip_suffix(consts::EXE_SUFFIX)
             .unwrap_or(rest)
             .trim_end_matches(".rs");
         let Ok(pid) = stem.parse::<u32>() else {
             continue;
         };
         if pid != self_pid && !PathBuf::from(format!("/proc/{pid}")).exists() {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = fs::remove_file(entry.path());
         }
     }
 }
@@ -200,10 +209,10 @@ fn run_tunes_a_toy_objective_over_parallel_trials_and_writes_a_journal() {
         ])
         .assert()
         .success()
-        .stdout(predicates::str::contains("48 trial(s): 48 complete"));
+        .stdout(str::contains("48 trial(s): 48 complete"));
 
     // The journal is a real file with one JSON record per line.
-    let bytes = std::fs::read(&study).expect("the journal exists");
+    let bytes = fs::read(&study).expect("the journal exists");
     assert!(!bytes.is_empty(), "the journal is non-empty");
     assert!(bytes.starts_with(b"{"), "the journal is JSON Lines");
 
@@ -268,7 +277,7 @@ fn run_stops_at_the_target_value() {
         ])
         .assert()
         .failure()
-        .stderr(predicates::str::contains("--target-value must be finite"));
+        .stderr(str::contains("--target-value must be finite"));
     assert!(!Path::new(&refused).exists());
 }
 
@@ -299,7 +308,7 @@ fn best_reads_the_best_trial_back_from_the_journal() {
         .args(["best", "--study", &study])
         .assert()
         .success()
-        .stdout(predicates::str::contains("best trial #"));
+        .stdout(str::contains("best trial #"));
 
     // JSON form is a completed trial with a small objective and the x param.
     let output = atune()
@@ -384,10 +393,10 @@ fn ask_then_tell_do_one_scripted_round() {
     let storage = JournalStorage::try_new(&study).unwrap();
     assert_eq!(
         storage
-            .study_config(atune::atune_core::id::StudyId::new(0))
+            .study_config(StudyId::new(0))
             .unwrap()
             .scheduler_capability(),
-        Some(atune::atune_core::scheduler::ScriptedSchedulerCapability::Nop)
+        Some(ScriptedSchedulerCapability::Nop)
     );
 
     // `tell` records the objective for that trial (found via the session pointer).
@@ -419,9 +428,7 @@ fn failed_session_publish_leaves_no_running_trial() {
         .env("ATUNE_SESSION_WRITE_FAIL", "1")
         .assert()
         .failure()
-        .stderr(predicates::str::contains(
-            "injected scripted-session publish failure",
-        ));
+        .stderr(str::contains("injected scripted-session publish failure"));
 
     let trials = trials_json(&study);
     assert_eq!(trials.len(), 1);
@@ -455,7 +462,7 @@ fn failed_suggest_preserves_a_recoverable_session() {
         .args(["ask", "--study", &study, "x", "int(0,1)"])
         .assert()
         .failure()
-        .stderr(predicates::str::contains("incompatible"));
+        .stderr(str::contains("incompatible"));
 
     assert!(
         session(&study).exists(),
@@ -487,9 +494,7 @@ fn failed_handoff_token_leaves_no_running_trial() {
         .env("ATUNE_HANDOFF_TOKEN_FAIL", "1")
         .assert()
         .failure()
-        .stderr(predicates::str::contains(
-            "injected scripted-handoff token failure",
-        ));
+        .stderr(str::contains("injected scripted-handoff token failure"));
 
     let trials = trials_json(&study);
     assert_eq!(trials.len(), 1);
@@ -527,7 +532,7 @@ fn scripted_cli_rejects_an_external_scheduler_before_trial_creation() {
         .args(["ask", "--study", &study, "x", "uniform(0,1)"])
         .assert()
         .code(2)
-        .stderr(predicates::str::contains("cannot reconstruct"));
+        .stderr(str::contains("cannot reconstruct"));
     assert_eq!(trials_json(&study), [] as [Value; 0]);
 }
 
@@ -546,7 +551,7 @@ fn scripted_cli_rejects_a_legacy_ambiguous_scheduler() {
         .args(["ask", "--study", &study, "x", "uniform(0,1)"])
         .assert()
         .code(2)
-        .stderr(predicates::str::contains("legacy or ambiguous"));
+        .stderr(str::contains("legacy or ambiguous"));
     assert_eq!(trials_json(&study), [] as [Value; 0]);
 }
 
@@ -568,13 +573,13 @@ fn empty_session_fails_loudly_before_creation() {
 fn pointer_fails_before_creation(pointer: &[u8], expected: &str) {
     let dir = TempDir::new().expect("create a temp dir");
     let study = journal(&dir, "torn.atj");
-    std::fs::write(session(&study), pointer).expect("write the pointer");
+    fs::write(session(&study), pointer).expect("write the pointer");
 
     atune()
         .args(["ask", "--study", &study, "x", "uniform(0,1)"])
         .assert()
         .failure()
-        .stderr(predicates::str::contains(expected));
+        .stderr(str::contains(expected));
     assert_eq!(
         JournalStorage::try_new_read_only(&study)
             .expect("open the journal read-only")
@@ -596,8 +601,8 @@ fn bare_trial_environment_is_refused() {
         .env("ATUNE_TRIAL", "0")
         .assert()
         .code(2)
-        .stderr(predicates::str::contains("incomplete scripted handoff"))
-        .stderr(predicates::str::contains("ATUNE_STUDY"));
+        .stderr(str::contains("incomplete scripted handoff"))
+        .stderr(str::contains("ATUNE_STUDY"));
     assert_eq!(
         JournalStorage::try_new_read_only(&study)
             .unwrap()
@@ -618,19 +623,19 @@ fn session_owner_mismatch_preserves_recovery() {
         .assert()
         .success();
     let pointer = session(&study);
-    let original = std::fs::read(&pointer).unwrap();
+    let original = fs::read(&pointer).unwrap();
     let mut value: Value = serde_json::from_slice(&original).unwrap();
     value["worker"] = Value::from(value["worker"].as_u64().unwrap() + 1);
-    std::fs::write(&pointer, serde_json::to_vec(&value).unwrap()).unwrap();
+    fs::write(&pointer, serde_json::to_vec(&value).unwrap()).unwrap();
 
     atune()
         .args(["tell", "--study", &study, "0.25"])
         .assert()
         .code(2)
-        .stderr(predicates::str::contains("no longer owns"));
+        .stderr(str::contains("no longer owns"));
     assert_eq!(trials_json(&study)[0]["state"], "running");
 
-    std::fs::write(&pointer, original).unwrap();
+    fs::write(&pointer, original).unwrap();
     atune()
         .args(["tell", "--study", &study, "0.25"])
         .assert()
@@ -649,8 +654,8 @@ fn complete_environment_handoff_uses_the_owner_epoch() {
         .assert()
         .success();
     let pointer = session(&study);
-    let identity: Value = serde_json::from_slice(&std::fs::read(&pointer).unwrap()).unwrap();
-    std::fs::remove_file(&pointer).unwrap();
+    let identity: Value = serde_json::from_slice(&fs::read(&pointer).unwrap()).unwrap();
+    fs::remove_file(&pointer).unwrap();
     let study_id = identity["study"].as_u64().unwrap().to_string();
     let trial = identity["trial"].as_u64().unwrap().to_string();
     let worker = identity["worker"].as_u64().unwrap().to_string();
@@ -694,13 +699,13 @@ fn tell_replays_terminal_before_pointer_cleanup() {
         .assert()
         .success();
     let pointer = session(&study);
-    let saved = std::fs::read(&pointer).unwrap();
+    let saved = fs::read(&pointer).unwrap();
 
     atune()
         .args(["tell", "--study", &study, "0.75"])
         .assert()
         .success();
-    std::fs::write(&pointer, saved).unwrap();
+    fs::write(&pointer, saved).unwrap();
     atune()
         .args(["tell", "--study", &study, "0.75"])
         .assert()
@@ -735,7 +740,7 @@ fn a_failed_child_is_recorded_and_the_run_continues() {
         .env("CHILD_EXIT", "3")
         .assert()
         .success()
-        .stdout(predicates::str::contains("3 failed"));
+        .stdout(str::contains("3 failed"));
 
     let trials = trials_json(&study);
     assert_eq!(trials.len(), 3, "the run created all three trials");
@@ -769,7 +774,7 @@ fn the_prune_exit_code_records_a_pruned_trial() {
         .env("CHILD_EXIT", "42") // the default prune sentinel
         .assert()
         .success()
-        .stdout(predicates::str::contains("2 pruned"));
+        .stdout(str::contains("2 pruned"));
 }
 
 /// A timeout kills a slow child and fails its trial.
@@ -843,7 +848,7 @@ fn a_timeout_that_rounds_to_zero_is_a_usage_error() {
             ])
             .assert()
             .code(2)
-            .stderr(predicates::str::contains(message));
+            .stderr(str::contains(message));
     }
 }
 
@@ -924,7 +929,7 @@ fn run_resume_uses_the_stored_space_without_requiring_param_flags() {
         ])
         .assert()
         .success()
-        .stdout(predicates::str::contains("(resumed)"));
+        .stdout(str::contains("(resumed)"));
 
     assert_eq!(trials_json(&study).len(), 2);
 }
@@ -967,7 +972,7 @@ fn run_resume_rejects_param_declarations_that_conflict_with_stored_space() {
         .assert()
         .failure()
         .code(2)
-        .stderr(predicates::str::contains(
+        .stderr(str::contains(
             "conflict with the study's stored search space",
         ));
 
@@ -1001,7 +1006,7 @@ fn resuming_with_a_conflicting_seed_flag_is_a_usage_error() {
         ])
         .assert()
         .success()
-        .stdout(predicates::str::contains("3 seeds"));
+        .stdout(str::contains("3 seeds"));
 
     // Resume with a different fan width: rejected up front, before any trial runs.
     atune()
@@ -1021,7 +1026,7 @@ fn resuming_with_a_conflicting_seed_flag_is_a_usage_error() {
         ])
         .assert()
         .code(2)
-        .stderr(predicates::str::contains("stored seed protocol"));
+        .stderr(str::contains("stored seed protocol"));
 
     // The study still has exactly its two original trials — the rejected resume
     // created nothing.
@@ -1055,7 +1060,7 @@ fn a_plain_resume_reuses_the_stored_seed_protocol() {
         ])
         .assert()
         .success()
-        .stdout(predicates::str::contains("3 seeds"));
+        .stdout(str::contains("3 seeds"));
 
     // Resume WITHOUT --seeds: the stored k=3 protocol is reused, proven by the
     // run banner still reporting "3 seeds" though no seed flag was passed.
@@ -1074,7 +1079,7 @@ fn a_plain_resume_reuses_the_stored_seed_protocol() {
         ])
         .assert()
         .success()
-        .stdout(predicates::str::contains("3 seeds"));
+        .stdout(str::contains("3 seeds"));
 
     // Numbering continued to four trials — the resume ran rather than erroring.
     assert_eq!(trials_json(&study).len(), 4);
@@ -1102,7 +1107,7 @@ fn a_bad_param_spec_is_a_clean_nonzero_exit() {
         ])
         .assert()
         .failure()
-        .stderr(predicates::str::contains("strictly positive"));
+        .stderr(str::contains("strictly positive"));
 
     // The study was never created — a bad spec fails before any trial runs.
     assert!(!Path::new(&study).exists() || trials_json(&study).is_empty());
@@ -1129,7 +1134,7 @@ fn a_template_naming_an_undeclared_parameter_is_rejected() {
         ])
         .assert()
         .failure()
-        .stderr(predicates::str::contains("y"));
+        .stderr(str::contains("y"));
 }
 
 /// `best` on a missing study path reports emptiness and creates NO file — a
@@ -1143,7 +1148,7 @@ fn best_on_a_missing_study_reports_emptiness_without_creating_a_file() {
         .args(["best", "--study", &study])
         .assert()
         .code(2)
-        .stderr(predicates::str::contains("no study"));
+        .stderr(str::contains("no study"));
 
     assert!(
         !Path::new(&study).exists(),
@@ -1162,7 +1167,7 @@ fn trials_on_a_missing_study_reports_emptiness_without_creating_a_file() {
         .args(["trials", "--study", &study])
         .assert()
         .code(2)
-        .stderr(predicates::str::contains("no study"));
+        .stderr(str::contains("no study"));
 
     assert!(
         !Path::new(&study).exists(),
@@ -1199,8 +1204,8 @@ fn a_read_command_works_in_a_read_only_directory() {
 
     // Drop the directory to read-and-execute only: nothing can be created in it,
     // so any attempt to write a `.lock` (or recreate the journal) would fail.
-    let rw = std::fs::metadata(dir.path()).unwrap().permissions();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let rw = fs::metadata(dir.path()).unwrap().permissions();
+    fs::set_permissions(dir.path(), Permissions::from_mode(0o555)).unwrap();
 
     // Capture, then restore write access *before* asserting, so a failure does
     // not leave an undeletable temp dir behind.
@@ -1208,7 +1213,7 @@ fn a_read_command_works_in_a_read_only_directory() {
         .args(["best", "--study", &study])
         .output()
         .expect("run atune best");
-    std::fs::set_permissions(dir.path(), rw).unwrap();
+    fs::set_permissions(dir.path(), rw).unwrap();
 
     assert!(
         output.status.success(),
@@ -1298,8 +1303,8 @@ fn importance_ranks_the_dominant_parameter_first() {
         .args(["importance", "--study", &study, "--objective", "5"])
         .assert()
         .failure()
-        .stderr(predicates::str::contains("out of range"))
-        .stderr(predicates::str::contains("objective"));
+        .stderr(str::contains("out of range"))
+        .stderr(str::contains("objective"));
 }
 
 /// `tell` with no resolvable trial is a usage error (exit 2), not a panic.
@@ -1322,7 +1327,7 @@ fn tell_without_a_current_trial_is_a_usage_error() {
         .args(["tell", "--study", &study, "0.5"])
         .assert()
         .code(2)
-        .stderr(predicates::str::contains("no current trial"));
+        .stderr(str::contains("no current trial"));
 }
 
 /// The open-search-space declaration surface on the flagship path:
@@ -1514,11 +1519,11 @@ fn race_standalone_asks(envs: &[(&str, &str)]) {
 
     let children: Vec<_> = (0..8)
         .map(|_| {
-            std::process::Command::new(env!("CARGO_BIN_EXE_atune"))
+            process::Command::new(env!("CARGO_BIN_EXE_atune"))
                 .args(["ask", "--study", &study, "x", "uniform(0,1)"])
                 .envs(envs.iter().copied())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .spawn()
                 .expect("spawn atune ask")
         })
@@ -1534,15 +1539,15 @@ fn race_standalone_asks(envs: &[(&str, &str)]) {
         .collect();
     assert_eq!(running.len(), 1, "{trials:#?}");
     let pointer: Value =
-        serde_json::from_str(&std::fs::read_to_string(session(&study)).expect("read the pointer"))
+        serde_json::from_str(&fs::read_to_string(session(&study)).expect("read the pointer"))
             .expect("parse the pointer");
     assert_eq!(pointer["trial"], running[0]["id"], "{trials:#?}");
 }
 
 /// A pipe whose read end is already closed: every write to it fails with
 /// `EPIPE`, deterministically.
-fn closed_pipe() -> std::io::PipeWriter {
-    let (reader, writer) = std::io::pipe().expect("create a pipe");
+fn closed_pipe() -> PipeWriter {
+    let (reader, writer) = io::pipe().expect("create a pipe");
     drop(reader);
     writer
 }
@@ -1570,14 +1575,14 @@ fn a_closed_pipe_ends_each_printing_command_quietly() {
         vec!["best", "--study", &study],
         vec!["doctor", "--study", &study],
     ] {
-        let run = |stdout: std::process::Stdio| {
-            std::process::Command::new(env!("CARGO_BIN_EXE_atune"))
+        let run = |stdout: Stdio| {
+            process::Command::new(env!("CARGO_BIN_EXE_atune"))
                 .args(&args)
                 .stdout(stdout)
                 .output()
                 .expect("run atune")
         };
-        let discarded = run(std::process::Stdio::null());
+        let discarded = run(Stdio::null());
         let closed = run(closed_pipe().into());
         let stderr = String::from_utf8_lossy(&closed.stderr);
         assert_eq!(
@@ -1592,7 +1597,7 @@ fn a_closed_pipe_ends_each_printing_command_quietly() {
         .args(["ask", "--study", &study, "x", "uniform(0,1)"])
         .assert()
         .success();
-    let told = std::process::Command::new(env!("CARGO_BIN_EXE_atune"))
+    let told = process::Command::new(env!("CARGO_BIN_EXE_atune"))
         .args(["tell", "--study", &study, "0.5"])
         .stderr(closed_pipe())
         .output()
@@ -1675,9 +1680,9 @@ fn journal_caps_reach_the_writer_and_every_reader() {
 fn journal_caps_refuse_every_other_spec() {
     let dir = TempDir::new().unwrap();
     let sqlite = journal(&dir, "study.db");
-    std::fs::write(&sqlite, b"").expect("create the file");
+    fs::write(&sqlite, b"").expect("create the file");
     let optuna = journal(&dir, "optuna.log");
-    std::fs::write(&optuna, b"").expect("create the Optuna journal");
+    fs::write(&optuna, b"").expect("create the Optuna journal");
     let remote = "atune://127.0.0.1:9";
 
     for args in [
@@ -1705,7 +1710,7 @@ fn journal_caps_refuse_every_other_spec() {
         assert!(stderr.contains("is not one"), "{args:?}: {stderr}");
     }
     assert_eq!(
-        std::fs::read(&sqlite).expect("the file stays").len(),
+        fs::read(&sqlite).expect("the file stays").len(),
         0,
         "nothing opened the SQLite file"
     );
@@ -1753,7 +1758,7 @@ fn zero_counts_are_refused_at_parse_time() {
     ] {
         let refused = atune()
             .args(&args)
-            .timeout(std::time::Duration::from_secs(20))
+            .timeout(time::Duration::from_secs(20))
             .output()
             .expect("run atune");
         let stderr = String::from_utf8_lossy(&refused.stderr);
@@ -1848,7 +1853,7 @@ fn run_drives_each_sampler_choice_to_its_own_search() {
 #[test]
 fn children_of_a_gp_or_cmaes_run_can_ask() {
     let dir = TempDir::new().unwrap();
-    let atune_bin = assert_cmd::cargo::cargo_bin("atune");
+    let atune_bin = cargo::cargo_bin("atune");
     let atune_bin = atune_bin.to_str().expect("the binary path is UTF-8");
     for sampler in ["gp", "cmaes"] {
         let (stdout, trials) = run_with_sampler(&dir, sampler, "4", &[("CHILD_ASK", atune_bin)]);
@@ -1874,7 +1879,7 @@ fn children_of_a_gp_or_cmaes_run_can_ask() {
 #[test]
 fn children_of_a_grid_run_can_ask() {
     let dir = TempDir::new().unwrap();
-    let atune_bin = assert_cmd::cargo::cargo_bin("atune");
+    let atune_bin = cargo::cargo_bin("atune");
     let atune_bin = atune_bin.to_str().expect("the binary path is UTF-8");
     let (stdout, trials) = run_with_sampler(&dir, "grid", "5", &[("CHILD_ASK", atune_bin)]);
     assert!(
@@ -1941,7 +1946,7 @@ fn standalone_ask_takes_gp_and_refuses_cmaes() {
         ])
         .assert()
         .code(2)
-        .stderr(predicates::str::contains(
+        .stderr(str::contains(
             "scripted ask/tell does not support stateful samplers",
         ));
     assert!(
@@ -1952,7 +1957,7 @@ fn standalone_ask_takes_gp_and_refuses_cmaes() {
         .args(["trials", "--study", &refused])
         .assert()
         .code(2)
-        .stderr(predicates::str::contains("no study in"));
+        .stderr(str::contains("no study in"));
 }
 
 /// Only a child's environment handoff may join under a stateful sampler: a
@@ -1967,10 +1972,10 @@ fn a_pointer_naming_cmaes_is_refused_by_ask_and_tell() {
         .assert()
         .success();
     let pointer = session(&study);
-    let original = std::fs::read(&pointer).unwrap();
+    let original = fs::read(&pointer).unwrap();
     let mut value: Value = serde_json::from_slice(&original).unwrap();
     value["sampler"] = Value::from("cmaes");
-    std::fs::write(&pointer, serde_json::to_vec(&value).unwrap()).unwrap();
+    fs::write(&pointer, serde_json::to_vec(&value).unwrap()).unwrap();
 
     for command in [vec!["ask", "y", "uniform(0,1)"], vec!["tell", "0.5"]] {
         atune()
@@ -1979,7 +1984,7 @@ fn a_pointer_naming_cmaes_is_refused_by_ask_and_tell() {
             .args(&command[1..])
             .assert()
             .code(2)
-            .stderr(predicates::str::contains(
+            .stderr(str::contains(
                 "scripted ask/tell does not support stateful samplers",
             ));
     }
@@ -1987,7 +1992,7 @@ fn a_pointer_naming_cmaes_is_refused_by_ask_and_tell() {
     assert_eq!(trials[0]["state"], "running");
     assert!(trials[0]["params"].get("y").is_none(), "no y was written");
 
-    std::fs::write(&pointer, original).unwrap();
+    fs::write(&pointer, original).unwrap();
     atune()
         .args(["tell", "--study", &study, "0.5"])
         .assert()

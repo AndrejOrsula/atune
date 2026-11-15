@@ -2,9 +2,11 @@ use super::StudyView;
 use crate::direction::Direction;
 use crate::error::Error;
 use crate::id::{StudyId, TrialId, TrialNumber};
+use crate::space::{ParamValue, SpaceSchema};
 use crate::storage::Cursor;
 use crate::trial::{FrozenTrial, TrialDelta, TrialState};
 use std::collections::BTreeMap;
+use std::ptr;
 
 const STUDY: StudyId = StudyId::new(1);
 
@@ -43,13 +45,13 @@ fn cloned_view_shares_finished_records_and_updates_are_isolated() {
     let mut view = populated();
     let snapshot = view.clone();
     let finished = TrialNumber::new(0);
-    assert!(std::ptr::eq(
+    assert!(ptr::eq(
         view.get(finished).unwrap(),
         snapshot.get(finished).unwrap()
     ));
     view.upsert(trial(6, TrialState::Running, None));
     view.upsert(trial(2, TrialState::Complete, Some(0.1)));
-    assert!(std::ptr::eq(
+    assert!(ptr::eq(
         view.get(finished).unwrap(),
         snapshot.get(finished).unwrap()
     ));
@@ -66,7 +68,7 @@ fn persistent_trials_preserve_the_legacy_serde_map() {
     struct LegacyView<'study_data> {
         study: StudyId,
         directions: &'study_data [Direction],
-        space: Option<&'study_data crate::space::SpaceSchema>,
+        space: Option<&'study_data SpaceSchema>,
         trials: BTreeMap<TrialNumber, &'study_data FrozenTrial>,
         cursor: Cursor,
     }
@@ -102,7 +104,7 @@ fn cached_parameter_names_include_all_states_and_remove_replaced_names() {
         let mut record = trial(number, state, None);
         record
             .params
-            .insert(format!("p{number}"), crate::space::ParamValue::Bool(true));
+            .insert(format!("p{number}"), ParamValue::Bool(true));
         view.upsert(record);
     }
     let snapshot = view.clone();

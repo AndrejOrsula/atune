@@ -42,12 +42,13 @@
 
 use crate::error::{Error, Result};
 use crate::generated_doc::GeneratedDoc;
-use crate::rust_source;
+use crate::{generated_doc, rust_source};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::fs;
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
-use syn::{Attribute, Expr, ExprLit, Item, Lit, Token};
+use syn::{Attribute, Expr, ExprLit, Item, Lit, Token, visit};
 use toml_edit::{DocumentMut, Value};
 
 /// This generator's name, for fail-closed error messages.
@@ -274,7 +275,7 @@ impl Visit<'_> for Scan<'_> {
                 }
             }
         }
-        syn::visit::visit_expr_call(self, call);
+        visit::visit_expr_call(self, call);
     }
 
     fn visit_expr_method_call(&mut self, call: &syn::ExprMethodCall) {
@@ -292,7 +293,7 @@ impl Visit<'_> for Scan<'_> {
         {
             self.writes.insert(name);
         }
-        syn::visit::visit_expr_method_call(self, call);
+        visit::visit_expr_method_call(self, call);
     }
 
     fn visit_macro(&mut self, mac: &syn::Macro) {
@@ -310,7 +311,7 @@ impl Visit<'_> for Scan<'_> {
         if let Ok(arguments) = mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
         {
             for argument in &arguments {
-                syn::visit::visit_expr(self, argument);
+                visit::visit_expr(self, argument);
             }
             return;
         }
@@ -351,7 +352,7 @@ struct PublicEntry {
 impl AllowList {
     /// Reads and validates the shape of `env_public.toml`.
     fn read() -> Result<Self> {
-        let source = std::fs::read_to_string(crate::generated_doc::repo_root().join(ALLOW_LIST))
+        let source = fs::read_to_string(generated_doc::repo_root().join(ALLOW_LIST))
             .map_err(|io| Error::io(ALLOW_LIST, io))?;
         let document: DocumentMut = source.parse().map_err(|error| {
             Error::unclassifiable(

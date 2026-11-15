@@ -13,6 +13,7 @@ use atune_core::telemetry::{Metric, OperationId, Outcome};
 use crate::remote::wire::{self, HANDSHAKE_TIMEOUT, WireError};
 
 use super::connection_handlers::{self, MAX_HANDSHAKE_FRAME_BYTES};
+use atune_core::telemetry;
 
 /// How many refusals may be waiting on the desk at once.
 const REFUSAL_QUEUE: usize = 64;
@@ -38,7 +39,7 @@ impl Admission {
         let mut occupied = self.occupied.load(Ordering::Relaxed);
         loop {
             if occupied >= self.capacity {
-                atune_core::telemetry::record(
+                telemetry::record(
                     Metric::RemoteConnections,
                     Outcome::Contended,
                     occupied as u64,
@@ -56,7 +57,7 @@ impl Admission {
                     let slot = ConnectionSlot {
                         admission: Arc::clone(self),
                     };
-                    atune_core::telemetry::record(
+                    telemetry::record(
                         Metric::RemoteConnections,
                         Outcome::Ok,
                         (occupied + 1) as u64,

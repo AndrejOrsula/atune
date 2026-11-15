@@ -1,9 +1,6 @@
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
-use super::MoProblem;
-use super::MoReport;
-use super::MoSearcher;
-use atune_core::space::Assignment;
-use atune_core::space::ParamValue;
+use super::{MoProblem, MoReport, MoSearcher};
+use atune_core::space::{Assignment, ParamValue};
 use atune_core::study::Direction;
 
 /// The assignment at problem coordinates `coords`.

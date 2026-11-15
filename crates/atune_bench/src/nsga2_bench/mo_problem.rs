@@ -1,10 +1,6 @@
 use super::suite;
 use atune_core::Result;
-use atune_core::space::Assignment;
-use atune_core::space::Distribution;
-use atune_core::space::ParamSpec;
-use atune_core::space::ParamValue;
-use atune_core::space::SpaceSchema;
+use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use atune_core::study::Direction;
 use std::f64::consts::FRAC_PI_2;
 

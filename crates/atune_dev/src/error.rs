@@ -4,10 +4,12 @@
 //! *every* mode, so a page can never degrade to a plausible-looking guess. The
 //! variants below are the shapes that "cannot classify" actually takes.
 
+use core::result;
+use std::io;
 use std::path::PathBuf;
 
 /// The tool's result alias.
-pub type Result<T> = core::result::Result<T, Error>;
+pub type Result<T> = result::Result<T, Error>;
 
 /// Everything the generators can fail with.
 #[derive(Debug, thiserror::Error)]
@@ -19,7 +21,7 @@ pub enum Error {
         path: PathBuf,
         /// The underlying filesystem error.
         #[source]
-        source: std::io::Error,
+        source: io::Error,
     },
 
     /// A page is missing one of its auto-generated pragmas, or carries it twice.
@@ -147,7 +149,7 @@ pub struct ParityMismatch {
 
 impl Error {
     /// Wraps a filesystem error with the path it happened on.
-    pub fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
+    pub fn io(path: impl Into<PathBuf>, source: io::Error) -> Self {
         Self::Io {
             path: path.into(),
             source,

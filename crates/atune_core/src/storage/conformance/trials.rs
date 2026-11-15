@@ -8,6 +8,8 @@ use crate::id::TrialId;
 use crate::space::{Assignment, Distribution, ParamValue};
 use crate::storage::{Cursor, Storage};
 use crate::trial::{TrialState, TrialTemplate};
+#[cfg(all(feature = "system", not(target_family = "wasm")))]
+use std::thread;
 
 // =========================================================================
 // trial numbering
@@ -264,7 +266,7 @@ pub fn check_race_free_trial_numbering(new_storage: &dyn Fn() -> Box<dyn Storage
         for _ in 0..THREADS {
             let storage = Arc::clone(&storage);
             let barrier = Arc::clone(&barrier);
-            handles.push(std::thread::spawn(move || {
+            handles.push(thread::spawn(move || {
                 // A barrier, not a sleep: every thread is released at once and
                 // the check stays fast and non-flaky.
                 barrier.wait();
@@ -462,7 +464,7 @@ pub fn check_exactly_one_thread_wins_a_transition(new_storage: &dyn Fn() -> Box<
             for _ in 0..THREADS {
                 let storage = Arc::clone(&storage);
                 let barrier = Arc::clone(&barrier);
-                handles.push(std::thread::spawn(move || {
+                handles.push(thread::spawn(move || {
                     barrier.wait();
                     storage.try_transition(trial, TrialState::Waiting, TrialState::Running)
                 }));

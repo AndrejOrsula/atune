@@ -15,22 +15,22 @@ use crate::objective::{Outcome, TrialCtx};
 #[cfg(feature = "system")]
 use crate::space::Scale;
 use crate::storage::{
-    ClaimRequest, ClaimTarget, FinalizationIntent, OutboxEffectIntent, OutboxPhase,
-    ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest, TerminalOutcome, TerminalRequest,
-    TrialOwnerToken,
+    ClaimRequest, ClaimTarget, FinalizationIntent, MemStorage, OutboxEffectIntent, OutboxPhase,
+    ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest, Storage, TerminalOutcome,
+    TerminalRequest, TrialOwnerToken,
 };
-use crate::storage::{MemStorage, Storage};
 #[cfg(feature = "system")]
 use crate::study::Budget;
 use crate::study::{Study, StudyConfig};
-use crate::trial::TrialState;
-use crate::trial::TrialTemplate;
+use crate::trial::{TrialState, TrialTemplate};
 use std::sync::Arc;
 #[cfg(feature = "system")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(feature = "system")]
 use crate::storage::{FailoverPolicy, fail_over_stale};
+#[cfg(feature = "system")]
+use std::thread;
 
 // ------------------------------------------------------- worker cancellation
 
@@ -564,7 +564,7 @@ fn a_sequential_objective_panic_unwinds_and_leaves_the_trial_running() {
         .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new("worker-panic"))
         .unwrap();
-    let joined = std::thread::scope(|scope| {
+    let joined = thread::scope(|scope| {
         scope
             .spawn(|| {
                 study.optimize(|_ctx: &mut TrialCtx<'_>| -> Result<Outcome> {

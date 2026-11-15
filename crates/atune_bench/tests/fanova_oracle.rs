@@ -41,7 +41,9 @@ use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialState};
 use rand::RngExt;
 
+use atune::importance;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
+use atune_core::seed;
 
 const STUDY: StudyId = StudyId::new(1);
 
@@ -114,7 +116,7 @@ fn assert_dominant(kind: &str, ranking: &[(String, f64)], expected: &str) {
 /// tail that must not be asserted.
 #[test]
 fn fanova_and_ped_anova_agree_the_dominant_numeric_ranks_first() {
-    let mut rng = atune_core::seed::rng_from_seed(20240724);
+    let mut rng = seed::rng_from_seed(20240724);
     let unit = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let dists: BTreeMap<String, Distribution> = ["x1", "x2", "x3"]
         .into_iter()
@@ -135,7 +137,7 @@ fn fanova_and_ped_anova_agree_the_dominant_numeric_ranks_first() {
     }
     let view = view_of(trials);
 
-    let ped = atune::importance::param_importances(&view, 0).unwrap();
+    let ped = importance::param_importances(&view, 0).unwrap();
     let forest = atune_bench::fanova_ranking(&view, 0).unwrap();
     report("numeric", &ped, &forest);
 
@@ -165,7 +167,7 @@ fn fanova_and_ped_anova_agree_the_dominant_numeric_ranks_first() {
 /// numeric `x` first and agree; the `algo`/`z` tail is only printed.
 #[test]
 fn fanova_and_ped_anova_agree_the_dominant_numeric_ranks_first_with_a_categorical_present() {
-    let mut rng = atune_core::seed::rng_from_seed(0xC0FFEE);
+    let mut rng = seed::rng_from_seed(0xc0ffee);
     let algo = Distribution::try_new_with_categorical_labels(["adam", "sgd", "rmsprop"]).unwrap();
     let unit = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let mut dists = BTreeMap::new();
@@ -188,7 +190,7 @@ fn fanova_and_ped_anova_agree_the_dominant_numeric_ranks_first_with_a_categorica
     }
     let view = view_of(trials);
 
-    let ped = atune::importance::param_importances(&view, 0).unwrap();
+    let ped = importance::param_importances(&view, 0).unwrap();
     let forest = atune_bench::fanova_ranking(&view, 0).unwrap();
     report("categorical-present", &ped, &forest);
 

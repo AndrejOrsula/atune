@@ -591,6 +591,7 @@ impl CostProblem {
 mod tests {
     use super::{CostProblem, Curve, Problem};
     use atune_core::space::{Assignment, ParamValue};
+    use std::f64::consts;
 
     /// Sets `x0..x{n-1}` to `coords`.
     fn point(coords: &[f64]) -> Assignment {
@@ -632,7 +633,7 @@ mod tests {
         }
     }
 
-    const PI_APPROX: f64 = std::f64::consts::PI;
+    const PI_APPROX: f64 = consts::PI;
 
     #[test]
     fn the_schema_has_one_float_per_dimension_in_order() {

@@ -7,10 +7,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{Document, HtmlCanvasElement};
 
-use super::events;
-use super::model;
-use super::query;
-use super::{Dom, Shared};
+use super::{Dom, Shared, events, model, query};
 use crate::app::{self, Pace, Session};
 use crate::controller::Controller;
 

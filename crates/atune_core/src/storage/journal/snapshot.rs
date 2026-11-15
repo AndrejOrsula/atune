@@ -41,8 +41,11 @@ use super::state::StateRepr;
 use crate::error::{Error, Result};
 use crate::id::WorkerId;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+#[cfg(all(test, unix))]
+use std::cell::Cell;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 /// The snapshot format version this build writes.
 pub(super) const SNAPSHOT_VERSION: u32 = 8;
@@ -123,7 +126,7 @@ pub(super) fn load_with_limits(
     limits: JournalLimits,
 ) -> Result<Option<Snapshot>> {
     limits.validate()?;
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Ok(mut file) = File::open(path) else {
         return Ok(None);
     };
     let Some(bytes) = admitted(admission::read_bytes_limited(
@@ -197,26 +200,22 @@ pub(super) fn store_with_limits(
 
 /// Stages `bytes` at `temp`, syncs them, and renames them onto `path`.
 fn publish(path: &Path, temp: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
     // `create_new` never opens through an existing name, so a symlink planted
     // at the staging path cannot redirect the write onto its target.
     // An existing entry, a leftover of an interrupted write at this position
     // or a planted link, is unlinked once and the exclusive create retried;
     // unlinking a symlink never touches what it points at, and a directory
     // whose sticky bit protects the entry fails the snapshot instead.
-    let create = || {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(temp)
-    };
+    let create = || OpenOptions::new().write(true).create_new(true).open(temp);
     let mut file = match create() {
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            std::fs::remove_file(temp).and_then(|()| create())
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            fs::remove_file(temp).and_then(|()| create())
         }
         created => created,
     }
     .map_err(|err| Error::Storage(format!("journal snapshot {}: {err}", temp.display())))?;
-    let write = |file: &mut std::fs::File| -> std::io::Result<()> {
+    let write = |file: &mut File| -> io::Result<()> {
         file.write_all(bytes)?;
         // Durable *before* the rename, so the rename can never publish a file
         // whose contents are still in flight.
@@ -225,14 +224,14 @@ fn publish(path: &Path, temp: &Path, bytes: &[u8]) -> Result<()> {
     let written = write(&mut file);
     drop(file);
     if let Err(err) = written {
-        let _ = std::fs::remove_file(temp);
+        let _ = fs::remove_file(temp);
         return Err(Error::Storage(format!(
             "journal snapshot {}: {err}",
             temp.display()
         )));
     }
-    std::fs::rename(temp, path).map_err(|err| {
-        let _ = std::fs::remove_file(temp);
+    fs::rename(temp, path).map_err(|err| {
+        let _ = fs::remove_file(temp);
         Error::Storage(format!(
             "journal snapshot {}: publishing: {err}",
             path.display()
@@ -284,8 +283,8 @@ fn temp_path(path: &Path, snapshot: &Snapshot) -> PathBuf {
 #[cfg(all(test, unix))]
 std::thread_local! {
     /// The nonce this thread's next snapshot write stages under, so a test
-    /// can plant an entry at that name (the Unix symlink test).
-    static NEXT_STAGING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// can plant an entry at that name (tested on Unix).
+    static NEXT_STAGING: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 /// Makes this thread's next snapshot write stage under `nonce`.

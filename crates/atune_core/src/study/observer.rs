@@ -6,6 +6,7 @@
 //! the lifecycle event has committed; they do not roll back that event.
 
 use crate::id::{StudyId, TrialId, TrialNumber, WorkerId};
+use crate::space::{GrowthReason, Side};
 use crate::telemetry::OperationId;
 use crate::trial::TrialState;
 
@@ -69,9 +70,9 @@ pub enum StudyEvent {
         /// Index into the name-sorted parameter list of the widened space.
         param: u32,
         /// The side the decision concerns.
-        side: crate::space::Side,
+        side: Side,
         /// What was decided.
-        reason: crate::space::GrowthReason,
+        reason: GrowthReason,
         /// The ask this decision was taken under.
         operation: OperationId,
     },

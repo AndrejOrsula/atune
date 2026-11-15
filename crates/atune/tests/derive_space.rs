@@ -13,6 +13,7 @@ use atune::error::Error;
 use atune::sampler::Tpe;
 use atune::space::{Assignment, Distribution, ParamValue, Scale};
 use atune::study::{Budget, Study, StudyConfig};
+use std::f64::consts;
 use std::sync::Arc;
 
 /// An enum expressed as a categorical via `choices` (v1 has no automatic
@@ -360,7 +361,7 @@ fn a_study_optimizes_a_derived_space_with_tpe() {
                 point.insert(spec.name(), ctx.suggest_declared(spec.name())?);
             }
             let cfg = Rastrigin2::decode(&point)?;
-            let bowl = |v: f64| v.mul_add(v, -10.0 * (std::f64::consts::TAU * v).cos());
+            let bowl = |v: f64| v.mul_add(v, -10.0 * (consts::TAU * v).cos());
             Ok((20.0 + bowl(cfg.x) + bowl(cfg.y)).into())
         })
         .unwrap();

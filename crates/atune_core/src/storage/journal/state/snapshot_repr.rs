@@ -8,11 +8,12 @@ use crate::error::Result;
 use crate::id::{StudyId, TrialId, TrialNumber, WorkerId};
 use crate::seed_protocol::ReplicateResult;
 use crate::space::Distribution;
-use crate::storage::finalization;
 use crate::storage::journal::admission::{self, JournalLimits};
 use crate::storage::journal::record::{self, AssignmentRepr, JsonF64};
 use crate::storage::lifecycle::{TerminalOutcome, TrialReservation};
-use crate::storage::{OutboxEffect, OutboxEffectKey, OutboxKey, OutboxRecord, Scope, StateBlob};
+use crate::storage::{
+    OutboxEffect, OutboxEffectKey, OutboxKey, OutboxRecord, Scope, StateBlob, finalization,
+};
 use crate::study_data::StudyConfig;
 use crate::trial::{FrozenTrial, TrialState};
 use serde::{Deserialize, Serialize};

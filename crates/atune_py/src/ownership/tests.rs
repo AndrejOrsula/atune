@@ -8,11 +8,11 @@ const PARKED_CLOSE_CHILD_MODE: &str = "ATUNE_PY_PARKED_CLOSE_CHILD";
 const PARKED_UNWIND_CHILD_MODE: &str = "ATUNE_PY_PARKED_UNWIND_CHILD";
 
 use super::{CLEANUP_TARGET, ParkedTrial, Term, parse_term};
+use crate::errors;
 use atune_facade::atune_core::scheduler::{Command, Decision, Scheduler};
 use atune_facade::atune_core::study::StudyView;
 use atune_facade::atune_core::telemetry::OperationId;
-use atune_facade::atune_core::trial::TrialMeta;
-use atune_facade::atune_core::trial::{TrialDelta, TrialRecord, TrialTemplate};
+use atune_facade::atune_core::trial::{TrialDelta, TrialMeta, TrialRecord, TrialTemplate};
 use atune_facade::id::{StudyId, TrialId};
 use atune_facade::storage::{
     AbandonRequest, ClaimRequest, Cursor, FailStaleRequest, FencedMutationRequest,
@@ -25,10 +25,16 @@ use atune_facade::storage::{
 };
 use atune_facade::trial::{FrozenTrial, TrialState};
 use atune_facade::{Distribution, ParamValue, Result, StudyConfig, UserAttrs};
+use core::{fmt, mem};
 use pyo3::prelude::Python;
 use pyo3::types::PyFloat;
+use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
+use std::{env, io, process, thread, time};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Record};
+use tracing::{span, subscriber};
 
 /// Fault selector: the backend behaves exactly like the real thing.
 const FAULT_NONE: u8 = 0;
@@ -92,8 +98,8 @@ struct CapturedEvent {
     values: Vec<String>,
 }
 
-impl tracing::field::Visit for CapturedEvent {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn core::fmt::Debug) {
+impl Visit for CapturedEvent {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         self.fields.push(field.name().to_owned());
         self.values.push(format!("{value:?}"));
     }
@@ -101,7 +107,7 @@ impl tracing::field::Visit for CapturedEvent {
     // An aggregator stores a string field as the bare string, not as its
     // `Debug` rendering; capturing it the same way keeps the privacy
     // assertions honest about what would actually be shipped.
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+    fn record_str(&mut self, field: &Field, value: &str) {
         self.fields.push(field.name().to_owned());
         self.values.push(value.to_owned());
     }
@@ -123,13 +129,13 @@ impl tracing::Subscriber for Capture {
         metadata.target() == CLEANUP_TARGET
     }
 
-    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
+    fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
     }
 
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record(&self, _span: &span::Id, _values: &Record<'_>) {}
 
-    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
 
     fn event(&self, event: &tracing::Event<'_>) {
         let mut captured = CapturedEvent::default();
@@ -140,9 +146,9 @@ impl tracing::Subscriber for Capture {
             .push(captured);
     }
 
-    fn enter(&self, _span: &tracing::span::Id) {}
+    fn enter(&self, _span: &span::Id) {}
 
-    fn exit(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &span::Id) {}
 }
 
 /// [`MemStorage`], breakable on the finalization path only.
@@ -444,9 +450,9 @@ fn captured(body: impl FnOnce()) -> Vec<CapturedEvent> {
     let subscriber = Capture {
         events: Arc::clone(&events),
     };
-    tracing::subscriber::with_default(subscriber, body);
+    subscriber::with_default(subscriber, body);
     let mut events = events.lock().expect("captured events mutex stays healthy");
-    core::mem::take(&mut events)
+    mem::take(&mut events)
 }
 
 /// Re-entering a live context on the owner thread is refused rather than
@@ -533,7 +539,7 @@ fn parked_close_during_with_ctx_is_deferred_through_all_exits() {
     const TEST_NAME: &str =
         "ownership::tests::parked_close_during_with_ctx_is_deferred_through_all_exits";
 
-    if let Ok(mode) = std::env::var(PARKED_CLOSE_CHILD_MODE) {
+    if let Ok(mode) = env::var(PARKED_CLOSE_CHILD_MODE) {
         parked_close_child(&mode);
         return;
     }
@@ -549,22 +555,21 @@ fn parked_close_during_with_ctx_is_deferred_through_all_exits() {
         "unwind-control",
         "noisy",
     ] {
-        let mut child = std::process::Command::new(
-            std::env::current_exe().expect("test executable path is available"),
-        )
-        .arg("--exact")
-        .arg(TEST_NAME)
-        .arg("--nocapture")
-        .env(PARKED_CLOSE_CHILD_MODE, mode)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("bounded regression child starts");
+        let mut child =
+            process::Command::new(env::current_exe().expect("test executable path is available"))
+                .arg("--exact")
+                .arg(TEST_NAME)
+                .arg("--nocapture")
+                .env(PARKED_CLOSE_CHILD_MODE, mode)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("bounded regression child starts");
         let mut stdout = child
             .stdout
             .take()
             .expect("regression child stdout is piped");
-        let stdout_reader = std::thread::spawn(move || {
+        let stdout_reader = thread::spawn(move || {
             use std::io::Read;
 
             let mut output = Vec::new();
@@ -574,18 +579,18 @@ fn parked_close_during_with_ctx_is_deferred_through_all_exits() {
             .stderr
             .take()
             .expect("regression child stderr is piped");
-        let stderr_reader = std::thread::spawn(move || {
+        let stderr_reader = thread::spawn(move || {
             use std::io::Read;
 
             let mut output = Vec::new();
             stderr.read_to_end(&mut output).map(|_| output)
         });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = time::Instant::now() + time::Duration::from_secs(5);
         let status = loop {
             if let Some(status) = child.try_wait().expect("child status is readable") {
                 break status;
             }
-            if std::time::Instant::now() >= deadline {
+            if time::Instant::now() >= deadline {
                 child.kill().expect("hung regression child is stopped");
                 child.wait().expect("stopped regression child is reaped");
                 let stdout = stdout_reader
@@ -602,7 +607,7 @@ fn parked_close_during_with_ctx_is_deferred_through_all_exits() {
                     String::from_utf8_lossy(&stderr),
                 );
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            thread::sleep(time::Duration::from_millis(10));
         };
         let stdout = stdout_reader
             .join()
@@ -618,7 +623,7 @@ fn parked_close_during_with_ctx_is_deferred_through_all_exits() {
 
 fn assert_parked_close_child_output(
     mode: &str,
-    status: std::process::ExitStatus,
+    status: ExitStatus,
     stdout: &[u8],
     stderr: &[u8],
     test_name: &str,
@@ -662,18 +667,18 @@ fn parked_close_child(mode: &str) {
     if mode == "noisy" {
         use std::io::Write;
 
-        std::thread::scope(|scope| {
+        thread::scope(|scope| {
             let payload = vec![b'x'; 256 * 1024];
             let stderr_payload = payload.clone();
             scope.spawn(move || {
-                let stdout = std::io::stdout();
+                let stdout = io::stdout();
                 let mut stdout = stdout.lock();
                 stdout.write_all(b"NOISY_STDOUT_BEGIN\n").unwrap();
                 stdout.write_all(&payload).unwrap();
                 stdout.write_all(b"\nNOISY_STDOUT_END\n").unwrap();
             });
             scope.spawn(move || {
-                let stderr = std::io::stderr();
+                let stderr = io::stderr();
                 let mut stderr = stderr.lock();
                 stderr.write_all(b"NOISY_STDERR_BEGIN\n").unwrap();
                 stderr.write_all(&stderr_payload).unwrap();
@@ -730,9 +735,9 @@ impl Drop for UnwindObservation {
 fn parked_close_unwind_child(mode: &str) {
     let observed = Arc::new(AtomicU8::new(0));
     let observed_by_worker = Arc::clone(&observed);
-    let (study_tx, study_rx) = std::sync::mpsc::channel();
+    let (study_tx, study_rx) = mpsc::channel();
     let mode_for_worker = mode.to_owned();
-    let worker = std::thread::spawn(move || {
+    let worker = thread::spawn(move || {
         let fault = Arc::new(AtomicU8::new(FAULT_NONE));
         let storage = Arc::new(FailingStorage::new(&fault));
         let study = Arc::new(
@@ -852,7 +857,7 @@ fn exercise_parked_close(owner: &Arc<ParkedTrial>, mode: &str) -> Vec<CapturedEv
             owner
                 .with_ctx(|_| {
                     let foreign = Arc::clone(owner);
-                    std::thread::spawn(move || foreign.close())
+                    thread::spawn(move || foreign.close())
                         .join()
                         .expect("foreign close thread completes")
                         .expect("foreign close request completes without the context lock");
@@ -947,16 +952,15 @@ fn assert_parked_close_result(
 
 #[test]
 fn parked_close_during_unwind_defers_scheduler_finalization() {
-    if std::env::var_os(PARKED_UNWIND_CHILD_MODE).is_none() {
-        let output = std::process::Command::new(
-            std::env::current_exe().expect("test executable path is available"),
-        )
-        .arg("--exact")
-        .arg("ownership::tests::parked_close_during_unwind_defers_scheduler_finalization")
-        .arg("--nocapture")
-        .env(PARKED_UNWIND_CHILD_MODE, "run")
-        .output()
-        .expect("unwind regression child starts");
+    if env::var_os(PARKED_UNWIND_CHILD_MODE).is_none() {
+        let output =
+            process::Command::new(env::current_exe().expect("test executable path is available"))
+                .arg("--exact")
+                .arg("ownership::tests::parked_close_during_unwind_defers_scheduler_finalization")
+                .arg("--nocapture")
+                .env(PARKED_UNWIND_CHILD_MODE, "run")
+                .output()
+                .expect("unwind regression child starts");
         assert!(
             output.status.success(),
             "unwind regression child failed ({})\nstdout:\n{}\nstderr:\n{}",
@@ -978,8 +982,8 @@ fn parked_close_during_unwind_defers_scheduler_finalization() {
         armed: Arc::clone(&armed),
         calls: Arc::clone(&calls),
     });
-    let (owner_tx, owner_rx) = std::sync::mpsc::channel();
-    let worker = std::thread::spawn(move || {
+    let (owner_tx, owner_rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
         let study = Arc::new(
             atune_facade::Study::builder()
                 .scheduler(scheduler)
@@ -1175,7 +1179,7 @@ fn dropping_behaves_identically_whether_or_not_a_subscriber_is_installed() {
 /// Poisons only the slot mutex while leaving the context itself parked or in
 /// a frame-owned local. The poisoned guard is never returned to the caller.
 fn poison_parked_slot(owner: &ParkedTrial) {
-    std::thread::scope(|scope| {
+    thread::scope(|scope| {
         let poisoner = scope.spawn(|| {
             owner.poison_slot_for_test();
         });
@@ -1204,8 +1208,8 @@ fn poisoned_parked_slot_errors_and_last_owner_drop_finalizes_once() {
         owner.is_active().is_err(),
         "activity reads report slot poison"
     );
-    std::thread::scope(|scope| {
-        let barrier = Arc::new(std::sync::Barrier::new(9));
+    thread::scope(|scope| {
+        let barrier = Arc::new(Barrier::new(9));
         for _ in 0..8 {
             let owner = Arc::clone(&owner);
             let barrier = Arc::clone(&barrier);
@@ -1271,7 +1275,7 @@ fn poisoned_frame_defaults_to_close_but_preserves_an_earlier_retire() {
             .with_ctx(|ctx| {
                 study
                     .tell_failed_recoverable(ctx, "already terminal")
-                    .map_err(crate::errors::err_to_py)?;
+                    .map_err(errors::err_to_py)?;
                 owner.retire()?;
                 poison_parked_slot(&owner);
                 Ok(())

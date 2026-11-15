@@ -51,6 +51,7 @@
     reason = "an integration test may panic and check exact encoded values"
 )]
 
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -64,7 +65,7 @@ fn fixture_dir() -> PathBuf {
 /// Loads one captured session: the lines kurobako sent, in order.
 fn fixture(name: &str) -> Vec<String> {
     let path = fixture_dir().join(format!("{name}.jsonl"));
-    let text = std::fs::read_to_string(&path)
+    let text = fs::read_to_string(&path)
         .unwrap_or_else(|err| panic!("cannot read {}: {err}", path.display()));
     text.lines().map(str::to_owned).collect()
 }

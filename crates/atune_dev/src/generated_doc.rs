@@ -25,7 +25,9 @@
 //!   write` cannot destroy it.
 
 use crate::error::{Error, Result};
+use crate::markdown;
 use std::path::Path;
+use std::{fs, io};
 
 /// The repository root.
 ///
@@ -146,7 +148,7 @@ pub fn run_one(doc: &dyn GeneratedDoc, mode: Mode) -> Result<Outcome> {
     }
 
     let absolute = repo_root().join(doc.path());
-    let existing = match std::fs::read_to_string(&absolute) {
+    let existing = match fs::read_to_string(&absolute) {
         Ok(existing) => existing,
         // A whole-file output may legitimately not exist yet — the first
         // `--mode write` creates it. Under `--mode check` the empty string then
@@ -155,8 +157,7 @@ pub fn run_one(doc: &dyn GeneratedDoc, mode: Mode) -> Result<Outcome> {
         // already exist: its framing is hand-written and no generator can
         // invent it.
         Err(source)
-            if source.kind() == std::io::ErrorKind::NotFound
-                && doc.framing() == Framing::WholeFile =>
+            if source.kind() == io::ErrorKind::NotFound && doc.framing() == Framing::WholeFile =>
         {
             String::new()
         }
@@ -172,7 +173,7 @@ pub fn run_one(doc: &dyn GeneratedDoc, mode: Mode) -> Result<Outcome> {
     }
     match mode {
         Mode::Write => {
-            std::fs::write(&absolute, &expected).map_err(|source| Error::io(doc.path(), source))?;
+            fs::write(&absolute, &expected).map_err(|source| Error::io(doc.path(), source))?;
             Ok(Outcome::Updated)
         }
         Mode::Check => Err(drift(doc, &expected, &existing)),
@@ -193,7 +194,7 @@ pub fn run_one(doc: &dyn GeneratedDoc, mode: Mode) -> Result<Outcome> {
 /// page-relative.
 ///
 /// Applied here rather than in each generator, for the reason
-/// [`markdown::site_links_page_relative`](crate::markdown::site_links_page_relative)
+/// [`markdown::site_links_page_relative`]
 /// exists at all: the rule is a property of the *page being written*, and every
 /// generator that inlines doc-comment or clap prose is subject to it — `catalog`,
 /// `cli`, `errors`, `environment`, `journal` and `space-dsl` all carry such a
@@ -209,10 +210,10 @@ pub fn run_one(doc: &dyn GeneratedDoc, mode: Mode) -> Result<Outcome> {
 fn site_links_page_relative(doc: &dyn GeneratedDoc) -> Result<String> {
     let content = doc.render()?;
     let path = doc.path();
-    if doc.framing() == Framing::WholeFile && !crate::markdown::is_markdown(path) {
+    if doc.framing() == Framing::WholeFile && !markdown::is_markdown(path) {
         return Ok(content);
     }
-    crate::markdown::site_links_page_relative(doc.label(), path, &content)
+    markdown::site_links_page_relative(doc.label(), path, &content)
 }
 
 /// Rejects rendered content that carries a pragma of its own.

@@ -5,6 +5,7 @@
 
 use crate::error::{Error, Result};
 use crate::space::{Distribution, Scale};
+use core::iter;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::collections::btree_map::Iter;
@@ -278,7 +279,7 @@ impl SpacePolicy {
 impl<'a> IntoIterator for &'a SpacePolicy {
     type Item = (&'a str, &'a Open);
     type IntoIter =
-        core::iter::Map<Iter<'a, String, Open>, fn((&'a String, &'a Open)) -> (&'a str, &'a Open)>;
+        iter::Map<Iter<'a, String, Open>, fn((&'a String, &'a Open)) -> (&'a str, &'a Open)>;
 
     /// Every `(name, policy)` pair, in name order, as [`SpacePolicy::iter`].
     fn into_iter(self) -> Self::IntoIter {

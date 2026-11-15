@@ -60,6 +60,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -181,6 +182,20 @@ EMBED_PAGE = """<!DOCTYPE html>
 <iframe id="demo" src="/0.1.0/demo/#light" width="1100" height="760"></iframe>
 </body></html>
 """
+# An embedding page that defines its own objective through the
+# unmodified build's problem seam, the `function=custom` and `f` query keys.
+# The minimum, 0 at (2.5, -1.25), is a point of the 129 × 129 scan's grid.
+HOST_FORMULA = "abs(x-2.5)+(y+1.25)^2"
+HOST_QUERY = (
+    "?function=custom&sampler=random&scheduler=none&seed=11&trials=40&pace=fast&f="
+    + urllib.parse.quote(HOST_FORMULA, safe="")
+)
+EMBED_HOST_PAGE = EMBED_PAGE.replace(
+    'src="/0.1.0/demo/#light"', f'src="/0.1.0/demo/{HOST_QUERY}"'
+)
+EMBED_HOST_BAD_PAGE = EMBED_PAGE.replace(
+    'src="/0.1.0/demo/#light"', 'src="/0.1.0/demo/?function=custom&f=sin("'
+)
 # The demo kit v1's `--demo-bg` in each scheme, as computed styles report it.
 KIT_LIGHT_BACKGROUND = "rgb(255, 255, 255)"
 KIT_DARK_BACKGROUND = "rgb(31, 31, 31)"
@@ -1888,26 +1903,7 @@ def gallery_and_embed(browser: Browser, timeout: float) -> dict:
         page.disconnect()
     page = browser.page("/embed.html", 1280, 900)
     try:
-        message = wait_for(
-            page,
-            "window.__messages.find(m => m.data && m.data.type === 'wasm-demo-ready') ?? null",
-            timeout,
-            "the embedded ready message",
-        )
-        check(isinstance(message, dict), f"message {message!r}")
-        data = message["data"]
-        check(
-            data.get("protocol") == 1
-            and data.get("id") == "atune"
-            and isinstance(data.get("build"), str)
-            and data["build"].strip()
-            and message["origin"] == browser.origin,
-            f"ready message {message}",
-        )
-        errors = page.evaluate(
-            "window.__messages.filter(m => m.data && m.data.type === 'wasm-demo-error').length"
-        )
-        check(errors == 0, "embedded demo posted an error")
+        message = embedded_messages(page, browser, timeout)
         time.sleep(0.5)
         scrolled = page.evaluate("window.scrollY")
         check(
@@ -1948,6 +1944,138 @@ def gallery_and_embed(browser: Browser, timeout: float) -> dict:
         )
         check(followed == KIT_LIGHT_BACKGROUND, f"light frame background {followed}")
         results["embed_kit"] = {"dark": embedded, "light_background": followed}
+    finally:
+        page.disconnect()
+    return results
+
+
+def embedded_messages(page: DevTools, browser: Browser, timeout: float) -> dict:
+    """The embedded frame's protocol-1 ready message, from the site's origin; no error."""
+    message = wait_for(
+        page,
+        "window.__messages.find(m => m.data && m.data.type === 'wasm-demo-ready') ?? null",
+        timeout,
+        "the embedded ready message",
+    )
+    check(isinstance(message, dict), f"message {message!r}")
+    data = message["data"]
+    check(
+        data.get("protocol") == 1
+        and data.get("id") == "atune"
+        and isinstance(data.get("build"), str)
+        and bool(data["build"].strip())
+        and message["origin"] == browser.origin,
+        f"ready message {message}",
+    )
+    errors = page.evaluate(
+        "window.__messages.filter(m => m.data && m.data.type === 'wasm-demo-error').length"
+    )
+    check(errors == 0, "embedded demo posted an error")
+    return message
+
+
+FRAME = "document.getElementById('demo').contentWindow.document"
+
+
+def frame_state(page: DevTools) -> dict[str, object]:
+    value = page.evaluate(
+        f"(() => {{ const d = {FRAME}; const r = d.getElementById('atune-showcase').dataset; "
+        "const f = d.getElementById('atune-formula'); return {state: r.state, run: r.run, "
+        "trials: Number(r.trials), digest: r.digest, best: r.best, formula: f.value, "
+        "error: d.getElementById('atune-formula-error').textContent, "
+        "note: d.getElementById('atune-function-note').textContent, "
+        "summary: d.getElementById('atune-summary').textContent, "
+        "rows: d.querySelectorAll('#atune-trials tr').length, "
+        "errors: Number(d.getElementById('atune-console-errors').dataset.count)}; })()"
+    )
+    if not isinstance(value, dict):
+        raise Failure(f"unexpected frame state {value!r}")
+    return value
+
+
+def scenario_host_objective(browser: Browser, out: Path, timeout: float) -> dict:
+    """An embedding page's own objective runs in the unmodified build.
+
+    The host defines the objective through the problem seam (`function=custom`
+    and `f`), receives the protocol-1 ready message and no error, and the run
+    it starts in the frame finishes on the host's function with the same
+    digest as the same link opened directly. A host formula that does not
+    compile still posts ready, falls back and says why.
+    """
+    results: dict[str, object] = {}
+    direct = browser.page(f"{VERSION_PATH}{HOST_QUERY}")
+    try:
+        ready(direct, timeout)
+        click(direct, "atune-toggle")
+        results["direct"] = run_to_done(direct, timeout)
+    finally:
+        direct.disconnect()
+
+    page = browser.page("/embed-host.html", 1280, 900)
+    try:
+        results["ready"] = embedded_messages(page, browser, timeout)
+        wait_for(
+            page,
+            f"{FRAME}.getElementById('atune-showcase')?.dataset.state === 'ready'",
+            timeout,
+            "the embedded showcase readiness",
+        )
+        before = frame_state(page)
+        check(
+            before["run"] == "custom/random/none"
+            and before["formula"] == HOST_FORMULA
+            and before["error"] == ""
+            and "is 0 at (2.5, -1.25)" in str(before["note"]),
+            f"the host objective did not reach the frame: {before}",
+        )
+        page.evaluate(f"({FRAME}.getElementById('atune-toggle').click(), true)")
+        wait_for(
+            page,
+            f"{FRAME}.getElementById('atune-showcase').dataset.state === 'done'",
+            timeout,
+            "the embedded run to finish",
+        )
+        done = frame_state(page)
+        check(
+            done["trials"] == 40
+            and done["rows"] == 40
+            and done["errors"] == 0
+            and "lowest point of the 129 × 129 grid is 0 at (2.5, -1.25)"
+            in str(done["summary"])
+            and done["digest"] == results["direct"]["digest"]
+            and done["best"] == results["direct"]["best"],
+            f"embedded host-objective run {done} vs direct {results['direct']}",
+        )
+        late_errors = page.evaluate(
+            "window.__messages.filter(m => m.data && m.data.type === 'wasm-demo-error').length"
+        )
+        check(late_errors == 0, "embedded demo posted an error during the run")
+        results["embedded"] = done
+        # The host page keeps the frame below its fold; bring it into view so
+        # the capture shows the host's run, not the parent's text.
+        page.evaluate("(document.getElementById('demo').scrollIntoView(), true)")
+        results["capture"] = capture(
+            page, out, "embed-host-objective-done", (1280, 900)
+        )
+    finally:
+        page.disconnect()
+
+    page = browser.page("/embed-host-bad.html", 1280, 900)
+    try:
+        results["bad_ready"] = embedded_messages(page, browser, timeout)
+        wait_for(
+            page,
+            f"{FRAME}.getElementById('atune-showcase')?.dataset.state === 'ready'",
+            timeout,
+            "the embedded showcase readiness after a bad host formula",
+        )
+        fallback = frame_state(page)
+        check(
+            fallback["formula"] == DEFAULT_FORMULA
+            and "link's formula was not used" in str(fallback["error"]),
+            f"a bad host formula: {fallback}",
+        )
+        results["bad_formula"] = fallback["error"]
     finally:
         page.disconnect()
     return results
@@ -2350,6 +2478,8 @@ def main() -> int:
                     entry, target_is_directory=entry.is_dir()
                 )
         (root / "embed.html").write_text(EMBED_PAGE)
+        (root / "embed-host.html").write_text(EMBED_HOST_PAGE)
+        (root / "embed-host-bad.html").write_text(EMBED_HOST_BAD_PAGE)
         server, http_port = serve(root)
         cdp_port = free_port()
         chrome = launch_chrome(args.chrome, cdp_port, Path(scratch) / "profile")
@@ -2386,6 +2516,9 @@ def main() -> int:
             )
             report["demo_kit"] = scenario_demo_kit(browser, args.out, args.timeout)
             report["custom"] = scenario_custom(browser, args.out, args.timeout)
+            report["host_objective"] = scenario_host_objective(
+                browser, args.out, args.timeout
+            )
             report["configured"] = scenario_configured(
                 browser, configured, args.out, args.timeout
             )

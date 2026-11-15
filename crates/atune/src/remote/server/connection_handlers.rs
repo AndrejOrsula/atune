@@ -4,16 +4,23 @@
 use super::DEFAULT_PAGE_SESSION_TTL;
 #[cfg(test)]
 use super::config::{DEFAULT_MAX_IMPORT_STAGING_BYTES, DEFAULT_MAX_IMPORT_STAGING_ENTRIES};
-use super::request_handlers;
 use super::{
     Arc, AtomicImportCapability, BufReader, CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER, ClientHello,
     ClientRole, ConnectionSlot, FinalizationOwnershipCapability, FrameSeq, HANDSHAKE_TIMEOUT,
     ImportOwnerGuard, ImportSessionCache, Instant, LifecycleCapability, LifecycleRequestEnvelope,
     MAX_FRAME_BYTES, OutboxPagesCapability, PageSessionCache, REQUEST_ID_UNKNOWN,
     ReplayCoordinator, ReplayDecision, Request, RequestEnvelope, ResponseEnvelopeRef, SEQ_UNKNOWN,
-    ServerHello, Storage, TcpStream, WIRE_VERSION, WireError, WireResult,
+    ServerHello, Storage, TcpStream, WIRE_VERSION, WireError, WireResult, request_handlers,
 };
 use crate::remote::wire::{self, StorageErrorEscapingCapability};
+#[cfg(test)]
+use std::net::TcpListener;
+#[cfg(test)]
+use std::sync::mpsc;
+#[cfg(test)]
+use std::thread;
+#[cfg(test)]
+use std::time;
 
 /// Handshakes contain only version and capability metadata; keep unauthenticated
 /// peers from making the server buffer a general request-sized frame.
@@ -398,10 +405,10 @@ pub(super) fn handshake_with_capabilities(
 fn oversized_pre_auth_frame_is_rejected_before_the_handshake_deadline() {
     use std::io::Write as _;
 
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("listener binds");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("listener binds");
     let address = listener.local_addr().expect("listener has an address");
-    let (done, received) = std::sync::mpsc::channel();
-    let server = std::thread::spawn(move || {
+    let (done, received) = mpsc::channel();
+    let server = thread::spawn(move || {
         let (stream, _) = listener.accept().expect("peer connects");
         let mut reader = BufReader::new(stream);
         let started = Instant::now();
@@ -414,11 +421,11 @@ fn oversized_pre_auth_frame_is_rejected_before_the_handshake_deadline() {
     peer.write_all(&vec![b'x'; MAX_HANDSHAKE_FRAME_BYTES + 1])
         .expect("send more than the pre-auth cap without a newline");
     let (accepted, elapsed) = received
-        .recv_timeout(HANDSHAKE_TIMEOUT + std::time::Duration::from_secs(2))
+        .recv_timeout(HANDSHAKE_TIMEOUT + time::Duration::from_secs(2))
         .expect("oversized pre-auth frame is rejected");
     assert!(!accepted, "an oversized hello cannot negotiate");
     assert!(
-        elapsed < std::time::Duration::from_secs(1),
+        elapsed < time::Duration::from_secs(1),
         "oversized hello was not rejected promptly: {elapsed:?}"
     );
     drop(peer);

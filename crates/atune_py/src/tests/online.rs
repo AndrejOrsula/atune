@@ -5,6 +5,7 @@ use atune_facade::study::Direction;
 use pyo3::prelude::*;
 
 use super::support;
+use pyo3::types::PyBytes;
 
 #[test]
 fn online_tuners_match_rust_and_restore_the_next_choice() {
@@ -150,7 +151,7 @@ fn assert_case_matches(
         );
     }
     let snapshot = case.get_item(5).unwrap();
-    assert!(snapshot.is_instance_of::<pyo3::types::PyBytes>());
+    assert!(snapshot.is_instance_of::<PyBytes>());
 }
 
 #[test]

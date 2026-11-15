@@ -1,10 +1,12 @@
 use crate::gp::{Gp, HyperFit};
+use crate::sampler_utils;
 use atune_core::error::{Error, Result};
 use atune_core::pareto::Point;
 use atune_core::sampler::{Random, Sampler, SamplerState};
 use atune_core::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta};
+use atune_core::{pareto, seed};
 use serde::{Deserialize, Serialize};
 
 /// The default performance objective index — `values[0]`.
@@ -217,7 +219,7 @@ impl Carbs {
     #[must_use]
     pub const fn with_candidates(mut self, candidates: usize) -> Self {
         self.config.candidates_per_origin =
-            crate::sampler_utils::clamp_candidate_count(candidates, MAX_CANDIDATES_PER_ORIGIN);
+            sampler_utils::clamp_candidate_count(candidates, MAX_CANDIDATES_PER_ORIGIN);
         self
     }
 
@@ -402,11 +404,9 @@ impl Carbs {
     /// `stream` when the source is MLE.
     fn fit(&self, inputs: &[Vec<f64>], targets: &[f64], seed: u64, stream: &str) -> Result<Gp> {
         match self.config.hyper_fit {
-            HyperFit::Mle => Gp::try_new_with_mle(
-                inputs,
-                targets,
-                atune_core::seed::seed_for_name(seed, stream),
-            ),
+            HyperFit::Mle => {
+                Gp::try_new_with_mle(inputs, targets, seed::seed_for_name(seed, stream))
+            }
             HyperFit::MedianHeuristic => Gp::try_new(inputs, targets),
         }
     }
@@ -438,7 +438,7 @@ impl Carbs {
                 .iter()
                 .map(|p| Point::new_with_unconstrained(p.as_slice()))
                 .collect();
-            let frontier = atune_core::pareto::pareto_front_indices(&points, &directions);
+            let frontier = pareto::pareto_front_indices(&points, &directions);
 
             let baseline_inputs: Vec<Vec<f64>> = frontier
                 .iter()
@@ -537,7 +537,7 @@ fn collect_training(
             continue;
         }
         inputs.push(point);
-        oriented_perf.push(crate::sampler_utils::orient(perf, layout.perf_dir));
+        oriented_perf.push(sampler_utils::orient(perf, layout.perf_dir));
         log_costs.push(log_c);
         points.push([perf, cost]);
     }
@@ -663,12 +663,12 @@ impl Sampler for Carbs {
 
         let training = collect_training(study, &driven, &layout);
         if training.inputs.len() < self.warmup(dim).max(2) {
-            return crate::sampler_utils::warmup_draw(study, trial, space);
+            return sampler_utils::warmup_draw(study, trial, space);
         }
 
         let Ok(fitted) = self.fit_models(&training, &layout, trial.sampler_seed) else {
             // A pathological covariance: fall back rather than fail the trial.
-            return crate::sampler_utils::warmup_draw(study, trial, space);
+            return sampler_utils::warmup_draw(study, trial, space);
         };
 
         let surrogates = super::acquisition::Surrogates {
@@ -685,10 +685,7 @@ impl Sampler for Carbs {
             exploration_bias: self.config.exploration_bias,
         };
 
-        let mut rng = atune_core::seed::rng_from_seed(atune_core::seed::seed_for_name(
-            trial.sampler_seed,
-            ACQ_STREAM,
-        ));
+        let mut rng = seed::rng_from_seed(seed::seed_for_name(trial.sampler_seed, ACQ_STREAM));
         let Some(winner) = super::acquisition::select_candidate(
             &surrogates,
             &fitted.origins,
@@ -697,7 +694,7 @@ impl Sampler for Carbs {
             self.config.candidates_per_origin,
             &mut rng,
         ) else {
-            return crate::sampler_utils::warmup_draw(study, trial, space);
+            return sampler_utils::warmup_draw(study, trial, space);
         };
 
         let mut assignment = Assignment::new();
@@ -728,7 +725,7 @@ impl Sampler for Carbs {
         name: &str,
         dist: &Distribution,
     ) -> Result<ParamValue> {
-        crate::sampler_utils::sample_independent(trial, name, dist)
+        sampler_utils::sample_independent(trial, name, dist)
     }
 
     /// A no-op: CARBS recomputes its whole model from the [`StudyView`] each

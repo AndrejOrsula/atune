@@ -115,9 +115,9 @@ const TWO_POW_53: f64 = 9_007_199_254_740_992.0;
 /// approximately the same number. `z >> 11` leaves 53 bits, which is exactly what
 /// an `f64` can hold without rounding.
 fn seed_shift(seed: u64) -> f64 {
-    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^= z >> 31;
     #[allow(
         clippy::cast_precision_loss,

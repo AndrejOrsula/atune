@@ -10,12 +10,14 @@
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
 use super::{Carbs, subsample_frontier_origins};
+use crate::gp;
 use crate::gp::Gp;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::sampler::{Qmc, Sampler};
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
+use std::f64::consts;
 
 const STUDY: StudyId = StudyId::new(0);
 const SEED: u64 = 12_345;
@@ -107,7 +109,7 @@ fn expected_improvement_matches_the_reference() {
 fn analytic_ei_agrees_with_stable_logei() {
     for &(mu, sigma, best) in &[(1.5, 0.5, 1.0), (0.7, 1.2, 0.3), (2.0, 0.4, 1.9)] {
         let direct = super::super::expected_improvement(mu, sigma, best, 0.0);
-        let stable = crate::gp::log_ei(mu, sigma, best, Direction::Maximize).exp();
+        let stable = gp::log_ei(mu, sigma, best, Direction::Maximize).exp();
         close(stable, direct, 1e-9, "EI vs exp(logEI)");
     }
 }
@@ -117,12 +119,7 @@ fn analytic_ei_agrees_with_stable_logei() {
 #[test]
 fn log_cost_transform_is_exact_and_guarded() {
     close(super::log_cost(1.0).unwrap(), 0.0, 1e-15, "ln 1");
-    close(
-        super::log_cost(std::f64::consts::E).unwrap(),
-        1.0,
-        1e-15,
-        "ln e",
-    );
+    close(super::log_cost(consts::E).unwrap(), 1.0, 1e-15, "ln e");
     close(
         super::log_cost(20.0).unwrap(),
         2.995_732_273_553_990_993_4,

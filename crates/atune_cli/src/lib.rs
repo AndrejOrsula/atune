@@ -63,6 +63,7 @@ use clap::Parser;
 pub use crate::cli::{Cli, Command};
 
 use crate::common::CliResult;
+use std::{io, process};
 
 /// Parses the command line, dispatches, and exits non-zero on failure.
 ///
@@ -79,7 +80,7 @@ pub fn run() {
             "atune: {}",
             common::escape_plain_text(&err.to_string())
         ));
-        std::process::exit(err.exit_code());
+        process::exit(err.exit_code());
     }
 }
 
@@ -101,7 +102,7 @@ fn init_tracing() {
     drop(
         tracing_subscriber::fmt()
             .with_env_filter(filter)
-            .with_writer(std::io::stderr)
+            .with_writer(io::stderr)
             .try_init(),
     );
 }

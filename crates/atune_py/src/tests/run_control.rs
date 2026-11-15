@@ -5,17 +5,20 @@ use pyo3::prelude::*;
 use std::sync::{Arc, Barrier};
 
 use super::support;
+use crate::objective::ErrSlot;
+use crate::study::{HandleSettings, Study};
+use std::thread;
 
 #[test]
 fn callback_error_slot_first_record_wins_under_race() {
     crate::init_python();
     Python::attach(|py| {
-        let slot = Arc::new(crate::objective::ErrSlot::default());
+        let slot = Arc::new(ErrSlot::default());
         let start = Arc::new(Barrier::new(8));
         let errors = (0..8)
             .map(|index| PyRuntimeError::new_err(format!("race-{index}")))
             .collect::<Vec<_>>();
-        std::thread::scope(|scope| {
+        thread::scope(|scope| {
             for error in errors {
                 let slot = Arc::clone(&slot);
                 let start = Arc::clone(&start);
@@ -56,7 +59,7 @@ fn callback_error_read_preserves_python_exception_and_traceback() {
         let original_traceback = original
             .traceback(py)
             .expect("Python raised with traceback");
-        let slot = crate::objective::ErrSlot::default();
+        let slot = ErrSlot::default();
         slot.record(original);
 
         let read = slot
@@ -991,12 +994,12 @@ fn optimize_reuses_the_poisoned_seam_runtime() {
             .unwrap();
         let study = Bound::new(
             py,
-            crate::study::Study::new(
+            Study::new(
                 inner,
                 storage,
                 sampler,
                 scheduler,
-                crate::study::HandleSettings::default(),
+                HandleSettings::default(),
             ),
         )
         .unwrap();

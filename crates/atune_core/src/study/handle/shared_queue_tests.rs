@@ -1,15 +1,18 @@
 use super::Study;
 use crate::clock::ManualClock;
 use crate::error::Error;
-use crate::space::{Assignment, Distribution, ParamValue};
-use crate::storage::MemStorage;
+use crate::id::TrialId;
+use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
+use crate::storage::{MemStorage, Storage};
 use crate::study::StudyConfig;
+use crate::telemetry::OperationId;
 use crate::trial::TrialTemplate;
 use std::sync::Arc;
+use std::thread;
 
 #[test]
 fn a_loaded_handle_shares_the_source_queue_in_fifo_order() {
-    let storage: Arc<dyn crate::storage::Storage> = Arc::new(MemStorage::new());
+    let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
     let source = Study::builder()
         .storage(Arc::clone(&storage))
         .clock(Arc::new(ManualClock::new(0)))
@@ -52,7 +55,7 @@ fn a_loaded_handle_shares_the_source_queue_in_fifo_order() {
 
 #[test]
 fn sharing_rejects_create_and_incompatible_load_before_use() {
-    let source_storage: Arc<dyn crate::storage::Storage> = Arc::new(MemStorage::new());
+    let source_storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
     let source = Study::builder()
         .storage(Arc::clone(&source_storage))
         .clock(Arc::new(ManualClock::new(0)))
@@ -111,7 +114,7 @@ fn poisoned_operation_map_returns_storage_errors_for_begin_read_and_take() {
         .create(StudyConfig::new("poisoned-operation-map"))
         .unwrap();
 
-    std::thread::scope(|scope| {
+    thread::scope(|scope| {
         let poisoned = scope
             .spawn(|| {
                 let _guard = study.operations.lock().unwrap();
@@ -121,9 +124,9 @@ fn poisoned_operation_map_returns_storage_errors_for_begin_read_and_take() {
         assert!(poisoned.is_err());
     });
 
-    let trial = crate::id::TrialId::new(1);
+    let trial = TrialId::new(1);
     let error = study
-        .begin_trial_operation(trial, crate::telemetry::OperationId::NONE)
+        .begin_trial_operation(trial, OperationId::NONE)
         .unwrap_err();
     assert!(matches!(error, Error::Storage(message) if message.contains("operation map")));
     let error = study.trial_operation(trial).unwrap_err();
@@ -140,7 +143,7 @@ fn poisoned_growth_cache_returns_a_storage_error() {
         .create(StudyConfig::new("poisoned-growth-cache"))
         .unwrap();
 
-    std::thread::scope(|scope| {
+    thread::scope(|scope| {
         let poisoned = scope
             .spawn(|| {
                 let _guard = study.growth.lock().unwrap();
@@ -152,11 +155,7 @@ fn poisoned_growth_cache_returns_a_storage_error() {
 
     let view = study.view().unwrap();
     let error = study
-        .widened_space(
-            &view,
-            crate::space::SpaceSchema::new(),
-            crate::telemetry::OperationId::NONE,
-        )
+        .widened_space(&view, SpaceSchema::new(), OperationId::NONE)
         .unwrap_err();
     assert!(matches!(error, Error::Storage(message) if message.contains("growth cache")));
 }

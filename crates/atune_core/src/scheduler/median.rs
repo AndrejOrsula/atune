@@ -425,6 +425,7 @@ mod tests {
     fn meta() -> TrialMeta {
         TrialMeta::new_with_study_seed(TrialId::new(9), TrialNumber::new(9), 0)
     }
+    use crate::error;
     use crate::trial::TrialMeta;
 
     #[test]
@@ -647,7 +648,7 @@ mod tests {
                 .create(StudyConfig::new("median-e2e").with_seed(seed))
                 .unwrap();
             study
-                .optimize(|ctx: &mut TrialCtx<'_>| -> crate::error::Result<Outcome> {
+                .optimize(|ctx: &mut TrialCtx<'_>| -> error::Result<Outcome> {
                     let x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
                     for step in 1..=5_u64 {
                         ctx.report(step, &[x])?;

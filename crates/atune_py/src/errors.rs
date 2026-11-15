@@ -22,9 +22,8 @@
 //! name is atune's `Pruned`; `TrialPruned` is Optuna's spelling, accepted so a
 //! migrated objective needs no edit.
 
-use pyo3::PyErr;
-use pyo3::create_exception;
 use pyo3::exceptions::PyException;
+use pyo3::{PyErr, create_exception};
 
 create_exception!(
     atune,

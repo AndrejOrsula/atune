@@ -2,11 +2,12 @@
 
 use crate::remote::wire::{
     MAX_FRAME_BYTES, Payload, REQUEST_ID_UNKNOWN, Request, RequestEnvelopeRef, ResponseEnvelope,
-    SEQ_UNKNOWN, WireResult, encode_frame, read_frame, write_bytes,
+    SEQ_UNKNOWN, WireError, WireResult, encode_frame, read_frame, write_bytes,
 };
 use atune_core::error::{Error, Result};
 use std::io::BufReader;
 use std::net::{SocketAddr, TcpStream};
+use std::result;
 use std::time::Instant;
 
 /// One buffered TCP connection. Reads and writes share the underlying stream;
@@ -57,7 +58,7 @@ impl Connection {
     pub(super) fn call_tracked(
         &mut self,
         request: &Request,
-    ) -> std::result::Result<Payload, CallFailure> {
+    ) -> result::Result<Payload, CallFailure> {
         let method = request.method();
         if self.poisoned {
             tracing::warn!(
@@ -152,7 +153,7 @@ impl Connection {
         seq: u64,
         request_id: u64,
         frame: &[u8],
-    ) -> std::result::Result<Payload, CallFailure> {
+    ) -> result::Result<Payload, CallFailure> {
         if let Err(err) = write_bytes(self.reader.get_ref(), frame) {
             self.poisoned = true;
             return Err(CallFailure::uncertain(Error::Storage(format!(
@@ -208,8 +209,7 @@ impl Connection {
                 WireResult::Err(wire)
                     if envelope.seq == SEQ_UNKNOWN && envelope.request_id == REQUEST_ID_UNKNOWN =>
                 {
-                    let replay_unavailable =
-                        matches!(&wire, crate::remote::wire::WireError::ReplayUnavailable(_));
+                    let replay_unavailable = matches!(&wire, WireError::ReplayUnavailable(_));
                     CallFailure {
                         error: wire
                             .into_error_with_storage_escaping(self.storage_error_escaping_v1),
@@ -240,8 +240,7 @@ impl Connection {
         match envelope.result {
             WireResult::Ok(payload) => Ok(payload),
             WireResult::Err(wire) => {
-                let replay_unavailable =
-                    matches!(&wire, crate::remote::wire::WireError::ReplayUnavailable(_));
+                let replay_unavailable = matches!(&wire, WireError::ReplayUnavailable(_));
                 Err(CallFailure {
                     error: wire.into_error_with_storage_escaping(self.storage_error_escaping_v1),
                     outcome_uncertain: false,

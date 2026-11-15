@@ -1,10 +1,12 @@
 //! Interpreter selection for the pinned Optuna interop gate.
 
+use std::env;
 use std::ffi::OsString;
+use std::path::Path;
 use std::process::Command;
 
 fn python() -> OsString {
-    std::env::var_os("ATUNE_OPTUNA_PYTHON").unwrap_or_else(|| "python3".into())
+    env::var_os("ATUNE_OPTUNA_PYTHON").unwrap_or_else(|| "python3".into())
 }
 
 pub(super) fn pinned_python() -> OsString {
@@ -16,7 +18,7 @@ pub(super) fn pinned_python() -> OsString {
     assert!(
         output.status.success(),
         "pinned Optuna 5.0.0 environment required ({}): {}",
-        std::path::Path::new(&interpreter).display(),
+        Path::new(&interpreter).display(),
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "5.0.0");

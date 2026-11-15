@@ -1,10 +1,13 @@
 //! Public read-only observation API for the study viewer.
 //!
 //! Renderer-neutral: nothing here names an egui type. The viewer's charts
-//! paint an observation through [`EguiCharts`](crate::EguiCharts).
+//! paint an observation through [`EguiChartsExt`](crate::EguiChartsExt).
 
 use crate::data;
 use crate::derived::Derived;
+use atune_core::id::TrialNumber;
+use atune_core::study::{StudySnapshot, StudyView};
+use core::mem;
 
 /// A read-only observation of one study in the viewer's display model.
 ///
@@ -13,7 +16,7 @@ use crate::derived::Derived;
 /// [`StudySnapshot`](atune_core::study::StudySnapshot),
 /// [`update`](Self::update) it with each new snapshot the owner takes, and
 /// paint it with the viewer's own charts through
-/// [`EguiCharts`](crate::EguiCharts). Each chart's geometry is derived on
+/// [`EguiChartsExt`](crate::EguiChartsExt). Each chart's geometry is derived on
 /// its first paint and kept until an update moves what it plots, so
 /// repainting an unchanged observation derives nothing.
 ///
@@ -33,7 +36,7 @@ impl StudyObservation {
     pub fn new(
         name: impl Into<String>,
         source: impl Into<String>,
-        snapshot: &atune_core::study::StudySnapshot,
+        snapshot: &StudySnapshot,
     ) -> Self {
         Self {
             data: data::StudyData::observed(name.into(), source.into(), snapshot),
@@ -55,15 +58,15 @@ impl StudyObservation {
     /// observed from scratch, as [`new`](Self::new) would.
     pub fn update(
         &mut self,
-        snapshot: &atune_core::study::StudySnapshot,
-        changed: impl IntoIterator<Item = atune_core::id::TrialNumber>,
+        snapshot: &StudySnapshot,
+        changed: impl IntoIterator<Item = TrialNumber>,
     ) {
         match self.data.update(snapshot, changed) {
             Some(charts) => self.derived.forget(charts),
             None => {
                 *self = Self::new(
-                    core::mem::take(&mut self.data.name),
-                    core::mem::take(&mut self.data.source),
+                    mem::take(&mut self.data.name),
+                    mem::take(&mut self.data.source),
                     snapshot,
                 );
             }
@@ -72,7 +75,7 @@ impl StudyObservation {
 
     /// The observed trials.
     #[must_use]
-    pub fn view(&self) -> &atune_core::study::StudyView {
+    pub fn view(&self) -> &StudyView {
         &self.data.view
     }
 
@@ -139,12 +142,15 @@ mod tests {
 mod update_tests {
     use super::StudyObservation;
     use crate::data::copies;
+    use crate::geometry::history::HistoryGeometry;
+    use crate::geometry::pareto::ParetoGeometry;
     use atune_core::error::Result;
     use atune_core::id::TrialNumber;
     use atune_core::objective::TrialCtx;
     use atune_core::space::Scale;
     use atune_core::storage::MemStorage;
     use atune_core::study::{Direction, Study, StudyConfig, StudySnapshot};
+    use core::mem;
     use std::sync::Arc;
 
     fn study(storage: &Arc<MemStorage>, objectives: usize) -> Result<Study> {
@@ -172,10 +178,7 @@ mod update_tests {
     /// The charts' geometry as a painted observation holds it.
     fn charts(
         observation: &StudyObservation,
-    ) -> (
-        Option<(usize, crate::geometry::history::HistoryGeometry)>,
-        crate::geometry::pareto::ParetoGeometry,
-    ) {
+    ) -> (Option<(usize, HistoryGeometry)>, ParetoGeometry) {
         let data = &observation.data;
         let derived = &observation.derived;
         (
@@ -306,7 +309,7 @@ mod update_tests {
                     continue;
                 }
                 let snapshot = study.snapshot().unwrap();
-                observation.update(&snapshot, core::mem::take(&mut touched));
+                observation.update(&snapshot, mem::take(&mut touched));
                 let fresh = observe(&snapshot);
                 assert_eq!(observation, fresh, "{objectives} objectives, round {round}");
                 assert_eq!(charts(&observation), charts(&fresh), "round {round}");

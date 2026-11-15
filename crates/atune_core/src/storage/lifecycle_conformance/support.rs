@@ -2,10 +2,10 @@
 
 use crate::direction::Direction;
 use crate::id::{StudyId, WorkerId};
-use crate::storage::Storage;
 use crate::storage::lifecycle::{
     ClaimRequest, ClaimTarget, ReservationOutcome, ReserveAndCreateRequest, TrialLifecycleStorage,
 };
+use crate::storage::{Storage, TrialOwnerToken, TrialReservation};
 use crate::study_data::StudyConfig;
 
 pub(super) fn lifecycle(storage: &dyn Storage) -> &dyn TrialLifecycleStorage {
@@ -25,7 +25,7 @@ pub(super) fn make_reservation(
     storage: &dyn Storage,
     study: StudyId,
     max_trials: Option<u64>,
-) -> crate::storage::TrialReservation {
+) -> TrialReservation {
     match lifecycle(storage)
         .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, max_trials))
         .expect("reserve trial")
@@ -37,10 +37,10 @@ pub(super) fn make_reservation(
 
 pub(super) fn claim(
     storage: &dyn Storage,
-    trial: crate::storage::TrialReservation,
+    trial: TrialReservation,
     worker: u64,
     heartbeat_millis: u64,
-) -> crate::storage::TrialOwnerToken {
+) -> TrialOwnerToken {
     lifecycle(storage)
         .claim(ClaimRequest::new(
             ClaimTarget::Reservation(trial),

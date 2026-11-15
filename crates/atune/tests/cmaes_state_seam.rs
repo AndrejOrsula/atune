@@ -29,6 +29,8 @@
     reason = "tests compare exact values; exactness is the point"
 )]
 
+#[cfg(feature = "system")]
+use atune::clock::Clock;
 use atune::clock::ManualClock;
 use atune::cmaes::Cmaes;
 use atune::error::Result;
@@ -37,6 +39,12 @@ use atune::sampler::Sampler;
 use atune::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use atune::storage::{MemStorage, Storage};
 use atune::study::{Budget, Study, StudyConfig};
+#[cfg(feature = "system")]
+use std::env;
+#[cfg(feature = "system")]
+use std::fs;
+#[cfg(feature = "system")]
+use std::process;
 use std::sync::Arc;
 
 mod support;
@@ -370,7 +378,7 @@ fn a_reopened_cmaes_study_continues_identically_over_a_journal() {
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
             let file = root.join(format!("study-{n}.atj"));
             let options = JournalOptions::new()
-                .clock(Arc::new(ManualClock::new(0)) as Arc<dyn atune::clock::Clock>)
+                .clock(Arc::new(ManualClock::new(0)) as Arc<dyn Clock>)
                 .durability(Durability::Record)
                 .snapshot_every(None);
             Arc::new(JournalStorage::try_new_with_options(&file, options).unwrap())
@@ -388,16 +396,12 @@ fn a_reopened_cmaes_study_continues_identically_over_a_journal() {
 fn the_covariance_survives_a_journal_round_trip_bit_for_bit() {
     use atune::storage::{Durability, JournalOptions, JournalStorage};
 
-    let path = std::env::temp_dir().join(format!(
-        "atune-cmaes-cov-{}-{}.atj",
-        std::process::id(),
-        line!()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let path = env::temp_dir().join(format!("atune-cmaes-cov-{}-{}.atj", process::id(), line!()));
+    let _ = fs::remove_file(&path);
 
     let options = || {
         JournalOptions::new()
-            .clock(Arc::new(ManualClock::new(0)) as Arc<dyn atune::clock::Clock>)
+            .clock(Arc::new(ManualClock::new(0)) as Arc<dyn Clock>)
             .durability(Durability::Record)
             .snapshot_every(None)
     };
@@ -444,5 +448,5 @@ fn the_covariance_survives_a_journal_round_trip_bit_for_bit() {
     // started from, or this would prove nothing.
     assert_ne!(cov_a[0][1], 0.0, "the covariance never left the identity");
 
-    let _ = std::fs::remove_file(&path);
+    let _ = fs::remove_file(&path);
 }

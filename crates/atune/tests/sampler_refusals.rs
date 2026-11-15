@@ -8,6 +8,12 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "carbs")]
+use atune::sampler::Carbs;
+#[cfg(feature = "cmaes")]
+use atune::sampler::Cmaes;
+#[cfg(feature = "gp")]
+use atune::sampler::GpEi;
 use atune::sampler::{Dehb, Grid, Nsga2, Qmc, Random, Sampler, Tpe};
 use atune::space::{Distribution, ParamSpec, SpaceSchema};
 use atune::{Budget, Error, Study, StudyConfig};
@@ -44,11 +50,11 @@ fn registry() -> Vec<(&'static str, Arc<dyn Sampler>)> {
         ("Dehb", Arc::new(Dehb::try_new(1, 9).unwrap())),
     ];
     #[cfg(feature = "gp")]
-    all.push(("GpEi", Arc::new(atune::sampler::GpEi::default())));
+    all.push(("GpEi", Arc::new(GpEi::default())));
     #[cfg(feature = "cmaes")]
-    all.push(("Cmaes", Arc::new(atune::sampler::Cmaes::new())));
+    all.push(("Cmaes", Arc::new(Cmaes::new())));
     #[cfg(feature = "carbs")]
-    all.push(("Carbs", Arc::new(atune::sampler::Carbs::default())));
+    all.push(("Carbs", Arc::new(Carbs::default())));
     all
 }
 
@@ -92,7 +98,7 @@ fn a_bound_coupled_sampler_is_refused_at_create() {
         ("Nsga2", Arc::new(Nsga2::new())),
         ("Dehb", Arc::new(Dehb::try_new(1, 9).unwrap())),
         #[cfg(feature = "cmaes")]
-        ("Cmaes", Arc::new(atune::sampler::Cmaes::new())),
+        ("Cmaes", Arc::new(Cmaes::new())),
     ];
     for (name, sampler) in refused_at_create {
         let err = Study::builder()

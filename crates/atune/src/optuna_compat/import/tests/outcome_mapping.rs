@@ -473,7 +473,7 @@ fn sanitizer_only_touches_tokens_outside_strings() {
     // A line with no token is borrowed unchanged.
     assert!(matches!(
         input::sanitize_non_finite(r#"{"a":1.0}"#),
-        std::borrow::Cow::Borrowed(_)
+        Cow::Borrowed(_)
     ));
     // A negative number is not mistaken for `-Infinity`.
     let neg = input::sanitize_non_finite(r#"{"a":-3.5,"b":Infinity}"#);
@@ -683,8 +683,8 @@ fn pruned_trial_takes_the_recorded_value() {
     assert_eq!(trial.intermediates, vec![(0, vec![0.9]), (1, vec![0.55])]);
     let reader = StudyReader::try_new(Arc::new(storage), StudyId::new(0)).unwrap();
     let mut journal = Vec::new();
-    crate::optuna_compat::export_reader(&reader, &mut journal).unwrap();
-    let (round_trip, report) = import(std::str::from_utf8(&journal).unwrap());
+    optuna_compat::export_reader(&reader, &mut journal).unwrap();
+    let (round_trip, report) = import(str::from_utf8(&journal).unwrap());
     assert_eq!(report.committed, 1);
     assert_eq!(
         round_trip.get_trial(TrialId::new(0)).unwrap().values,
@@ -797,8 +797,8 @@ fn seed_counts_outside_u32_are_rejected_not_clamped() {
     assert_eq!(
         imported_seed_protocol(&storage),
         SeedProtocol::new()
-            .with_tune_seeds(atune_core::seed_protocol::MAX_FAN_WIDTH)
-            .with_test_seeds(atune_core::seed_protocol::MAX_FAN_WIDTH),
+            .with_tune_seeds(seed_protocol::MAX_FAN_WIDTH)
+            .with_test_seeds(seed_protocol::MAX_FAN_WIDTH),
     );
 }
 
@@ -908,8 +908,8 @@ fn assert_pruned_import_round_trip(
     assert_eq!(snapshot.pareto_front().len(), usize::from(comparable));
     assert_eq!(snapshot.best_trial().is_some(), !multi && comparable);
     let mut journal = Vec::new();
-    crate::optuna_compat::export_reader(&reader, &mut journal).unwrap();
-    let encoded: Vec<JsonValue> = std::str::from_utf8(&journal)
+    optuna_compat::export_reader(&reader, &mut journal).unwrap();
+    let encoded: Vec<JsonValue> = str::from_utf8(&journal)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -922,7 +922,7 @@ fn assert_pruned_import_round_trip(
         } else {
             assert_eq!(exported["value"], values[0]);
         }
-        let (round_trip, report) = import(std::str::from_utf8(&journal).unwrap());
+        let (round_trip, report) = import(str::from_utf8(&journal).unwrap());
         assert_eq!(report.committed, 1);
         let round_trip = round_trip.get_trial(TrialId::new(0)).unwrap();
         assert_eq!(round_trip.state, TrialState::Pruned);
@@ -944,7 +944,7 @@ fn pruned_import_keeps_values_in_optuna_rdb_export() {
         let reader = StudyReader::try_new(Arc::new(storage), StudyId::new(0)).unwrap();
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("pruned.db");
-        crate::optuna_compat::export_reader_rdb(&reader, &path).unwrap();
+        optuna_compat::export_reader_rdb(&reader, &path).unwrap();
         let conn = rusqlite::Connection::open(&path).unwrap();
         let state: String = conn
             .query_row("SELECT state FROM trials", [], |row| row.get(0))
@@ -955,7 +955,7 @@ fn pruned_import_keeps_values_in_optuna_rdb_export() {
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .unwrap()
-            .collect::<std::result::Result<_, _>>()
+            .collect::<result::Result<_, _>>()
             .unwrap();
         let mut expected = vec![(0, 0.7, String::from("FINITE"))];
         if multi {
@@ -1022,7 +1022,7 @@ fn pruned_optuna_import_keeps_values_in_native_journal() {
                 1
             );
             let header: JsonValue = serde_json::from_str(
-                std::fs::read_to_string(&path)
+                fs::read_to_string(&path)
                     .unwrap()
                     .lines()
                     .next()
@@ -1043,7 +1043,7 @@ fn pruned_optuna_import_keeps_values_in_native_journal() {
                 has_intermediates,
             );
             let header: JsonValue = serde_json::from_str(
-                std::fs::read_to_string(&path)
+                fs::read_to_string(&path)
                     .unwrap()
                     .lines()
                     .next()
@@ -1057,7 +1057,7 @@ fn pruned_optuna_import_keeps_values_in_native_journal() {
 
 #[cfg(feature = "system")]
 fn assert_native_journal_pruned(
-    backend: &atune_core::storage::JournalStorage,
+    backend: &JournalStorage,
     has_intermediates: bool,
 ) {
     let trial = backend.get_trial(TrialId::new(0)).unwrap();
@@ -1076,6 +1076,6 @@ fn assert_native_journal_pruned(
     assert_eq!(records[0].key.trial_id(), trial.id);
     assert_eq!(
         records[0].terminal,
-        atune_core::storage::TerminalOutcome::Pruned(Some(vec![0.7, 3.0]))
+        TerminalOutcome::Pruned(Some(vec![0.7, 3.0]))
     );
 }

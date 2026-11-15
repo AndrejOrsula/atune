@@ -1,7 +1,5 @@
-use super::Side;
-use super::measurement;
 use super::policy::{GrowthReason, Open, Sides, SpacePolicy};
-use super::proposal;
+use super::{Side, measurement, proposal};
 use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::id::TrialNumber;
@@ -9,6 +7,7 @@ use crate::pareto::{self, Point};
 use crate::space::{Distribution, ParamSpec, ParamValue, SpaceSchema};
 use crate::trial::{FrozenTrial, TrialState};
 use crate::view::StudyView;
+use core::{cmp, slice};
 use std::collections::{BTreeMap, BTreeSet};
 
 // ===================================================================== replay
@@ -77,21 +76,21 @@ struct ConfigKey(Vec<(String, ParamValue)>);
 impl Eq for ConfigKey {}
 
 impl Ord for ConfigKey {
-    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> cmp::Ordering {
         let mut a = self.0.iter();
         let mut b = other.0.iter();
         loop {
             match (a.next(), b.next()) {
-                (None, None) => return core::cmp::Ordering::Equal,
-                (None, Some(_)) => return core::cmp::Ordering::Less,
-                (Some(_), None) => return core::cmp::Ordering::Greater,
+                (None, None) => return cmp::Ordering::Equal,
+                (None, Some(_)) => return cmp::Ordering::Less,
+                (Some(_), None) => return cmp::Ordering::Greater,
                 (Some((an, av)), Some((bn, bv))) => {
                     let by_name = an.cmp(bn);
-                    if by_name != core::cmp::Ordering::Equal {
+                    if by_name != cmp::Ordering::Equal {
                         return by_name;
                     }
                     let by_value = av.total_cmp(bv);
-                    if by_value != core::cmp::Ordering::Equal {
+                    if by_value != cmp::Ordering::Equal {
                         return by_value;
                     }
                 }
@@ -101,7 +100,7 @@ impl Ord for ConfigKey {
 }
 
 impl PartialOrd for ConfigKey {
-    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
@@ -176,27 +175,19 @@ struct Candidate {
 
 /// [`pareto::quality_cmp`] between candidates `a` and `b`: `Less` means `a`
 /// ranks first in the top set.
-fn quality(
-    candidates: &[Candidate],
-    a: usize,
-    b: usize,
-    direction: Direction,
-) -> core::cmp::Ordering {
+fn quality(candidates: &[Candidate], a: usize, b: usize, direction: Direction) -> cmp::Ordering {
     #[cfg(test)]
     tests::QUALITY_CMPS.with(|compared| compared.set(compared.get() + 1));
     let point = |index: usize| {
         let candidate = &candidates[index];
-        Point::new(
-            core::slice::from_ref(&candidate.value),
-            &candidate.constraints,
-        )
+        Point::new(slice::from_ref(&candidate.value), &candidate.constraints)
     };
     pareto::quality_cmp(
         point(a),
         candidates[a].number,
         point(b),
         candidates[b].number,
-        core::slice::from_ref(&direction),
+        slice::from_ref(&direction),
     )
 }
 
@@ -234,9 +225,9 @@ impl Front {
             .entry(width)
             .or_insert_with(|| Group::new(rank.clone()));
         match rank.cmp(&group.rank) {
-            core::cmp::Ordering::Less => *group = Group::new(rank),
-            core::cmp::Ordering::Equal => {}
-            core::cmp::Ordering::Greater => return,
+            cmp::Ordering::Less => *group = Group::new(rank),
+            cmp::Ordering::Equal => {}
+            cmp::Ordering::Greater => return,
         }
         group.admit(candidates, index, direction);
     }
@@ -434,7 +425,8 @@ impl GrowthReplay {
 
     /// Consumes the finished trials of `trials`, which are in number order.
     fn consume_all<'a>(&mut self, trials: impl Iterator<Item = &'a FrozenTrial>, view: &StudyView) {
-        for trial in trials.filter(|trial| trial.state.is_finished()) {
+        let finished_trials = trials.filter(|trial| trial.state.is_finished());
+        for trial in finished_trials {
             self.consume(trial, view);
         }
     }
@@ -479,7 +471,8 @@ impl GrowthReplay {
                 .map_or(number, |watermark| watermark.max(number)),
         );
         self.consumed += 1;
-        for name in trial.params.iter().map(|(name, _)| name) {
+        let trial_param_names = trial.params.iter().map(|(name, _)| name);
+        for name in trial_param_names {
             self.seen_names.insert(name.to_owned());
         }
 
@@ -512,7 +505,7 @@ impl GrowthReplay {
                 return;
             };
             let comparable = trial.objective_value().is_some_and(|values| {
-                measurement::is_comparable(values, core::slice::from_ref(&direction))
+                measurement::is_comparable(values, slice::from_ref(&direction))
             });
             if comparable {
                 let value = trial
@@ -646,7 +639,7 @@ impl GrowthReplay {
                 // A one-member top set is either fully in the band or not —
                 // the same trick `atune`'s doctor uses, so the membership
                 // rule has exactly one implementation.
-                measurement::pressure(&param.live, side, core::slice::from_ref(value), 1)
+                measurement::pressure(&param.live, side, slice::from_ref(value), 1)
                     .is_ok_and(|fraction| fraction >= 1.0)
             });
         if !best_in_band {

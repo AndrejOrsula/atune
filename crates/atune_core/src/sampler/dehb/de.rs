@@ -16,6 +16,7 @@
 //! one mutant coordinate. A mutant coordinate can leave `[0, 1]`; a
 //! [`BoundaryFix`] pulls it back so the result is always a valid unit vector.
 
+use crate::sampler::genetic;
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
@@ -186,7 +187,7 @@ pub fn sample_distinct(rng: &mut ChaCha8Rng, n: usize, k: usize) -> Vec<usize> {
 /// fallback for the initial population and for filling an under-sized donor pool.
 #[must_use]
 pub fn random_unit_vector(rng: &mut ChaCha8Rng, dim: usize) -> Vec<f64> {
-    crate::sampler::genetic::random_unit_vector(rng, dim)
+    genetic::random_unit_vector(rng, dim)
 }
 
 #[cfg(test)]

@@ -9,13 +9,14 @@
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::space::{Distribution, ParamValue};
+use atune_core::storage;
 use atune_core::storage::{
-    AbandonRequest, ClaimRequest, Cursor, FailStaleRequest, FencedMutationRequest,
-    FinalizationIntent, FinalizedStateRequest, LeaseObservation, MemStorage, OutboxAdvanceRequest,
-    OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPage, OutboxPageItem, OutboxPageRequest,
-    OutboxPhase, RenewRequest, ReplacementOutcome, ReplacementSpec, ReservationOutcome,
-    ReserveAndCreateRequest, Scope, StateBlob, Storage, TerminalRequest, TrialLifecycleStorage,
-    TrialOwnerToken,
+    AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FailoverPolicy,
+    FencedMutationRequest, FinalizationIntent, FinalizedStateRequest, LeaseObservation, MemStorage,
+    OutboxAdvanceRequest, OutboxCursor, OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPage,
+    OutboxPageItem, OutboxPageRequest, OutboxPhase, OutboxRecord, RenewRequest, ReplacementOutcome,
+    ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage,
+    TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
 };
 use atune_core::study::StudyConfig;
 use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
@@ -75,7 +76,7 @@ impl TrialLifecycleStorage for ScriptedLifecycle {
         self.delegate().terminal(request)
     }
 
-    fn get_outbox(&self, key: OutboxKey) -> Result<Option<atune_core::storage::OutboxRecord>> {
+    fn get_outbox(&self, key: OutboxKey) -> Result<Option<OutboxRecord>> {
         self.delegate().get_outbox(key)
     }
 
@@ -191,7 +192,7 @@ fn failed_replacement(storage: &MemStorage, study: StudyId, worker: u64) -> (Tri
     };
     let token = lifecycle
         .claim(ClaimRequest::new(
-            atune_core::storage::ClaimTarget::Reservation(reservation),
+            ClaimTarget::Reservation(reservation),
             WorkerId::new(worker),
             0,
         ))
@@ -260,11 +261,11 @@ fn page_only_backend_does_not_require_legacy_outbox_listing() {
             .list_outbox(),
         Err(Error::Unsupported(_))
     ));
-    atune_core::storage::fail_over_stale(
+    storage::fail_over_stale(
         &storage,
         study,
         0,
-        &atune_core::storage::FailoverPolicy::new(1, WorkerId::new(99)),
+        &FailoverPolicy::new(1, WorkerId::new(99)),
     )
     .expect("page traversal and replay");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -294,11 +295,11 @@ fn late_page_error_leaves_all_destination_effects_unmodified() {
     );
 
     assert!(matches!(
-        atune_core::storage::fail_over_stale(
+        storage::fail_over_stale(
             &storage,
             study,
             0,
-            &atune_core::storage::FailoverPolicy::new(1, WorkerId::new(99)),
+            &FailoverPolicy::new(1, WorkerId::new(99)),
         ),
         Err(Error::Storage(message)) if message == "late page read failed"
     ));
@@ -344,18 +345,18 @@ fn done_completed_replacement_is_retained_and_replayed_idempotently() {
     let before = inner.trial_count().expect("trial count");
 
     let (storage, calls) = ScriptedStorage::new(Arc::clone(&inner), Vec::new());
-    atune_core::storage::fail_over_stale(
+    storage::fail_over_stale(
         &storage,
         study,
         0,
-        &atune_core::storage::FailoverPolicy::new(1, WorkerId::new(99)),
+        &FailoverPolicy::new(1, WorkerId::new(99)),
     )
     .expect("done effect replay");
-    atune_core::storage::fail_over_stale(
+    storage::fail_over_stale(
         &storage,
         study,
         1,
-        &atune_core::storage::FailoverPolicy::new(1, WorkerId::new(99)),
+        &FailoverPolicy::new(1, WorkerId::new(99)),
     )
     .expect("idempotent done effect replay");
 
@@ -430,11 +431,11 @@ fn post_terminal_state_update_keeps_failover_cursor_valid() {
     );
     let (storage, calls) = ScriptedStorage::new(Arc::clone(&inner), Vec::new());
 
-    atune_core::storage::fail_over_stale(
+    storage::fail_over_stale(
         &storage,
         study,
         0,
-        &atune_core::storage::FailoverPolicy::new(1, WorkerId::new(99)),
+        &FailoverPolicy::new(1, WorkerId::new(99)),
     )
     .expect("post-terminal state does not invalidate outbox cursor");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -492,7 +493,7 @@ fn horizon_change_between_pages_is_rejected_before_replay() {
     assert_eq!(valid.items.len(), 2);
     let first = valid.items[0].clone();
     let mut second = valid.items[1].clone();
-    second.cursor = atune_core::storage::OutboxCursor::new(
+    second.cursor = OutboxCursor::new(
         study,
         valid.horizon + 1,
         second.cursor.position(),
@@ -504,11 +505,11 @@ fn horizon_change_between_pages_is_rejected_before_replay() {
         ScriptedStorage::new(Arc::clone(&inner), vec![Ok(first_page), Ok(second_page)]);
 
     assert!(matches!(
-        atune_core::storage::fail_over_stale(
+        storage::fail_over_stale(
             &storage,
             study,
             0,
-            &atune_core::storage::FailoverPolicy::new(1, WorkerId::new(99)),
+            &FailoverPolicy::new(1, WorkerId::new(99)),
         ),
         Err(Error::Conflict(_))
     ));
@@ -537,11 +538,11 @@ fn reverse_page_order_is_rejected_before_replay() {
     );
 
     assert!(matches!(
-        atune_core::storage::fail_over_stale(
+        storage::fail_over_stale(
             &storage,
             study,
             0,
-            &atune_core::storage::FailoverPolicy::new(1, WorkerId::new(99)),
+            &FailoverPolicy::new(1, WorkerId::new(99)),
         ),
         Err(Error::Conflict(_))
     ));
@@ -556,7 +557,7 @@ fn cursor_tampering_is_rejected_before_replay() {
     let valid = first_page(&inner, study);
     let item = valid.items[0].clone();
     let tampered = OutboxPageItem::new(
-        atune_core::storage::OutboxCursor::new(
+        OutboxCursor::new(
             study,
             valid.horizon,
             item.cursor.position(),
@@ -579,11 +580,11 @@ fn cursor_tampering_is_rejected_before_replay() {
     );
 
     assert!(matches!(
-        atune_core::storage::fail_over_stale(
+        storage::fail_over_stale(
             &storage,
             study,
             0,
-            &atune_core::storage::FailoverPolicy::new(1, WorkerId::new(99)),
+            &FailoverPolicy::new(1, WorkerId::new(99)),
         ),
         Err(Error::Conflict(_))
     ));
@@ -598,7 +599,7 @@ fn cursor_terminal_sequence_tampering_is_rejected_before_replay() {
     let valid = first_page(&inner, study);
     let item = valid.items[0].clone();
     let tampered = OutboxPageItem::new(
-        atune_core::storage::OutboxCursor::new(
+        OutboxCursor::new(
             study,
             valid.horizon,
             item.cursor.position().saturating_sub(1),
@@ -617,11 +618,11 @@ fn cursor_terminal_sequence_tampering_is_rejected_before_replay() {
     );
 
     assert!(matches!(
-        atune_core::storage::fail_over_stale(
+        storage::fail_over_stale(
             &storage,
             study,
             0,
-            &atune_core::storage::FailoverPolicy::new(1, WorkerId::new(99)),
+            &FailoverPolicy::new(1, WorkerId::new(99)),
         ),
         Err(Error::Conflict(_))
     ));
@@ -639,7 +640,7 @@ fn foreign_record_in_a_page_is_excluded_from_replay() {
     // Keep the record's globally unique key, but bind the transport cursor to
     // the requested study. Failover must still scope by the trial's owner.
     let leaked_item = OutboxPageItem::new(
-        atune_core::storage::OutboxCursor::new(
+        OutboxCursor::new(
             target_study,
             foreign_page.horizon,
             foreign_item.cursor.position(),
@@ -657,11 +658,11 @@ fn foreign_record_in_a_page_is_excluded_from_replay() {
         ))],
     );
 
-    atune_core::storage::fail_over_stale(
+    storage::fail_over_stale(
         &storage,
         target_study,
         0,
-        &atune_core::storage::FailoverPolicy::new(1, WorkerId::new(99)),
+        &FailoverPolicy::new(1, WorkerId::new(99)),
     )
     .expect("foreign records are ignored");
     assert_eq!(calls.load(Ordering::SeqCst), 0);

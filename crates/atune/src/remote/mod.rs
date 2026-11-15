@@ -45,10 +45,12 @@
 //!   `more` flag. A trial denser than one frame is still retrievable, one window
 //!   at a time. The server measures each page with a counting writer *before*
 //!   building it, and bounds retained page sessions by entries, bytes, and idle
-//!   lifetime. The current [`Storage`](atune_core::storage::Storage) `sync` and snapshot seams materialize a
-//!   complete backend result before the page cache can admit it; the cache bound
-//!   therefore limits retained encoded accounting, not that transient backend
-//!   allocation or the page/session container overhead. The client bounds its
+//!   lifetime. A paged `sync` reads one bounded backend page per response at a
+//!  sequence-bound epoch. The [`Storage`](atune_core::storage::Storage)
+//!   snapshot seam still materializes a complete backend result before the page
+//!   cache can admit it; for a snapshot the cache bound therefore limits
+//!   retained encoded accounting, not that transient backend allocation or the
+//!   page/session container overhead. The client bounds its
 //!   side too: a `sync` or snapshot walk whose page cannot advance, or that
 //!   runs past a fixed page budget, fails with a `Storage` error instead of
 //!   spinning, and a trial whose encoded reports would exceed

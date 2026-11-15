@@ -499,6 +499,7 @@ pub(crate) fn loss_at(
 #[cfg(test)]
 mod tests {
     use super::{MapFit, fit_map, loss_and_gradient_at, loss_at};
+    use std::f64::consts;
 
     /// A seeded 2-D design: the first axis drives a fast oscillation, the second
     /// is irrelevant.
@@ -513,7 +514,7 @@ mod tests {
             let x0 = (0.5 + t * phi1).fract();
             let x1 = (0.5 + t * phi2).fract();
             inputs.push(vec![x0, x1]);
-            targets.push((2.0 * std::f64::consts::TAU * x0).sin());
+            targets.push((2.0 * consts::TAU * x0).sin());
         }
         // Standardize as the GP does.
         let mean = targets.iter().sum::<f64>() / 40.0;

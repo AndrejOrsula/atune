@@ -28,6 +28,7 @@
     reason = "an integration oracle may unwrap, casts tiny step counts, and prints margins"
 )]
 
+use atune_bench::freeze_thaw_bench;
 use atune_bench::freeze_thaw_bench::FreezeThawReport;
 use atune_bench::synthetic::{LabeledCurve, LearningCurve};
 use atune_core::scheduler::{FreezeThaw, NopScheduler};
@@ -57,7 +58,7 @@ fn seam_curves() -> Vec<LabeledCurve> {
 }
 
 fn run_seam() -> FreezeThawReport {
-    atune_bench::freeze_thaw_bench::run(
+    freeze_thaw_bench::run(
         Arc::new(FreezeThaw::try_new(1).unwrap().with_kappa(4.0)),
         &seam_curves(),
         Direction::Maximize,
@@ -142,7 +143,7 @@ fn freeze_thaw_freezes_and_thaws_the_exact_sets() {
 /// froze nothing (the no-op) fails it, so the test is not vacuously green.
 #[test]
 fn a_scheduler_that_freezes_nothing_fails_the_exact_set() {
-    let report = atune_bench::freeze_thaw_bench::run(
+    let report = freeze_thaw_bench::run(
         Arc::new(NopScheduler::new()),
         &seam_curves(),
         Direction::Maximize,
@@ -207,7 +208,7 @@ fn freeze_thaw_saves_budget_over_a_seed_sweep() {
     let mut worst_quality_gap = f64::NEG_INFINITY;
 
     for seed in 0..n_seeds {
-        let ft = atune_bench::freeze_thaw_bench::run(
+        let ft = freeze_thaw_bench::run(
             Arc::new(FreezeThaw::try_new(1).unwrap().with_kappa(2.0)),
             &curves,
             Direction::Maximize,
@@ -215,7 +216,7 @@ fn freeze_thaw_saves_budget_over_a_seed_sweep() {
             seed,
         )
         .unwrap();
-        let nop = atune_bench::freeze_thaw_bench::run(
+        let nop = freeze_thaw_bench::run(
             Arc::new(NopScheduler::new()),
             &curves,
             Direction::Maximize,
@@ -315,7 +316,7 @@ fn freeze_thaw_resumes_a_stranded_winner_on_a_freed_slot() {
         LabeledCurve::new("deceptive", LearningCurve::new_with_deceptive(0.50)),
         LabeledCurve::new("deceptive", LearningCurve::new_with_deceptive(0.50)),
     ];
-    let report = atune_bench::freeze_thaw_bench::run(
+    let report = freeze_thaw_bench::run(
         Arc::new(FreezeThaw::try_new(1).unwrap().with_kappa(4.0)),
         &curves,
         Direction::Maximize,
@@ -383,7 +384,7 @@ fn freeze_thaw_is_deterministic() {
 
     let curves = sweep_curves();
     for seed in [0_u64, 13, 64] {
-        let once = atune_bench::freeze_thaw_bench::run(
+        let once = freeze_thaw_bench::run(
             Arc::new(FreezeThaw::try_new(1).unwrap().with_kappa(2.0)),
             &curves,
             Direction::Maximize,
@@ -391,7 +392,7 @@ fn freeze_thaw_is_deterministic() {
             seed,
         )
         .unwrap();
-        let twice = atune_bench::freeze_thaw_bench::run(
+        let twice = freeze_thaw_bench::run(
             Arc::new(FreezeThaw::try_new(1).unwrap().with_kappa(2.0)),
             &curves,
             Direction::Maximize,

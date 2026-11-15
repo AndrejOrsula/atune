@@ -10,11 +10,10 @@ use std::time::Duration;
 use atune_core::storage::Storage;
 
 use super::admission::{self, Admission};
-use super::connection_handlers;
 use super::import_session::ImportSessionCache;
 use super::page_session::PageSessionCache;
 use super::replay::ReplayCoordinator;
-use super::{RefusalDesk, ServeConfig};
+use super::{RefusalDesk, ServeConfig, connection_handlers};
 
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
@@ -435,6 +434,7 @@ fn accept_loop(
 #[cfg(test)]
 mod tests {
     use super::{EmbeddedServer, WorkerCompletion};
+    use crate::remote::RemoteStorage;
     use atune_core::storage::MemStorage;
     use std::io::Read;
     use std::net::{TcpListener, TcpStream};
@@ -446,8 +446,8 @@ mod tests {
     fn shutdown_cuts_and_joins_a_silent_peer() {
         let server =
             EmbeddedServer::spawn(Arc::new(MemStorage::new())).expect("embedded server starts");
-        let _silent_peer = crate::remote::RemoteStorage::try_new(server.addr())
-            .expect("silent peer completes its handshake");
+        let _silent_peer =
+            RemoteStorage::try_new(server.addr()).expect("silent peer completes its handshake");
         thread::sleep(Duration::from_millis(50));
 
         let started = Instant::now();

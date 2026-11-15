@@ -2,6 +2,8 @@ use crate::attrs::UserAttrs;
 use crate::error::Result;
 use crate::id::StudyId;
 use crate::storage::ParamWrite;
+use crate::study_data::StudyConfig;
+use core::result;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// One serializable, fully staged import.
@@ -18,7 +20,7 @@ pub struct ImportBatch {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImportStudy {
     /// The complete study configuration.
-    pub config: crate::study_data::StudyConfig,
+    pub config: StudyConfig,
     /// Portable user-owned study attributes.
     pub user_attrs: UserAttrs,
 }
@@ -61,15 +63,15 @@ pub enum ImportOutcome {
 }
 
 impl Serialize for ImportOutcome {
-    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> result::Result<S::Ok, S::Error> {
         // Keep the original V1 bytes. Value-bearing remote imports use the
         // negotiated V2 DTO instead of this legacy outcome encoding.
         #[derive(Serialize)]
         #[serde(rename = "ImportOutcome")]
-        enum Legacy<'a> {
-            Complete(#[serde(with = "super::serialization::json_f64_vec")] &'a [f64]),
+        enum Legacy<'values> {
+            Complete(#[serde(with = "super::serialization::json_f64_vec")] &'values [f64]),
             Pruned,
-            Failed(&'a str),
+            Failed(&'values str),
             Unfinished,
         }
         match self {
@@ -83,7 +85,7 @@ impl Serialize for ImportOutcome {
 }
 
 impl<'de> Deserialize<'de> for ImportOutcome {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> result::Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(rename = "ImportOutcome")]
         enum Legacy {

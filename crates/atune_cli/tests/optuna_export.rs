@@ -25,14 +25,18 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
+use atune::id::StudyId;
 use atune::optuna_compat;
 use atune::space::{CatChoiceValue, CatChoices, Distribution, ParamValue, Scale};
 use atune::storage::JournalStorage;
 use atune::study::{Direction, Study, StudyConfig, StudyReader};
 use atune::trial::{FrozenTrial, TrialState};
 use serde_json::Value;
+use std::fs;
+use std::fs::File;
+use std::io::Cursor;
 
-const STUDY_ID: atune::id::StudyId = atune::id::StudyId::new(0);
+const STUDY_ID: StudyId = StudyId::new(0);
 const SINGLE_NAME: &str = "rich-single";
 const MULTI_NAME: &str = "rich-multi";
 
@@ -217,7 +221,7 @@ fn cli_binary_exports_valid_optuna_ops() {
         .arg(&out)
         .assert()
         .success();
-    let file_text = std::fs::read_to_string(&out).unwrap();
+    let file_text = fs::read_to_string(&out).unwrap();
     assert_eq!(file_text.trim(), text.trim());
 }
 
@@ -329,7 +333,7 @@ fn optuna_5_0_loads_and_matches_single_objective() {
     populate_single_objective(&atj);
 
     let study = load(&atj);
-    let mut file = std::fs::File::create(&optuna_log).unwrap();
+    let mut file = File::create(&optuna_log).unwrap();
     optuna_compat::export_reader(&study, &mut file).unwrap();
     drop(file);
 
@@ -348,7 +352,8 @@ fn optuna_5_0_loads_and_matches_single_objective() {
     let optuna_trials = dump["trials"].as_array().unwrap();
     assert_eq!(atune_trials.len(), optuna_trials.len(), "same trial count");
 
-    for (mine, theirs) in atune_trials.iter().zip(optuna_trials) {
+    let trial_pairs = atune_trials.iter().zip(optuna_trials);
+    for (mine, theirs) in trial_pairs {
         assert_eq!(theirs["number"], mine.number.get());
         assert_eq!(
             theirs["state"],
@@ -412,7 +417,7 @@ fn optuna_5_0_loads_and_matches_multi_objective() {
     populate_multi_objective(&atj);
 
     let study = load(&atj);
-    let mut file = std::fs::File::create(&optuna_log).unwrap();
+    let mut file = File::create(&optuna_log).unwrap();
     optuna_compat::export_reader(&study, &mut file).unwrap();
     drop(file);
 
@@ -428,7 +433,8 @@ fn optuna_5_0_loads_and_matches_multi_objective() {
     let optuna_trials = dump["trials"].as_array().unwrap();
     assert_eq!(atune_trials.len(), optuna_trials.len());
 
-    for (mine, theirs) in atune_trials.iter().zip(optuna_trials) {
+    let trial_pairs = atune_trials.iter().zip(optuna_trials);
+    for (mine, theirs) in trial_pairs {
         assert_eq!(theirs["state"], "COMPLETE");
         let expected: Vec<f64> = mine.values.clone().unwrap();
         let got: Vec<f64> = theirs["values"]
@@ -474,7 +480,7 @@ fn optuna_5_0_constrained_journal_and_rdb_resume_without_warnings() {
     let dir = tempfile::tempdir().unwrap();
     let journal = dir.path().join("constrained.journal");
     let rdb = dir.path().join("constrained.db");
-    optuna_compat::export_study(&study, std::fs::File::create(&journal).unwrap()).unwrap();
+    optuna_compat::export_study(&study, File::create(&journal).unwrap()).unwrap();
     optuna_compat::export_study_rdb(&study, &rdb).unwrap();
     let script = CONSTRAINED_ROUNDTRIP_SCRIPT;
     let output = Command::new(interop_support::pinned_python())
@@ -632,8 +638,8 @@ fn optuna_5_0_pruned_objective_vectors_round_trip() {
     let atj = dir.path().join("imported.atj");
     {
         let storage = JournalStorage::try_new(&atj).unwrap();
-        let text = std::fs::read(&source).unwrap();
-        let report = optuna_compat::import_journal(std::io::Cursor::new(text), &storage).unwrap();
+        let text = fs::read(&source).unwrap();
+        let report = optuna_compat::import_journal(Cursor::new(text), &storage).unwrap();
         assert_eq!((report.studies, report.trials), (1, 3));
     }
     let study = load(&atj);
@@ -677,7 +683,7 @@ fn optuna_5_0_pruned_objective_vectors_round_trip() {
     };
 
     let journal = dir.path().join("export.optuna.log");
-    let mut file = std::fs::File::create(&journal).unwrap();
+    let mut file = File::create(&journal).unwrap();
     optuna_compat::export_reader(&study, &mut file).unwrap();
     drop(file);
     assert_eq!(pick(&optuna_dump(&journal, "pruned-vectors")), expected);

@@ -15,6 +15,11 @@
 
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+#[cfg(feature = "system")]
+use std::time;
+#[cfg(feature = "system")]
+use std::time::SystemTime;
 
 /// A source of milliseconds.
 ///
@@ -40,7 +45,7 @@ where
     }
 }
 
-impl<C> Clock for std::sync::Arc<C>
+impl<C> Clock for Arc<C>
 where
     C: Clock + ?Sized,
 {
@@ -74,8 +79,8 @@ impl Clock for SystemClock {
     /// `u64::MAX` milliseconds, roughly the year 584 million) yields `0` and
     /// `u64::MAX` respectively instead of unwrapping a `SystemTimeError`.
     fn now_millis(&self) -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
     }
 }
@@ -145,6 +150,7 @@ impl Clock for ManualClock {
 #[cfg(test)]
 mod tests {
     use super::{Clock, ManualClock};
+    use std::sync::Arc;
 
     const fn assert_object_safe(_: &dyn Clock) {}
 
@@ -179,8 +185,8 @@ mod tests {
 
     #[test]
     fn manual_clock_is_shareable() {
-        let clock = std::sync::Arc::new(ManualClock::new(0));
-        let shared = std::sync::Arc::clone(&clock);
+        let clock = Arc::new(ManualClock::new(0));
+        let shared = Arc::clone(&clock);
         shared.advance(5);
         assert_eq!(clock.now_millis(), 5);
         // The blanket `Arc` impl makes the handle itself a `Clock`.

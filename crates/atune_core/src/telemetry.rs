@@ -27,6 +27,7 @@
 //! owns the exporter. Without one, [`record`] is a disabled-callsite check and
 //! a return.
 
+use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "system")]
@@ -227,8 +228,8 @@ impl OperationId {
     }
 }
 
-impl core::fmt::Display for OperationId {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Display for OperationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "operation#{}", self.0)
     }
 }
@@ -326,8 +327,8 @@ impl Metric {
     }
 }
 
-impl core::fmt::Display for Metric {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Display for Metric {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
     }
 }
@@ -371,8 +372,8 @@ impl Outcome {
     }
 }
 
-impl core::fmt::Display for Outcome {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Display for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
     }
 }
@@ -426,8 +427,15 @@ pub(crate) mod tests {
     //! is a visible, deliberate edit rather than a silent break.
 
     use super::{METRICS_TARGET, Metric, OperationId, Outcome};
+    use core::fmt;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, Once};
+    #[cfg(feature = "system")]
+    use std::time;
+    use std::{mem, thread};
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Record};
+    use tracing::{span, subscriber};
 
     /// Collects the field names of every event on [`METRICS_TARGET`].
     #[derive(Debug, Default)]
@@ -438,15 +446,15 @@ pub(crate) mod tests {
         pub(crate) values: Vec<String>,
     }
 
-    impl tracing::field::Visit for CapturedEvent {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn core::fmt::Debug) {
+    impl Visit for CapturedEvent {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
             self.fields.push(field.name().to_owned());
             self.values.push(format!("{value:?}"));
         }
 
         // An exporter reads a label as the bare string, not as its `Debug`
         // rendering; capturing it the same way keeps the assertion honest.
-        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        fn record_str(&mut self, field: &Field, value: &str) {
             self.fields.push(field.name().to_owned());
             self.values.push(value.to_owned());
         }
@@ -468,8 +476,8 @@ pub(crate) mod tests {
         open_global_gates();
         let capture = Capture::default();
         let events = Arc::clone(&capture.events);
-        tracing::subscriber::with_default(capture, f);
-        std::mem::take(&mut *events.lock().expect("capture mutex"))
+        subscriber::with_default(capture, f);
+        mem::take(&mut *events.lock().expect("capture mutex"))
     }
 
     /// Installs a permissive process-global default subscriber once, so a
@@ -502,25 +510,24 @@ pub(crate) mod tests {
                 true
             }
 
-            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
+            fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
             }
 
-            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record(&self, _span: &span::Id, _values: &Record<'_>) {}
 
-            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
-            }
+            fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
 
             fn event(&self, _event: &tracing::Event<'_>) {}
 
-            fn enter(&self, _span: &tracing::span::Id) {}
+            fn enter(&self, _span: &span::Id) {}
 
-            fn exit(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &span::Id) {}
         }
 
-        static OPEN: std::sync::Once = std::sync::Once::new();
+        static OPEN: Once = Once::new();
         OPEN.call_once(|| {
-            let _ = tracing::subscriber::set_global_default(Permissive);
+            let _ = subscriber::set_global_default(Permissive);
         });
     }
 
@@ -529,13 +536,13 @@ pub(crate) mod tests {
             metadata.target() == METRICS_TARGET
         }
 
-        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
+        fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
         }
 
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record(&self, _span: &span::Id, _values: &Record<'_>) {}
 
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
 
         fn event(&self, event: &tracing::Event<'_>) {
             let mut captured = CapturedEvent::default();
@@ -543,9 +550,9 @@ pub(crate) mod tests {
             self.events.lock().unwrap().push(captured);
         }
 
-        fn enter(&self, _span: &tracing::span::Id) {}
+        fn enter(&self, _span: &span::Id) {}
 
-        fn exit(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &span::Id) {}
     }
 
     /// Subscriber that reenters gauge accounting once during event delivery.
@@ -561,13 +568,13 @@ pub(crate) mod tests {
             metadata.target() == METRICS_TARGET
         }
 
-        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
+        fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
         }
 
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record(&self, _span: &span::Id, _values: &Record<'_>) {}
 
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
 
         fn event(&self, _event: &tracing::Event<'_>) {
             if !self.reentered.swap(true, Ordering::SeqCst) {
@@ -576,9 +583,9 @@ pub(crate) mod tests {
             }
         }
 
-        fn enter(&self, _span: &tracing::span::Id) {}
+        fn enter(&self, _span: &span::Id) {}
 
-        fn exit(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &span::Id) {}
     }
 
     #[test]
@@ -617,7 +624,7 @@ pub(crate) mod tests {
         }
 
         let events = capture_metrics(|| {
-            std::thread::spawn(probe).join().expect("probe thread");
+            thread::spawn(probe).join().expect("probe thread");
             probe();
         });
         assert_eq!(
@@ -720,7 +727,7 @@ pub(crate) mod tests {
     #[test]
     fn monotonic_duration_conversion_saturates_to_metric_width() {
         assert_eq!(
-            super::duration_micros(std::time::Duration::from_secs(u64::MAX)),
+            super::duration_micros(time::Duration::from_secs(u64::MAX)),
             u64::MAX
         );
     }
@@ -734,7 +741,7 @@ pub(crate) mod tests {
         let nested_registered = Arc::new(AtomicBool::new(false));
 
         open_global_gates();
-        tracing::subscriber::with_default(
+        subscriber::with_default(
             ReentrantGaugeSubscriber {
                 gauge,
                 reentered: Arc::clone(&reentered),
@@ -774,25 +781,25 @@ pub(crate) mod tests {
             fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
                 metadata.target() == METRICS_TARGET
             }
-            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
+            fn new_span(&self, _: &Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
             }
-            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn record(&self, _: &span::Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
             fn event(&self, _: &tracing::Event<'_>) {
                 panic!("injected subscriber panic");
             }
-            fn enter(&self, _: &tracing::span::Id) {}
-            fn exit(&self, _: &tracing::span::Id) {}
+            fn enter(&self, _: &span::Id) {}
+            fn exit(&self, _: &span::Id) {}
         }
 
         let gauge: &'static super::ActiveTrialLeaseGauge =
             Box::leak(Box::new(super::ActiveTrialLeaseGauge::new()));
         open_global_gates();
-        let panicked = std::thread::scope(|scope| {
+        let panicked = thread::scope(|scope| {
             scope
                 .spawn(move || {
-                    tracing::subscriber::with_default(PanickingSubscriber, || {
+                    subscriber::with_default(PanickingSubscriber, || {
                         let owner = Owner {
                             gauge,
                             registered: AtomicBool::new(false),

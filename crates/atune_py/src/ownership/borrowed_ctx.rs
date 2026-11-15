@@ -9,6 +9,7 @@ use atune_facade::objective::TrialCtx;
 use pyo3::prelude::*;
 
 use crate::errors::AtuneError;
+use core::mem;
 
 /// A non-owning view of the worker-stack context used by `optimize`.
 ///
@@ -38,23 +39,23 @@ pub(crate) struct BorrowedCtx {
     entered: AtomicBool,
 }
 
-// SAFETY: the pointer is never dereferenced unless `owner_thread` matches the
-// current thread. Cross-thread destruction only updates `active` atomically.
 #[allow(
     unsafe_code,
-    reason = "the SAFETY comment above states why this is sound"
+    reason = "the SAFETY comment below states why this is sound"
 )]
+// SAFETY: the pointer is never dereferenced unless `owner_thread` matches the
+// current thread. Cross-thread destruction only updates `active` atomically.
 unsafe impl Send for BorrowedCtx {}
 
+#[allow(
+    unsafe_code,
+    reason = "the SAFETY comment below states why this is sound"
+)]
 // SAFETY: sharing the wrapper cannot create two mutable accesses. Only the
 // unique creating thread passes the owner check and dereferences the pointer;
 // every other thread can only observe or clear the atomic liveness flag. That
 // alone bounds it to one thread but not to one *frame*, so `entered` bounds it
 // to one frame as well — see the field, and `with_ctx`.
-#[allow(
-    unsafe_code,
-    reason = "the SAFETY comment above states why this is sound"
-)]
 unsafe impl Sync for BorrowedCtx {}
 
 impl BorrowedCtx {
@@ -165,5 +166,5 @@ pub(super) fn erase_ctx_lifetime(ctx: TrialCtx<'_>) -> TrialCtx<'static> {
     // dropped before `OwnerFinalizer::study`, which owns the core study borrowed
     // by this context. The owner state is itself held by every live `Trial` and
     // by the `Study`'s parked slot, so neither can outlive the borrowed core.
-    unsafe { core::mem::transmute::<TrialCtx<'_>, TrialCtx<'static>>(ctx) }
+    unsafe { mem::transmute::<TrialCtx<'_>, TrialCtx<'static>>(ctx) }
 }

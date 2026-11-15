@@ -6,6 +6,7 @@
     reason = "shared test support uses assertions and is included by different test targets"
 )]
 use serde_json::{Value, json};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 pub fn data_dir(path: &Path) -> PathBuf {
@@ -15,14 +16,7 @@ pub fn data_dir(path: &Path) -> PathBuf {
 }
 
 pub fn head(path: &Path) -> Value {
-    serde_json::from_str(
-        std::fs::read_to_string(path)
-            .unwrap()
-            .lines()
-            .nth(1)
-            .unwrap(),
-    )
-    .unwrap()
+    serde_json::from_str(fs::read_to_string(path).unwrap().lines().nth(1).unwrap()).unwrap()
 }
 
 pub fn logical_len(path: &Path) -> u64 {
@@ -34,7 +28,7 @@ pub fn tip_path(path: &Path) -> PathBuf {
 }
 
 pub fn virtual_bytes(path: &Path) -> Vec<u8> {
-    let canonical = std::fs::read(path).unwrap();
+    let canonical = fs::read(path).unwrap();
     let header_end = canonical.iter().position(|byte| *byte == b'\n').unwrap() + 1;
     let header: Value = serde_json::from_slice(&canonical[..header_end]).unwrap();
     // v6 to v8 store extents behind a bounded head; v1-v5 are the stream.
@@ -45,7 +39,7 @@ pub fn virtual_bytes(path: &Path) -> Vec<u8> {
     let mut pointer = head["tip"].clone();
     let mut payloads = Vec::new();
     while !pointer.is_null() {
-        let data = std::fs::read(data_dir(path).join(pointer["file"].as_str().unwrap())).unwrap();
+        let data = fs::read(data_dir(path).join(pointer["file"].as_str().unwrap())).unwrap();
         let offset = usize::try_from(pointer["offset"].as_u64().unwrap()).unwrap();
         let len = usize::try_from(pointer["len"].as_u64().unwrap()).unwrap();
         let extent = &data[offset..offset + len];
@@ -62,7 +56,7 @@ pub fn virtual_bytes(path: &Path) -> Vec<u8> {
 }
 
 /// Rewrites an extent-backed journal as the in-file v5 stream, so a test can
-/// cut it at arbitrary offsets. A v8 header (a pruned trial kept its
+/// cut it at arbitrary offsets. A v8 header (: a pruned trial kept its
 /// values) is rewritten too; the operation lines are identical across formats.
 pub fn legacy_bytes(path: &Path) -> Vec<u8> {
     let stream = virtual_bytes(path);
@@ -78,7 +72,7 @@ pub fn legacy_bytes(path: &Path) -> Vec<u8> {
 
 pub fn write_legacy(path: &Path) {
     let bytes = legacy_bytes(path);
-    std::fs::write(path, bytes).unwrap();
+    fs::write(path, bytes).unwrap();
 }
 
 pub fn checksum(bytes: &[u8]) -> u64 {
@@ -103,8 +97,8 @@ pub fn write_v6(path: &Path, stream: &[u8]) {
         let mut data = serde_json::to_vec(&metadata).unwrap();
         data.push(b'\n');
         data.extend(payload);
-        std::fs::create_dir_all(data_dir(path)).unwrap();
-        std::fs::write(data_dir(path).join("data-fixture"), &data).unwrap();
+        fs::create_dir_all(data_dir(path)).unwrap();
+        fs::write(data_dir(path).join("data-fixture"), &data).unwrap();
         json!({"file":"data-fixture", "offset":0, "len":data.len()})
     } else {
         Value::Null
@@ -113,7 +107,7 @@ pub fn write_v6(path: &Path, stream: &[u8]) {
     let mut canonical = header.to_vec();
     canonical.extend(serde_json::to_vec(&head).unwrap());
     canonical.push(b'\n');
-    std::fs::write(path, canonical).unwrap();
+    fs::write(path, canonical).unwrap();
 }
 
 /// Copy committed v6 data as well as the head for a disposable fault case.
@@ -122,10 +116,10 @@ pub fn copy_data(source: &Path, destination: &Path) {
     if !directory.exists() {
         return;
     }
-    std::fs::create_dir_all(data_dir(destination)).unwrap();
-    for entry in std::fs::read_dir(directory).unwrap() {
+    fs::create_dir_all(data_dir(destination)).unwrap();
+    for entry in fs::read_dir(directory).unwrap() {
         let entry = entry.unwrap();
-        std::fs::copy(entry.path(), data_dir(destination).join(entry.file_name())).unwrap();
+        fs::copy(entry.path(), data_dir(destination).join(entry.file_name())).unwrap();
     }
 }
 
@@ -146,13 +140,13 @@ pub fn append_committed_records(path: &Path, payload: &[u8], records: u64) {
     let mut extent = serde_json::to_vec(&metadata).unwrap();
     extent.push(b'\n');
     extent.extend(payload);
-    std::fs::write(data_dir(path).join("data-fixture-next"), &extent).unwrap();
+    fs::write(data_dir(path).join("data-fixture-next"), &extent).unwrap();
     let new_head = json!({"tip":{"file":"data-fixture-next", "offset":0, "len":extent.len()},
         "ops":last, "bytes":start + payload.len() as u64});
-    let mut canonical = std::fs::read(path).unwrap();
+    let mut canonical = fs::read(path).unwrap();
     let end = canonical.iter().position(|byte| *byte == b'\n').unwrap() + 1;
     canonical.truncate(end);
     canonical.extend(serde_json::to_vec(&new_head).unwrap());
     canonical.push(b'\n');
-    std::fs::write(path, canonical).unwrap();
+    fs::write(path, canonical).unwrap();
 }

@@ -9,11 +9,18 @@ use atune_facade::scheduler::{Command, Decision, Scheduler, SchedulerState};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyTuple, PyType};
 
+use crate::convert;
 use crate::errors::{AtuneError, Paused, Pruned};
 use crate::frozen::FrozenTrial;
 use crate::ownership::RunStop;
 use crate::study::Study;
 use crate::trial::Trial;
+use atune_facade::scheduler::FanReportMode;
+use atune_facade::trial;
+use atune_facade::trial::TrialMeta;
+use pyo3::exceptions::{PyBaseException, PyKeyboardInterrupt, PySystemExit};
+use pyo3::types::PyDict;
+use std::{fmt, io};
 
 /// The deadline `timeout` seconds from now, or `u64::MAX` without a timeout.
 pub(crate) fn deadline_millis(timeout: Option<f64>) -> PyResult<u64> {
@@ -62,9 +69,7 @@ pub(crate) fn validated_catch(catch: Option<&Bound<'_, PyAny>>) -> PyResult<Opti
         let is_exception_type = item
             .cast::<PyType>()
             .is_ok_and(|class: &Bound<'_, PyType>| {
-                class
-                    .is_subclass_of::<pyo3::exceptions::PyBaseException>()
-                    .unwrap_or(false)
+                class.is_subclass_of::<PyBaseException>().unwrap_or(false)
             });
         if !is_exception_type {
             return Err(AtuneError::new_err(format!(
@@ -131,8 +136,8 @@ impl ErrSlot {
     /// core still finalizes the trial in flight first. Any other
     /// exception is recorded unless `catch` matches it, and the run continues.
     pub(crate) fn record_raised(&self, py: Python<'_>, error: PyErr, catch: Option<&Py<PyTuple>>) {
-        if error.is_instance_of::<pyo3::exceptions::PyKeyboardInterrupt>(py)
-            || error.is_instance_of::<pyo3::exceptions::PySystemExit>(py)
+        if error.is_instance_of::<PyKeyboardInterrupt>(py)
+            || error.is_instance_of::<PySystemExit>(py)
         {
             if let Some(run) = &self.run {
                 run.request();
@@ -156,8 +161,8 @@ pub(crate) struct CallbackScheduler {
     errors: Arc<ErrSlot>,
 }
 
-impl std::fmt::Debug for CallbackScheduler {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for CallbackScheduler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CallbackScheduler")
             .field("callbacks", &self.callbacks.len())
             .finish_non_exhaustive()
@@ -181,14 +186,14 @@ impl CallbackScheduler {
 }
 
 impl Scheduler for CallbackScheduler {
-    fn fan_report_mode(&self) -> atune_facade::scheduler::FanReportMode {
+    fn fan_report_mode(&self) -> FanReportMode {
         self.inner.fan_report_mode()
     }
 
     fn on_report(
         &self,
         study: &atune_facade::StudyView,
-        trial: &atune_facade::trial::TrialMeta,
+        trial: &TrialMeta,
         step: u64,
         values: &[f64],
     ) -> atune_facade::Result<Decision> {
@@ -198,7 +203,7 @@ impl Scheduler for CallbackScheduler {
     fn on_trial_end(
         &self,
         study: &atune_facade::StudyView,
-        trial: &atune_facade::trial::FrozenTrial,
+        trial: &trial::FrozenTrial,
     ) -> atune_facade::Result<Vec<Command>> {
         let commands = self.inner.on_trial_end(study, trial)?;
         Python::attach(|py| {
@@ -299,7 +304,7 @@ impl Objective for PyObjective {
             // this objective call or releases it on another thread.
             active.store(false, Ordering::SeqCst);
             match call {
-                Ok(value) => match crate::convert::outcome_from_py(value.bind(py)) {
+                Ok(value) => match convert::outcome_from_py(value.bind(py)) {
                     Ok(outcome) => Ok(outcome),
                     Err(message) => Err(objective_error(&message)),
                 },
@@ -325,7 +330,7 @@ fn is_pruned(py: Python<'_>, error: &PyErr) -> bool {
     }
     let resolved = || -> PyResult<bool> {
         let modules = py.import("sys")?.getattr("modules")?;
-        let Some(optuna) = modules.cast::<pyo3::types::PyDict>()?.get_item("optuna")? else {
+        let Some(optuna) = modules.cast::<PyDict>()?.get_item("optuna")? else {
             return Ok(false);
         };
         let class = optuna.getattr("TrialPruned")?;
@@ -335,7 +340,7 @@ fn is_pruned(py: Python<'_>, error: &PyErr) -> bool {
 }
 
 fn objective_error(message: &str) -> atune_facade::Error {
-    atune_facade::Error::objective(std::io::Error::other(message.to_owned()))
+    atune_facade::Error::objective(io::Error::other(message.to_owned()))
 }
 
 fn pyerr_summary(py: Python<'_>, error: &PyErr) -> String {

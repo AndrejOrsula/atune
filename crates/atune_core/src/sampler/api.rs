@@ -1,7 +1,7 @@
 use crate::error::{Error, Result};
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use crate::storage::StateBlob;
-use crate::trial::TrialMeta;
+use crate::trial::{FrozenTrial, TrialMeta};
 use crate::view::StudyView;
 
 /// Sampler state as the framework persists it.
@@ -93,7 +93,7 @@ pub trait Sampler: Send + Sync {
     ///
     /// [`Error::Sampler`] on failure. A failure
     /// here does not fail the trial.
-    fn after_trial(&self, study: &StudyView, trial: &crate::trial::FrozenTrial) -> Result<()> {
+    fn after_trial(&self, study: &StudyView, trial: &FrozenTrial) -> Result<()> {
         let _ = (study, trial);
         Ok(())
     }
@@ -185,11 +185,15 @@ pub trait Sampler: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::{Sampler, SamplerState};
+    use crate::error;
     use crate::error::Result;
+    use crate::id::StudyId;
     use crate::sampler::Random;
     use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
+    use crate::storage::StateBlob;
     use crate::trial::TrialMeta;
     use crate::view::StudyView;
+    use std::sync::Arc;
 
     /// A do-nothing sampler, present only to prove the seam is implementable
     /// and object-safe with the documented defaults.
@@ -225,20 +229,16 @@ mod tests {
 
     #[test]
     fn the_seam_is_object_safe_and_defaults_are_inert() {
-        let sampler: std::sync::Arc<dyn Sampler> = std::sync::Arc::new(NullSampler);
-        let view = StudyView::new(crate::id::StudyId::new(0), vec![], None);
+        let sampler: Arc<dyn Sampler> = Arc::new(NullSampler);
+        let view = StudyView::new(StudyId::new(0), vec![], None);
         assert!(sampler.infer_relative_space(&view).unwrap().is_empty());
         let state: Option<SamplerState> = sampler.state().unwrap();
         assert!(state.is_none(), "stateless samplers persist nothing");
         // A state-less sampler must not silently accept state from another
         // algorithm. That would make a sampler switch look like a valid resume.
         assert!(matches!(
-            sampler.restore_state(&crate::storage::StateBlob::new(
-                "another-sampler",
-                1,
-                serde_json::json!({}),
-            )),
-            Err(crate::error::Error::Incompatible { .. })
+            sampler.restore_state(&StateBlob::new("another-sampler", 1, serde_json::json!({}),)),
+            Err(error::Error::Incompatible { .. })
         ));
         sampler.reseed(1);
     }
@@ -248,12 +248,12 @@ mod tests {
         let sampler = Random::new();
         assert!(sampler.state().unwrap().is_none());
         assert!(matches!(
-            sampler.restore_state(&crate::storage::StateBlob::new(
+            sampler.restore_state(&StateBlob::new(
                 "stateful-sampler",
                 1,
                 serde_json::json!({ "generation": 3 }),
             )),
-            Err(crate::error::Error::Incompatible { .. })
+            Err(error::Error::Incompatible { .. })
         ));
     }
 }

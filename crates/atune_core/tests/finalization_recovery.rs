@@ -2,14 +2,15 @@
 #![cfg(feature = "system")]
 
 use atune_core::error::{Error, Result};
-use atune_core::id::{StudyId, WorkerId};
+use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::sampler::{Random, Sampler, SamplerState};
 use atune_core::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use atune_core::storage::{
-    AbandonRequest, ClaimRequest, FailStaleRequest, FencedMutationRequest,
+    AbandonRequest, ClaimRequest, Cursor, FailStaleRequest, FencedMutationRequest,
     FinalizationAcquireRequest, FinalizationObservation, FinalizationToken, JournalOptions,
-    JournalStorage, LeaseObservation, OutboxPhase, ReservationOutcome, ReserveAndCreateRequest,
-    Scope, StateBlob, Storage, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+    JournalStorage, LeaseObservation, OutboxPhase, RenewRequest, ReservationOutcome,
+    ReserveAndCreateRequest, Scope, StateBlob, Storage, TerminalRequest, TrialLifecycleStorage,
+    TrialOwnerToken,
 };
 use atune_core::study::{Budget, Study, StudyConfig, StudyView};
 use atune_core::trial::{
@@ -18,9 +19,9 @@ use atune_core::trial::{
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
+use std::{env, io, process, thread};
 
 mod support;
 
@@ -35,7 +36,7 @@ fn is_callback_marker_line(line: &str) -> bool {
     clippy::needless_pass_by_value,
     reason = "direct use as `map_err` callback keeps process errors concise"
 )]
-fn io_error(error: std::io::Error) -> Error {
+fn io_error(error: io::Error) -> Error {
     Error::Storage(error.to_string())
 }
 
@@ -114,36 +115,31 @@ impl Storage for RecoveryRaceStorage {
         self.inner.create_trial(study, template)
     }
 
-    fn try_transition(
-        &self,
-        trial: atune_core::id::TrialId,
-        from: TrialState,
-        to: TrialState,
-    ) -> Result<bool> {
+    fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
         self.inner.try_transition(trial, from, to)
     }
 
     fn write_params(
         &self,
-        trial: atune_core::id::TrialId,
+        trial: TrialId,
         batch: &[(String, Distribution, ParamValue)],
     ) -> Result<()> {
         self.inner.write_params(trial, batch)
     }
 
-    fn report(&self, trial: atune_core::id::TrialId, step: u64, values: &[f64]) -> Result<()> {
+    fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
         self.inner.report(trial, step, values)
     }
 
-    fn set_values(&self, trial: atune_core::id::TrialId, values: &[f64]) -> Result<()> {
+    fn set_values(&self, trial: TrialId, values: &[f64]) -> Result<()> {
         self.inner.set_values(trial, values)
     }
 
-    fn set_error(&self, trial: atune_core::id::TrialId, message: &str) -> Result<()> {
+    fn set_error(&self, trial: TrialId, message: &str) -> Result<()> {
         self.inner.set_error(trial, message)
     }
 
-    fn heartbeat(&self, trial: atune_core::id::TrialId, now_millis: u64) -> Result<()> {
+    fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()> {
         self.inner.heartbeat(trial, now_millis)
     }
 
@@ -159,15 +155,11 @@ impl Storage for RecoveryRaceStorage {
         Some(&self.lifecycle)
     }
 
-    fn sync(
-        &self,
-        study: StudyId,
-        cursor: atune_core::storage::Cursor,
-    ) -> Result<(Vec<TrialDelta>, atune_core::storage::Cursor)> {
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
         self.inner.sync(study, cursor)
     }
 
-    fn get_trial(&self, trial: atune_core::id::TrialId) -> Result<FrozenTrial> {
+    fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
         self.inner.get_trial(trial)
     }
 }
@@ -198,7 +190,7 @@ impl TrialLifecycleStorage for RecoveryRaceLifecycle {
         self.delegate()?.abandon(request)
     }
 
-    fn observe(&self, trial: atune_core::id::TrialId) -> Result<LeaseObservation> {
+    fn observe(&self, trial: TrialId) -> Result<LeaseObservation> {
         self.delegate()?.observe(trial)
     }
 
@@ -227,7 +219,7 @@ impl TrialLifecycleStorage for RecoveryRaceLifecycle {
         self.delegate()?.claim(request)
     }
 
-    fn renew(&self, request: atune_core::storage::RenewRequest) -> Result<LeaseObservation> {
+    fn renew(&self, request: RenewRequest) -> Result<LeaseObservation> {
         self.delegate()?.renew(request)
     }
 
@@ -275,11 +267,11 @@ impl Sampler for BlockingSampler {
 
     fn after_trial(&self, _study: &StudyView, _trial: &FrozenTrial) -> Result<()> {
         self.after_trial_calls.fetch_add(1, Ordering::SeqCst);
-        if std::env::var_os("ATUNE_FINALIZATION_CHILD_BLOCK").is_some() {
+        if env::var_os("ATUNE_FINALIZATION_CHILD_BLOCK").is_some() {
             println!("{CALLBACK_MARKER}");
-            std::io::stdout().flush().map_err(io_error)?;
+            io::stdout().flush().map_err(io_error)?;
             for _ in 0..30 {
-                std::thread::sleep(Duration::from_secs(1));
+                thread::sleep(Duration::from_secs(1));
             }
         }
         Ok(())
@@ -327,18 +319,18 @@ fn run_child(path: &str, study_id: StudyId) -> Result<()> {
 
 #[test]
 fn abandoned_claim_child() {
-    let Ok(path) = std::env::var("ATUNE_FINALIZATION_JOURNAL") else {
+    let Ok(path) = env::var("ATUNE_FINALIZATION_JOURNAL") else {
         return;
     };
     let study = StudyId::new(
-        std::env::var("ATUNE_FINALIZATION_STUDY")
+        env::var("ATUNE_FINALIZATION_STUDY")
             .expect("child study id")
             .parse()
             .expect("valid child study id"),
     );
     if let Err(error) = run_child(&path, study) {
         eprintln!("finalization child failed: {error}");
-        std::process::exit(2);
+        process::exit(2);
     }
 }
 
@@ -349,7 +341,7 @@ fn wait_for_callback(child: &mut ChildGuard) -> Result<()> {
         .take()
         .ok_or_else(|| Error::Storage("child stdout missing".into()))?;
     let (line_tx, line_rx) = mpsc::sync_channel(1);
-    let reader = std::thread::spawn(move || {
+    let reader = thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         loop {
             let mut line = String::new();
@@ -451,7 +443,7 @@ fn exercise_abandoned_claim(load_after_crash: bool) -> Result<()> {
         .worker(WorkerId::new(0))
         .create(StudyConfig::new("abandoned-finalizer"))?;
     let study_id = study.id();
-    let executable = std::env::current_exe().map_err(io_error)?;
+    let executable = env::current_exe().map_err(io_error)?;
     let mut child = ChildGuard(
         Command::new(executable)
             .arg("--exact")
@@ -474,7 +466,7 @@ fn exercise_abandoned_claim(load_after_crash: bool) -> Result<()> {
     assert!(initial.held(), "child callback must hold durable claim");
     let renewal_deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        std::thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(100));
         let current = JournalStorage::try_new_read_only(&path)?
             .trial_lifecycle()
             .ok_or_else(|| Error::Unsupported("lifecycle".into()))?
@@ -615,11 +607,11 @@ fn optimize_outlives_recovery_backpressure_after_a_committed_tell() -> Result<()
     let release = AtomicBool::new(false);
     let evaluated = AtomicU64::new(0);
 
-    let optimized = std::thread::scope(|scope| {
+    let optimized = thread::scope(|scope| {
         let holder = scope.spawn(|| -> Result<()> {
             while !release.load(Ordering::SeqCst) {
                 lifecycle.renew_finalization(owner)?;
-                std::thread::sleep(Duration::from_millis(20));
+                thread::sleep(Duration::from_millis(20));
             }
             lifecycle.release_finalization(owner)
         });

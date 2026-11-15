@@ -10,6 +10,12 @@
 //! another study seed or trial budget, as the page's Seed and Trials fields
 //! do (the defaults are 42 and 100). `--run function/sampler/scheduler`, given
 //! once or more, runs only those combinations.
+#[cfg(not(target_arch = "wasm32"))]
+use atune_showcase::controller;
+#[cfg(not(target_arch = "wasm32"))]
+use std::env;
+#[cfg(not(target_arch = "wasm32"))]
+use std::process::ExitCode;
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
@@ -17,7 +23,7 @@ fn main() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn main() -> std::process::ExitCode {
+fn main() -> ExitCode {
     use atune_showcase::controller::{
         Controller, DEFAULT_BUDGET, DEFAULT_SEED, RunConfig, SamplerChoice, SchedulerChoice, Status,
     };
@@ -28,7 +34,7 @@ fn main() -> std::process::ExitCode {
     let mut seed = DEFAULT_SEED;
     let mut budget = DEFAULT_BUDGET;
     let mut only: Vec<String> = Vec::new();
-    let mut args = std::env::args().skip(1);
+    let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut number = |name: &str| match args.next().map(|value| value.parse::<u64>()) {
             Some(Ok(value)) => Ok(value),
@@ -40,8 +46,7 @@ fn main() -> std::process::ExitCode {
                 Ok(())
             }
             "--seed" => number("--seed").map(|value| seed = value),
-            "--budget" => number("--budget")
-                .map(|value| budget = atune_showcase::controller::clamp_budget(value)),
+            "--budget" => number("--budget").map(|value| budget = controller::clamp_budget(value)),
             "--run" => args
                 .next()
                 .map(|key| only.push(key))
@@ -50,7 +55,7 @@ fn main() -> std::process::ExitCode {
         };
         if let Err(message) = parsed {
             eprintln!("atune_showcase: {message}");
-            return std::process::ExitCode::FAILURE;
+            return ExitCode::FAILURE;
         }
     }
     let problems = Problem::BUILT_IN
@@ -70,14 +75,14 @@ fn main() -> std::process::ExitCode {
                     Ok(controller) => controller,
                     Err(error) => {
                         eprintln!("{key}: {error}");
-                        return std::process::ExitCode::FAILURE;
+                        return ExitCode::FAILURE;
                     }
                 };
                 controller.start();
                 while controller.tick() {}
                 if let Status::Failed(message) = controller.status() {
                     eprintln!("{key}: {message}");
-                    return std::process::ExitCode::FAILURE;
+                    return ExitCode::FAILURE;
                 }
                 if trials {
                     for record in controller.records() {
@@ -107,5 +112,5 @@ fn main() -> std::process::ExitCode {
             }
         }
     }
-    std::process::ExitCode::SUCCESS
+    ExitCode::SUCCESS
 }

@@ -49,6 +49,7 @@ use atune::id::{StudyId, TrialNumber};
 use atune::{
     Budget, Error, FrozenTrial, Outcome, ParamValue, Result, Scale, Study, StudyConfig, TrialCtx,
 };
+use std::{env, fs, process};
 
 /// The study's name.
 const STUDY: &str = "resume";
@@ -220,7 +221,23 @@ fn value_of(trial: &FrozenTrial) -> Result<f64> {
 /// Where the journal file lives: the temporary directory, keyed by process id so
 /// two concurrent runs cannot share one.
 fn journal_path() -> PathBuf {
-    std::env::temp_dir().join(format!("atune-example-resume-{}.atj", std::process::id()))
+    env::temp_dir().join(format!("atune-example-resume-{}.atj", process::id()))
+}
+
+/// Deletes a journal after its last handle closed: the head, then its `.d/`
+/// extent directory and its optional `.snapshot` cache. `ok()` because a part
+/// that is not there is the normal case.
+fn remove_journal(path: &Path) {
+    fs::remove_file(path).ok();
+    fs::remove_file(sibling(path, ".snapshot")).ok();
+    fs::remove_dir_all(sibling(path, ".d")).ok();
+}
+
+/// `path` with `suffix` appended to its file name, as the journal names its parts.
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 /// Prints the `atune-parity/1` block: the last thing this program writes, and the
@@ -267,12 +284,12 @@ fn parity_value(value: ParamValue) -> String {
 fn main() -> Result<()> {
     let path = journal_path();
     // Before, not only after: a crashed earlier run must not be resumed by this
-    // one. `ok()` because "it was not there" is the normal case.
-    std::fs::remove_file(&path).ok();
+    // one.
+    remove_journal(&path);
 
     let resumed = run_in_two_halves(&path);
-    let bytes = std::fs::metadata(&path).map_or(0, |meta| meta.len());
-    std::fs::remove_file(&path).ok();
+    let bytes = fs::metadata(&path).map_or(0, |meta| meta.len());
+    remove_journal(&path);
     let resumed = resumed?;
 
     let control = run_uninterrupted()?;

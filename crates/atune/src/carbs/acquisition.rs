@@ -50,6 +50,7 @@
 //! acquisition is `EI × ball-weight`.
 
 use crate::gp::{self, Gp};
+use crate::normal;
 use atune_core::study::Direction;
 use rand_chacha::ChaCha8Rng;
 
@@ -205,7 +206,7 @@ pub(crate) fn select_candidate(
         // is never empty.
         consider(origin.clone(), &mut best);
         for _ in 0..candidates_per_origin {
-            let z = crate::normal::standard_normals(rng, dim, dim);
+            let z = normal::standard_normals(rng, dim, dim);
             let candidate: Vec<f64> = origin
                 .iter()
                 .zip(z.iter())

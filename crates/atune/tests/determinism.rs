@@ -25,6 +25,7 @@ use atune::objective::{Outcome, TrialCtx};
 use atune::space::{Assignment, Scale};
 use atune::study::{Budget, Study, StudyConfig};
 use std::collections::BTreeMap;
+use std::f64::consts;
 use std::sync::Arc;
 
 /// How many trials each run evaluates.
@@ -40,7 +41,7 @@ type ParamsByNumber = BTreeMap<u64, Assignment>;
 fn objective(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
     let x = ctx.suggest_f64("x", -5.12..=5.12, Scale::Linear)?;
     let y = ctx.suggest_f64("y", -5.12..=5.12, Scale::Linear)?;
-    let bowl = |v: f64| v.mul_add(v, -10.0 * (std::f64::consts::TAU * v).cos());
+    let bowl = |v: f64| v.mul_add(v, -10.0 * (consts::TAU * v).cos());
     Ok((20.0 + bowl(x) + bowl(y)).into())
 }
 

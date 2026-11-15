@@ -321,16 +321,17 @@ impl Storage for RemoteStorage {
                                 "remote: snapshot consistency changed between pages".to_owned(),
                             ));
                         }
-                        let new_side_state = page
-                            .states
-                            .keys()
-                            .filter(|scope| seen_state_scopes.insert((*scope).clone()))
-                            .count()
-                            + page
-                                .outboxes
-                                .iter()
-                                .filter(|record| seen_outbox_keys.insert(record.key))
-                                .count();
+                        let mut new_side_state = 0;
+                        for scope in page.states.keys() {
+                            if seen_state_scopes.insert(scope.clone()) {
+                                new_side_state += 1;
+                            }
+                        }
+                        for record in &page.outboxes {
+                            if seen_outbox_keys.insert(record.key) {
+                                new_side_state += 1;
+                            }
+                        }
                         if page.more
                             && let Err(error) =
                                 progress.admit(page.cursor, page.deltas.len(), new_side_state)

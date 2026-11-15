@@ -24,15 +24,15 @@ use crate::storage::{
     TrialLifecycleStorage,
 };
 use std::ops::Deref;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 #[cfg(feature = "system")]
 use super::renewer::{Renewal, Renewer};
-use std::thread;
+use std::sync::MutexGuard;
 #[cfg(feature = "system")]
 use std::time::{Duration, Instant};
+use std::{mem, thread};
 
 #[cfg(feature = "system")]
 #[cfg(not(test))]
@@ -237,7 +237,7 @@ impl FinalizationRuntime {
         }
     }
 
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, State>> {
+    fn lock(&self) -> Result<MutexGuard<'_, State>> {
         self.state
             .lock()
             .map_err(|_| Error::Storage("study finalization coordinator lock poisoned".into()))
@@ -356,7 +356,7 @@ impl FinalizationRuntime {
             .ok_or_else(|| Error::Storage("study finalization generation overflowed".into()))?;
         state.finalization = true;
         state.finalization_thread = Some(thread::current().id());
-        state.rescan_requested = std::mem::take(&mut state.deferred_outbox);
+        state.rescan_requested = mem::take(&mut state.deferred_outbox);
         state.finalization_generation = generation;
         Ok(Finalization {
             runtime: self,
@@ -821,20 +821,21 @@ mod tests {
     use crate::storage::{
         AbandonRequest, ClaimRequest, FailStaleRequest, FencedMutationRequest,
         FinalizationAcquireRequest, FinalizationObservation, FinalizationToken, LeaseObservation,
-        ReservationOutcome, ReserveAndCreateRequest, TerminalRequest, TrialLifecycleStorage,
-        TrialOwnerToken,
+        RenewRequest, ReservationOutcome, ReserveAndCreateRequest, TerminalRequest,
+        TrialLifecycleStorage, TrialOwnerToken,
     };
     #[cfg(feature = "system")]
     use crate::storage::{MemStorage, Storage};
     #[cfg(feature = "system")]
     use crate::study::StudyConfig;
     use std::collections::VecDeque;
-    use std::sync::Arc;
-    use std::sync::Mutex;
     #[cfg(feature = "system")]
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread;
+    #[cfg(feature = "system")]
+    use std::time;
 
     struct RecoveryProbe {
         study: StudyId,
@@ -930,7 +931,7 @@ mod tests {
             Err(Error::Unsupported("unused recovery probe operation".into()))
         }
 
-        fn renew(&self, _request: crate::storage::RenewRequest) -> Result<LeaseObservation> {
+        fn renew(&self, _request: RenewRequest) -> Result<LeaseObservation> {
             Err(Error::Unsupported("unused recovery probe operation".into()))
         }
 
@@ -988,7 +989,7 @@ mod tests {
             self.storage.claim(request)
         }
 
-        fn renew(&self, request: crate::storage::RenewRequest) -> Result<LeaseObservation> {
+        fn renew(&self, request: RenewRequest) -> Result<LeaseObservation> {
             self.storage.renew(request)
         }
 
@@ -1032,7 +1033,7 @@ mod tests {
         let study = StudyId::new(92);
         let observed = held(study, 3, 7);
         let probe = RecoveryProbe::new(study, [observed], false);
-        let started = std::time::Instant::now();
+        let started = time::Instant::now();
         super::acquire_finalization_for_recovery(&probe, study)
             .expect("recovery acquires finalization after grace period");
         assert!(started.elapsed() >= super::RECOVERY_FINALIZATION_GRACE);

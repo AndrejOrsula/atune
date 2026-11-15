@@ -107,7 +107,9 @@
     reason = "an integration test compares exact constants"
 )]
 
+use atune_bench::cmaes_bench;
 use atune_bench::cmaes_bench::{CONDITION, Landscape, RunReport, Searcher};
+use std::ops::Range;
 
 mod support;
 
@@ -116,7 +118,7 @@ mod support;
 /// A margin that holds for one seed is not a result, and neither is one that
 /// holds for eight (`docs/project/contributing.md#numerical-validation`). Thresholds come from a
 /// 64-seed sweep; the gate runs half of it.
-const SEEDS: std::ops::Range<u64> = 0..32;
+const SEEDS: Range<u64> = 0..32;
 
 /// The dimension of the ill-conditioned fixtures.
 ///
@@ -204,7 +206,7 @@ fn rate(a: &[f64], b: &[f64], factor: f64) -> f64 {
 fn bests(searcher: Searcher, landscape: &Landscape, budget: u64) -> Vec<f64> {
     SEEDS
         .map(|seed| {
-            atune_bench::cmaes_bench::run(searcher, landscape, budget, seed)
+            cmaes_bench::run(searcher, landscape, budget, seed)
                 .unwrap()
                 .best
         })
@@ -647,8 +649,7 @@ fn the_covariance_learns_the_landscapes_geometry() {
         // Half the seed set: this is a structural property, not a contest, and a
         // covariance run costs the same as any other.
         for seed in 0..16u64 {
-            let (_, cmaes) =
-                atune_bench::cmaes_bench::run_cmaes(&landscape, ELLIPSOID_BUDGET, seed).unwrap();
+            let (_, cmaes) = cmaes_bench::run_cmaes(&landscape, ELLIPSOID_BUDGET, seed).unwrap();
             assert_eq!(
                 cmaes.covariance_resets().unwrap(),
                 0,
@@ -659,8 +660,8 @@ fn the_covariance_learns_the_landscapes_geometry() {
                 .covariance()
                 .unwrap()
                 .expect("a completed CMA-ES run has covariance state");
-            let ratio = atune_bench::cmaes_bench::rayleigh(&covariance, &flat)
-                / atune_bench::cmaes_bench::rayleigh(&covariance, &steep);
+            let ratio = cmaes_bench::rayleigh(&covariance, &flat)
+                / cmaes_bench::rayleigh(&covariance, &steep);
             anisotropic += usize::from(ratio >= 1.5);
             ratios.push(ratio);
         }
@@ -756,16 +757,16 @@ fn the_fixtures_are_ill_conditioned_rotated_and_off_centre() {
 fn the_same_seed_reproduces_the_whole_run() {
     let landscape = Landscape::try_new_with_rotated_ellipsoid(DIM, CONDITION).unwrap();
 
-    let a: RunReport = atune_bench::cmaes_bench::run(Searcher::Cmaes, &landscape, 80, 4).unwrap();
-    let b: RunReport = atune_bench::cmaes_bench::run(Searcher::Cmaes, &landscape, 80, 4).unwrap();
+    let a: RunReport = cmaes_bench::run(Searcher::Cmaes, &landscape, 80, 4).unwrap();
+    let b: RunReport = cmaes_bench::run(Searcher::Cmaes, &landscape, 80, 4).unwrap();
     assert_eq!(a, b, "same seed must reproduce the whole CMA-ES run");
 
-    let c = atune_bench::cmaes_bench::run(Searcher::Cmaes, &landscape, 80, 5).unwrap();
+    let c = cmaes_bench::run(Searcher::Cmaes, &landscape, 80, 5).unwrap();
     assert_ne!(a.curve, c.curve, "a different study seed must move the run");
 
     // The learned distribution is reproduced too, not only the trace it produced.
-    let (report_a, cmaes_a) = atune_bench::cmaes_bench::run_cmaes(&landscape, 80, 4).unwrap();
-    let (report_b, cmaes_b) = atune_bench::cmaes_bench::run_cmaes(&landscape, 80, 4).unwrap();
+    let (report_a, cmaes_a) = cmaes_bench::run_cmaes(&landscape, 80, 4).unwrap();
+    let (report_b, cmaes_b) = cmaes_bench::run_cmaes(&landscape, 80, 4).unwrap();
     assert_eq!(report_a, report_b);
     assert_eq!(report_a.points, a.points, "both drivers must agree");
     assert_eq!(

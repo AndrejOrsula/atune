@@ -1,24 +1,27 @@
 //! Journal v6 immutable data extents and bounded publication heads.
 
-use super::admission;
 use super::admission::JournalLimits;
-use super::durable_dir;
 use super::lock::FileLock;
+use super::{admission, durable_dir};
 use crate::error::{Error, Result};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use std::cell::Cell;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::{fmt, fs, io, process};
 
 pub(super) const METADATA_BYTES: usize = 2048;
 const MAGIC: &str = "atune.extent/6";
 static NEXT_DATA: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
-std::thread_local! { static FAIL_AFTER_HEADER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+std::thread_local! { static FAIL_AFTER_HEADER: Cell<bool> = const { Cell::new(false) }; }
 #[cfg(test)]
-std::thread_local! { static FAIL_DATA_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+std::thread_local! { static FAIL_DATA_SYNC: Cell<bool> = const { Cell::new(false) }; }
 
 #[cfg(test)]
 pub(super) fn fail_next_payload_write() {
@@ -79,7 +82,7 @@ pub(super) struct DataWriter {
     introduced: bool,
 }
 
-pub(super) fn corrupt(detail: impl std::fmt::Display) -> Error {
+pub(super) fn corrupt(detail: impl fmt::Display) -> Error {
     Error::Storage(format!("journal v6: {detail}"))
 }
 
@@ -91,9 +94,7 @@ pub(super) fn json_line<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn read_metadata<T: serde::de::DeserializeOwned, R: std::io::BufRead>(
-    reader: &mut R,
-) -> Result<(T, u64)> {
+pub(super) fn read_metadata<T: DeserializeOwned, R: BufRead>(reader: &mut R) -> Result<(T, u64)> {
     let (bytes, complete) =
         admission::read_line_limited(reader, METADATA_BYTES, "journal metadata bytes")?;
     if !complete || bytes.is_empty() {
@@ -173,16 +174,13 @@ impl DataWriter {
 
     pub fn try_new(path: &Path, lock: &FileLock) -> Result<Self> {
         let directory = super::sibling(path, ".d");
-        std::fs::create_dir_all(&directory).map_err(corrupt)?;
+        fs::create_dir_all(&directory).map_err(corrupt)?;
         // The generation-bearing ticket plus a process-local counter names an
         // exclusive writer file. A collision never opens an existing file.
         let generation = checksum(lock.append_ticket_path().as_os_str().as_encoded_bytes());
         loop {
             let nonce = NEXT_DATA.fetch_add(1, Ordering::Relaxed);
-            let name = format!(
-                "data-{generation:016x}-{:08x}-{nonce:016x}",
-                std::process::id()
-            );
+            let name = format!("data-{generation:016x}-{:08x}-{nonce:016x}", process::id());
             match OpenOptions::new()
                 .append(true)
                 .create_new(true)
@@ -196,7 +194,7 @@ impl DataWriter {
                         introduced: false,
                     });
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(corrupt(error)),
             }
         }

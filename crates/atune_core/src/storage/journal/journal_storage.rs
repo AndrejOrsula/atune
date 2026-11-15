@@ -4,37 +4,45 @@ use super::group_commit::{Job, Queued, Writers};
 use super::lock::FileLock;
 use super::log::Log;
 use super::record::{self, Op, OpRecord};
-use super::snapshot;
 use super::state::JournalState;
-use super::{Durability, FailedOver, JournalOptions};
+use super::{Durability, FailedOver, JournalOptions, snapshot};
 use crate::attrs::UserAttrs;
 use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, WorkerId};
 use crate::space::{Distribution, ParamValue};
+use crate::storage;
 use crate::storage::lifecycle::{
     AbandonRequest, ClaimRequest, FailStaleRequest, FencedMutationRequest, LeaseObservation,
-    RenewRequest, ReservationOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+    RenewRequest, ReservationOutcome, ReserveAndCreateRequest, TerminalRequest,
+    TrialLifecycleStorage, TrialOwnerToken,
 };
 use crate::storage::{
     AtomicImportStorage, Cursor, FailoverPolicy, FinalizationAcquireRequest, FinalizationIntent,
     FinalizationObservation, FinalizationToken, FinalizedStateRequest, ImportBatch,
     ImportBatchResult, OutboxAdvanceRequest, OutboxEffectCompletion, OutboxEffectKey, OutboxKey,
-    OutboxPhase, ReplacementOutcome, Scope, StateBlob, Storage, StudyCatalog, StudyCreateOutcome,
-    StudyLoadOutcome, StudySummary, SyncPage,
+    OutboxPage, OutboxPageRequest, OutboxPhase, OutboxRecord, ReplacementOutcome, Scope,
+    SnapshotRequest, StateBlob, Storage, StorageSnapshot, StudyCatalog, StudyCreateOutcome,
+    StudyLoadOutcome, StudySummary, SyncPage, outbox_page,
 };
 use crate::study_data::StudyConfig;
+use crate::telemetry::OperationId;
 use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::VecDeque;
-use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::fs::DirBuilder;
+use std::fs::{File, OpenOptions, ReadDir};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::{fs, io, mem, path};
 
 #[cfg(test)]
 std::thread_local! {
     /// Counts down to this thread's apply of a published record that fails,
     /// as a state invariant its planning missed would; zero is off.
-    static FAIL_NEXT_APPLY: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static FAIL_NEXT_APPLY: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Makes this thread's next apply of a published record fail.
@@ -607,7 +615,7 @@ impl JournalStorage {
     /// a backend fault.
     pub fn fail_over_stale(&self, study: StudyId, now_millis: u64) -> Result<Vec<FailedOver>> {
         self.ensure_writable()?;
-        crate::storage::fail_over_stale(self, study, now_millis, &self.failover_policy)
+        storage::fail_over_stale(self, study, now_millis, &self.failover_policy)
     }
 
     // ------------------------------------------------------------ internals
@@ -848,7 +856,9 @@ impl JournalStorage {
         });
         let failure = outcome.err();
         #[cfg(test)]
-        for job in planned.iter_mut().chain(waiting.iter_mut()) {
+        let jobs_to_mark_carried = planned.iter_mut().chain(waiting.iter_mut());
+        #[cfg(test)]
+        for job in jobs_to_mark_carried {
             job.carried(failure.is_none());
         }
         if failure.is_some() {
@@ -996,8 +1006,8 @@ impl JournalStorage {
         if group.records == 0 {
             return Ok(());
         }
-        let bytes = std::mem::take(&mut group.bytes);
-        let last = inner.log.ops() + std::mem::take(&mut group.records);
+        let bytes = mem::take(&mut group.bytes);
+        let last = inner.log.ops() + mem::take(&mut group.records);
         let published = lock.assert_current().and_then(|()| {
             inner
                 .log
@@ -1129,21 +1139,21 @@ pub(super) fn sibling(path: &Path, suffix: &str) -> PathBuf {
 /// Absolute first, so a bare relative name (`study.jsonl`) scans the working
 /// directory rather than the empty path `Path::parent` gives it.
 /// `None` when the path has no name or its directory cannot be read.
-pub(super) fn scan_beside(path: &Path) -> Option<(String, std::fs::ReadDir)> {
-    let path = std::path::absolute(path).ok()?;
-    let entries = std::fs::read_dir(path.parent()?).ok()?;
+pub(super) fn scan_beside(path: &Path) -> Option<(String, ReadDir)> {
+    let path = path::absolute(path).ok()?;
+    let entries = fs::read_dir(path.parent()?).ok()?;
     Some((path.file_name()?.to_string_lossy().into_owned(), entries))
 }
 
 /// A symlink names the complete journal at its target, including its data and
 /// lease. Publishing over the alias would sever the link and split that state.
 fn resolve_journal_symlink(path: &Path) -> Result<PathBuf> {
-    match std::fs::symlink_metadata(path) {
+    match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_symlink() => path.canonicalize().map_err(|error| {
             Error::Storage(format!("resolving journal {}: {error}", path.display()))
         }),
         Ok(_) => Ok(path.to_path_buf()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(path.to_path_buf()),
         Err(error) => Err(Error::Storage(format!(
             "reading journal path {}: {error}",
             path.display()
@@ -1153,7 +1163,7 @@ fn resolve_journal_symlink(path: &Path) -> Result<PathBuf> {
 
 /// Protect both the opening spelling and the resolved source's fixed sidecars.
 fn journal_backing_paths(path: &Path) -> Result<Vec<PathBuf>> {
-    let absolute = std::path::absolute(path)
+    let absolute = path::absolute(path)
         .map_err(|error| Error::Storage(format!("journal source path: {error}")))?;
     let mut roots = vec![absolute];
     if let Ok(canonical) = path.canonicalize()
@@ -1176,7 +1186,7 @@ fn journal_backing_paths(path: &Path) -> Result<Vec<PathBuf>> {
 /// The name takes a lease-style nonce, never a per-process counter: a
 /// lease-broken import still running elsewhere must not find its swept
 /// directory recreated by a successor.
-pub(super) fn create_import_shadow(path: &Path) -> Result<(PathBuf, PathBuf, std::fs::File)> {
+pub(super) fn create_import_shadow(path: &Path) -> Result<(PathBuf, PathBuf, File)> {
     loop {
         let nonce = super::lock::next_nonce();
         let directory = sibling(path, &format!(".import-{nonce}"));
@@ -1191,7 +1201,7 @@ pub(super) fn create_import_shadow(path: &Path) -> Result<(PathBuf, PathBuf, std
                 {
                     Ok(file) => return Ok((directory, shadow, file)),
                     Err(error) => {
-                        let _ = std::fs::remove_dir(&directory);
+                        let _ = fs::remove_dir(&directory);
                         return Err(Error::Storage(format!(
                             "journal {}: creating import shadow: {error}",
                             path.display()
@@ -1199,7 +1209,7 @@ pub(super) fn create_import_shadow(path: &Path) -> Result<(PathBuf, PathBuf, std
                     }
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => {
                 return Err(Error::Storage(format!(
                     "journal {}: creating import shadow: {error}",
@@ -1212,10 +1222,10 @@ pub(super) fn create_import_shadow(path: &Path) -> Result<(PathBuf, PathBuf, std
 
 /// Creates an exclusive import directory with no group/other mode bits.
 #[cfg(unix)]
-fn create_private_import_directory(path: &Path) -> std::io::Result<()> {
+fn create_private_import_directory(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
-    let mut builder = std::fs::DirBuilder::new();
+    let mut builder = DirBuilder::new();
     builder.mode(0o700).create(path)
 }
 
@@ -1229,11 +1239,11 @@ fn create_private_import_directory(path: &Path) -> std::io::Result<()> {
 /// Removes only known files from a private import directory, then removes that
 /// directory only when no unfamiliar sidecars remain.
 pub(super) fn cleanup_import_shadow(directory: &Path, path: &Path) {
-    let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_dir_all(sibling(path, ".d"));
-    let _ = std::fs::remove_file(sibling(path, ".snapshot"));
-    let _ = std::fs::remove_dir(sibling(path, ".lock"));
-    let _ = std::fs::remove_dir(directory);
+    let _ = fs::remove_file(path);
+    let _ = fs::remove_dir_all(sibling(path, ".d"));
+    let _ = fs::remove_file(sibling(path, ".snapshot"));
+    let _ = fs::remove_dir(sibling(path, ".lock"));
+    let _ = fs::remove_dir(directory);
 }
 
 /// Cleans the `<path>.import-<nonce>/` shadows that killed imports left.
@@ -1249,7 +1259,8 @@ fn sweep_orphan_import_shadows(path: &Path) {
         return;
     };
     let prefix = format!("{name}.import-");
-    for entry in entries.flatten() {
+    let readable_entries = entries.flatten();
+    for entry in readable_entries {
         let file_name = entry.file_name();
         let is_shadow_name = file_name
             .to_str()
@@ -1304,7 +1315,7 @@ impl JournalStorage {
         &self,
         source: &Log,
         shadow_path: &Path,
-        mut shadow_file: std::fs::File,
+        mut shadow_file: File,
         batch: &ImportBatch,
     ) -> Result<(Log, JournalState, ImportBatchResult)> {
         source.copy_committed_prefix_to(&mut shadow_file)?;
@@ -1314,7 +1325,7 @@ impl JournalStorage {
         // its suffix, so it never compacts.
         let shadow_options = self.options.clone().snapshot_every(None).compaction(false);
         let shadow = Self::try_new_with_options(shadow_path, shadow_options)?;
-        let result = crate::storage::apply_import_batch(&shadow, batch)?;
+        let result = storage::apply_import_batch(&shadow, batch)?;
         let Ok(shadow_inner) = shadow.inner.into_inner() else {
             return Err(Error::Storage(
                 "journal import shadow mutex is poisoned".into(),
@@ -1459,15 +1470,16 @@ impl Storage for JournalStorage {
         self.read(|state| Ok(state.get_state(&scope)))
     }
 
-    fn read_snapshot(
-        &self,
-        request: &crate::storage::SnapshotRequest,
-    ) -> Result<crate::storage::StorageSnapshot> {
+    fn read_snapshot(&self, request: &SnapshotRequest) -> Result<StorageSnapshot> {
         self.read(|state| state.read_snapshot(request))
     }
 
     fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
         self.read(|state| state.sync(study, cursor))
+    }
+
+    fn sync_head(&self, study: StudyId) -> Result<Cursor> {
+        self.read(|state| state.sync_head(study))
     }
 
     /// Stops reading after the page and one look-ahead entry instead of
@@ -1527,7 +1539,7 @@ impl TrialLifecycleStorage for JournalStorage {
 
     fn reserve_and_create_if_budget(
         &self,
-        request: crate::storage::lifecycle::ReserveAndCreateRequest,
+        request: ReserveAndCreateRequest,
     ) -> Result<ReservationOutcome> {
         self.mutate(move |state, _now| state.plan_lifecycle_reserve(&request))
     }
@@ -1628,7 +1640,7 @@ impl TrialLifecycleStorage for JournalStorage {
         &self,
         owner: FinalizationToken,
         request: OutboxAdvanceRequest,
-        _operation: crate::telemetry::OperationId,
+        _operation: OperationId,
     ) -> Result<OutboxPhase> {
         self.mutate(move |state, _now| state.plan_outbox_advance_owned(owner, request.clone()))
     }
@@ -1637,7 +1649,7 @@ impl TrialLifecycleStorage for JournalStorage {
         &self,
         owner: FinalizationToken,
         requests: Vec<OutboxAdvanceRequest>,
-        _operation: crate::telemetry::OperationId,
+        _operation: OperationId,
     ) -> Result<Vec<OutboxPhase>> {
         self.mutate_sequence(requests.into_iter().map(|request| {
             move |state: &JournalState, _now: u64| {
@@ -1646,18 +1658,15 @@ impl TrialLifecycleStorage for JournalStorage {
         }))
     }
 
-    fn get_outbox(&self, key: OutboxKey) -> Result<Option<crate::storage::OutboxRecord>> {
+    fn get_outbox(&self, key: OutboxKey) -> Result<Option<OutboxRecord>> {
         self.read(|state| Ok(state.get_outbox(key)))
     }
 
-    fn list_outbox(&self) -> Result<Vec<crate::storage::OutboxRecord>> {
+    fn list_outbox(&self) -> Result<Vec<OutboxRecord>> {
         self.read(|state| Ok(state.list_outboxes()))
     }
 
-    fn list_outbox_page(
-        &self,
-        request: crate::storage::OutboxPageRequest,
-    ) -> Result<crate::storage::OutboxPage> {
+    fn list_outbox_page(&self, request: OutboxPageRequest) -> Result<OutboxPage> {
         self.read(|state| {
             let horizon = state.outbox_page_horizon(&request)?;
             // Candidates arrive in ascending position, so the assembler's
@@ -1671,7 +1680,7 @@ impl TrialLifecycleStorage for JournalStorage {
                     horizon,
                 )
                 .take(request.max_records().saturating_add(1));
-            crate::storage::outbox_page::collect_bounded(&request, horizon, candidates)
+            outbox_page::collect_bounded(&request, horizon, candidates)
         })
     }
 

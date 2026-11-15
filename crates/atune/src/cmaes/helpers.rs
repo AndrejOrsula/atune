@@ -1,6 +1,7 @@
 //! Shared CMA-ES sampling and coordinate helpers.
 
 use super::MAX_DIMENSION;
+use crate::normal;
 use atune_core::space::Distribution;
 use atune_core::study::Direction;
 use rand_chacha::ChaCha8Rng;
@@ -24,7 +25,7 @@ use rand_chacha::ChaCha8Rng;
 /// ```
 #[must_use]
 pub fn box_muller(u1: f64, u2: f64) -> (f64, f64) {
-    crate::normal::box_muller(u1, u2)
+    normal::box_muller(u1, u2)
 }
 
 /// Draws `dim` independent standard normal deviates from `rng`.
@@ -34,7 +35,7 @@ pub fn box_muller(u1: f64, u2: f64) -> (f64, f64) {
 /// pair — so the stream a given `(seed, dim)` consumes is fixed and a change to
 /// it is a visible change to every CMA-ES trajectory.
 pub(super) fn standard_normals(rng: &mut ChaCha8Rng, dim: usize) -> Vec<f64> {
-    crate::normal::standard_normals(rng, dim, MAX_DIMENSION)
+    normal::standard_normals(rng, dim, MAX_DIMENSION)
 }
 
 /// Maps an objective value to a loss where **smaller is better**, per direction

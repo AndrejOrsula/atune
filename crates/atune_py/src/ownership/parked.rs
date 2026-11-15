@@ -13,6 +13,8 @@ use pyo3::prelude::*;
 use serde_json::Value;
 
 use super::CLEANUP_TARGET;
+use crate::errors;
+use std::mem;
 
 /// The core handle used by a dropped Python owner to finish its durable trial.
 ///
@@ -288,7 +290,7 @@ impl ParkedTrial {
             if self.cleanup.load(Ordering::SeqCst) != OPEN {
                 return Err(super::expired_trial());
             }
-            match std::mem::replace(&mut *slot, ParkedSlot::Closed) {
+            match mem::replace(&mut *slot, ParkedSlot::Closed) {
                 ParkedSlot::Present(ctx) => {
                     *slot = ParkedSlot::Entered;
                     Ok(ctx)
@@ -328,7 +330,7 @@ impl ParkedTrial {
     pub(crate) fn user_attrs(&self) -> PyResult<BTreeMap<String, Value>> {
         self.ensure_active_on_owner()?;
         let id = self.with_ctx(|ctx| Ok(ctx.meta().id))?;
-        trial_user_attrs(&self.finalizer.study, id).map_err(crate::errors::err_to_py)
+        trial_user_attrs(&self.finalizer.study, id).map_err(errors::err_to_py)
     }
 
     /// Whether this owner is the exact operation represented by `trial`.
@@ -361,7 +363,7 @@ impl ParkedTrial {
             .slot
             .lock()
             .map_err(|_| super::poisoned_ownership_state())?;
-        let ctx = match std::mem::replace(&mut *slot, ParkedSlot::Closed) {
+        let ctx = match mem::replace(&mut *slot, ParkedSlot::Closed) {
             ParkedSlot::Present(ctx) => Some(ctx),
             ParkedSlot::Entered => {
                 *slot = ParkedSlot::Entered;

@@ -8,6 +8,14 @@ use super::{
 };
 #[cfg(doc)]
 use super::{TrialCtx, TrialLifecycleStorage};
+#[cfg(not(feature = "system"))]
+use crate::clock::ManualClock;
+#[cfg(feature = "system")]
+use crate::clock::SystemClock;
+use crate::storage::{Cursor, MemStorage};
+use crate::study::{StopHandle, runtime};
+use core::{fmt, mem};
+use std::sync::atomic::AtomicBool;
 
 /// Builds a [`Study`], injecting the handles it drives.
 ///
@@ -107,9 +115,9 @@ struct SharedFinalization {
     storage: Arc<dyn Storage>,
 }
 
-impl core::fmt::Debug for StudyBuilder {
+impl fmt::Debug for StudyBuilder {
     /// The knobs; the seam handles are opaque by design.
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StudyBuilder")
             .field("worker", &self.worker)
             .field("budget", &self.budget)
@@ -453,7 +461,7 @@ impl StudyBuilder {
         self.validate_fan_sync(&cfg)?;
         self.validate_target(&cfg)?;
         let storage = self.backend();
-        let policy = core::mem::take(&mut self.policy);
+        let policy = mem::take(&mut self.policy);
         let id = storage.create_study(cfg.clone())?;
         let view = StudyView::new(id, cfg.directions().to_vec(), cfg.space().cloned());
         let study = self.assemble(id, cfg, view, 0);
@@ -542,7 +550,7 @@ impl StudyBuilder {
         self.validate_fan_sync(&cfg)?;
         self.validate_target(&cfg)?;
         let mut view = StudyView::new(id, cfg.directions().to_vec(), cfg.space().cloned());
-        let (mut deltas, cursor) = storage.sync(id, crate::storage::Cursor::BEGIN)?;
+        let (mut deltas, cursor) = storage.sync(id, Cursor::BEGIN)?;
         if self
             .sampler
             .as_ref()
@@ -573,7 +581,7 @@ impl StudyBuilder {
     fn backend(&mut self) -> Arc<dyn Storage> {
         Arc::clone(
             self.storage
-                .get_or_insert_with(|| Arc::new(crate::storage::MemStorage::new())),
+                .get_or_insert_with(|| Arc::new(MemStorage::new())),
         )
     }
 
@@ -607,7 +615,7 @@ impl StudyBuilder {
     ) -> Study {
         let storage = self.backend();
         let clock = self.clock.take().unwrap_or_else(default_clock);
-        let renewals = crate::study::runtime::lease_renewals(&storage, &clock);
+        let renewals = runtime::lease_renewals(&storage, &clock);
         let view = CachedView::new(view, self.budget.max_fidelity_units.is_some());
         Study {
             id,
@@ -642,8 +650,8 @@ impl StudyBuilder {
                 || Arc::new(FinalizationRuntime::new()),
                 |shared| shared.runtime,
             ),
-            seams_unrestored: std::sync::atomic::AtomicBool::new(false),
-            stop: crate::study::StopHandle::new(),
+            seams_unrestored: AtomicBool::new(false),
+            stop: StopHandle::new(),
             target: self.target,
             fan_sync: self.fan_sync,
         }
@@ -658,10 +666,10 @@ impl StudyBuilder {
 fn default_clock() -> Arc<dyn Clock> {
     #[cfg(feature = "system")]
     {
-        Arc::new(crate::clock::SystemClock::new())
+        Arc::new(SystemClock::new())
     }
     #[cfg(not(feature = "system"))]
     {
-        Arc::new(crate::clock::ManualClock::new(0))
+        Arc::new(ManualClock::new(0))
     }
 }

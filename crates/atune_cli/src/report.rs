@@ -15,6 +15,8 @@ use serde_json::{Map, Value, json};
 use crate::cli::{OutputFormat, StudyQuery};
 use crate::common::{self, CliError, CliResult};
 use crate::summary;
+use atune::pareto;
+use atune::storage::{OutboxRecord, SnapshotConsistency};
 
 /// Loads the study a read command points at.
 ///
@@ -176,7 +178,7 @@ fn pareto_front_text(front: &[FrozenTrial]) -> String {
         && !front.iter().any(|trial| {
             trial
                 .declared_constraints()
-                .is_some_and(atune::pareto::is_feasible)
+                .is_some_and(pareto::is_feasible)
         });
     let qualifier = if least_violating {
         " (least-violating; no feasible trial)"
@@ -304,8 +306,8 @@ fn objective_cell(trial: &FrozenTrial) -> String {
 /// atomic/no-pending path appends nothing, preserving existing text exactly.
 fn human_output(
     mut output: String,
-    consistency: atune::storage::SnapshotConsistency,
-    pending: &[atune::storage::OutboxRecord],
+    consistency: SnapshotConsistency,
+    pending: &[OutboxRecord],
 ) -> String {
     output.push_str(&summary::observer_status_text(consistency, pending));
     output
@@ -370,6 +372,9 @@ mod tests {
     use atune::trial::{FrozenTrial, TrialRecord, TrialState, TrialTemplate};
 
     use super::human_output;
+    use atune::id::StudyId;
+    use atune::storage::StateBlob;
+    use atune::trial::TrialDelta;
 
     #[test]
     fn human_report_appends_best_effort_and_pending_status() {
@@ -448,17 +453,17 @@ mod tests {
     }
 
     impl Storage for RunSummaryStorageSpy {
-        fn create_study(&self, cfg: StudyConfig) -> atune::Result<atune::id::StudyId> {
+        fn create_study(&self, cfg: StudyConfig) -> atune::Result<StudyId> {
             self.inner.create_study(cfg)
         }
 
-        fn study_config(&self, study: atune::id::StudyId) -> atune::Result<StudyConfig> {
+        fn study_config(&self, study: StudyId) -> atune::Result<StudyConfig> {
             self.inner.study_config(study)
         }
 
         fn create_trial(
             &self,
-            study: atune::id::StudyId,
+            study: StudyId,
             template: Option<TrialTemplate>,
         ) -> atune::Result<TrialRecord> {
             self.inner.create_trial(study, template)
@@ -497,11 +502,11 @@ mod tests {
             self.inner.heartbeat(trial, now_millis)
         }
 
-        fn put_state(&self, scope: Scope, blob: atune::storage::StateBlob) -> atune::Result<()> {
+        fn put_state(&self, scope: Scope, blob: StateBlob) -> atune::Result<()> {
             self.inner.put_state(scope, blob)
         }
 
-        fn get_state(&self, scope: Scope) -> atune::Result<Option<atune::storage::StateBlob>> {
+        fn get_state(&self, scope: Scope) -> atune::Result<Option<StateBlob>> {
             self.inner.get_state(scope)
         }
 
@@ -514,11 +519,7 @@ mod tests {
             self.inner.trial_lifecycle()
         }
 
-        fn sync(
-            &self,
-            study: atune::id::StudyId,
-            cursor: Cursor,
-        ) -> atune::Result<(Vec<atune::trial::TrialDelta>, Cursor)> {
+        fn sync(&self, study: StudyId, cursor: Cursor) -> atune::Result<(Vec<TrialDelta>, Cursor)> {
             self.inner.sync(study, cursor)
         }
 

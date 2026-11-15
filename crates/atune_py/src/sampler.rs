@@ -31,6 +31,16 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::errors::{self, AtuneError};
+use crate::frozen::FrozenTrial;
+use crate::{convert, history};
+use atune_facade::auto_sampler::AutoSamplerSettings;
+use atune_facade::carbs::Carbs;
+use atune_facade::cmaes::Cmaes;
+use atune_facade::gp::GpEi;
+use atune_facade::sampler::QmcSequence;
+use atune_facade::space::{CatChoices, Distribution, ParamSpec, SpacePolicy, SpaceSchema};
+use atune_facade::study::{Direction, StudyConfig};
+use atune_facade::{auto_sampler, sampler};
 
 /// An opaque, immutable handle to a configured core sampler.
 ///
@@ -39,27 +49,24 @@ use crate::errors::{self, AtuneError};
 /// `Arc<dyn Sampler>`, which is `Send + Sync`, so the handle is freely shared.
 #[pyclass(name = "Sampler", frozen, module = "atune.samplers")]
 pub(crate) struct Sampler {
-    inner: Arc<dyn atune_facade::sampler::Sampler>,
-    declared_space: Option<atune_facade::space::SpaceSchema>,
-    directions: Option<Vec<atune_facade::study::Direction>>,
+    inner: Arc<dyn sampler::Sampler>,
+    declared_space: Option<SpaceSchema>,
+    directions: Option<Vec<Direction>>,
 }
 
 impl Sampler {
     /// The wrapped core sampler, cloned (an `Arc` bump).
-    pub(crate) fn inner(&self) -> Arc<dyn atune_facade::sampler::Sampler> {
+    pub(crate) fn inner(&self) -> Arc<dyn sampler::Sampler> {
         Arc::clone(&self.inner)
     }
 
     /// Explicit Auto inputs belong to the study, not only to selection.
-    pub(crate) fn declared_space(&self) -> Option<&atune_facade::space::SpaceSchema> {
+    pub(crate) fn declared_space(&self) -> Option<&SpaceSchema> {
         self.declared_space.as_ref()
     }
 
     /// Refuses a create/load that would silently contradict Auto's inputs.
-    pub(crate) fn validate_config(
-        &self,
-        config: &atune_facade::study::StudyConfig,
-    ) -> PyResult<()> {
+    pub(crate) fn validate_config(&self, config: &StudyConfig) -> PyResult<()> {
         if self
             .directions
             .as_ref()
@@ -190,19 +197,18 @@ pub(crate) fn grid(search_space: &Bound<'_, PyDict>) -> PyResult<Sampler> {
             ))
         })?;
         let typed = choices
-            .map(|choice| crate::convert::categorical_choice(&choice?))
+            .map(|choice| convert::categorical_choice(&choice?))
             .collect::<PyResult<Vec<_>>>()?;
         if typed.is_empty() {
             return Err(AtuneError::new_err(format!(
                 "Grid search space entry `{name}` has no choices to enumerate"
             )));
         }
-        let choices = atune_facade::space::CatChoices::try_new_with_typed_choices(typed)
-            .map_err(errors::err_to_py)?;
-        let dist = atune_facade::space::Distribution::new_with_categorical_choices(choices);
-        specs.push(atune_facade::space::ParamSpec::try_new(name, dist).map_err(errors::err_to_py)?);
+        let choices = CatChoices::try_new_with_typed_choices(typed).map_err(errors::err_to_py)?;
+        let dist = Distribution::new_with_categorical_choices(choices);
+        specs.push(ParamSpec::try_new(name, dist).map_err(errors::err_to_py)?);
     }
-    let space = atune_facade::space::SpaceSchema::try_new(specs).map_err(errors::err_to_py)?;
+    let space = SpaceSchema::try_new(specs).map_err(errors::err_to_py)?;
     Ok(Sampler {
         declared_space: None,
         directions: None,
@@ -318,8 +324,8 @@ pub(crate) fn qmc(
     schema_order: bool,
 ) -> PyResult<Sampler> {
     let sequence = match qmc_type {
-        "sobol" => atune_facade::sampler::QmcSequence::Sobol,
-        "halton" => atune_facade::sampler::QmcSequence::Halton,
+        "sobol" => QmcSequence::Sobol,
+        "halton" => QmcSequence::Halton,
         other => {
             return Err(AtuneError::new_err(format!(
                 "Qmc: qmc_type must be \"sobol\" or \"halton\", got {other:?}"
@@ -536,9 +542,9 @@ pub(crate) fn cmaes(
     with_margin: bool,
     active: bool,
     optuna_init: bool,
-    source_trials: Option<Vec<Bound<'_, crate::frozen::FrozenTrial>>>,
+    source_trials: Option<Vec<Bound<'_, FrozenTrial>>>,
 ) -> PyResult<Sampler> {
-    let mut cmaes = atune_facade::cmaes::Cmaes::new()
+    let mut cmaes = Cmaes::new()
         .with_active(active)
         .with_separable(use_separable_cma)
         .map_err(errors::err_to_py)?
@@ -616,7 +622,7 @@ pub(crate) fn gp_ei(
     multi_objective: bool,
     optuna_search: bool,
 ) -> Sampler {
-    let mut sampler = atune_facade::gp::GpEi::new()
+    let mut sampler = GpEi::new()
         .with_candidates(n_candidates)
         .with_refinement_rounds(refinement_rounds)
         .with_ard(ard)
@@ -655,7 +661,7 @@ pub(crate) fn carbs(
             "Carbs requires a positive finite search_radius and cost_objective 0 or 1",
         ));
     }
-    let mut sampler = atune_facade::carbs::Carbs::new()
+    let mut sampler = Carbs::new()
         .with_candidates(n_candidates)
         .with_search_radius(search_radius)
         .with_cost_objective(cost_objective);
@@ -696,11 +702,11 @@ pub(crate) fn auto(
     directions: Option<Vec<String>>,
     gp_cost_budget: Option<u64>,
 ) -> PyResult<Sampler> {
-    let space = crate::history::space_from_py(search_space)?;
+    let space = history::space_from_py(search_space)?;
     let directions = directions
         .unwrap_or_else(|| vec!["minimize".to_owned()])
         .iter()
-        .map(|direction| crate::convert::direction_from_str(direction))
+        .map(|direction| convert::direction_from_str(direction))
         .collect::<PyResult<Vec<_>>>()?;
     if directions.is_empty() {
         return Err(AtuneError::new_err("directions must not be empty"));
@@ -709,16 +715,16 @@ pub(crate) fn auto(
         atune_facade::Budget::new,
         atune_facade::Budget::new_with_trials,
     );
-    let mut settings = atune_facade::auto_sampler::AutoSamplerSettings::new();
+    let mut settings = AutoSamplerSettings::new();
     if let Some(cost_budget) = gp_cost_budget {
         settings = settings.with_gp_cost_budget(cost_budget);
     }
     Ok(Sampler {
-        inner: atune_facade::auto_sampler::auto_sampler_with(
+        inner: auto_sampler::auto_sampler_with(
             &space,
             &budget,
             &directions,
-            &atune_facade::space::SpacePolicy::new(),
+            &SpacePolicy::new(),
             &settings,
         )
         .map_err(errors::err_to_py)?,

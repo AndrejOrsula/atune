@@ -90,6 +90,10 @@ mod tests {
 
     use super::super::writer::write_rdb;
     use super::{ExportTrial, export_study_rdb};
+    use atune_core::id::{StudyId, TrialId, TrialNumber};
+    use atune_core::space::CatChoices;
+    use std::ffi::OsString;
+    use std::{env, fs};
 
     /// 2021-01-01T00:00:00Z in millis — a fixed, nonzero clock so datetimes are
     /// deterministic and never `NULL`.
@@ -142,7 +146,7 @@ mod tests {
         let _ = ctx.suggest_cat("opt", &["adam", "sgd"]).unwrap();
         // Typed choices export as their scalars.
         let width = Distribution::new_with_categorical_choices(
-            atune_core::space::CatChoices::try_new_with_typed_choices([
+            CatChoices::try_new_with_typed_choices([
                 ("32", CatChoiceValue::I64(32)),
                 ("0.5", CatChoiceValue::F64(0.5)),
             ])
@@ -279,10 +283,10 @@ mod tests {
 
             let (_existing_dir, existing_path) = temp_db(&format!("{tag}_existing"));
             let original = b"preserve existing RDB output";
-            std::fs::write(&existing_path, original).unwrap();
+            fs::write(&existing_path, original).unwrap();
             let error = export_study_rdb(&study, &existing_path).unwrap_err();
             assert_eq!(
-                std::fs::read(&existing_path).unwrap(),
+                fs::read(&existing_path).unwrap(),
                 original,
                 "step {step} refusal must preserve the existing output: {error}"
             );
@@ -293,7 +297,7 @@ mod tests {
     fn rdb_intermediate_step_clamp_collision_refuses_and_preserves_output() {
         let (_dir, path) = temp_db("step_clamp_collision");
         let original = b"preserve existing RDB output";
-        std::fs::write(&path, original).unwrap();
+        fs::write(&path, original).unwrap();
         let study = study_with_intermediate_steps(
             "step-clamp-collision",
             &[i64::MAX as u64, i64::MAX as u64 + 1],
@@ -306,7 +310,7 @@ mod tests {
                 .contains("intermediate step 9223372036854775808"),
             "collision must be refused as an invalid intermediate step: {error}"
         );
-        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 
     #[test]
@@ -484,12 +488,7 @@ mod tests {
         );
         drop(conn);
 
-        let mut forged = FrozenTrial::new(
-            atune_core::id::TrialId::new(1),
-            atune_core::id::TrialNumber::new(0),
-            atune_core::id::StudyId::new(0),
-            0,
-        );
+        let mut forged = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), StudyId::new(0), 0);
         forged
             .user_attrs
             .insert("atune:error".into(), serde_json::json!("spoofed"));
@@ -513,14 +512,9 @@ mod tests {
     fn invalid_attrs_leave_existing_rdb_output_intact() {
         let (_dir, path) = temp_db("attrs-existing");
         let original = b"keep this database";
-        std::fs::write(&path, original).unwrap();
+        fs::write(&path, original).unwrap();
 
-        let mut forged = FrozenTrial::new(
-            atune_core::id::TrialId::new(1),
-            atune_core::id::TrialNumber::new(0),
-            atune_core::id::StudyId::new(0),
-            0,
-        );
+        let mut forged = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), StudyId::new(0), 0);
         forged
             .user_attrs
             .insert("atune:invalid".into(), serde_json::json!(true));
@@ -533,7 +527,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, atune_core::Error::Conflict(_)));
-        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 
     #[test]
@@ -648,8 +642,8 @@ mod tests {
     }
 
     /// Requires the same pinned interpreter as the CLI round-trip gate.
-    fn pinned_python() -> std::ffi::OsString {
-        let python = std::env::var_os("ATUNE_OPTUNA_PYTHON").unwrap_or_else(|| "python3".into());
+    fn pinned_python() -> OsString {
+        let python = env::var_os("ATUNE_OPTUNA_PYTHON").unwrap_or_else(|| "python3".into());
         let output = Command::new(&python)
             .args(["-c", "import optuna; assert optuna.__version__ == '5.0.0', optuna.__version__; print(optuna.__version__)"])
             .output().expect("run pinned Optuna interpreter");

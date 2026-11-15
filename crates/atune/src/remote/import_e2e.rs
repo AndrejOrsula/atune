@@ -3,21 +3,26 @@ use super::server::{EmbeddedServer, ServeConfig};
 use super::wire::{
     AtomicImportV1Request, AtomicImportV1Response, MAX_FRAME_BYTES, Request, RequestEnvelope,
 };
+#[cfg(feature = "sqlite")]
+use crate::sqlite::SqliteStorage;
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId};
 use atune_core::space::{Distribution, ParamValue};
 use atune_core::storage::{
-    Cursor, ImportBatch, ImportOutcome, ImportStudy, ImportTrial, ImportTrialOutcome, MemStorage,
-    ParamWrite, Scope, StateBlob, Storage,
+    Cursor, FinalizationAcquireRequest, ImportBatch, ImportOutcome, ImportStudy, ImportTrial,
+    ImportTrialOutcome, JournalStorage, MemStorage, OutboxRecord, ParamWrite, Scope, StateBlob,
+    Storage, StudySummary,
 };
-use atune_core::study::StudyConfig;
+use atune_core::study::{Direction, StudyConfig};
 use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
 use std::collections::BTreeMap;
 use std::io::{self, BufReader, ErrorKind, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+use std::{env, fs, process, time};
 
 const PROXY_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const PROXY_ACCEPT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -420,7 +425,7 @@ fn remote_batch_preflight_rejects_reserved_attrs_without_publication() {
     assert!(matches!(error, Error::Conflict(_)), "{error:?}");
     assert_eq!(
         backend.study_catalog().unwrap().list_studies().unwrap(),
-        [] as [atune_core::storage::StudySummary; 0]
+        [] as [StudySummary; 0]
     );
     drop(remote);
     drop(server);
@@ -478,7 +483,7 @@ fn disconnect_after_staging_releases_session_without_backend_writes() {
     );
     assert_eq!(
         backend.study_catalog().unwrap().list_studies().unwrap(),
-        [] as [atune_core::storage::StudySummary; 0]
+        [] as [StudySummary; 0]
     );
     drop(next);
     drop(server);
@@ -516,7 +521,7 @@ fn expired_remote_session_fails_at_dispatch_before_any_write() {
     );
     assert_eq!(
         backend.study_catalog().unwrap().list_studies().unwrap(),
-        [] as [atune_core::storage::StudySummary; 0]
+        [] as [StudySummary; 0]
     );
     let AtomicImportV1Response::Session(replacement) = remote
         .atomic_import_test_call(AtomicImportV1Request::Begin {
@@ -563,7 +568,7 @@ fn wrong_connection_cannot_add_to_another_owners_import_session() {
     assert!(matches!(error, Error::Conflict(_)), "{error:?}");
     assert_eq!(
         backend.study_catalog().unwrap().list_studies().unwrap(),
-        [] as [atune_core::storage::StudySummary; 0]
+        [] as [StudySummary; 0]
     );
 
     owner
@@ -711,30 +716,28 @@ fn pruned_values_round_trip_remote_v2_memory() {
 #[cfg(feature = "sqlite")]
 #[test]
 fn pruned_values_round_trip_remote_v2_sqlite() {
-    assert_pruned_values_round_trip(&Arc::new(
-        crate::sqlite::SqliteStorage::try_new_in_memory().unwrap(),
-    ));
+    assert_pruned_values_round_trip(&Arc::new(SqliteStorage::try_new_in_memory().unwrap()));
 }
 
 #[test]
 fn pruned_values_round_trip_remote_v2_journal() {
-    struct Scratch(std::path::PathBuf);
+    struct Scratch(PathBuf);
     impl Drop for Scratch {
         fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
+            fs::remove_dir_all(&self.0).unwrap();
         }
     }
-    let path = std::env::temp_dir().join(format!(
+    let path = env::temp_dir().join(format!(
         "atune-remote-pruned-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        process::id(),
+        SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
-    std::fs::create_dir(&path).unwrap();
+    fs::create_dir(&path).unwrap();
     let scratch = Scratch(path);
-    let backend = atune_core::storage::JournalStorage::try_new(scratch.0.join("journal")).unwrap();
+    let backend = JournalStorage::try_new(scratch.0.join("journal")).unwrap();
     assert_pruned_values_round_trip(&Arc::new(backend));
 }
 
@@ -744,10 +747,7 @@ fn assert_pruned_values_round_trip<S: Storage + 'static>(backend: &Arc<S>) {
     let mut source_study = study("pruned-v2");
     source_study.config = source_study
         .config
-        .with_directions([
-            atune_core::study::Direction::Minimize,
-            atune_core::study::Direction::Maximize,
-        ])
+        .with_directions([Direction::Minimize, Direction::Maximize])
         .unwrap();
     let plain = trial(0, ImportOutcome::Pruned(Some(vec![0.7, 3.0])));
     let mut reported = plain.clone();
@@ -817,7 +817,7 @@ fn lifecycle_refuses_pruned_values_before_terminal_mutation() {
         .expect_err("V4 intent cannot preserve values");
     assert!(matches!(error, Error::Unsupported(_)), "{error:?}");
     let owner = lifecycle
-        .acquire_finalization(atune_core::storage::FinalizationAcquireRequest::new(study))
+        .acquire_finalization(FinalizationAcquireRequest::new(study))
         .unwrap();
     let error = lifecycle
         .terminal_with_intent_owned(owner, request(), FinalizationIntent::new())
@@ -926,7 +926,7 @@ fn pruned_values_count_toward_remote_staging_budget() {
     let mut source = study("staging-vector-budget");
     source.config = source
         .config
-        .with_directions(vec![atune_core::study::Direction::Minimize; 256])
+        .with_directions(vec![Direction::Minimize; 256])
         .unwrap();
     let batch = ImportBatch {
         studies: vec![source],
@@ -1055,9 +1055,8 @@ fn remote_outbox_reads_project_value_bearing_pruned_terminals() {
     let lifecycle = remote.trial_lifecycle().unwrap();
     // V4 has no pruned payload: every outbox read still answers, reporting the
     // terminal as plain `Pruned`, so a remote drainer is never wedged.
-    let projected = |record: Option<atune_core::storage::OutboxRecord>| {
-        record.map(|record| (record.key, record.terminal))
-    };
+    let projected =
+        |record: Option<OutboxRecord>| record.map(|record| (record.key, record.terminal));
     let expected = Some((key, TerminalOutcome::Pruned(None)));
     assert_eq!(projected(lifecycle.get_outbox(key).unwrap()), expected);
     assert_eq!(

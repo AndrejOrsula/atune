@@ -10,23 +10,36 @@
 //! [loss rule](super::renewer#the-loss-rule), so one trial's refusal never
 //! touches another's lease.
 //!
-//! Per lease the discipline is the renewer's. [`LeaseRenewal::stop`] waits
-//! for a batch in flight, so no renewal of that lease runs after it returns,
-//! and the answer that batch brings still applies; a replacement registration
-//! continues the stopped one's grace window; a worker panic marks every
-//! lease it renews lost without running its `on_lost`. The worker exits once
-//! no lease is registered, and the next registration starts a fresh one.
+//! With healthy bookkeeping, [`LeaseRenewal::stop`] waits for settlement of
+//! a batch in flight, applies its answer, and prevents subsequent renewal of
+//! that lease. A replacement registration continues the stopped one's grace
+//! window. A worker panic marks every registered lease lost without
+//! running its `on_lost`; the worker exits once no lease is registered, and
+//! the next registration starts a fresh one.
+//!
+//! Poison makes bookkeeping terminal and stopping best-effort: the lease is
+//! treated as lost, but an already-started renewal or settlement, including
+//! an unpoisoned `on_lost` callback, can outlive the call. Dropping the hub may
+//! detach rather than join the worker. Backend token fencing remains necessary.
 
 use super::renewer::{GraceWindow, Renewal, Verdict};
 use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::storage::{LeaseObservation, RenewRequest, TrialOwnerToken};
 use crate::telemetry::OperationId;
+use core::{fmt, result};
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, WaitTimeoutResult};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use std::{io, thread};
+
+/// How often a stop waiting on a batch in flight rechecks poison, which
+/// notifies no condvar.
+const POISON_POLL: Duration = Duration::from_millis(100);
 
 /// The batched backend renewal a handle's worker calls once per tick.
 pub(crate) type BatchRenew =
@@ -35,13 +48,13 @@ pub(crate) type BatchRenew =
 /// Turns one lease's answer, from a batch that took `latency`, into an
 /// attempt outcome, recording its telemetry.
 pub(crate) type Classify =
-    fn(TrialOwnerToken, OperationId, Duration, core::result::Result<(), &Error>) -> Renewal;
+    fn(TrialOwnerToken, OperationId, Duration, result::Result<(), &Error>) -> Renewal;
 
 #[cfg(test)]
 std::thread_local! {
     /// Fails this thread's next worker start, as an exhausted thread limit
     /// would.
-    static FAIL_NEXT_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_NEXT_SPAWN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Makes this thread's next worker start fail.
@@ -50,10 +63,14 @@ pub(crate) fn fail_next_spawn() {
     FAIL_NEXT_SPAWN.set(true);
 }
 
-/// Locks `mutex`, recovering a poisoned guard: the bookkeeping below stays
-/// consistent at every unlock, and a worker panic is handled by its guard.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+/// Locks `mutex` only while it is healthy.
+fn lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    mutex.lock().ok()
+}
+
+/// The registration error for terminal renewal bookkeeping.
+fn poisoned_renewals() -> io::Error {
+    io::Error::other("trial lease renewal bookkeeping is poisoned")
 }
 
 /// A handle's one renewal worker and the leases it renews.
@@ -62,13 +79,26 @@ pub(crate) struct LeaseRenewals {
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
-impl core::fmt::Debug for LeaseRenewals {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let leases = lock(&self.shared.leases);
-        f.debug_struct("LeaseRenewals")
-            .field("leases", &leases.live.len())
-            .field("worker_running", &leases.worker_running)
-            .finish_non_exhaustive()
+impl fmt::Debug for LeaseRenewals {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("LeaseRenewals");
+        match lock(&self.shared.leases) {
+            Some(leases) => {
+                debug
+                    .field("leases", &leases.live.len())
+                    .field("worker_running", &leases.worker_running);
+            }
+            None => {
+                debug.field("leases", &"poisoned");
+            }
+        }
+        if self.worker.is_poisoned() {
+            debug.field("worker", &"poisoned");
+        }
+        if self.shared.broken.load(Ordering::SeqCst) {
+            debug.field("broken", &true);
+        }
+        debug.finish_non_exhaustive()
     }
 }
 
@@ -82,6 +112,8 @@ struct Shared {
     leases: Mutex<Leases>,
     /// Signalled when a batch settles, a lease leaves, or the hub shuts down.
     changed: Condvar,
+    /// Terminal bookkeeping failure, observable without reading `leases`.
+    broken: AtomicBool,
 }
 
 /// The registered leases and the worker's state, under one lock.
@@ -110,7 +142,7 @@ struct Lease {
 
 impl Lease {
     /// Applies one attempt's outcome under the loss rule; a lost lease runs
-    /// its `on_lost` once.
+    /// its `on_lost` once if the callback mutex is healthy.
     fn settle(&self, outcome: Renewal, grace: Duration) {
         let verdict = self
             .window
@@ -121,7 +153,7 @@ impl Lease {
         self.fenced
             .fetch_or(verdict == Verdict::Fenced, Ordering::SeqCst);
         self.lost.store(true, Ordering::SeqCst);
-        let on_lost = lock(&self.on_lost).take();
+        let on_lost = lock(&self.on_lost).and_then(|mut on_lost| on_lost.take());
         if let Some(on_lost) = on_lost {
             on_lost();
         }
@@ -130,6 +162,7 @@ impl Lease {
 
 /// Marks every registered lease lost if the worker unwinds, without running
 /// any `on_lost`, and releases a [`LeaseRenewal::stop`] waiting on the batch.
+/// Poison instead publishes terminal loss without accessing the registry.
 struct WorkerGuard<'shared> {
     shared: &'shared Shared,
     armed: bool,
@@ -140,7 +173,9 @@ impl Drop for WorkerGuard<'_> {
         if !self.armed {
             return;
         }
-        let mut leases = lock(&self.shared.leases);
+        let Some(mut leases) = self.shared.leases() else {
+            return;
+        };
         for lease in leases.live.values() {
             lease.lost.store(true, Ordering::SeqCst);
         }
@@ -152,7 +187,46 @@ impl Drop for WorkerGuard<'_> {
 }
 
 impl Shared {
-    /// The worker: one batch per tick until no lease is left.
+    /// Whether bookkeeping is terminal, without accessing protected data.
+    fn is_broken(&self) -> bool {
+        self.broken.load(Ordering::SeqCst) || self.leases.is_poisoned()
+    }
+
+    /// Publishes terminal failure without needing the bookkeeping mutex.
+    fn break_worker(&self) {
+        self.broken.store(true, Ordering::SeqCst);
+        self.changed.notify_all();
+    }
+
+    /// The lease bookkeeping while it is healthy; `None` once it is terminal,
+    /// with that failure published to every waiter.
+    fn leases(&self) -> Option<MutexGuard<'_, Leases>> {
+        let leases = if self.broken.load(Ordering::SeqCst) {
+            None
+        } else {
+            lock(&self.leases)
+        };
+        if leases.is_none() {
+            self.break_worker();
+        }
+        leases
+    }
+
+    /// `leases` back from a wait on `changed`, while bookkeeping is healthy.
+    fn rewait<'shared>(
+        &self,
+        waited: LockResult<(MutexGuard<'shared, Leases>, WaitTimeoutResult)>,
+    ) -> Option<MutexGuard<'shared, Leases>> {
+        match waited {
+            Ok((leases, _)) if !self.broken.load(Ordering::SeqCst) => Some(leases),
+            _ => {
+                self.break_worker();
+                None
+            }
+        }
+    }
+
+    /// The worker: one batch per tick until no lease is left or bookkeeping fails.
     fn run(&self) {
         let mut guard = WorkerGuard {
             shared: self,
@@ -160,7 +234,9 @@ impl Shared {
         };
         while let Some(batch) = self.next_batch() {
             self.renew_all(&batch);
-            let mut leases = lock(&self.leases);
+            let Some(mut leases) = self.leases() else {
+                return;
+            };
             leases
                 .live
                 .retain(|_, lease| !lease.lost.load(Ordering::SeqCst));
@@ -170,11 +246,11 @@ impl Shared {
         guard.armed = false;
     }
 
-    /// Waits one interval, then snapshots the live leases as the next batch;
-    /// `None`, with the worker marked stopped, once none is left.
+    /// Waits one interval, then snapshots the live leases as the next batch.
+    /// Returns `None` on shutdown, an empty registry, or terminal bookkeeping.
     fn next_batch(&self) -> Option<Vec<Arc<Lease>>> {
         let deadline = Instant::now() + self.interval;
-        let mut leases = lock(&self.leases);
+        let mut leases = self.leases()?;
         loop {
             if leases.shutdown || leases.live.is_empty() {
                 leases.worker_running = false;
@@ -183,11 +259,7 @@ impl Shared {
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
-            leases = self
-                .changed
-                .wait_timeout(leases, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            leases = self.rewait(self.changed.wait_timeout(leases, left))?;
         }
         leases.in_flight = true;
         Some(leases.live.values().cloned().collect())
@@ -245,6 +317,7 @@ impl LeaseRenewals {
                 grace,
                 leases: Mutex::new(Leases::default()),
                 changed: Condvar::new(),
+                broken: AtomicBool::new(false),
             }),
             worker: Mutex::new(None),
         }
@@ -252,20 +325,21 @@ impl LeaseRenewals {
 
     /// Registers `token` for renewal from the next tick on, measuring its
     /// grace window from `window` when it replaces a stopped registration
-    /// and invokes `on_lost` once, on the worker, when the loss rule marks
-    /// the lease lost.
+    /// and, with a healthy callback mutex, invokes `on_lost` once on the worker,
+    /// when the loss rule marks the lease lost.
     ///
     /// # Errors
     ///
-    /// The I/O error of a worker thread that could not be started; nothing
-    /// stays registered then.
+    /// A worker-start I/O error, or terminal poisoned bookkeeping.
+    /// Poisoned bookkeeping is never inspected or repaired. A failed start
+    /// leaves nothing registered if bookkeeping remains healthy.
     pub(crate) fn register(
         &self,
         token: TrialOwnerToken,
         operation: OperationId,
         window: Option<GraceWindow>,
         on_lost: impl FnOnce() + Send + 'static,
-    ) -> std::io::Result<LeaseRenewal> {
+    ) -> io::Result<LeaseRenewal> {
         let lease = Arc::new(Lease {
             name: format!("atune-trial-lease-{}", token.trial_id().get()),
             token,
@@ -275,8 +349,13 @@ impl LeaseRenewals {
             fenced: AtomicBool::new(false),
             on_lost: Mutex::new(Some(Box::new(on_lost))),
         });
-        let mut worker = lock(&self.worker);
-        let mut leases = lock(&self.shared.leases);
+        let Some(mut worker) = lock(&self.worker) else {
+            self.shared.break_worker();
+            return Err(poisoned_renewals());
+        };
+        let Some(mut leases) = self.shared.leases() else {
+            return Err(poisoned_renewals());
+        };
         let key = leases.next_key;
         leases.next_key += 1;
         leases.live.insert(key, Arc::clone(&lease));
@@ -284,9 +363,10 @@ impl LeaseRenewals {
         leases.worker_running = true;
         drop(leases);
         if start && let Err(error) = self.start_worker(&mut worker) {
-            let mut leases = lock(&self.shared.leases);
-            leases.live.remove(&key);
-            leases.worker_running = false;
+            if let Some(mut leases) = self.shared.leases() {
+                leases.live.remove(&key);
+                leases.worker_running = false;
+            }
             return Err(error);
         }
         Ok(LeaseRenewal {
@@ -298,18 +378,18 @@ impl LeaseRenewals {
     }
 
     /// Joins the worker that last exited and starts a fresh one.
-    fn start_worker(&self, worker: &mut Option<JoinHandle<()>>) -> std::io::Result<()> {
+    fn start_worker(&self, worker: &mut Option<JoinHandle<()>>) -> io::Result<()> {
         if let Some(exited) = worker.take() {
             // A worker that panicked already marked its leases lost.
             let _ = exited.join();
         }
         #[cfg(test)]
         if FAIL_NEXT_SPAWN.replace(false) {
-            return Err(std::io::Error::other("injected worker start failure"));
+            return Err(io::Error::other("injected worker start failure"));
         }
         let shared = Arc::clone(&self.shared);
         *worker = Some(
-            std::thread::Builder::new()
+            thread::Builder::new()
                 .name("atune-trial-leases".into())
                 .spawn(move || shared.run())?,
         );
@@ -319,14 +399,19 @@ impl LeaseRenewals {
 
 impl Drop for LeaseRenewals {
     fn drop(&mut self) {
-        lock(&self.shared.leases).shutdown = true;
+        let Some(mut leases) = self.shared.leases() else {
+            return;
+        };
+        leases.shutdown = true;
+        drop(leases);
         self.shared.changed.notify_all();
-        let worker = self
-            .worker
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(worker) = worker {
+        let Ok(worker) = self.worker.get_mut() else {
+            self.shared.break_worker();
+            return;
+        };
+        if let Some(worker) = worker.take()
+            && !self.shared.is_broken()
+        {
             let _ = worker.join();
         }
     }
@@ -340,8 +425,8 @@ pub(crate) struct LeaseRenewal {
     registered: bool,
 }
 
-impl core::fmt::Debug for LeaseRenewal {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Debug for LeaseRenewal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LeaseRenewal")
             .field("trial", &self.lease.token.trial_id())
             .field("lost", &self.is_lost())
@@ -358,9 +443,9 @@ impl LeaseRenewal {
         self.lease.window.clone()
     }
 
-    /// Whether the lease was marked lost.
+    /// Whether the lease was marked lost or its renewal bookkeeping is terminal.
     pub(crate) fn is_lost(&self) -> bool {
-        self.lease.lost.load(Ordering::SeqCst)
+        self.lease.lost.load(Ordering::SeqCst) || self.shared.is_broken()
     }
 
     /// Whether the backend proved the lease fenced by another owner, as
@@ -381,22 +466,31 @@ impl LeaseRenewal {
         self.lease.lost.store(true, Ordering::SeqCst);
     }
 
-    /// Leaves the batch and waits for a batch in flight to settle, so no
-    /// renewal of this lease runs after this returns. Idempotent.
+    /// Leaves the batch and, with healthy bookkeeping, waits for settlement so
+    /// no renewal of this lease runs after this returns. Idempotent.
+    ///
+    /// On poisoned bookkeeping, marks the lease lost and returns without
+    /// waiting. A renewal or settlement already in progress may outlive this call.
     pub(crate) fn stop(&mut self) {
         if !self.registered {
             return;
         }
         self.registered = false;
-        let mut leases = lock(&self.shared.leases);
+        let Some(mut leases) = self.shared.leases() else {
+            self.mark_lost();
+            return;
+        };
         leases.live.remove(&self.key);
         self.shared.changed.notify_all();
         while leases.in_flight {
-            leases = self
-                .shared
-                .changed
-                .wait(leases)
-                .unwrap_or_else(PoisonError::into_inner);
+            // Poison notifies no condvar, so a timed wait rechecks it while the
+            // backend has not settled the batch.
+            let waited = self.shared.changed.wait_timeout(leases, POISON_POLL);
+            let Some(next) = self.shared.rewait(waited) else {
+                self.mark_lost();
+                return;
+            };
+            leases = next;
         }
     }
 }
@@ -417,8 +511,10 @@ mod tests {
     use crate::study::renewer::Renewal;
     use crate::telemetry::OperationId;
     use crate::trial::TrialState;
+    use core::result;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
     use std::time::{Duration, Instant};
 
     const TICK: Duration = Duration::from_millis(1);
@@ -431,7 +527,7 @@ mod tests {
         _token: TrialOwnerToken,
         _operation: OperationId,
         _latency: Duration,
-        answer: core::result::Result<(), &Error>,
+        answer: result::Result<(), &Error>,
     ) -> Renewal {
         match answer {
             Ok(()) => Renewal::Renewed,
@@ -511,7 +607,7 @@ mod tests {
         let deadline = Instant::now() + DIAGNOSTIC;
         while !done() {
             assert!(Instant::now() < deadline, "diagnostic timeout: {what}");
-            std::thread::yield_now();
+            thread::yield_now();
         }
     }
 
@@ -651,7 +747,7 @@ mod tests {
         let mut lease = register(&hub, 1, &Arc::new(AtomicUsize::new(0)));
         entry.recv_timeout(DIAGNOSTIC).unwrap();
 
-        let stopper = std::thread::spawn(move || {
+        let stopper = thread::spawn(move || {
             lease.stop();
             lease.is_fenced()
         });
@@ -738,7 +834,7 @@ mod tests {
         wait_for_batch(&seen, |_| true);
         first.stop();
         let window = first.grace_window();
-        std::thread::sleep(grace * 2);
+        thread::sleep(grace * 2);
         failing.store(true, Ordering::SeqCst);
         while seen.try_recv().is_ok() {}
 
@@ -789,6 +885,51 @@ mod tests {
             seen.try_recv(),
             Err(mpsc::TryRecvError::Disconnected),
             "the worker outlived its hub"
+        );
+    }
+
+    /// Poison is terminal inferred loss, never permission to read the
+    /// registry through it.
+    #[test]
+    fn a_poisoned_registry_loses_leases_without_reading_it() {
+        let (renew, _seen) = answering(|request| Ok(observation(request)));
+        let hub = LeaseRenewals::new(Arc::new(ManualClock::new(0)), NEVER, NEVER, renew, classify);
+        let lost_calls = Arc::new(AtomicUsize::new(0));
+        let mut lease = register(&hub, 1, &lost_calls);
+
+        thread::scope(|scope| {
+            let shared = &hub.shared;
+            let poisoner = scope.spawn(move || {
+                let _guard = shared.leases.lock().unwrap();
+                panic!("injected registry poison");
+            });
+            assert!(poisoner.join().is_err(), "the poisoner panics");
+        });
+
+        assert!(
+            lease.is_lost(),
+            "poison must be observable as inferred loss"
+        );
+        assert!(
+            !lease.is_fenced(),
+            "poison proves nothing about the backend"
+        );
+        assert!(format!("{hub:?}").contains("poisoned"), "{hub:?}");
+        assert!(
+            hub.register(token(2), OperationId::NONE, None, || {})
+                .is_err(),
+            "a poisoned registry refuses new leases"
+        );
+        assert!(
+            format!("{hub:?}").contains("broken: true"),
+            "the refusal publishes terminal failure: {hub:?}"
+        );
+        lease.stop();
+        assert!(!lease.is_running(), "a stopped lease no longer runs");
+        assert_eq!(
+            lost_calls.load(Ordering::SeqCst),
+            0,
+            "no callback ran through poison"
         );
     }
 }

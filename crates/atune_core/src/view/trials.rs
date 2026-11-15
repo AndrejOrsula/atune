@@ -13,8 +13,8 @@ use crate::space::{Distribution, ParamValue};
 use crate::trial::{FrozenTrial, TrialState};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
-use std::fmt;
 use std::sync::{Arc, OnceLock};
+use std::{cmp, fmt, iter, mem, slice};
 
 type Link = Option<Arc<Node>>;
 type Intersection = Option<Arc<BTreeMap<String, Distribution>>>;
@@ -217,12 +217,12 @@ fn insert(link: &mut Link, key: TrialNumber, trial: FrozenTrial) -> Option<Arc<F
     };
     let node = Arc::make_mut(&mut root);
     let replaced = match key.cmp(&node.key) {
-        std::cmp::Ordering::Less => insert(&mut node.left, key, trial),
-        std::cmp::Ordering::Greater => insert(&mut node.right, key, trial),
-        std::cmp::Ordering::Equal => {
+        cmp::Ordering::Less => insert(&mut node.left, key, trial),
+        cmp::Ordering::Greater => insert(&mut node.right, key, trial),
+        cmp::Ordering::Equal => {
             let replacement = Node::new(key, trial);
             node.own = replacement.own;
-            Some(std::mem::replace(&mut node.trial, replacement.trial))
+            Some(mem::replace(&mut node.trial, replacement.trial))
         }
     };
     node.refresh();
@@ -291,9 +291,9 @@ impl Trials {
         let mut node = self.root.as_deref();
         while let Some(current) = node {
             match key.cmp(&current.key) {
-                std::cmp::Ordering::Less => node = current.left.as_deref(),
-                std::cmp::Ordering::Greater => node = current.right.as_deref(),
-                std::cmp::Ordering::Equal => return Some(&current.trial),
+                cmp::Ordering::Less => node = current.left.as_deref(),
+                cmp::Ordering::Greater => node = current.right.as_deref(),
+                cmp::Ordering::Equal => return Some(&current.trial),
             }
         }
         None
@@ -365,8 +365,8 @@ impl Trials {
         if let Some(root) = self.root.as_deref() {
             stack.push((root, false));
         }
-        let mut block: Option<std::slice::Iter<'a, ScalarEntry>> = None;
-        std::iter::from_fn(move || {
+        let mut block: Option<slice::Iter<'a, ScalarEntry>> = None;
+        iter::from_fn(move || {
             loop {
                 if let Some(rows) = &mut block {
                     if let Some(entry) = rows.next() {
@@ -494,7 +494,10 @@ impl<'de> Deserialize<'de> for Trials {
 mod tests {
     use super::*;
     use crate::id::{StudyId, TrialId};
+    use crate::space::Assignment;
     use std::collections::BTreeSet;
+    use std::ops::Bound;
+    use std::ptr;
 
     fn verify(link: &Link) -> (usize, usize) {
         let Some(node) = link else { return (0, 0) };
@@ -561,7 +564,7 @@ mod tests {
             assert_eq!(
                 trials.values_after(probe).collect::<Vec<_>>(),
                 reference
-                    .range((std::ops::Bound::Excluded(probe), std::ops::Bound::Unbounded))
+                    .range((Bound::Excluded(probe), Bound::Unbounded))
                     .map(|(_, trial)| trial)
                     .collect::<Vec<_>>()
             );
@@ -597,7 +600,7 @@ mod tests {
                 if index % 2 == 0 {
                     // Alternate a single-float cached row and a multi-param
                     // fallback across replacements of the same key.
-                    record.params = crate::space::Assignment::new();
+                    record.params = Assignment::new();
                     record.params.insert(
                         "x",
                         ParamValue::F64(f64::from(u32::try_from(index).unwrap())),
@@ -653,7 +656,7 @@ mod tests {
                 for (key, trial) in &reference {
                     assert_eq!(trials.get(*key), Some(trial));
                     if *key != TrialNumber::new(raw) {
-                        assert!(std::ptr::eq(
+                        assert!(ptr::eq(
                             trials.get(*key).unwrap(),
                             snapshot.get(*key).unwrap()
                         ));

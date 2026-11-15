@@ -2,13 +2,12 @@
 //! heatmap with its hover readout and brush, the model map, the chart, and
 //! the policy replay.
 
-use atune_gui::EguiCharts as _;
+use atune_gui::EguiChartsExt as _;
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Stroke, pos2};
 
-use super::paint;
 use super::{
     BEST, Colors, NEWEST, POLICY_HOLD, POLICY_RATE, Replay, Session, TITLE_HEIGHT, TPE_GOOD,
-    UNIT_UV, compact,
+    UNIT_UV, compact, paint,
 };
 use crate::belief::{self, ModelMap};
 use crate::cartpole;
@@ -17,6 +16,7 @@ use crate::controller::SamplerChoice;
 use crate::heatmap::{self, Ramp};
 use crate::landscape::{BrushKind, MAX_STROKE};
 use crate::problem::Problem;
+use core::mem;
 
 impl Session {
     /// The function panel: heatmap, trials, overlays, brush and hover.
@@ -261,7 +261,13 @@ impl Session {
             self.model.hover.reading = prediction;
             let line = prediction.map_or_else(
                 || "model: …".to_owned(),
-                |(mean, sd)| format!("model: {} ± {}", compact(mean), compact(sd)),
+                |prediction| {
+                    format!(
+                        "model: {} ± {}",
+                        compact(prediction.mean),
+                        compact(prediction.deviation)
+                    )
+                },
             );
             if self.model.picture.is_none() {
                 ui.ctx().request_repaint();
@@ -506,7 +512,7 @@ impl Session {
     }
 
     pub(super) fn finish_stroke(&mut self, kind: BrushKind) {
-        let points = core::mem::take(&mut self.stroke);
+        let points = mem::take(&mut self.stroke);
         if points.is_empty() {
             return;
         }

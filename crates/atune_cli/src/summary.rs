@@ -34,13 +34,15 @@ pub(crate) use study_summary::StudySummary;
 )]
 mod tests {
     use super::StudySummary;
-    use atune::id::{StudyId, TrialId, TrialNumber};
+    use atune::id::{StudyId, TrialId, TrialNumber, WorkerId};
+    use atune::space::Distribution;
     use atune::storage::{
-        FinalizationIntent, OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord,
+        FinalizationIntent, MemStorage, OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord,
         SnapshotConsistency, TerminalOutcome,
     };
     use atune::study::{Direction, StudyConfig, StudyReader, StudyView};
     use atune::trial::{FrozenTrial, TrialState};
+    use std::iter;
 
     const STUDY: StudyId = StudyId::new(0);
 
@@ -217,7 +219,7 @@ mod tests {
 
     #[test]
     fn observer_status_names_best_effort_and_pending_effects() {
-        let key = OutboxKey::new(TrialId::new(1), atune::id::WorkerId::new(7), 3);
+        let key = OutboxKey::new(TrialId::new(1), WorkerId::new(7), 3);
         let record = OutboxRecord {
             key,
             terminal: TerminalOutcome::Complete(vec![1.0]),
@@ -334,7 +336,7 @@ mod tests {
 
         let schema = SpaceSchema::try_new([ParamSpec::try_new(
             "x",
-            atune::space::Distribution::try_new_with_float(0.0, 100.0).unwrap(),
+            Distribution::try_new_with_float(0.0, 100.0).unwrap(),
         )
         .unwrap()])
         .unwrap();
@@ -344,7 +346,7 @@ mod tests {
                     .insert("x", Open::new_with_linear(0.0..=100.0).up())
                     .unwrap(),
             )
-            .storage(Arc::new(atune::storage::MemStorage::new()))
+            .storage(Arc::new(MemStorage::new()))
             .create(
                 StudyConfig::new("top-growth")
                     .with_seed(11)
@@ -384,7 +386,7 @@ mod tests {
         );
 
         let closed = atune::Study::builder()
-            .storage(Arc::new(atune::storage::MemStorage::new()))
+            .storage(Arc::new(MemStorage::new()))
             .create(StudyConfig::new("top-closed").with_seed(11))
             .unwrap();
         let summary = StudySummary::from_study(&closed).unwrap();
@@ -400,7 +402,7 @@ mod tests {
 
         let schema = SpaceSchema::try_new([ParamSpec::try_new(
             "configured",
-            atune::space::Distribution::try_new_with_float(0.0, 100.0).unwrap(),
+            Distribution::try_new_with_float(0.0, 100.0).unwrap(),
         )
         .unwrap()])
         .unwrap();
@@ -429,7 +431,7 @@ mod tests {
         // `param_order` construction.
         for value in [99.5, 99.6, 99.7, 99.8]
             .into_iter()
-            .chain(std::iter::repeat_n(50.0, 12))
+            .chain(iter::repeat_n(50.0, 12))
         {
             let mut assignment = Assignment::new();
             assignment.insert("late", ParamValue::F64(value));

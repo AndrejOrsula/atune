@@ -38,6 +38,7 @@ use atune::diagnose::{self, Diagnosis, Finding, Unchecked};
 use crate::cli::{DoctorArgs, OutputFormat, SamplerChoiceKind};
 use crate::common::{self, CliResult};
 use crate::summary;
+use std::process;
 
 /// Runs `atune doctor`.
 ///
@@ -80,7 +81,7 @@ pub(crate) fn doctor(args: &DoctorArgs) -> CliResult<()> {
         {
             return Err(error.into());
         }
-        std::process::exit(3);
+        process::exit(3);
     }
     Ok(())
 }

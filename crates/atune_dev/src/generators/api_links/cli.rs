@@ -1,7 +1,7 @@
 //! The CLI half: every command in clap's tree, pointed at its `toc` slug.
 
 use crate::error::Result;
-use clap::{Command, CommandFactory};
+use clap::Command;
 use std::collections::BTreeMap;
 
 /// The mkdocs page carrying the CLI reference.
@@ -16,6 +16,7 @@ const SYNTHETIC_SUBCOMMAND: &str = "help";
 /// generator's own ``## `atune run` `` heading: a backtick is not a word
 /// character, so the slug is the command with its spaces hyphenated.
 pub(super) fn cli_symbols() -> Result<BTreeMap<String, String>> {
+    use clap::CommandFactory as _;
     let mut command = atune_cli::Cli::command();
     // Populates the synthesised subcommands and display names; without it the
     // getters describe a half-built command.

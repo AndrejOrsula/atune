@@ -31,7 +31,9 @@
 //! competitor set a scheduler sees at each decision point knowable, and the
 //! whole scenario hand-verifiable.
 
+use crate::synthetic;
 use crate::synthetic::LabeledCurve;
+use atune_core::clock::ManualClock;
 use atune_core::objective::{Outcome, TrialCtx};
 use atune_core::scheduler::Scheduler;
 use atune_core::study::{Budget, Direction, Study, StudyConfig};
@@ -162,7 +164,7 @@ pub fn run(
         .with_seed(seed)
         .with_directions([direction])?;
     let study = Study::builder()
-        .clock(Arc::new(atune_core::clock::ManualClock::new(0)))
+        .clock(Arc::new(ManualClock::new(0)))
         .scheduler(scheduler)
         .budget(Budget::new_with_trials(count))
         .create(config)?;
@@ -170,7 +172,7 @@ pub fn run(
     study.optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
         let number = ctx.meta().number.get();
         let curve = &curve_at(curves, number)?.curve;
-        let trial_seed = crate::synthetic::noise_seed(seed, number);
+        let trial_seed = synthetic::noise_seed(seed, number);
         for &step in report_steps {
             // `?` propagates the scheduler's prune (an `Error::TrialPruned`),
             // which the loop turns into a pruned trial — the whole mechanism
@@ -195,7 +197,7 @@ pub fn run(
         let (label, would_be_final) = curve_at(curves, number).map_or_else(
             |_| (String::new(), f64::NAN),
             |labeled| {
-                let trial_seed = crate::synthetic::noise_seed(seed, number);
+                let trial_seed = synthetic::noise_seed(seed, number);
                 (
                     labeled.label.clone(),
                     labeled.curve.value_at(final_step, trial_seed),

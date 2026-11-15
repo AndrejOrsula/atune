@@ -85,7 +85,7 @@ fn param_write_has_named_fields_and_keeps_its_tuple_serde_shape() {
         name: "lr".to_owned(),
         distribution: Distribution::try_new_with_float_options(0.0, 1.0, Scale::Linear, None)
             .unwrap(),
-        value: atune::space::ParamValue::F64(0.25),
+        value: ParamValue::F64(0.25),
     };
 
     let encoded = serde_json::to_value(&write).unwrap();
@@ -116,7 +116,7 @@ fn param_write_has_named_fields_and_keeps_its_tuple_serde_shape() {
 }
 
 /// Every trial of a finished study, in trial-number order.
-fn trials_of(study: &Study) -> Vec<atune::trial::FrozenTrial> {
+fn trials_of(study: &Study) -> Vec<FrozenTrial> {
     let mut trials: Vec<_> = study.view().unwrap().all().cloned().collect();
     trials.sort_by_key(|t| t.number.get());
     trials
@@ -514,6 +514,14 @@ fn tpe_dehb_and_random_each_drive_a_study_through_the_facade() {
 // process, and a fresh handle opened by spec string resumes it.
 // ---------------------------------------------------------------------------
 
+use atune::id::WorkerId;
+use atune::sampler::SamplerState;
+use atune::space::{Assignment, ParamValue};
+use atune::storage;
+use atune::study::StudyView;
+use atune::trial::{FrozenTrial, TrialMeta};
+use std::path::Path;
+use std::{env, fs, io};
 #[cfg(feature = "system")]
 use support::TempDir;
 
@@ -523,7 +531,7 @@ use support::TempDir;
 #[cfg(feature = "system")]
 fn a_durable_study_resumes_from_a_reopened_backend(
     file: &str,
-    open: impl FnOnce(&std::path::Path) -> Arc<dyn Storage>,
+    open: impl FnOnce(&Path) -> Arc<dyn Storage>,
 ) {
     const RUNGS: [u64; 3] = [4, 8, 12];
     let spec = "loguniform(3e-4, 3e-3)";
@@ -647,7 +655,7 @@ fn a_subprocess_objective_runs_through_the_facade() {
 
     let temp = TempDir::new("subprocess");
     let script = temp.path().join("trial.sh");
-    std::fs::write(
+    fs::write(
         &script,
         r#"[ "$ATUNE_PARAM_x" = "$1" ] || exit 3
 [ -n "$CHILD_DEADLINE_MS" ] || exit 4
@@ -696,11 +704,7 @@ printf '{"value": %s, "checkpoint": "%s/t%s-s%s", "step": 3}\n' \
         );
         // The objective is the child's argv value, so the float made the
         // render, argv, stdout and parse round trip exactly.
-        let x = trial
-            .params
-            .get("x")
-            .and_then(atune::space::ParamValue::as_f64)
-            .unwrap();
+        let x = trial.params.get("x").and_then(ParamValue::as_f64).unwrap();
         assert_eq!(trial.single_objective_value(), Some(x));
         let number = trial.number.get();
         assert!(temp.path().join(format!("marker-{number}")).exists());
@@ -744,6 +748,10 @@ printf '{"value": %s, "checkpoint": "%s/t%s-s%s", "step": 3}\n' \
 /// (`as <type>` names one concrete instantiation of a generic function), so
 /// a renamed, moved or removed item fails to compile here, and the rendered
 /// list is what the fixture records.
+#[expect(
+    clippy::absolute_paths,
+    reason = "the Oniro facade contract pins every item by its full facade path"
+)]
 mod oniro_facade {
     macro_rules! pinned {
         (@gate base $($check:tt)*) => { pinned!(@kind $($check)*); };
@@ -1246,15 +1254,14 @@ fn the_oniro_facade_v2_items_resolve_and_match_the_checked_in_fixture() {
         );
     }
 
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/oniro-facade-v2.txt");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/oniro-facade-v2.txt");
     let produced = oniro_facade::render();
     if bless_requested() {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, &produced).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &produced).unwrap();
         return;
     }
-    let golden = std::fs::read_to_string(&path)
+    let golden = fs::read_to_string(&path)
         .expect("the Oniro facade fixture exists; regenerate with ATUNE_BLESS_FACADE_CONTRACT=1");
     assert!(
         produced == golden,
@@ -1278,34 +1285,30 @@ fn the_oniro_facade_v2_items_resolve_and_match_the_checked_in_fixture() {
 struct Forward(Arc<dyn Sampler>);
 
 impl Sampler for Forward {
-    fn infer_relative_space(&self, study: &atune::study::StudyView) -> atune::Result<SpaceSchema> {
+    fn infer_relative_space(&self, study: &StudyView) -> atune::Result<SpaceSchema> {
         self.0.infer_relative_space(study)
     }
     fn sample_relative(
         &self,
-        study: &atune::study::StudyView,
-        trial: &atune::trial::TrialMeta,
+        study: &StudyView,
+        trial: &TrialMeta,
         space: &SpaceSchema,
-    ) -> atune::Result<atune::space::Assignment> {
+    ) -> atune::Result<Assignment> {
         self.0.sample_relative(study, trial, space)
     }
     fn sample_independent(
         &self,
-        study: &atune::study::StudyView,
-        trial: &atune::trial::TrialMeta,
+        study: &StudyView,
+        trial: &TrialMeta,
         name: &str,
         dist: &Distribution,
-    ) -> atune::Result<atune::space::ParamValue> {
+    ) -> atune::Result<ParamValue> {
         self.0.sample_independent(study, trial, name, dist)
     }
-    fn after_trial(
-        &self,
-        study: &atune::study::StudyView,
-        trial: &atune::trial::FrozenTrial,
-    ) -> atune::Result<()> {
+    fn after_trial(&self, study: &StudyView, trial: &FrozenTrial) -> atune::Result<()> {
         self.0.after_trial(study, trial)
     }
-    fn state(&self) -> atune::Result<Option<atune::sampler::SamplerState>> {
+    fn state(&self) -> atune::Result<Option<SamplerState>> {
         self.0.state()
     }
     fn snapshots_space(&self) -> bool {
@@ -1314,7 +1317,7 @@ impl Sampler for Forward {
     fn reads_constraints(&self) -> bool {
         self.0.reads_constraints()
     }
-    fn restore_state(&self, blob: &atune::sampler::SamplerState) -> atune::Result<()> {
+    fn restore_state(&self, blob: &SamplerState) -> atune::Result<()> {
         self.0.restore_state(blob)
     }
     fn reseed(&self, seed: u64) {
@@ -1476,7 +1479,7 @@ fn the_oniro_facade_v2_additions_drive_a_located_constrained_study() {
 
     // Failover runs, or reports a typed capability gap.
     let failover = FailoverPolicy::new(1, WorkerId::new(u64::MAX));
-    match atune::storage::fail_over_stale(&*storage, id, 0, &failover) {
+    match storage::fail_over_stale(&*storage, id, 0, &failover) {
         Ok(_) | Err(atune::Error::Unsupported(_)) => {}
         Err(other) => panic!("unexpected failover error: {other}"),
     }
@@ -1492,7 +1495,7 @@ fn the_oniro_facade_v2_additions_drive_a_located_constrained_study() {
     // the request on.
     assert!(Forward(Arc::new(Tpe::new().with_constraints(true))).reads_constraints());
     assert!(!Forward(Arc::new(Tpe::new())).reads_constraints());
-    let failed = atune::Error::objective(std::io::Error::other("boom"));
+    let failed = atune::Error::objective(io::Error::other("boom"));
     assert!(failed.to_string().contains("boom"));
     assert!(matches!(
         atune::Error::SpaceExhausted,
@@ -1545,7 +1548,7 @@ fn the_oniro_facade_v2_later_additions_are_usable() {
     assert_eq!(pbt.tie_break(), TieBreak::Seeded);
     assert_eq!(TieBreak::default(), TieBreak::Strict);
 
-    let policy = FailoverPolicy::new(0, atune::id::WorkerId::new(1)).with_exclusive_owner(true);
+    let policy = FailoverPolicy::new(0, WorkerId::new(1)).with_exclusive_owner(true);
     assert!(policy.exclusive_owner());
 
     // Fan sync steps need a fan wider than one seed.
@@ -1646,7 +1649,7 @@ const BLESS_FACADE_CONTRACT: &str = "ATUNE_BLESS_FACADE_CONTRACT";
 /// mistyped variable must not turn a golden gate into a pass that compares
 /// nothing.
 fn bless_requested() -> bool {
-    let Some(value) = std::env::var_os(BLESS_FACADE_CONTRACT) else {
+    let Some(value) = env::var_os(BLESS_FACADE_CONTRACT) else {
         return false;
     };
     assert!(
@@ -1655,7 +1658,7 @@ fn bless_requested() -> bool {
         value.display()
     );
     assert!(
-        std::env::var_os("CI").is_none(),
+        env::var_os("CI").is_none(),
         "{BLESS_FACADE_CONTRACT}=1 rewrites a committed golden; CI compares and never blesses"
     );
     true

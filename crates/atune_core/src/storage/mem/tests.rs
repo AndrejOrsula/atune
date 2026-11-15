@@ -1,13 +1,13 @@
 use super::MemStorage;
 use crate::clock::ManualClock;
 use crate::error::Error;
-use crate::id::TrialId;
-use crate::space::{Distribution, ParamValue};
+use crate::id::{StudyId, TrialId};
+use crate::space::{Assignment, Distribution, ParamValue};
 use crate::storage::{
-    AtomicImportStorage, Cursor, ImportBatch, ImportStudy, Scope, StateBlob, Storage,
+    AtomicImportStorage, Cursor, ImportBatch, ImportStudy, Scope, StateBlob, Storage, conformance,
 };
 use crate::study::{Direction, StudyConfig};
-use crate::trial::{TrialState, TrialTemplate};
+use crate::trial::{TrialDelta, TrialState, TrialTemplate};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -47,7 +47,7 @@ fn indexed_sync_matches_trial_scan_after_every_mutation() {
                     .trials
                     .values()
                     .filter(|trial| trial.study == study)
-                    .map(|trial| crate::trial::TrialDelta::new(trial.seq, trial.trial.clone()))
+                    .map(|trial| TrialDelta::new(trial.seq, trial.trial.clone()))
                     .collect();
                 scan.sort_unstable_by_key(|delta| delta.seq);
                 (scan, entry.seq)
@@ -96,7 +96,7 @@ crate::outbox_conformance_tests!(|| Box::new(MemStorage::new()) as Box<dyn Stora
 #[test]
 fn the_gated_build_really_runs_the_concurrent_checks() {
     assert!(
-        crate::storage::conformance::runs_concurrent_checks(),
+        conformance::runs_concurrent_checks(),
         "the `system` build must exercise the racy invariants, not skip them"
     );
 }
@@ -104,12 +104,12 @@ fn the_gated_build_really_runs_the_concurrent_checks() {
 #[test]
 fn the_aggregate_runner_is_green_too() {
     let factory = || Box::new(MemStorage::new()) as Box<dyn Storage>;
-    crate::storage::conformance::run_all(&factory);
+    conformance::run_all(&factory);
 }
 
 // ---- behaviour beyond the shared contract -------------------------------
 
-fn storage_with_study() -> (MemStorage, crate::id::StudyId) {
+fn storage_with_study() -> (MemStorage, StudyId) {
     let storage = MemStorage::new();
     let study = storage.create_study(StudyConfig::new("s")).unwrap();
     (storage, study)
@@ -171,7 +171,7 @@ fn counts_track_what_was_created() {
 #[test]
 fn a_template_preloads_fixed_parameters() {
     let (storage, study) = storage_with_study();
-    let mut fixed = crate::space::Assignment::new();
+    let mut fixed = Assignment::new();
     fixed.insert("lr", ParamValue::F64(0.5));
     let record = storage
         .create_trial(study, Some(TrialTemplate::new_with_fixed_params(fixed)))
@@ -190,7 +190,7 @@ fn a_template_preloads_fixed_parameters() {
     );
 
     // A fork's parent is persisted verbatim onto the snapshot.
-    let mut mutation = crate::space::Assignment::new();
+    let mut mutation = Assignment::new();
     mutation.insert("lr", ParamValue::F64(0.25));
     let forked = storage
         .create_trial(
@@ -212,7 +212,7 @@ fn a_template_preloads_fixed_parameters() {
             study,
             Some(TrialTemplate::new_with_parent_and_mutation(
                 TrialId::new(u64::MAX),
-                crate::space::Assignment::new(),
+                Assignment::new(),
             )),
         )
         .unwrap();
@@ -562,14 +562,14 @@ fn state_is_scoped_to_its_owner_and_survives_unrelated_writes() {
         )
         .unwrap();
     let (deltas, after) = storage.sync(study, cursor).unwrap();
-    assert_eq!(deltas, [] as [crate::trial::TrialDelta; 0]);
+    assert_eq!(deltas, [] as [TrialDelta; 0]);
     assert_eq!(after, cursor);
 }
 
 #[test]
 fn state_for_an_unknown_owner_is_not_found_on_write_and_none_on_read() {
     let storage = MemStorage::new();
-    let ghost = crate::id::StudyId::new(u64::MAX);
+    let ghost = StudyId::new(u64::MAX);
     assert!(matches!(
         storage
             .put_state(
@@ -603,6 +603,7 @@ fn the_trait_object_is_usable_and_shareable() {
 /// the study-keyed outbox index.
 mod lifecycle_paths {
     use super::super::{MemStorage, take_outbox_visits};
+    use crate::attrs::UserAttrs;
     use crate::clock::ManualClock;
     use crate::error::Error;
     use crate::id::{StudyId, TrialId, WorkerId};
@@ -927,14 +928,14 @@ mod lifecycle_paths {
             study: 0,
             params: Vec::new(),
             intermediates: Vec::new(),
-            user_attrs: crate::attrs::UserAttrs::default(),
+            user_attrs: UserAttrs::default(),
             constraints: None,
             outcome,
         };
         let batch = ImportBatch {
             studies: vec![ImportStudy {
                 config: StudyConfig::new("imported"),
-                user_attrs: crate::attrs::UserAttrs::default(),
+                user_attrs: UserAttrs::default(),
             }],
             trials: vec![
                 trial(ImportOutcome::Complete(vec![0.5])),

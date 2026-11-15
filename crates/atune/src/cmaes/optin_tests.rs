@@ -12,12 +12,13 @@
 
 #![expect(clippy::float_cmp, reason = "tests compare exact values")]
 
-use super::margin;
-use super::{Cmaes, Constants, Settings, WARM_START_ALPHA, linalg};
+use super::{Cmaes, Constants, Settings, WARM_START_ALPHA, linalg, margin};
 use atune_core::error::Error;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
-use atune_core::sampler::Sampler;
+use atune_core::sampler::{Random, Sampler};
+use atune_core::seed;
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
+use atune_core::storage::StateBlob;
 use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
 
@@ -369,7 +370,7 @@ fn a_v1_blob_restores_only_with_optuna_init_off_and_says_so() {
     // Foreign or unknown-version data is incompatible state, not a
     // configuration mismatch.
     for (kind, version) in [("dehb", 1), ("cmaes", 3)] {
-        let wrong = atune_core::storage::StateBlob::new(kind, version, v1.data.clone());
+        let wrong = StateBlob::new(kind, version, v1.data.clone());
         for sampler in [Cmaes::new(), legacy()] {
             assert!(matches!(
                 sampler.restore_state(&wrong),
@@ -416,7 +417,7 @@ fn optuna_init_has_one_independent_startup_and_sigma_sixth() {
         .sample_relative(&study, &startup_meta, &space)
         .unwrap();
     for spec in &space {
-        let expected = atune_core::sampler::Random::new()
+        let expected = Random::new()
             .draw(startup_meta.sampler_seed, spec.name(), spec.distribution())
             .unwrap();
         assert_eq!(startup.get(spec.name()), Some(&expected), "{}", spec.name());
@@ -456,8 +457,8 @@ fn optuna_separable_clips_final_draw_after_resampling_limit() {
     // A deliberately infeasible mean makes every candidate fail the bounds
     // test, independently of the seed and normal draw.
     state.mean = vec![1e100; 2];
-    let mut actual_rng = atune_core::seed::rng_from_seed(77);
-    let mut reference_rng = atune_core::seed::rng_from_seed(77);
+    let mut actual_rng = seed::rng_from_seed(77);
+    let mut reference_rng = seed::rng_from_seed(77);
     for _ in 0..21 {
         let _ = super::standard_normals(&mut reference_rng, 2);
     }
@@ -568,8 +569,8 @@ fn optuna_separable_resamples_before_clipping() {
 
     let mut differs_from_first_repaired_candidate = false;
     for seed in 0..100 {
-        let first_candidate = clipped.draw_offspring(&mut atune_core::seed::rng_from_seed(seed));
-        let retried = resampling.draw_offspring(&mut atune_core::seed::rng_from_seed(seed));
+        let first_candidate = clipped.draw_offspring(&mut seed::rng_from_seed(seed));
+        let retried = resampling.draw_offspring(&mut seed::rng_from_seed(seed));
         assert!(retried.x.iter().all(|x| (0.0..=1.0).contains(x)));
         if retried.x != first_candidate.x {
             differs_from_first_repaired_candidate = true;
@@ -1501,13 +1502,13 @@ fn a_corrupt_opt_in_blob_is_refused() {
     run(&margin, &space, 5, 20, |a| sphere(a, 2));
     let mut state = margin.state.lock().unwrap().clone();
     state.margin_scale = vec![1.0];
-    let blob = atune_core::storage::StateBlob::encode("cmaes", 1, &state).unwrap();
+    let blob = StateBlob::encode("cmaes", 1, &state).unwrap();
     assert!(matches!(
         configured(false, false, true).restore_state(&blob),
         Err(Error::Sampler(_))
     ));
     state.margin_scale = vec![1.0, -2.0];
-    let blob = atune_core::storage::StateBlob::encode("cmaes", 1, &state).unwrap();
+    let blob = StateBlob::encode("cmaes", 1, &state).unwrap();
     let _ = configured(false, false, true)
         .restore_state(&blob)
         .unwrap_err();
@@ -1517,7 +1518,7 @@ fn a_corrupt_opt_in_blob_is_refused() {
     let mut state = sep.state.lock().unwrap().clone();
     state.cov[1] = 0.1;
     state.cov[2] = 0.1;
-    let blob = atune_core::storage::StateBlob::encode("cmaes", 1, &state).unwrap();
+    let blob = StateBlob::encode("cmaes", 1, &state).unwrap();
     assert!(matches!(
         configured(false, true, false).restore_state(&blob),
         Err(Error::Sampler(_))

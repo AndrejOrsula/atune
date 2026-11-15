@@ -225,15 +225,23 @@ class CategoricalDistribution(BaseDistribution):
         return self.choices[int(param_value_in_internal_repr)]
 
     def to_internal_repr(self, param_value_in_external_repr: Any) -> float:
+        """The choice's index. A NaN finds a NaN choice, as in Optuna 5.0.0;
+        ``True`` and ``1`` stay distinct choices."""
+        value = param_value_in_external_repr
         for index, choice in enumerate(self.choices):
-            if type(choice) is type(param_value_in_external_repr) and (
-                choice == param_value_in_external_repr
+            if type(choice) is type(value) and (
+                choice == value or _both_nan(choice, value)
             ):
                 return float(index)
-        raise ValueError(f"'{param_value_in_external_repr}' not in {self.choices}.")
+        raise ValueError(f"'{value}' not in {self.choices}.")
 
     def __repr__(self) -> str:
         return f"CategoricalDistribution(choices={self.choices})"
+
+
+def _both_nan(choice: Any, value: Any) -> bool:
+    """``True`` for two float NaNs, which compare unequal to each other."""
+    return isinstance(choice, float) and math.isnan(choice) and math.isnan(value)
 
 
 def _identity(distribution: Any) -> tuple[Any, ...]:

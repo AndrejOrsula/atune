@@ -54,6 +54,7 @@ macro_rules! storage_conformance_tests {
             check_sync_tolerates_a_cursor_from_the_future,
             check_sync_coalesces_latest_snapshot_per_changed_trial,
             check_sync_limited_pages_fold_to_one_full_sync,
+            check_sync_head_is_the_full_sync_cursor,
             check_sync_survives_interleaved_writers,
             check_absurd_inputs_do_not_panic,
         );

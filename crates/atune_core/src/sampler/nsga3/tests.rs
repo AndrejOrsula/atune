@@ -16,12 +16,13 @@ use crate::error::Error;
 use crate::id::{StudyId, TrialId, TrialNumber};
 use crate::sampler::genetic::FitnessCache;
 use crate::sampler::nsga2::{DEFAULT_POPULATION_SIZE, MAX_POPULATION_SIZE};
-use crate::sampler::{Random, Sampler};
+use crate::sampler::{Random, Sampler, nsga2};
 use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use crate::storage::StateBlob;
 use crate::study::Direction::{self, Maximize, Minimize};
 use crate::trial::{FrozenTrial, TrialMeta, TrialState};
 use crate::view::StudyView;
+use core::f64::consts;
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::collections::{BTreeMap, BTreeSet};
@@ -76,7 +77,7 @@ fn genome(space: &SpaceSchema, assignment: &Assignment) -> Vec<f64> {
 /// front is the positive octant of the unit sphere, reached when every
 /// distance variable `x_2..` is `½` (`g = 0`).
 fn dtlz2(genes: &[f64]) -> (Vec<f64>, f64) {
-    let half_pi = core::f64::consts::FRAC_PI_2;
+    let half_pi = consts::FRAC_PI_2;
     let distance: f64 = genes.iter().skip(2).map(|gene| (gene - 0.5).powi(2)).sum();
     let radius = 1.0 + distance;
     let (theta, phi) = (genes[0] * half_pi, genes[1] * half_pi);
@@ -523,10 +524,7 @@ fn construction_validates_its_settings() {
         .with_mutation_eta(5.0)
         .with_swapping_prob(2.0)
         .with_mutation_rate(f64::NAN);
-    assert_eq!(
-        tuned.crossover_eta(),
-        crate::sampler::nsga2::DEFAULT_CROSSOVER_ETA
-    );
+    assert_eq!(tuned.crossover_eta(), nsga2::DEFAULT_CROSSOVER_ETA);
     assert_eq!(tuned.mutation_eta(), 5.0);
     assert_eq!(tuned.swapping_prob(), 1.0);
 }

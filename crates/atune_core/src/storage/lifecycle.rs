@@ -23,4 +23,5 @@ pub use types::{
     ReservationOutcome, ReserveAndCreateRequest, ReserveOutcome, TerminalOutcome, TerminalRequest,
     TrialOwnerToken, TrialReservation,
 };
+pub(crate) use validation::validate_outbox_trial;
 pub use validation::{named_trial_scope_id, plan_state_replacement, validate_outbox_terminal};

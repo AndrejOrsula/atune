@@ -11,10 +11,13 @@
 #![expect(clippy::unwrap_used, reason = "tests may panic")]
 
 use atune_core::clock::ManualClock;
-use atune_core::sampler::Nsga2;
-use atune_core::space::{Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
-use atune_core::storage::{MemStorage, Storage};
+use atune_core::objective::TrialCtx;
+use atune_core::pareto;
+use atune_core::sampler::{Nsga2, Random, Sampler};
+use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
+use atune_core::storage::{MemStorage, Scope, Storage};
 use atune_core::study::{Budget, Direction, Study, StudyConfig};
+use atune_core::trial::{FrozenTrial, TrialTemplate};
 use std::sync::Arc;
 
 /// The classic two-objective test problem on a unit square: minimise `x²+y²`
@@ -90,7 +93,7 @@ fn a_multi_objective_study_reports_a_pareto_front() {
         let values = member.values.clone().unwrap();
         assert!(
             !all.iter()
-                .any(|other| atune_core::pareto::dominates(other, &values, &directions)),
+                .any(|other| pareto::dominates(other, &values, &directions)),
             "trial {} is on the front but is dominated",
             member.number.get()
         );
@@ -157,7 +160,7 @@ fn nsga2_drives_the_population_onto_the_true_pareto_set() {
 
     let mut wins = 0;
     for seed in 0..32_u64 {
-        let converged = |sampler: Arc<dyn atune_core::sampler::Sampler>| {
+        let converged = |sampler: Arc<dyn Sampler>| {
             let study = Study::builder()
                 .clock(Arc::new(ManualClock::new(0)))
                 .sampler(sampler)
@@ -195,7 +198,7 @@ fn nsga2_drives_the_population_onto_the_true_pareto_set() {
                 / count
         };
         let evolved = converged(Arc::new(Nsga2::try_new_with_population_size(24).unwrap()));
-        let random = converged(Arc::new(atune_core::sampler::Random::new()));
+        let random = converged(Arc::new(Random::new()));
         if evolved < random {
             wins += 1;
         }
@@ -225,7 +228,7 @@ fn zdt1_config(seed: u64) -> StudyConfig {
         .unwrap()
 }
 
-fn zdt1_suggest(ctx: &mut atune_core::objective::TrialCtx<'_>) -> atune_core::Result<Vec<f64>> {
+fn zdt1_suggest(ctx: &mut TrialCtx<'_>) -> atune_core::Result<Vec<f64>> {
     (0..ZDT1_DIM)
         .map(|index| ctx.suggest_f64(&format!("x{index}"), 0.0..=1.0, Scale::Linear))
         .collect()
@@ -269,7 +272,7 @@ fn a_recorded_constraint_drives_the_feasible_front() {
             study
                 .trial_constraints(trial.id)
                 .unwrap()
-                .is_some_and(|values| !atune_core::pareto::is_feasible(&values))
+                .is_some_and(|values| !pareto::is_feasible(&values))
         })
         .count();
     // The denominator is what makes the failure readable: `0 of 20` means the
@@ -284,10 +287,10 @@ fn a_recorded_constraint_drives_the_feasible_front() {
 
     // …and every front member is feasible.
     let front = study.pareto_front().unwrap();
-    assert_ne!(front, [] as [atune_core::trial::FrozenTrial; 0]);
+    assert_ne!(front, [] as [FrozenTrial; 0]);
     for member in &front {
         assert!(
-            atune_core::pareto::is_feasible(&member.constraints),
+            pareto::is_feasible(&member.constraints),
             "trial {} is infeasible ({:?}) but reached the front",
             member.number.get(),
             member.constraints
@@ -317,7 +320,7 @@ fn a_recorded_constraint_drives_the_feasible_front() {
         "a reopened study must report the same feasible front"
     );
     for member in &reopened_front {
-        assert!(atune_core::pareto::is_feasible(&member.constraints));
+        assert!(pareto::is_feasible(&member.constraints));
     }
 
     // A non-finite constraint is refused at the source rather than silently
@@ -408,9 +411,7 @@ fn a_reopened_study_continues_the_same_population() {
 
     // And the state seam is really what carries it: a resumed study whose
     // sampler is never restored diverges.
-    let sampler_state = storage
-        .get_state(atune_core::storage::Scope::Sampler(id))
-        .unwrap();
+    let sampler_state = storage.get_state(Scope::Sampler(id)).unwrap();
     assert!(
         sampler_state.is_some(),
         "NSGA-II must persist its population"
@@ -473,10 +474,7 @@ fn a_mixed_space_runs_and_a_degenerate_population_is_refused() {
             );
         }
     }
-    assert_ne!(
-        study.pareto_front().unwrap(),
-        [] as [atune_core::trial::FrozenTrial; 0]
-    );
+    assert_ne!(study.pareto_front().unwrap(), [] as [FrozenTrial; 0]);
 }
 
 /// **A `Maximize` direction really reaches NSGA-II's ranking** — the population
@@ -524,7 +522,7 @@ fn a_maximized_objective_reaches_the_population() {
 
     // The mean distance of the last quarter of the run from the true Pareto set
     // (`x = 1`) — where the search *ended up*, not what it archived.
-    let tail_distance = |sampler: Arc<dyn atune_core::sampler::Sampler>, seed: u64| -> f64 {
+    let tail_distance = |sampler: Arc<dyn Sampler>, seed: u64| -> f64 {
         let study = Study::builder()
             .clock(Arc::new(ManualClock::new(0)))
             .sampler(sampler)
@@ -573,7 +571,7 @@ fn a_maximized_objective_reaches_the_population() {
             "seed {seed}: the population must converge onto the maximising edge x = 1, \
              got a mean distance of {evolved:.4}"
         );
-        let random = tail_distance(Arc::new(atune_core::sampler::Random::new()), seed);
+        let random = tail_distance(Arc::new(Random::new()), seed);
         assert!(
             evolved < random,
             "seed {seed}: NSGA-II ({evolved:.4}) must beat uniform random search ({random:.4})"
@@ -635,12 +633,10 @@ fn best_trial_prefers_a_feasible_configuration() {
     // Three enqueued configurations. `c` selects the shape; the objective is
     // minimised, so the *illegal* one looks best.
     for c in 0..3_i64 {
-        let mut fixed = atune_core::space::Assignment::new();
+        let mut fixed = Assignment::new();
         fixed.insert("c", ParamValue::I64(c));
         study
-            .enqueue(atune_core::trial::TrialTemplate::new_with_fixed_params(
-                fixed,
-            ))
+            .enqueue(TrialTemplate::new_with_fixed_params(fixed))
             .unwrap();
     }
     study
@@ -665,7 +661,7 @@ fn best_trial_prefers_a_feasible_configuration() {
         Some(7.0),
         "the best feasible trial wins, not the illegal minimum"
     );
-    assert!(atune_core::pareto::is_feasible(&best.constraints));
+    assert!(pareto::is_feasible(&best.constraints));
     // …and it agrees with the front, which is the whole point.
     let front = study.pareto_front().unwrap();
     assert_eq!(
@@ -683,12 +679,10 @@ fn best_trial_prefers_a_feasible_configuration() {
         .create(StudyConfig::new("all-infeasible").with_seed(12))
         .unwrap();
     for c in 0..2_i64 {
-        let mut fixed = atune_core::space::Assignment::new();
+        let mut fixed = Assignment::new();
         fixed.insert("c", ParamValue::I64(c));
         hopeless
-            .enqueue(atune_core::trial::TrialTemplate::new_with_fixed_params(
-                fixed,
-            ))
+            .enqueue(TrialTemplate::new_with_fixed_params(fixed))
             .unwrap();
     }
     hopeless
@@ -721,7 +715,7 @@ fn best_trial_prefers_a_feasible_configuration() {
     let view = plain.view().unwrap();
     let smallest = view
         .completed()
-        .filter_map(atune_core::trial::FrozenTrial::single_objective_value)
+        .filter_map(FrozenTrial::single_objective_value)
         .fold(f64::INFINITY, f64::min);
     assert_eq!(
         plain
@@ -766,12 +760,10 @@ fn a_fan_carries_the_worst_replicates_constraints() {
     // satisfied on replicate 2 — the last one, which is exactly the value the
     // buggy version stored. Trial 1 (`c = 1`) is feasible on every replicate.
     for c in 0..2_i64 {
-        let mut fixed = atune_core::space::Assignment::new();
+        let mut fixed = Assignment::new();
         fixed.insert("c", ParamValue::I64(c));
         study
-            .enqueue(atune_core::trial::TrialTemplate::new_with_fixed_params(
-                fixed,
-            ))
+            .enqueue(TrialTemplate::new_with_fixed_params(fixed))
             .unwrap();
     }
     study
@@ -798,7 +790,7 @@ fn a_fan_carries_the_worst_replicates_constraints() {
         Some(vec![5.0]),
         "the worst replicate's violation is the trial's"
     );
-    assert!(!atune_core::pareto::is_feasible(
+    assert!(!pareto::is_feasible(
         study.trial_constraints(numbered(0)).unwrap().unwrap()
     ));
     assert_eq!(
@@ -806,7 +798,7 @@ fn a_fan_carries_the_worst_replicates_constraints() {
         Some(vec![-2.0]),
         "feasible on every replicate stays feasible, at the tightest margin"
     );
-    assert!(atune_core::pareto::is_feasible(
+    assert!(pareto::is_feasible(
         study.trial_constraints(numbered(1)).unwrap().unwrap()
     ));
 
@@ -875,7 +867,7 @@ fn the_test_stage_does_not_overwrite_the_tune_stage_constraints() {
         .create(StudyConfig::new("test-stage-constraints").with_seed(21))
         .unwrap();
 
-    let objective = move |ctx: &mut atune_core::objective::TrialCtx<'_>| {
+    let objective = move |ctx: &mut TrialCtx<'_>| {
         let x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
         let on_test = test_seeds.contains(&ctx.replicate_seed());
         // Feasible while tuning, badly violating on every held-out seed.
@@ -980,7 +972,7 @@ fn the_test_stage_ranks_test_infeasible_candidates_last() {
     // Minimise x. Every configuration is feasible while tuning; on the
     // held-out seeds those with x < 0.5 violate on one replicate only, so the
     // componentwise worst over replicates is what makes them infeasible.
-    let objective = move |ctx: &mut atune_core::objective::TrialCtx<'_>| {
+    let objective = move |ctx: &mut TrialCtx<'_>| {
         let x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
         let seed = ctx.replicate_seed();
         let violates = seed == test_seeds[1] && x < 0.5;

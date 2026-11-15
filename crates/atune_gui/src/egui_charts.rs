@@ -12,7 +12,7 @@ use crate::observation::StudyObservation;
 /// Paints a [`StudyObservation`] with the viewer's egui charts. Each chart's
 /// geometry is derived on its first paint and kept until an
 /// [`update`](StudyObservation::update) moves what it plots.
-pub trait EguiCharts {
+pub trait EguiChartsExt {
     /// Paints the optimization-history chart (objective values and the
     /// best-so-far curve against trial number) into `rect`.
     fn paint_history(&self, ui: &egui::Ui, rect: egui::Rect);
@@ -23,7 +23,7 @@ pub trait EguiCharts {
     fn paint_pareto(&self, ui: &egui::Ui, rect: egui::Rect);
 }
 
-impl EguiCharts for StudyObservation {
+impl EguiChartsExt for StudyObservation {
     fn paint_history(&self, ui: &egui::Ui, rect: egui::Rect) {
         let (data, derived) = self.charted();
         app::paint_history(ui, rect, data, derived);

@@ -64,6 +64,8 @@
 //! scratch directory and copying the journal over, then revise the page's prose
 //! about the trial table — `TRYCMD=overwrite` rewrites expected *output*, never
 //! a case's input files.
+use std::path::PathBuf;
+use std::{env, fs};
 
 /// The documentation directory, relative to this package's root — which is the
 /// working directory `cargo test` gives an integration test.
@@ -79,8 +81,8 @@ const CASES_DIR: &str = "../../examples/cli";
 /// vacuous-pass failure mode. And a case without its `.out/` sibling runs in
 /// the repository instead of in a sandbox (see above), which is a silent
 /// one-shot pass rather than a visible failure. Both are cheap to check and impossible to notice.
-fn documented_cases() -> Vec<std::path::PathBuf> {
-    let entries = std::fs::read_dir(CASES_DIR).unwrap_or_else(|error| {
+fn documented_cases() -> Vec<PathBuf> {
+    let entries = fs::read_dir(CASES_DIR).unwrap_or_else(|error| {
         panic!(
             "cannot read {CASES_DIR}: {error}. The CLI documentation cases live \
              there and this test is the gate that runs them; if they moved, this \
@@ -88,7 +90,7 @@ fn documented_cases() -> Vec<std::path::PathBuf> {
              them."
         )
     });
-    let mut cases: Vec<std::path::PathBuf> = entries
+    let mut cases: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| path.extension().is_some_and(|extension| extension == "md"))
         .collect();
@@ -120,7 +122,7 @@ fn documented_cases() -> Vec<std::path::PathBuf> {
 /// override the one step that sets it on purpose — so the leak is refused here,
 /// with the reason, rather than surfacing as a confusing diff.
 fn refuse_a_leaking_environment() {
-    if let Ok(value) = std::env::var("ATUNE_TRIAL") {
+    if let Ok(value) = env::var("ATUNE_TRIAL") {
         panic!(
             "ATUNE_TRIAL is set to {value:?} in this shell. Without its worker, \
              epoch, study, and sampler fields this is an incomplete scripted \

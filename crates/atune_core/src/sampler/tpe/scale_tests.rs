@@ -4,7 +4,7 @@ use super::{Obs, Tpe};
 use crate::direction::Direction;
 use crate::id::{StudyId, TrialId, TrialNumber};
 use crate::sampler::Sampler;
-use crate::space::{Distribution, ParamValue, SpaceSchema};
+use crate::space::{Distribution, ParamSpec, ParamValue, SpaceSchema};
 use crate::trial::{FrozenTrial, TrialMeta, TrialState};
 use crate::view::StudyView;
 
@@ -77,10 +77,8 @@ fn compact_marginal_matches_general_model_for_every_setting_combination() {
                     let actual = tpe.sample_independent(&view, &meta, "x", &dist).unwrap();
                     assert_same_value(&actual, &expected);
                     let space =
-                        SpaceSchema::try_new([
-                            crate::space::ParamSpec::try_new("x", dist.clone()).unwrap()
-                        ])
-                        .unwrap();
+                        SpaceSchema::try_new([ParamSpec::try_new("x", dist.clone()).unwrap()])
+                            .unwrap();
                     let relative = tpe.sample_relative(&view, &meta, &space).unwrap();
                     assert_same_value(relative.get("x").unwrap(), &expected);
                 }

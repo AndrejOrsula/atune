@@ -4,8 +4,11 @@ use super::{
 };
 use crate::direction::Direction;
 use crate::error::{Error, Result};
+use crate::seed;
 use crate::seed::Stream;
 use crate::storage::StateBlob;
+use core::iter::Copied;
+use core::{iter, slice};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
@@ -102,9 +105,9 @@ impl<'choices> Choice<'choices> {
 
 impl<'choices> IntoIterator for &Choice<'choices> {
     type Item = (&'choices str, f64);
-    type IntoIter = core::iter::Zip<
-        core::iter::Map<core::slice::Iter<'choices, String>, fn(&'choices String) -> &'choices str>,
-        core::iter::Copied<core::slice::Iter<'choices, f64>>,
+    type IntoIter = iter::Zip<
+        iter::Map<slice::Iter<'choices, String>, fn(&'choices String) -> &'choices str>,
+        Copied<slice::Iter<'choices, f64>>,
     >;
 
     /// Iterates `(cluster name, chosen value)` in declaration order, as
@@ -185,7 +188,7 @@ impl OnlineTuner {
     /// and the number of rounds observed so far; allocation-free.
     #[must_use]
     pub fn round_rng(&self) -> ChaCha8Rng {
-        crate::seed::rng_from_seed(crate::seed::seed_for(
+        seed::rng_from_seed(seed::seed_for(
             self.seed,
             self.rounds,
             Stream::Custom(ROUND_CALLBACK_STREAM),

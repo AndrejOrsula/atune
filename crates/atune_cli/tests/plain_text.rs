@@ -8,11 +8,12 @@
 use assert_cmd::Command;
 use atune::id::StudyId;
 use atune::space::{Distribution, ParamValue};
-use atune::storage::{JournalStorage, Storage};
+use atune::storage::{Cursor, JournalStorage, Storage};
 use atune::study::StudyConfig;
 use atune::trial::TrialState;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::{fs, str};
 use tempfile::TempDir;
 
 const CONTROL: &str = "\u{1b}[31mred";
@@ -172,7 +173,7 @@ fn best_run_importance_and_doctor_escape_dynamic_plain_fields() {
     assert!(run_text.contains(ESCAPED_CONTROL), "run config: {run_text}");
 
     let import_input = dir.path().join(format!("input-{CONTROL}.journal"));
-    std::fs::copy(fixture("optuna_single_v1.journal"), &import_input).expect("copy Optuna fixture");
+    fs::copy(fixture("optuna_single_v1.journal"), &import_input).expect("copy Optuna fixture");
     let import_storage = dir.path().join(format!("imported-{CONTROL}.atj"));
     let import = atune()
         .arg("import")
@@ -213,7 +214,7 @@ fn machine_outputs_and_shell_handshake_keep_their_existing_contracts() {
 
     let replayed = JournalStorage::try_new_read_only(&study).expect("replay committed journal");
     let (trials, _) = replayed
-        .sync(StudyId::new(0), atune::storage::Cursor::BEGIN)
+        .sync(StudyId::new(0), Cursor::BEGIN)
         .expect("read persisted parameters");
     assert!(
         trials
@@ -233,7 +234,7 @@ fn machine_outputs_and_shell_handshake_keep_their_existing_contracts() {
     assert_no_raw_escape(&ask.stdout, "ask stdout");
     assert!(!ask.stdout.is_empty(), "ask must return a value");
     assert!(
-        std::str::from_utf8(&ask.stdout)
+        str::from_utf8(&ask.stdout)
             .expect("ask is utf8")
             .trim()
             .parse::<f64>()

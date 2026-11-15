@@ -4,6 +4,7 @@
 //! using `WireF64` for every objective. Both operate inside transport v5.
 
 use super::WireF64;
+use atune_core::error;
 use atune_core::storage::{ImportBatchResult, ImportOutcome, ImportStudy, ImportTrial};
 use serde::{Deserialize, Serialize};
 
@@ -105,7 +106,7 @@ impl<'a> From<&'a ImportTrial> for ImportTrialV2<&'a ImportTrial> {
 }
 
 impl TryFrom<ImportTrialV2> for ImportTrial {
-    type Error = atune_core::error::Error;
+    type Error = error::Error;
 
     fn try_from(mut value: ImportTrialV2) -> Result<Self, Self::Error> {
         if let Some(values) = value.pruned_values {
@@ -141,7 +142,7 @@ impl AtomicImportV1Request {
 }
 
 impl AtomicImportV2Request {
-    pub(crate) fn into_v1(self) -> atune_core::error::Result<AtomicImportV1Request> {
+    pub(crate) fn into_v1(self) -> error::Result<AtomicImportV1Request> {
         Ok(match self {
             Self::Begin { studies, trials } => AtomicImportRequest::Begin { studies, trials },
             Self::Chunk {
@@ -188,7 +189,7 @@ impl AtomicImportRequestEnvelope {
         }
     }
 
-    pub(crate) fn into_request(self) -> atune_core::error::Result<AtomicImportV1Request> {
+    pub(crate) fn into_request(self) -> error::Result<AtomicImportV1Request> {
         match self {
             Self::AtomicImportV1(r) => Ok(r),
             Self::AtomicImportV2(r) => r.into_v1(),

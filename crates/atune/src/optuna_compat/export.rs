@@ -1,11 +1,10 @@
 use std::io::{self, Write};
 
-use atune_core::UserAttrs;
-use atune_core::attrs;
 use atune_core::error::{Error, Result};
 use atune_core::seed_protocol::{Aggregate, Pairing, ReplicateFan, ReplicateResult, SeedProtocol};
 use atune_core::study::{Study, StudyConfig, StudyReader};
 use atune_core::trial::FrozenTrial;
+use atune_core::{UserAttrs, attrs};
 
 use super::json::Json;
 use super::mapping::{
@@ -210,7 +209,7 @@ pub(super) fn study_user_attrs(
         ),
     ]);
     if let Some(names) = config.metric_names() {
-        let names = names.iter().map(|name| Json::Str(name.clone())).collect();
+        let names: Vec<Json> = names.iter().map(|name| Json::Str(name.clone())).collect();
         attrs.push(("atune:metric_names".into(), Json::Array(names)));
     }
     let protocol = config.seed_protocol();

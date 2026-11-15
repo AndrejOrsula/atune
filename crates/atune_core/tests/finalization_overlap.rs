@@ -18,13 +18,13 @@ use atune_core::sampler::Sampler;
 use atune_core::scheduler::{Command, Decision, NopScheduler, Scheduler};
 use atune_core::space::{Assignment, Distribution, ParamValue, Scale, SpaceSchema};
 use atune_core::storage::{
-    AbandonRequest, ClaimRequest, ClaimTarget, DEFAULT_OUTBOX_PAGE_MAX_BYTES, FailStaleRequest,
-    FencedMutationRequest, FinalizationAcquireRequest, FinalizationIntent, FinalizationObservation,
-    FinalizationToken, FinalizedStateRequest, LeaseObservation, MemStorage, OutboxAdvanceRequest,
-    OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPage,
-    OutboxPageRequest, OutboxPhase, RenewRequest, ReplacementOutcome, ReplacementSpec,
-    ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage, TerminalOutcome,
-    TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+    AbandonRequest, ClaimRequest, ClaimTarget, Cursor, DEFAULT_OUTBOX_PAGE_MAX_BYTES,
+    FailStaleRequest, FencedMutationRequest, FinalizationAcquireRequest, FinalizationIntent,
+    FinalizationObservation, FinalizationToken, FinalizedStateRequest, LeaseObservation,
+    MemStorage, OutboxAdvanceRequest, OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey,
+    OutboxKey, OutboxPage, OutboxPageRequest, OutboxPhase, OutboxRecord, RenewRequest,
+    ReplacementOutcome, ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest, Scope,
+    StateBlob, Storage, TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
 };
 use atune_core::study::{Budget, RetryPolicy, Study, StudyConfig, StudyEvent, StudyView};
 use atune_core::trial::{
@@ -32,9 +32,10 @@ use atune_core::trial::{
 };
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::thread;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
+use std::{env, process, result, thread};
 
 const SAMPLER_KIND: &str = "finalization-overlap.sampler";
 const SCHEDULER_KIND: &str = "finalization-overlap.scheduler";
@@ -140,10 +141,10 @@ struct PageSpy {
 
 struct CallbackHold {
     armed: AtomicBool,
-    entered: std::sync::mpsc::SyncSender<()>,
-    entered_result: Mutex<std::sync::mpsc::Receiver<()>>,
-    release: std::sync::mpsc::SyncSender<()>,
-    release_result: Mutex<std::sync::mpsc::Receiver<()>>,
+    entered: SyncSender<()>,
+    entered_result: Mutex<Receiver<()>>,
+    release: SyncSender<()>,
+    release_result: Mutex<Receiver<()>>,
 }
 
 #[derive(Clone, Copy)]
@@ -163,8 +164,8 @@ impl PageSpy {
 
 impl CallbackHold {
     fn new() -> Arc<Self> {
-        let (entered, entered_result) = std::sync::mpsc::sync_channel(1);
-        let (release, release_result) = std::sync::mpsc::sync_channel(1);
+        let (entered, entered_result) = mpsc::sync_channel(1);
+        let (release, release_result) = mpsc::sync_channel(1);
         Arc::new(Self {
             armed: AtomicBool::new(true),
             entered,
@@ -189,7 +190,7 @@ impl CallbackHold {
         Ok(())
     }
 
-    fn wait_for_entry(&self) -> std::result::Result<(), std::sync::mpsc::RecvTimeoutError> {
+    fn wait_for_entry(&self) -> result::Result<(), RecvTimeoutError> {
         self.entered_result
             .lock()
             .expect("callback entry receiver lock")
@@ -286,7 +287,7 @@ const SLOW_CALLBACK: Duration = Duration::from_millis(1_500);
 /// A terminal callback that wakes a pre-admitted worker, then outlasts
 /// [`SLOW_CALLBACK`] without waiting on it.
 struct SlowCallback {
-    trigger: std::sync::mpsc::SyncSender<()>,
+    trigger: SyncSender<()>,
     attempted: AtomicBool,
     finished: AtomicBool,
 }
@@ -580,7 +581,7 @@ impl Scheduler for CrossThreadJoinScheduler {
             return Ok(Vec::new());
         }
         let owner = Arc::clone(self.join.owner.get().expect("callback owner handle"));
-        let (done, received) = std::sync::mpsc::sync_channel(1);
+        let (done, received) = mpsc::sync_channel(1);
         let child = thread::spawn(move || {
             let result = match owner.ask() {
                 Ok(Some(mut ctx)) => {
@@ -602,13 +603,13 @@ impl Scheduler for CrossThreadJoinScheduler {
 
         let outcome = match received.recv_timeout(GATE_TIMEOUT) {
             Ok(outcome) => outcome,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(RecvTimeoutError::Timeout) => {
                 self.join.timed_out.store(true, Ordering::SeqCst);
                 return Err(Error::Scheduler(
                     "cross-thread callback child did not return before timeout".into(),
                 ));
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(RecvTimeoutError::Disconnected) => {
                 return Err(Error::Scheduler(
                     "cross-thread callback child dropped its result".into(),
                 ));
@@ -745,36 +746,36 @@ impl Scheduler for InvalidForkOnSecondReport {
 }
 
 struct RescanRaceGate {
-    callback_started: std::sync::mpsc::SyncSender<()>,
-    callback_started_result: Mutex<std::sync::mpsc::Receiver<()>>,
-    callback_release: std::sync::mpsc::SyncSender<()>,
-    callback_release_result: Mutex<std::sync::mpsc::Receiver<()>>,
+    callback_started: SyncSender<()>,
+    callback_started_result: Mutex<Receiver<()>>,
+    callback_release: SyncSender<()>,
+    callback_release_result: Mutex<Receiver<()>>,
     callback_armed: AtomicBool,
-    terminal_started: std::sync::mpsc::SyncSender<()>,
-    terminal_started_result: Mutex<std::sync::mpsc::Receiver<()>>,
-    release_started: std::sync::mpsc::SyncSender<()>,
-    release_started_result: Mutex<std::sync::mpsc::Receiver<()>>,
-    terminal_done: std::sync::mpsc::SyncSender<()>,
-    terminal_done_result: Mutex<std::sync::mpsc::Receiver<()>>,
+    terminal_started: SyncSender<()>,
+    terminal_started_result: Mutex<Receiver<()>>,
+    release_started: SyncSender<()>,
+    release_started_result: Mutex<Receiver<()>>,
+    terminal_done: SyncSender<()>,
+    terminal_done_result: Mutex<Receiver<()>>,
     release_armed: AtomicBool,
     release_before_delegate: AtomicBool,
     terminal_armed: AtomicBool,
-    pause_state_started: std::sync::mpsc::SyncSender<()>,
-    pause_state_started_result: Mutex<std::sync::mpsc::Receiver<()>>,
-    pause_state_release: std::sync::mpsc::SyncSender<()>,
-    pause_state_release_result: Mutex<std::sync::mpsc::Receiver<()>>,
+    pause_state_started: SyncSender<()>,
+    pause_state_started_result: Mutex<Receiver<()>>,
+    pause_state_release: SyncSender<()>,
+    pause_state_release_result: Mutex<Receiver<()>>,
     pause_state_armed: AtomicBool,
 }
 
 impl RescanRaceGate {
     fn new() -> Arc<Self> {
-        let (callback_started, callback_started_result) = std::sync::mpsc::sync_channel(1);
-        let (callback_release, callback_release_result) = std::sync::mpsc::sync_channel(1);
-        let (terminal_started, terminal_started_result) = std::sync::mpsc::sync_channel(1);
-        let (release_started, release_started_result) = std::sync::mpsc::sync_channel(1);
-        let (terminal_done, terminal_done_result) = std::sync::mpsc::sync_channel(1);
-        let (pause_state_started, pause_state_started_result) = std::sync::mpsc::sync_channel(1);
-        let (pause_state_release, pause_state_release_result) = std::sync::mpsc::sync_channel(1);
+        let (callback_started, callback_started_result) = mpsc::sync_channel(1);
+        let (callback_release, callback_release_result) = mpsc::sync_channel(1);
+        let (terminal_started, terminal_started_result) = mpsc::sync_channel(1);
+        let (release_started, release_started_result) = mpsc::sync_channel(1);
+        let (terminal_done, terminal_done_result) = mpsc::sync_channel(1);
+        let (pause_state_started, pause_state_started_result) = mpsc::sync_channel(1);
+        let (pause_state_release, pause_state_release_result) = mpsc::sync_channel(1);
         Arc::new(Self {
             callback_started,
             callback_started_result: Mutex::new(callback_started_result),
@@ -920,14 +921,14 @@ impl RescanRaceGate {
 /// the study-wide claim, then proceeds with its now stale observation.
 struct AcquireHandoff {
     armed: AtomicBool,
-    start: std::sync::mpsc::SyncSender<()>,
-    start_result: Mutex<std::sync::mpsc::Receiver<()>>,
+    start: SyncSender<()>,
+    start_result: Mutex<Receiver<()>>,
     holder: Arc<CallbackHold>,
 }
 
 impl AcquireHandoff {
     fn new(holder: Arc<CallbackHold>) -> Arc<Self> {
-        let (start, start_result) = std::sync::mpsc::sync_channel(1);
+        let (start, start_result) = mpsc::sync_channel(1);
         Arc::new(Self {
             armed: AtomicBool::new(false),
             start,
@@ -1075,11 +1076,7 @@ impl Storage for ScopedStorage {
         Some(&self.lifecycle)
     }
 
-    fn sync(
-        &self,
-        study: StudyId,
-        cursor: atune_core::storage::Cursor,
-    ) -> Result<(Vec<TrialDelta>, atune_core::storage::Cursor)> {
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
         self.inner.sync(study, cursor)
     }
 
@@ -1253,7 +1250,7 @@ impl TrialLifecycleStorage for ScopedLifecycle {
             .advance_outbox_owned(owner, request, operation)
     }
 
-    fn get_outbox(&self, key: OutboxKey) -> Result<Option<atune_core::storage::OutboxRecord>> {
+    fn get_outbox(&self, key: OutboxKey) -> Result<Option<OutboxRecord>> {
         if self.all_outboxes || key == self.key {
             self.delegate().get_outbox(key)
         } else {
@@ -1261,7 +1258,7 @@ impl TrialLifecycleStorage for ScopedLifecycle {
         }
     }
 
-    fn list_outbox(&self) -> Result<Vec<atune_core::storage::OutboxRecord>> {
+    fn list_outbox(&self) -> Result<Vec<OutboxRecord>> {
         if let Some(spy) = &self.page_spy {
             spy.unbounded_lists.fetch_add(1, Ordering::SeqCst);
             return Err(Error::Storage(
@@ -1511,10 +1508,7 @@ fn spawn_recoverer(
     key: OutboxKey,
     probe: &Arc<Probe>,
     worker: u64,
-) -> (
-    thread::JoinHandle<()>,
-    std::sync::mpsc::Receiver<Result<Study>>,
-) {
+) -> (thread::JoinHandle<()>, Receiver<Result<Study>>) {
     let scoped = Arc::new(ScopedStorage::new(
         Arc::clone(storage),
         key,
@@ -1522,7 +1516,7 @@ fn spawn_recoverer(
     ));
     let sampler = Arc::new(ProbeSampler::new(Arc::clone(probe), None));
     let scheduler = Arc::new(ProbeScheduler::new(Arc::clone(probe), None));
-    let (completed, result) = std::sync::mpsc::sync_channel(1);
+    let (completed, result) = mpsc::sync_channel(1);
     let handle = thread::spawn(move || {
         let result = Study::builder()
             .storage(scoped)
@@ -2194,8 +2188,8 @@ fn callback_cross_thread_join_gets_typed_backpressure_without_deadlock() {
 /// backpressure once the old 1 s bound passed.
 #[test]
 fn a_pre_admitted_context_waits_out_a_slow_callback() {
-    let (trigger_tx, trigger_rx) = std::sync::mpsc::sync_channel(1);
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let (trigger_tx, trigger_rx) = mpsc::sync_channel(1);
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let slow = Arc::new(SlowCallback {
         trigger: trigger_tx,
         attempted: AtomicBool::new(false),
@@ -2332,7 +2326,7 @@ fn run_current_finalizer_reentry_probe() {
 
 /// What the observer's child thread saw: its report's result, and whether
 /// the observer had already returned when the report did.
-type ChildReport = (std::result::Result<(), String>, bool);
+type ChildReport = (result::Result<(), String>, bool);
 
 /// an observer hands a live context to another thread and returns
 /// without waiting on it. That thread's report waits the observer out,
@@ -2443,7 +2437,7 @@ fn state_free_terminal_after_drain_scan_is_recovered_before_release() {
         .expect("second rescan trial available");
     gate.arm();
 
-    let (first_done, first_result) = std::sync::mpsc::sync_channel(1);
+    let (first_done, first_result) = mpsc::sync_channel(1);
     let first_owner = owner;
     let first_thread = thread::spawn(move || {
         let result = first_owner.tell(first, Outcome::from(0.0));
@@ -2451,7 +2445,7 @@ fn state_free_terminal_after_drain_scan_is_recovered_before_release() {
     });
     gate.wait_for_callback();
 
-    let (second_done, second_result) = std::sync::mpsc::sync_channel(1);
+    let (second_done, second_result) = mpsc::sync_channel(1);
     let second_owner = owner;
     let second_thread = thread::spawn(move || {
         let result = second_owner.tell(second, Outcome::from(1.0));
@@ -2508,7 +2502,7 @@ fn normal_tell_rescans_state_free_terminal_before_release() {
         .expect("second normal-tell trial available");
     gate.arm_release_before_delegate();
 
-    let (first_done, first_result) = std::sync::mpsc::sync_channel(1);
+    let (first_done, first_result) = mpsc::sync_channel(1);
     let first_owner = owner;
     let first_thread = thread::spawn(move || {
         let result = first_owner.tell(first, Outcome::from(0.0));
@@ -2516,7 +2510,7 @@ fn normal_tell_rescans_state_free_terminal_before_release() {
     });
     gate.wait_for_callback();
 
-    let (second_done, second_result) = std::sync::mpsc::sync_channel(1);
+    let (second_done, second_result) = mpsc::sync_channel(1);
     let second_owner = owner;
     let second_thread = thread::spawn(move || {
         let result = second_owner.tell(second, Outcome::from(1.0));
@@ -2575,7 +2569,7 @@ fn finalize_owned_rescans_state_free_terminal_before_release() {
         .expect("second owned-finalize trial available");
     gate.arm_release_before_delegate();
 
-    let (first_done, first_result) = std::sync::mpsc::sync_channel(1);
+    let (first_done, first_result) = mpsc::sync_channel(1);
     let first_owner = owner;
     let first_thread = thread::spawn(move || {
         let result = first_owner.finalize_owned(token, TerminalOutcome::Complete(vec![0.0]));
@@ -2583,7 +2577,7 @@ fn finalize_owned_rescans_state_free_terminal_before_release() {
     });
     gate.wait_for_callback();
 
-    let (second_done, second_result) = std::sync::mpsc::sync_channel(1);
+    let (second_done, second_result) = mpsc::sync_channel(1);
     let second_owner = owner;
     let second_thread = thread::spawn(move || {
         let result = second_owner.tell(second, Outcome::from(1.0));
@@ -2641,7 +2635,7 @@ fn tell_paused_rescans_state_free_terminal_before_release() {
         .expect("second paused trial available");
     gate.arm_pause_state();
 
-    let (first_done, first_result) = std::sync::mpsc::sync_channel(1);
+    let (first_done, first_result) = mpsc::sync_channel(1);
     let first_owner = owner;
     let first_thread = thread::spawn(move || {
         let result = first_owner.tell_paused(first);
@@ -2649,7 +2643,7 @@ fn tell_paused_rescans_state_free_terminal_before_release() {
     });
     gate.wait_for_pause_state();
 
-    let (second_done, second_result) = std::sync::mpsc::sync_channel(1);
+    let (second_done, second_result) = mpsc::sync_channel(1);
     let second_owner = owner;
     let second_thread = thread::spawn(move || {
         let result = second_owner.tell(second, Outcome::from(1.0));
@@ -2718,7 +2712,7 @@ fn state_free_invalid_fork_falls_back_to_failed_retry() {
         .report(0, &[0.0])
         .expect("second report buffers the invalid fork");
 
-    let (first_done, first_result) = std::sync::mpsc::sync_channel(1);
+    let (first_done, first_result) = mpsc::sync_channel(1);
     let first_owner = owner;
     let first_thread = thread::spawn(move || {
         let result = first_owner.tell(first, Outcome::from(0.0));
@@ -2726,7 +2720,7 @@ fn state_free_invalid_fork_falls_back_to_failed_retry() {
     });
     gate.wait_for_callback();
 
-    let (second_done, second_result) = std::sync::mpsc::sync_channel(1);
+    let (second_done, second_result) = mpsc::sync_channel(1);
     let second_owner = owner;
     let second_thread = thread::spawn(move || {
         let result = second_owner.tell_failed(second, "objective failed");
@@ -2811,7 +2805,7 @@ fn state_free_terminal_validation_falls_back_to_failed_retry() {
         .suggest_f64("x", 0.0..=1.0, Scale::Linear)
         .expect("second trial records a retryable parameter");
 
-    let (first_done, first_result) = std::sync::mpsc::sync_channel(1);
+    let (first_done, first_result) = mpsc::sync_channel(1);
     let first_owner = owner;
     let first_thread = thread::spawn(move || {
         let result = first_owner.tell(first, Outcome::from(0.0));
@@ -2819,7 +2813,7 @@ fn state_free_terminal_validation_falls_back_to_failed_retry() {
     });
     gate.wait_for_callback();
 
-    let (second_done, second_result) = std::sync::mpsc::sync_channel(1);
+    let (second_done, second_result) = mpsc::sync_channel(1);
     let second_owner = owner;
     let second_thread = thread::spawn(move || {
         let result = second_owner.tell(second, Outcome::new(vec![0.0, 1.0]));
@@ -2875,12 +2869,12 @@ fn state_free_terminal_validation_falls_back_to_failed_retry() {
 #[test]
 fn current_finalizer_reentry_gets_bounded_backpressure() {
     const CHILD_ENV: &str = "ATUNE_CURRENT_FINALIZER_REENTRY_CHILD";
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if env::var_os(CHILD_ENV).is_some() {
         run_current_finalizer_reentry_probe();
         return;
     }
 
-    let mut child = std::process::Command::new(std::env::current_exe().expect("test executable"))
+    let mut child = process::Command::new(env::current_exe().expect("test executable"))
         .args([
             "--exact",
             "current_finalizer_reentry_gets_bounded_backpressure",
@@ -2984,7 +2978,7 @@ fn active_poison_preserves_primary_error_and_pending_outboxes() {
         .expect("concurrent terminal trial available");
     gate.arm_pause_state();
 
-    let (first_done, first_result) = std::sync::mpsc::sync_channel(1);
+    let (first_done, first_result) = mpsc::sync_channel(1);
     let first_owner = owner;
     let first_thread = thread::spawn(move || {
         let result = first_owner.tell(first, Outcome::from(0.0));
@@ -2992,7 +2986,7 @@ fn active_poison_preserves_primary_error_and_pending_outboxes() {
     });
     gate.wait_for_pause_state();
 
-    let (second_done, second_result) = std::sync::mpsc::sync_channel(1);
+    let (second_done, second_result) = mpsc::sync_channel(1);
     let second_owner = owner;
     let second_thread = thread::spawn(move || {
         let result = second_owner.tell(second, Outcome::from(1.0));
@@ -3044,12 +3038,12 @@ struct DeferredForkScheduler {
     runs: Arc<AtomicUsize>,
     /// The parent of the single fork, once requested.
     parent: Mutex<Option<TrialId>>,
-    holder_entered: std::sync::mpsc::SyncSender<()>,
-    holder_release: std::sync::mpsc::SyncSender<()>,
-    holder_release_result: Mutex<std::sync::mpsc::Receiver<()>>,
+    holder_entered: SyncSender<()>,
+    holder_release: SyncSender<()>,
+    holder_release_result: Mutex<Receiver<()>>,
     /// Signalled by the holder thread once its report, and so its seam
     /// call, has returned.
-    holder_left: Mutex<std::sync::mpsc::Receiver<()>>,
+    holder_left: Mutex<Receiver<()>>,
     holder_timed_out: AtomicBool,
     final_asks: AtomicUsize,
     final_ask_gate: BoundedGate,
@@ -3057,12 +3051,9 @@ struct DeferredForkScheduler {
 
 #[cfg(feature = "system")]
 impl DeferredForkScheduler {
-    fn new(
-        runs: Arc<AtomicUsize>,
-        holder_left: std::sync::mpsc::Receiver<()>,
-    ) -> (Self, std::sync::mpsc::Receiver<()>) {
-        let (holder_entered, holder_entered_result) = std::sync::mpsc::sync_channel(1);
-        let (holder_release, holder_release_result) = std::sync::mpsc::sync_channel(1);
+    fn new(runs: Arc<AtomicUsize>, holder_left: Receiver<()>) -> (Self, Receiver<()>) {
+        let (holder_entered, holder_entered_result) = mpsc::sync_channel(1);
+        let (holder_release, holder_release_result) = mpsc::sync_channel(1);
         (
             Self {
                 runs,
@@ -3155,7 +3146,7 @@ impl Scheduler for DeferredForkScheduler {
 #[test]
 fn deferred_fork_is_asked_before_parallel_optimize_returns() {
     let runs = Arc::new(AtomicUsize::new(0));
-    let (holder_left, holder_left_result) = std::sync::mpsc::sync_channel(1);
+    let (holder_left, holder_left_result) = mpsc::sync_channel(1);
     let (scheduler, holder_entered) =
         DeferredForkScheduler::new(Arc::clone(&runs), holder_left_result);
     let scheduler = Arc::new(scheduler);
@@ -3306,7 +3297,7 @@ impl Scheduler for DeferredResumeScheduler {
 #[test]
 fn deferred_resume_is_asked_before_parallel_optimize_returns() {
     let runs = Arc::new(AtomicUsize::new(0));
-    let (holder_left, holder_left_result) = std::sync::mpsc::sync_channel(1);
+    let (holder_left, holder_left_result) = mpsc::sync_channel(1);
     let (inner, holder_entered) = DeferredForkScheduler::new(Arc::clone(&runs), holder_left_result);
     let scheduler = Arc::new(DeferredResumeScheduler {
         inner,
@@ -3407,20 +3398,16 @@ fn deferred_resume_is_asked_before_parallel_optimize_returns() {
 /// Holds its first report inside the scheduler seam until released, and
 /// records every trial end it is told about.
 struct HeldReportScheduler {
-    entered: std::sync::mpsc::SyncSender<()>,
-    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    entered: SyncSender<()>,
+    release: Mutex<Receiver<()>>,
     held: AtomicBool,
     ended: Mutex<Vec<TrialId>>,
 }
 
 impl HeldReportScheduler {
-    fn new() -> (
-        Self,
-        std::sync::mpsc::Receiver<()>,
-        std::sync::mpsc::SyncSender<()>,
-    ) {
-        let (entered, entered_result) = std::sync::mpsc::sync_channel(1);
-        let (release, release_result) = std::sync::mpsc::sync_channel(1);
+    fn new() -> (Self, Receiver<()>, SyncSender<()>) {
+        let (entered, entered_result) = mpsc::sync_channel(1);
+        let (release, release_result) = mpsc::sync_channel(1);
         (
             Self {
                 entered,

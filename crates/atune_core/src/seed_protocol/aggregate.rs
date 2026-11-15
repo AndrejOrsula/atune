@@ -1,5 +1,6 @@
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
+use std::cmp;
 
 /// How the per-seed values of a fan collapse into one sampler-visible number.
 ///
@@ -195,10 +196,10 @@ pub(super) fn exact_finite_mean(values: &[f64]) -> f64 {
     }
 
     let ordering = positive.iter().rev().cmp(negative.iter().rev());
-    if ordering == std::cmp::Ordering::Equal {
+    if ordering == cmp::Ordering::Equal {
         return 0.0;
     }
-    let (larger, smaller) = if ordering == std::cmp::Ordering::Greater {
+    let (larger, smaller) = if ordering == cmp::Ordering::Greater {
         (&positive, &negative)
     } else {
         (&negative, &positive)
@@ -209,7 +210,7 @@ pub(super) fn exact_finite_mean(values: &[f64]) -> f64 {
     let mut quotient = [0_u64; LIMBS];
     let remainder = divide_accumulator(&mut quotient, &magnitude, values.len());
     let result = round_quotient_to_f64(&quotient, remainder, values.len());
-    if ordering == std::cmp::Ordering::Less {
+    if ordering == cmp::Ordering::Less {
         -result
     } else {
         result
@@ -235,8 +236,8 @@ fn round_quotient_to_f64(quotient: &[u64; 36], remainder: usize, denominator: us
         let twice_remainder = usize_as_u128(remainder) * 2;
         let round_bit = twice_remainder.cmp(&usize_as_u128(denominator));
         let significand = quotient[0];
-        let round_up = round_bit == std::cmp::Ordering::Greater
-            || (round_bit == std::cmp::Ordering::Equal && significand & 1 != 0);
+        let round_up = round_bit == cmp::Ordering::Greater
+            || (round_bit == cmp::Ordering::Equal && significand & 1 != 0);
         return f64::from_bits(significand + u64::from(round_up));
     }
 
@@ -246,8 +247,7 @@ fn round_quotient_to_f64(quotient: &[u64; 36], remainder: usize, denominator: us
     let mut significand = shifted_low_u64(quotient, shift);
     let round_up = if shift == 0 {
         let round = (usize_as_u128(remainder) * 2).cmp(&usize_as_u128(denominator));
-        round == std::cmp::Ordering::Greater
-            || (round == std::cmp::Ordering::Equal && significand & 1 != 0)
+        round == cmp::Ordering::Greater || (round == cmp::Ordering::Equal && significand & 1 != 0)
     } else {
         let halfway_bit = accumulator_bit(quotient, shift - 1) != 0;
         let sticky = has_any_bits_below(quotient, shift - 1) || remainder != 0;

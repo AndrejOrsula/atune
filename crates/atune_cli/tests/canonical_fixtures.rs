@@ -11,6 +11,7 @@
 
 use assert_cmd::Command;
 use serde_json::Value;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use tempfile::TempDir;
@@ -44,7 +45,7 @@ fn fixture_path(name: &str) -> PathBuf {
 
 fn manifest() -> Value {
     let path = fixture_path("manifest.json");
-    let source = std::fs::read(&path).expect("read canonical fixture manifest");
+    let source = fs::read(&path).expect("read canonical fixture manifest");
     assert_eq!(
         source, MANIFEST_BYTES,
         "checked-in canonical manifest differs from embedded bytes"
@@ -65,7 +66,7 @@ fn verified_fixture_path(manifest: &Value, key: &str) -> PathBuf {
     );
 
     let path = fixture_path(manifest_name);
-    let source = std::fs::read(&path).expect("read canonical fixture");
+    let source = fs::read(&path).expect("read canonical fixture");
     assert_eq!(
         source,
         fixture_bytes(manifest_name),
@@ -87,8 +88,8 @@ fn copied_fixture(name: &str) -> (TempDir, PathBuf, Vec<u8>) {
     let _source = verified_fixture(name);
     let temp = tempfile::tempdir().expect("create CLI fixture temp directory");
     let copy = temp.path().join(name);
-    std::fs::write(&copy, fixture_bytes(name)).expect("copy embedded CLI fixture");
-    let before = std::fs::read(&copy).expect("read copied canonical CLI fixture");
+    fs::write(&copy, fixture_bytes(name)).expect("copy embedded CLI fixture");
+    let before = fs::read(&copy).expect("read copied canonical CLI fixture");
     assert_eq!(
         before,
         fixture_bytes(name),
@@ -120,7 +121,7 @@ fn trial(trials: &[Value], number: u64) -> &Value {
 }
 
 fn optuna_trial_ops(path: &Path) -> Vec<Value> {
-    let ops: Vec<Value> = std::fs::read_to_string(path)
+    let ops: Vec<Value> = fs::read_to_string(path)
         .expect("read Optuna export")
         .lines()
         .map(|line| serde_json::from_str(line).expect("decode Optuna operation"))
@@ -180,7 +181,7 @@ fn cli_single_fixture_keeps_the_constrained_identity_across_read_surfaces() {
     let report_path = temp.path().join("single-report.html");
     let report_arg = report_path.to_str().expect("report path is UTF-8");
     successful_stdout(run("report", &study, &["--out", report_arg]), "report");
-    let html = std::fs::read_to_string(&report_path).expect("read HTML report");
+    let html = fs::read_to_string(&report_path).expect("read HTML report");
     assert!(html.contains("<strong>Trial #1</strong>"), "{html}");
     assert!(html.contains("objective = <code>0.5</code>"), "{html}");
     assert!(html.contains("<h2>Trials (45)</h2>"), "{html}");
@@ -237,7 +238,7 @@ fn cli_single_fixture_keeps_the_constrained_identity_across_read_surfaces() {
     assert_eq!(exports[44]["values"], serde_json::json!([52.0, -52.0]));
 
     assert_eq!(
-        std::fs::read(&study).expect("read copied fixture after CLI reads"),
+        fs::read(&study).expect("read copied fixture after CLI reads"),
         before
     );
 }
@@ -295,7 +296,7 @@ fn cli_multi_fixture_keeps_the_feasible_front_across_read_surfaces() {
         run("report", &study, &["--out", report_arg]),
         "multi report",
     );
-    let html = std::fs::read_to_string(&report_path).expect("read multi HTML report");
+    let html = fs::read_to_string(&report_path).expect("read multi HTML report");
     assert!(html.contains("<h2>Pareto front (2)</h2>"), "{html}");
     assert!(!html.contains("No feasible trial; showing the least-violating front."));
     let one = html
@@ -335,7 +336,7 @@ fn cli_multi_fixture_keeps_the_feasible_front_across_read_surfaces() {
     assert_eq!(exports[7]["values"], serde_json::json!([52.0]));
 
     assert_eq!(
-        std::fs::read(&study).expect("read copied multi fixture after CLI reads"),
+        fs::read(&study).expect("read copied multi fixture after CLI reads"),
         before
     );
 }

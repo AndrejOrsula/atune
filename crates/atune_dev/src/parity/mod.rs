@@ -50,12 +50,12 @@ use manifest::{Manifest, Pair};
 ///
 /// Every failure, collected rather than short-circuited: one run should report
 /// every disagreeing pair, not just the first.
-pub fn check(rust_golden: bool) -> core::result::Result<(), Vec<Error>> {
-    let root = crate::generated_doc::repo_root();
+pub fn check(rust_golden: bool) -> result::Result<(), Vec<Error>> {
+    let root = generated_doc::repo_root();
     let manifest = Manifest::load(root).map_err(|error| vec![error])?;
     let blessing = golden::blessing(
-        std::env::var_os(golden::BLESS).as_deref(),
-        std::env::var_os("CI").as_deref(),
+        env::var_os(golden::BLESS).as_deref(),
+        env::var_os("CI").as_deref(),
     )
     .map_err(|error| vec![error])?;
 
@@ -119,4 +119,7 @@ fn check_across_languages(root: &Path, pair: &Pair) -> Result<()> {
     Ok(())
 }
 
+use crate::generated_doc;
+use core::result;
 pub use runner::run_examples;
+use std::env;

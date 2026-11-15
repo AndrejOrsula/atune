@@ -27,10 +27,11 @@ use atune_core::space::dsl;
 use atune_core::study::{Budget, Study, StudyConfig};
 use atune_core::trial::{FrozenTrial, TrialState};
 use rustix::process::{Pid, Signal, getpid, kill_process};
+use signal_hook::{consts, flag};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread;
 use std::time::Duration;
+use std::{fs, thread};
 
 /// A child that keeps both pipes busy for a few hundred milliseconds, so the
 /// readers loop through `poll` many times, then prints its objective.
@@ -39,7 +40,7 @@ const CHILD_SCRIPT: &str = "for tick in 1 2 3 4 5 6; do echo \"tick $tick\"; ech
 
 /// Every thread id of this process, or `None` where `/proc` is absent.
 fn thread_ids() -> Option<Vec<Pid>> {
-    let entries = std::fs::read_dir("/proc/self/task").ok()?;
+    let entries = fs::read_dir("/proc/self/task").ok()?;
     Some(
         entries
             .flatten()
@@ -109,8 +110,7 @@ fn signals_handled_during_a_trial_do_not_fail_it() {
     let handled = Arc::new(AtomicBool::new(false));
     // Installed before the first signal: the default `SIGUSR1` action would
     // terminate the test process.
-    signal_hook::flag::register(signal_hook::consts::SIGUSR1, Arc::clone(&handled))
-        .expect("install a SIGUSR1 handler");
+    flag::register(consts::SIGUSR1, Arc::clone(&handled)).expect("install a SIGUSR1 handler");
 
     let stop = Arc::new(AtomicBool::new(false));
     let sent = Arc::new(AtomicUsize::new(0));

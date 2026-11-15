@@ -73,14 +73,17 @@ use super::durable_dir;
 use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::id::WorkerId;
+use crate::telemetry;
 use crate::telemetry::{Metric, OperationId, Outcome};
 use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher as _, Hasher as _};
-use std::io::{ErrorKind, Write as _};
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
-use std::time::{Duration, Instant};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime};
+use std::{fs, io, process, thread, time};
 
 /// How long to sleep between attempts, at most.
 const MAX_BACKOFF: Duration = Duration::from_millis(25);
@@ -89,16 +92,16 @@ const MAX_BACKOFF: Duration = Duration::from_millis(25);
 const MIN_BACKOFF: Duration = Duration::from_micros(200);
 
 /// Wraps an I/O failure acquiring the append lock at `path`.
-fn lock_io_error(path: &Path, err: &std::io::Error) -> Error {
+fn lock_io_error(path: &Path, err: &io::Error) -> Error {
     Error::Storage(format!("journal lock {}: {err}", path.display()))
 }
 
 /// Records one terminal append-lock acquisition result.
 fn record_lock_acquisition(started: Instant, outcome: Outcome) {
-    crate::telemetry::record(
+    telemetry::record(
         Metric::JournalLockWait,
         outcome,
-        crate::telemetry::duration_micros(started.elapsed()),
+        telemetry::duration_micros(started.elapsed()),
         OperationId::NONE,
     );
 }
@@ -136,7 +139,7 @@ pub(super) struct FileLock {
     /// interval never makes releasing a short mutation slow.
     stop: Option<mpsc::SyncSender<()>>,
     /// The renewal thread, if it was started successfully.
-    renewer: Option<std::thread::JoinHandle<()>>,
+    renewer: Option<JoinHandle<()>>,
 }
 
 impl Drop for FileLock {
@@ -228,11 +231,11 @@ impl FileLock {
                     // A stale sidecar/candidate with the same nonce is a
                     // local collision. Generate another nonce rather than
                     // treating it as a held published lease.
-                    let _ = std::fs::remove_file(&append_ticket);
+                    let _ = fs::remove_file(&append_ticket);
                     continue;
                 }
                 Err(err) => {
-                    let _ = std::fs::remove_file(&append_ticket);
+                    let _ = fs::remove_file(&append_ticket);
                     record_lock_acquisition(started, Outcome::Failed);
                     return Err(lock_io_error(path, &err));
                 }
@@ -272,11 +275,11 @@ impl FileLock {
                 }
                 Ok(false) => {
                     discard_candidate(&candidate, &heartbeat_path);
-                    let _ = std::fs::remove_file(&append_ticket);
+                    let _ = fs::remove_file(&append_ticket);
                 }
                 Err(err) => {
                     discard_candidate(&candidate, &heartbeat_path);
-                    let _ = std::fs::remove_file(&append_ticket);
+                    let _ = fs::remove_file(&append_ticket);
                     record_lock_acquisition(
                         started,
                         acquisition_outcome(contended, Outcome::Failed),
@@ -309,7 +312,7 @@ impl FileLock {
                         path.display()
                     )));
                 }
-                std::thread::sleep(backoff);
+                thread::sleep(backoff);
                 backoff = (backoff * 2).min(MAX_BACKOFF);
                 continue;
             };
@@ -351,7 +354,7 @@ impl FileLock {
                 )));
             }
 
-            std::thread::sleep(backoff);
+            thread::sleep(backoff);
             backoff = (backoff * 2).min(MAX_BACKOFF);
         }
     }
@@ -586,17 +589,16 @@ impl LeaseState {
             .is_some();
 
         if can_release {
-            let _ = std::fs::remove_file(&self.claim_path);
-            let _ = std::fs::remove_dir(&self.path);
+            let _ = fs::remove_file(&self.claim_path);
+            let _ = fs::remove_dir(&self.path);
         }
-        let _ = std::fs::remove_file(&self.heartbeat_path);
-        let _ = std::fs::remove_file(&self.append_ticket_path);
+        let _ = fs::remove_file(&self.heartbeat_path);
+        let _ = fs::remove_file(&self.append_ticket_path);
         // O(1): only the current epoch's marker. Markers a breaker left for
         // older epochs belong to a generation with no ticket once this
         // returns, so the next open's `sweep_orphan_sidecars` collects them.
         if let Ok(status) = self.status.lock() {
-            let _ =
-                std::fs::remove_file(revoke_path(&self.path, self.identity.nonce, status.epoch));
+            let _ = fs::remove_file(revoke_path(&self.path, self.identity.nonce, status.epoch));
         }
     }
 }
@@ -606,11 +608,11 @@ impl LeaseState {
 fn start_renewer(
     lease: Arc<LeaseState>,
     grace_millis: u64,
-) -> std::io::Result<(mpsc::SyncSender<()>, std::thread::JoinHandle<()>)> {
+) -> io::Result<(mpsc::SyncSender<()>, JoinHandle<()>)> {
     let interval_millis = grace_millis.saturating_div(3).max(1);
     let interval = Duration::from_millis(interval_millis);
     let (stop, wake) = mpsc::sync_channel(0);
-    let handle = std::thread::Builder::new()
+    let handle = thread::Builder::new()
         .name("atune-journal-lease".to_owned())
         .spawn(move || {
             loop {
@@ -716,12 +718,13 @@ impl Owner {
 /// shadows and snapshot staging files take their names from it for the same
 /// reason.
 pub(super) fn next_nonce() -> u64 {
+    use std::hash::{BuildHasher as _, Hasher as _};
     let seed = *NONCE_SEED.get_or_init(|| {
         let mut hasher = RandomState::new().build_hasher();
-        hasher.write_u32(std::process::id());
+        hasher.write_u32(process::id());
         hasher.write_u128(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            SystemTime::now()
+                .duration_since(time::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_nanos()),
         );
         hasher.finish()
@@ -796,7 +799,7 @@ fn sweep_orphan_sidecars(path: &Path, active_nonce: u64) {
         {
             continue;
         }
-        let _ = std::fs::remove_file(entry.path());
+        let _ = fs::remove_file(entry.path());
     }
 }
 
@@ -826,7 +829,7 @@ fn remove_empty_lease_directory(path: &Path) -> bool {
     if !is_lease_directory(path) {
         return false;
     }
-    match std::fs::remove_dir(path) {
+    match fs::remove_dir(path) {
         Ok(()) => true,
         Err(err) if err.kind() == ErrorKind::NotFound => true,
         Err(_) => false,
@@ -846,7 +849,7 @@ fn revoke_marker_state(
     path: &Path,
     identity: LeaseIdentity,
     epoch: u64,
-) -> std::io::Result<RevokeMarkerState> {
+) -> io::Result<RevokeMarkerState> {
     let first = match marker_text(path) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(RevokeMarkerState::Missing),
         first => first?,
@@ -873,11 +876,11 @@ fn revoke_marker_state(
 /// # Errors
 ///
 /// The metadata's own failure, `NotFound` included, or any other read failure.
-fn marker_text(path: &Path) -> std::io::Result<Option<String>> {
+fn marker_text(path: &Path) -> io::Result<Option<String>> {
     if !path.symlink_metadata()?.file_type().is_file() {
         return Ok(None);
     }
-    match std::fs::read_to_string(path) {
+    match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => Ok(None),
         Err(err) => Err(err),
@@ -886,7 +889,7 @@ fn marker_text(path: &Path) -> std::io::Result<Option<String>> {
 
 /// `Ok(None)` for a definite `NotFound`, so a caller can tell absence from an
 /// I/O failure that proves nothing.
-fn found<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+fn found<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
@@ -922,16 +925,16 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Creates the sidecar, candidate directory and claim in the safe order.
-fn prepare_candidate(candidate: &Path, heartbeat: &Path, owner: &Owner) -> std::io::Result<()> {
+fn prepare_candidate(candidate: &Path, heartbeat: &Path, owner: &Owner) -> io::Result<()> {
     create_owner_file(heartbeat, owner)?;
-    if let Err(err) = std::fs::create_dir(candidate) {
-        let _ = std::fs::remove_file(heartbeat);
+    if let Err(err) = fs::create_dir(candidate) {
+        let _ = fs::remove_file(heartbeat);
         return Err(err);
     }
     let claim = claim_path(candidate, owner.nonce);
     if let Err(err) = create_owner_file(&claim, owner) {
-        let _ = std::fs::remove_dir(candidate);
-        let _ = std::fs::remove_file(heartbeat);
+        let _ = fs::remove_dir(candidate);
+        let _ = fs::remove_file(heartbeat);
         return Err(err);
     }
     // The claim's *bytes* are durable (`create_owner_file` syncs them); its
@@ -941,9 +944,9 @@ fn prepare_candidate(candidate: &Path, heartbeat: &Path, owner: &Owner) -> std::
     // published, empty lease directory, which is the one shape this protocol
     // reads as "not yet initialized". See `super::durable_dir`.
     if let Err(err) = durable_dir::sync_containing_dir(&claim) {
-        let _ = std::fs::remove_file(&claim);
-        let _ = std::fs::remove_dir(candidate);
-        let _ = std::fs::remove_file(heartbeat);
+        let _ = fs::remove_file(&claim);
+        let _ = fs::remove_dir(candidate);
+        let _ = fs::remove_file(heartbeat);
         return Err(err);
     }
     Ok(())
@@ -951,14 +954,14 @@ fn prepare_candidate(candidate: &Path, heartbeat: &Path, owner: &Owner) -> std::
 
 /// Publishes a fully initialized candidate. `false` means another generation
 /// already occupies `path`; `true` is the one-winner publication.
-fn publish_candidate(candidate: &Path, path: &Path) -> std::io::Result<bool> {
+fn publish_candidate(candidate: &Path, path: &Path) -> io::Result<bool> {
     // `symlink_metadata` does not follow a legacy dangling symlink. The check
     // avoids replacing a pre-existing legacy lock with a directory; the
     // rename remains the publication race winner for new lease directories.
     if path.symlink_metadata().is_ok() {
         return Ok(false);
     }
-    match std::fs::rename(candidate, path) {
+    match fs::rename(candidate, path) {
         Ok(()) => {
             // Best-effort, and deliberately so. The rename has already WON: the
             // lease exists, this process holds it, and the caller's error path
@@ -981,18 +984,16 @@ fn publish_candidate(candidate: &Path, path: &Path) -> std::io::Result<bool> {
 }
 
 /// Creates a complete owner file with exclusive creation and a durable write.
-fn create_owner_file(path: &Path, owner: &Owner) -> std::io::Result<()> {
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
+fn create_owner_file(path: &Path, owner: &Owner) -> io::Result<()> {
+    use std::io::Write as _;
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     file.write_all(owner.encode().as_bytes())?;
     file.sync_data()
 }
 
 /// Creates an empty generation-bound append ticket before lease publication.
-fn create_append_ticket(path: &Path) -> std::io::Result<()> {
-    let file = std::fs::OpenOptions::new()
+fn create_append_ticket(path: &Path) -> io::Result<()> {
+    let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
@@ -1002,11 +1003,11 @@ fn create_append_ticket(path: &Path) -> std::io::Result<()> {
 
 /// Replaces one sidecar atomically. The temporary file is outside the lock
 /// directory, so a late old renewal cannot pollute a successor directory.
-fn replace_owner_file(path: &Path, owner: &Owner) -> std::io::Result<()> {
+fn replace_owner_file(path: &Path, owner: &Owner) -> io::Result<()> {
     let temp = append_suffix(path, &format!(".renew-{}", owner.epoch));
     let result = (|| {
         create_owner_file(&temp, owner)?;
-        std::fs::rename(&temp, path)
+        fs::rename(&temp, path)
     })();
     if result.is_ok() {
         // After the rename, for the same reason as `publish_candidate`: the
@@ -1019,20 +1020,20 @@ fn replace_owner_file(path: &Path, owner: &Owner) -> std::io::Result<()> {
         let _ = durable_dir::sync_containing_dir(path);
     }
     if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
+        let _ = fs::remove_file(&temp);
     }
     result
 }
 
 /// Removes a losing candidate without recursively touching anything.
 fn discard_candidate(candidate: &Path, heartbeat: &Path) {
-    if let Ok(entries) = std::fs::read_dir(candidate) {
+    if let Ok(entries) = fs::read_dir(candidate) {
         for entry in entries.flatten() {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = fs::remove_file(entry.path());
         }
     }
-    let _ = std::fs::remove_dir(candidate);
-    let _ = std::fs::remove_file(heartbeat);
+    let _ = fs::remove_dir(candidate);
+    let _ = fs::remove_file(heartbeat);
 }
 
 /// Reads the current lease from a published directory, or a legacy symlink/
@@ -1050,14 +1051,14 @@ fn read_owner(path: &Path) -> Option<Owner> {
 /// # Errors
 ///
 /// Any other I/O failure reading the lease directory, claim or heartbeat.
-fn read_owner_checked(path: &Path) -> std::io::Result<Option<Owner>> {
+fn read_owner_checked(path: &Path) -> io::Result<Option<Owner>> {
     let Some(metadata) = found(path.symlink_metadata())? else {
         return Ok(None);
     };
     if !metadata.file_type().is_dir() {
         return Ok(read_legacy_owner(path));
     }
-    let Some(entries) = found(std::fs::read_dir(path))? else {
+    let Some(entries) = found(fs::read_dir(path))? else {
         return Ok(None);
     };
     for entry in entries {
@@ -1075,8 +1076,8 @@ fn read_owner_checked(path: &Path) -> std::io::Result<Option<Owner>> {
 /// # Errors
 ///
 /// Any I/O failure but `NotFound` reading the claim or the heartbeat.
-fn read_claim(lease: &Path, claim_path: &Path) -> std::io::Result<Option<Owner>> {
-    let Some(claim) = found(std::fs::read_to_string(claim_path))?
+fn read_claim(lease: &Path, claim_path: &Path) -> io::Result<Option<Owner>> {
+    let Some(claim) = found(fs::read_to_string(claim_path))?
         .as_deref()
         .and_then(Owner::decode)
     else {
@@ -1084,7 +1085,7 @@ fn read_claim(lease: &Path, claim_path: &Path) -> std::io::Result<Option<Owner>>
     };
     // A missing or foreign heartbeat leaves the claim's epoch; one that
     // cannot be read may hold a later epoch, so it is not guessed.
-    let renewed = found(std::fs::read_to_string(heartbeat_path(lease, claim.nonce)))?
+    let renewed = found(fs::read_to_string(heartbeat_path(lease, claim.nonce)))?
         .and_then(|text| Owner::decode(&text))
         .filter(|owner| {
             owner.matches(LeaseIdentity {
@@ -1099,7 +1100,7 @@ fn read_claim(lease: &Path, claim_path: &Path) -> std::io::Result<Option<Owner>>
 /// planted by an older process/test. Legacy locks are never auto-reclaimed.
 #[cfg(unix)]
 fn read_legacy_owner(path: &Path) -> Option<Owner> {
-    let target = std::fs::read_link(path).ok()?;
+    let target = fs::read_link(path).ok()?;
     Owner::decode(&target.to_string_lossy())
 }
 
@@ -1114,7 +1115,7 @@ fn read_legacy_owner(path: &Path) -> Option<Owner> {
 /// A missing ticket is already safe: it means the generation either committed
 /// it or another breaker removed it first.
 fn remove_append_ticket(path: &Path, nonce: u64) -> bool {
-    match std::fs::remove_file(append_ticket_path(path, nonce)) {
+    match fs::remove_file(append_ticket_path(path, nonce)) {
         Ok(()) => true,
         Err(err) if err.kind() == ErrorKind::NotFound => true,
         Err(_) => false,
@@ -1209,8 +1210,8 @@ fn break_stale(path: &Path, held: &Owner) -> StaleBreak {
             return StaleBreak::Kept;
         }
 
-        let _ = std::fs::remove_file(claim_path(path, held.nonce));
-        let removed_dir = std::fs::remove_dir(path).is_ok();
+        let _ = fs::remove_file(claim_path(path, held.nonce));
+        let removed_dir = fs::remove_dir(path).is_ok();
         let old_generation_gone = if removed_dir {
             true
         } else {
@@ -1228,7 +1229,7 @@ fn break_stale(path: &Path, held: &Owner) -> StaleBreak {
             }
         };
         if old_generation_gone {
-            let _ = std::fs::remove_file(heartbeat_path(path, held.nonce));
+            let _ = fs::remove_file(heartbeat_path(path, held.nonce));
             if matches!(
                 revoke_marker_state(
                     &revoke,
@@ -1240,7 +1241,7 @@ fn break_stale(path: &Path, held: &Owner) -> StaleBreak {
                 ),
                 Ok(RevokeMarkerState::Matching)
             ) {
-                let _ = std::fs::remove_file(&revoke);
+                let _ = fs::remove_file(&revoke);
             }
             return StaleBreak::Broken;
         }
@@ -1252,11 +1253,21 @@ fn break_stale(path: &Path, held: &Owner) -> StaleBreak {
 mod tests {
     use super::{FileLock, Owner, StaleBreak, break_stale};
     use crate::clock::{Clock, ManualClock};
+    use crate::error;
     use crate::id::WorkerId;
-    use crate::telemetry::METRICS_TARGET;
-    use std::sync::Arc;
-    use std::sync::Mutex;
+    use crate::telemetry::{METRICS_TARGET, tests};
+    use std::fs::File;
+    #[cfg(unix)]
+    use std::fs::Permissions;
+    #[cfg(unix)]
+    use std::os::unix;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex, atomic, mpsc};
     use std::time::{Duration, Instant};
+    use std::{fmt, fs, process, thread};
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Record};
+    use tracing::{span, subscriber};
 
     #[derive(Debug)]
     struct PanicSubscriber;
@@ -1266,21 +1277,21 @@ mod tests {
             true
         }
 
-        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
+        fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
         }
 
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record(&self, _span: &span::Id, _values: &Record<'_>) {}
 
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
 
         fn event(&self, _event: &tracing::Event<'_>) {
             panic!("injected lock telemetry subscriber panic");
         }
 
-        fn enter(&self, _span: &tracing::span::Id) {}
+        fn enter(&self, _span: &span::Id) {}
 
-        fn exit(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &span::Id) {}
     }
 
     #[derive(Debug, Default)]
@@ -1289,10 +1300,10 @@ mod tests {
         outcome: String,
     }
 
-    impl tracing::field::Visit for CapturedOutcome {
-        fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+    impl Visit for CapturedOutcome {
+        fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
 
-        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        fn record_str(&mut self, field: &Field, value: &str) {
             match field.name() {
                 "metric" => self.metric = value.to_owned(),
                 "outcome" => self.outcome = value.to_owned(),
@@ -1311,13 +1322,13 @@ mod tests {
             metadata.target() == METRICS_TARGET
         }
 
-        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
+        fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
         }
 
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record(&self, _span: &span::Id, _values: &Record<'_>) {}
 
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
 
         fn event(&self, event: &tracing::Event<'_>) {
             let mut captured = CapturedOutcome::default();
@@ -1328,12 +1339,12 @@ mod tests {
                 .push(captured);
         }
 
-        fn enter(&self, _span: &tracing::span::Id) {}
+        fn enter(&self, _span: &span::Id) {}
 
-        fn exit(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &span::Id) {}
     }
 
-    fn lock(path: &std::path::Path, worker: u64, clock: &Arc<ManualClock>, grace: u64) -> FileLock {
+    fn lock(path: &Path, worker: u64, clock: &Arc<ManualClock>, grace: u64) -> FileLock {
         let clock: Arc<dyn Clock> = Arc::<ManualClock>::clone(clock);
         FileLock::acquire(path, WorkerId::new(worker), &clock, grace, 50).unwrap()
     }
@@ -1347,27 +1358,27 @@ mod tests {
         }
     }
 
-    fn wait_for_epoch(path: &std::path::Path, previous: u64) {
+    fn wait_for_epoch(path: &Path, previous: u64) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while super::read_owner(path).is_none_or(|owner| owner.epoch <= previous) {
             assert!(
                 Instant::now() < deadline,
                 "lease renewer did not advance epoch"
             );
-            std::thread::sleep(Duration::from_millis(1));
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
     #[test]
     fn subscriber_panic_after_lock_acquisition_releases_the_lease() {
-        crate::telemetry::tests::open_global_gates();
+        tests::open_global_gates();
         let dir = super::super::tests::temp_dir("lock-telemetry-panic");
         let path = dir.path().join("study.jsonl.lock");
         let thread_path = path.clone();
         let clock = Arc::new(ManualClock::new(2_000));
-        let result = std::thread::spawn(move || {
+        let result = thread::spawn(move || {
             let clock_dyn: Arc<dyn Clock> = clock;
-            tracing::subscriber::with_default(PanicSubscriber, || {
+            subscriber::with_default(PanicSubscriber, || {
                 let _ = FileLock::acquire(&thread_path, WorkerId::new(1), &clock_dyn, 10, 50);
             });
         })
@@ -1379,13 +1390,13 @@ mod tests {
 
     #[test]
     fn stale_takeover_records_a_contended_success() {
-        crate::telemetry::tests::open_global_gates();
+        tests::open_global_gates();
         let events = Arc::new(Mutex::new(Vec::new()));
         let dir = super::super::tests::temp_dir("lock-contended-success");
         let path = dir.path().join("study.jsonl.lock");
         let clock = Arc::new(ManualClock::new(3_000));
         let clock_dyn: Arc<dyn Clock> = clock;
-        tracing::subscriber::with_default(
+        subscriber::with_default(
             OutcomeCapture {
                 events: Arc::clone(&events),
             },
@@ -1439,7 +1450,7 @@ mod tests {
     fn deterministic_empty_published_directory_is_recovered() {
         let dir = super::super::tests::temp_dir("lock-empty-recovery");
         let path = dir.path().join("study.jsonl.lock");
-        std::fs::create_dir(&path).unwrap();
+        fs::create_dir(&path).unwrap();
         let clock = Arc::new(ManualClock::new(1_500));
 
         let recovered = lock(&path, 2, &clock, 10);
@@ -1454,7 +1465,7 @@ mod tests {
         let clock = Arc::new(ManualClock::new(1_750));
         let held = lock(&path, 1, &clock, 10);
         let stale_marker = super::revoke_path(&path, held.lease.identity.nonce, 99);
-        std::fs::write(&stale_marker, b"stale epoch").unwrap();
+        fs::write(&stale_marker, b"stale epoch").unwrap();
 
         drop(held);
         assert!(
@@ -1477,7 +1488,7 @@ mod tests {
         let path = dir.path().join("study.jsonl.lock");
         let clock = Arc::new(ManualClock::new(1_775));
         let orphan = super::heartbeat_path(&path, u64::MAX - 3);
-        std::fs::write(&orphan, b"orphan").unwrap();
+        fs::write(&orphan, b"orphan").unwrap();
 
         let held = lock(&path, 1, &clock, 10);
 
@@ -1503,20 +1514,20 @@ mod tests {
         let heartbeat = super::heartbeat_path(&path, orphan_nonce);
         let revoke = super::revoke_path(&path, orphan_nonce, 1);
         let renew_temp = super::append_suffix(&heartbeat, ".renew-4");
-        std::fs::write(&heartbeat, orphan_owner.encode()).unwrap();
-        std::fs::write(&revoke, orphan_owner.encode()).unwrap();
-        std::fs::write(&renew_temp, orphan_owner.encode()).unwrap();
+        fs::write(&heartbeat, orphan_owner.encode()).unwrap();
+        fs::write(&revoke, orphan_owner.encode()).unwrap();
+        fs::write(&renew_temp, orphan_owner.encode()).unwrap();
 
         // A contender between ticket creation and publication, and one
         // still building its candidate: both keep their sidecars.
         let ticketed = u64::MAX - 29;
         let ticketed_heartbeat = super::heartbeat_path(&path, ticketed);
-        std::fs::write(super::append_ticket_path(&path, ticketed), b"").unwrap();
-        std::fs::write(&ticketed_heartbeat, b"live").unwrap();
+        fs::write(super::append_ticket_path(&path, ticketed), b"").unwrap();
+        fs::write(&ticketed_heartbeat, b"live").unwrap();
         let building = u64::MAX - 31;
         let building_revoke = super::revoke_path(&path, building, 2);
-        std::fs::create_dir(super::candidate_path(&path, building)).unwrap();
-        std::fs::write(&building_revoke, b"live").unwrap();
+        fs::create_dir(super::candidate_path(&path, building)).unwrap();
+        fs::write(&building_revoke, b"live").unwrap();
 
         let held = lock(&path, 1, &clock, 10);
         held.sweep_orphan_sidecars();
@@ -1550,8 +1561,8 @@ mod tests {
     fn deterministic_delayed_empty_cleanup_cannot_remove_successor() {
         let dir = super::super::tests::temp_dir("lock-empty-successor");
         let path = dir.path().join("study.jsonl.lock");
-        std::fs::create_dir(&path).unwrap();
-        std::fs::remove_dir(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::remove_dir(&path).unwrap();
 
         let clock = Arc::new(ManualClock::new(1_600));
         let successor = lock(&path, 2, &clock, 10);
@@ -1571,7 +1582,7 @@ mod tests {
         stop_renewer(&mut old);
         // Model a killed holder so this delayed-drop identity/fencing test does
         // not depend on scheduler progress through a real-time grace window.
-        std::fs::remove_file(&old.lease.heartbeat_path).unwrap();
+        fs::remove_file(&old.lease.heartbeat_path).unwrap();
         clock.set(1_011);
         let clock_dyn: Arc<dyn Clock> = clock;
         let successor = FileLock::acquire(&path, WorkerId::new(2), &clock_dyn, 0, 50)
@@ -1608,7 +1619,7 @@ mod tests {
         // What this test is about is the identity/epoch recheck in
         // `break_stale`, which the assertions below still make in full. Only
         // the hand-off that sets them up stops depending on wall-clock timing.
-        std::fs::remove_file(&old.lease.heartbeat_path).unwrap();
+        fs::remove_file(&old.lease.heartbeat_path).unwrap();
         clock.set(2_011);
         let clock_dyn: Arc<dyn Clock> = clock;
         let successor = FileLock::acquire(&path, WorkerId::new(2), &clock_dyn, 0, 50)
@@ -1636,16 +1647,13 @@ mod tests {
         // sidecar is gone. The successor uses explicit zero grace so this
         // hand-off does not depend on scheduler progress through a real-time
         // observation window.
-        std::fs::remove_file(&old.lease.heartbeat_path).unwrap();
+        fs::remove_file(&old.lease.heartbeat_path).unwrap();
         clock.set(3_011);
         let clock_dyn: Arc<dyn Clock> = clock;
         let successor = FileLock::acquire(&path, WorkerId::new(2), &clock_dyn, 0, 50)
             .expect("zero grace makes stale hand-off deterministic");
 
-        assert!(matches!(
-            old.assert_current(),
-            Err(crate::error::Error::LeaseLost)
-        ));
+        assert!(matches!(old.assert_current(), Err(error::Error::LeaseLost)));
         drop(old);
         drop(successor);
     }
@@ -1660,11 +1668,11 @@ mod tests {
         let dir = super::super::tests::temp_dir("lock-same-pid-incarnation");
         let path = dir.path().join("study.jsonl.lock");
         let clock = Arc::new(ManualClock::new(7_000));
-        let pid = u64::from(std::process::id());
+        let pid = u64::from(process::id());
         // The counter values a previous incarnation with this pid used,
         // generously around this process's current position (other tests
         // acquire concurrently).
-        let start = super::NEXT_NONCE.load(std::sync::atomic::Ordering::SeqCst);
+        let start = super::NEXT_NONCE.load(atomic::Ordering::SeqCst);
         for counter in start..start + 4096 {
             let nonce = (pid << 32) ^ counter;
             let stale = Owner {
@@ -1673,7 +1681,7 @@ mod tests {
                 epoch: 1,
                 at_millis: 1_000,
             };
-            std::fs::write(super::revoke_path(&path, nonce, 1), stale.encode()).unwrap();
+            fs::write(super::revoke_path(&path, nonce, 1), stale.encode()).unwrap();
         }
         let mut lease = lock(&path, 1, &clock, 10_000);
         stop_renewer(&mut lease);
@@ -1695,7 +1703,7 @@ mod tests {
 
         // An existing malformed marker makes create_new fail. The breaker must
         // not treat that failure as proof that it fenced this epoch.
-        std::fs::write(
+        fs::write(
             super::revoke_path(&path, held.nonce, held.epoch),
             b"not an owner",
         )
@@ -1719,7 +1727,7 @@ mod tests {
         stop_renewer(&mut old);
         let held = super::read_owner(&path).unwrap();
         let revoke = super::revoke_path(&path, held.nonce, held.epoch);
-        std::fs::write(&revoke, held.encode()).unwrap();
+        fs::write(&revoke, held.encode()).unwrap();
 
         // create_new reports AlreadyExists, so an exact read-back match may
         // be reused by a second breaker.
@@ -1728,7 +1736,7 @@ mod tests {
         // A different creation error is never converted into a read-back
         // success, even if the path shape is otherwise plausible.
         let parent_file = dir.path().join("marker-parent");
-        std::fs::write(&parent_file, b"not a directory").unwrap();
+        fs::write(&parent_file, b"not a directory").unwrap();
         let impossible_marker = parent_file.join("revoke");
         assert!(!super::ensure_revoke_marker(&impossible_marker, &held));
         drop(old);
@@ -1746,7 +1754,7 @@ mod tests {
 
         // `Path::exists()` is false for this path, even though the marker is
         // present and ambiguous. Renewal must not cross that ambiguity.
-        std::os::unix::fs::symlink(
+        unix::fs::symlink(
             dir.path().join("missing-revoke-target"),
             super::revoke_path(&path, held.nonce, held.epoch),
         )
@@ -1781,12 +1789,12 @@ mod tests {
         // stale-break attempt, so the contender meets that marker on its first
         // observation instead of depending on a real-time grace window.
         let marker = super::revoke_path(&path, held.nonce, held.epoch);
-        std::fs::File::create(&marker).unwrap();
-        let (done, outcome) = std::sync::mpsc::channel();
+        File::create(&marker).unwrap();
+        let (done, outcome) = mpsc::channel();
         let contender_path = path.clone();
         let contender_clock: Arc<dyn Clock> = Arc::<ManualClock>::clone(&clock);
         let started = Instant::now();
-        std::thread::spawn(move || {
+        thread::spawn(move || {
             let result = FileLock::acquire(
                 &contender_path,
                 WorkerId::new(2),
@@ -1814,7 +1822,7 @@ mod tests {
         assert_eq!(super::read_owner(&path).unwrap().worker, WorkerId::new(1));
 
         // Removing the named marker is the whole manual recovery.
-        std::fs::remove_file(&marker).unwrap();
+        fs::remove_file(&marker).unwrap();
         let clock_dyn: Arc<dyn Clock> = clock;
         let reclaimed = FileLock::acquire(&path, WorkerId::new(2), &clock_dyn, 0, TIMEOUT_MILLIS)
             .expect("zero grace reclaims once the marker is gone");
@@ -1886,7 +1894,7 @@ mod tests {
         // heartbeat sidecar so the contender observes only the immutable
         // claim left in the lease directory. This keeps the stale takeover
         // proof independent of a scheduler race with the renewal interval.
-        std::fs::remove_file(&held.lease.heartbeat_path).unwrap();
+        fs::remove_file(&held.lease.heartbeat_path).unwrap();
         // Same clock reading, so the lock is nowhere near stale: the second
         // acquisition must time out rather than steal it.
         let held_clock: Arc<dyn Clock> = clock;
@@ -1910,25 +1918,25 @@ mod tests {
     /// root or capability-holding runner bypasses them, and the permission
     /// faults below then skip rather than pass vacuously.
     #[cfg(unix)]
-    fn permissions_are_enforced(dir: &std::path::Path) -> bool {
+    fn permissions_are_enforced(dir: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt as _;
         let canary = dir.join("permission-canary");
-        std::fs::write(&canary, b"").unwrap();
-        std::fs::set_permissions(&canary, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let denied = std::fs::File::open(&canary).is_err();
-        std::fs::remove_file(&canary).unwrap();
+        fs::write(&canary, b"").unwrap();
+        fs::set_permissions(&canary, Permissions::from_mode(0o000)).unwrap();
+        let denied = File::open(&canary).is_err();
+        fs::remove_file(&canary).unwrap();
         denied
     }
 
     /// Runs `probe` while `path` has permission bits `mode`, then restores
     /// them.
     #[cfg(unix)]
-    fn with_mode<T>(path: &std::path::Path, mode: u32, probe: impl FnOnce() -> T) -> T {
+    fn with_mode<T>(path: &Path, mode: u32, probe: impl FnOnce() -> T) -> T {
         use std::os::unix::fs::PermissionsExt as _;
-        let original = std::fs::metadata(path).unwrap().permissions();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let original = fs::metadata(path).unwrap().permissions();
+        fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
         let outcome = probe();
-        std::fs::set_permissions(path, original).unwrap();
+        fs::set_permissions(path, original).unwrap();
         outcome
     }
 
@@ -1972,8 +1980,8 @@ mod tests {
             .expect("the same lease is current once its files read again");
 
         // Proof is still proof: the generation's claim and directory are gone.
-        std::fs::remove_file(&held.lease.claim_path).unwrap();
-        std::fs::remove_dir(&path).unwrap();
+        fs::remove_file(&held.lease.claim_path).unwrap();
+        fs::remove_dir(&path).unwrap();
         assert!(matches!(held.assert_current(), Err(Error::LeaseLost)));
     }
 
@@ -2029,7 +2037,7 @@ mod tests {
             ..current
         };
         let marker = super::revoke_path(&path, next.nonce, next.epoch);
-        std::fs::write(&marker, next.encode()).unwrap();
+        fs::write(&marker, next.encode()).unwrap();
 
         assert!(matches!(held.lease.renew(), Err(Error::LeaseLost)));
         assert_eq!(
@@ -2037,7 +2045,7 @@ mod tests {
             next.epoch,
             "the marker was found after the heartbeat was replaced"
         );
-        std::fs::remove_file(&marker).unwrap();
+        fs::remove_file(&marker).unwrap();
         assert!(matches!(held.assert_current(), Err(Error::LeaseLost)));
         assert!(matches!(held.lease.renew(), Err(Error::LeaseLost)));
     }
@@ -2066,10 +2074,10 @@ mod tests {
         let churn = {
             let stop = Arc::clone(&stop);
             let marker = marker.clone();
-            std::thread::spawn(move || {
+            thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
-                    let _ = std::fs::write(&marker, owner.encode());
-                    let _ = std::fs::remove_file(&marker);
+                    let _ = fs::write(&marker, owner.encode());
+                    let _ = fs::remove_file(&marker);
                 }
             })
         };
@@ -2106,7 +2114,7 @@ mod tests {
         };
         let marker = super::revoke_path(&path, owner.nonce, owner.epoch);
         let state = |content: &Owner| {
-            std::fs::write(&marker, content.encode()).unwrap();
+            fs::write(&marker, content.encode()).unwrap();
             super::revoke_marker_state(&marker, identity, owner.epoch).unwrap()
         };
         assert!(matches!(state(&owner), super::RevokeMarkerState::Matching));
@@ -2140,7 +2148,7 @@ mod tests {
         wait_for_epoch(&path, 1);
         // Several renewal intervals with an unwritable heartbeat directory.
         let previous = with_mode(dir.path(), 0o500, || {
-            std::thread::sleep(Duration::from_secs(1));
+            thread::sleep(Duration::from_secs(1));
             super::read_owner(&path).unwrap().epoch
         });
         wait_for_epoch(&path, previous);

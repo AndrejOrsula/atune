@@ -25,8 +25,16 @@
     reason = "an integration test compares exact values"
 )]
 
+use atune::remote;
 use atune::storage::RemoteStorage;
-use atune_core::storage::{MemStorage, Storage};
+use atune_core::id::StudyId;
+use atune_core::pareto::constraint;
+use atune_core::storage::{
+    Cursor, FinalizationIntent, MemStorage, OutboxKey, ReplacementOutcome, ReplacementSpec,
+    Storage, TerminalOutcome, TerminalRequest, TrialLifecycleStorage,
+};
+use atune_core::{error, storage};
+use std::io;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -93,12 +101,13 @@ mod location_conformance {
     //! outlives its check, as the other `serve` tests in this file do.
 
     use super::{Arc, MemStorage, RemoteStorage, TcpListener, thread};
+    use atune::remote;
     use atune_core::storage::Storage;
 
     fn fresh_location() -> Box<dyn Fn() -> Box<dyn Storage>> {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback listener");
         let addr = listener.local_addr().expect("listener address");
-        thread::spawn(move || atune::remote::serve(Arc::new(MemStorage::new()), listener));
+        thread::spawn(move || remote::serve(Arc::new(MemStorage::new()), listener));
         Box::new(move || {
             Box::new(RemoteStorage::try_new(addr).expect("connect to the location's server"))
                 as Box<dyn Storage>
@@ -114,7 +123,7 @@ mod location_conformance {
 #[test]
 fn the_gated_build_really_runs_the_concurrent_checks() {
     assert!(
-        atune_core::storage::conformance::runs_concurrent_checks(),
+        storage::conformance::runs_concurrent_checks(),
         "this build must exercise the racy invariants over the wire, not skip them"
     );
 }
@@ -151,9 +160,7 @@ fn non_finite_values_round_trip_over_the_wire() {
     );
 
     // …and through `sync`, which assembles the snapshot by a different payload.
-    let (deltas, _) = storage
-        .sync(study, atune_core::storage::Cursor::BEGIN)
-        .unwrap();
+    let (deltas, _) = storage.sync(study, Cursor::BEGIN).unwrap();
     assert!(deltas[0].trial.values.as_ref().unwrap()[0].is_nan());
 }
 
@@ -242,7 +249,7 @@ fn canonical_snapshot_observer_preserves_explicit_foreign_scopes_verbatim() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server_backend = backend;
-    thread::spawn(move || atune::remote::serve(server_backend, listener));
+    thread::spawn(move || remote::serve(server_backend, listener));
     let observer = RemoteStorage::try_new_with_observer(addr).unwrap();
     let actual = observer.read_snapshot(&request).unwrap();
 
@@ -274,7 +281,7 @@ fn observer_role_reads_but_rejects_every_write() {
     use atune_core::study::StudyConfig;
     use atune_core::trial::TrialState;
 
-    fn assert_observer_reject<T>(result: atune_core::error::Result<T>) {
+    fn assert_observer_reject<T>(result: error::Result<T>) {
         assert!(matches!(
             result,
             Err(Error::Unsupported(message)) if message.contains("observer")
@@ -283,7 +290,7 @@ fn observer_role_reads_but_rejects_every_write() {
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    thread::spawn(move || atune::remote::serve(Arc::new(MemStorage::new()), listener));
+    thread::spawn(move || remote::serve(Arc::new(MemStorage::new()), listener));
 
     let writer = RemoteStorage::try_new(addr).unwrap();
     let study = writer.create_study(StudyConfig::new("observer")).unwrap();
@@ -523,7 +530,7 @@ fn lifecycle_constraints_preserve_atomic_scope_and_arity_rules() {
             10,
         ))
         .unwrap();
-    let canonical = atune_core::pareto::constraint::constraint_scope(study, reservation.trial_id());
+    let canonical = constraint::constraint_scope(study, reservation.trial_id());
     let blob = StateBlob::new("atune.constraints", 1, serde_json::json!({"values": [0.5]}));
 
     assert!(matches!(
@@ -751,7 +758,7 @@ fn stale_failure_intent_is_atomic_and_race_loss_is_empty() {
     assert_eq!(record.intent, intent);
     assert_eq!(
         record.terminal,
-        atune_core::storage::TerminalOutcome::Failed("worker expired".into())
+        TerminalOutcome::Failed("worker expired".into())
     );
     assert_eq!(
         winner.get_trial(reservation.trial_id()).unwrap().state,
@@ -895,7 +902,7 @@ fn proxy_connection(
     target: DropTarget,
     state: &Arc<Mutex<(bool, usize)>>,
     correlations: &Arc<Mutex<Vec<u64>>>,
-) -> std::io::Result<()> {
+) -> io::Result<()> {
     let mut client_reader = BufReader::new(client.try_clone()?);
     let mut client_writer = client;
     let mut backend_reader = BufReader::new(backend.try_clone()?);
@@ -908,7 +915,7 @@ fn proxy_connection(
         if let Some(correlation) = target_lifecycle_correlation(&request, target) {
             correlations
                 .lock()
-                .map_err(|_| std::io::Error::other("proxy correlation capture mutex poisoned"))?
+                .map_err(|_| io::Error::other("proxy correlation capture mutex poisoned"))?
                 .push(correlation);
         }
         backend_writer.write_all(&request)?;
@@ -921,7 +928,7 @@ fn proxy_connection(
         let drop_response = {
             let mut state = state
                 .lock()
-                .map_err(|_| std::io::Error::other("proxy state mutex poisoned"))?;
+                .map_err(|_| io::Error::other("proxy state mutex poisoned"))?;
             if !state.0 && should_drop(&request, target, &mut state.1) {
                 state.0 = true;
                 true
@@ -1030,15 +1037,11 @@ fn raw_crud_response_loss_is_ambiguous_without_a_duplicate() {
     // The first request committed, but the poisoned data connection cannot be
     // used to guess whether a second request is needed. The backend has one
     // trial, never two.
-    let (deltas, _) = backend
-        .sync(study, atune_core::storage::Cursor::BEGIN)
-        .unwrap();
+    let (deltas, _) = backend.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(deltas.len(), 1);
     let second = remote.create_trial(study, None);
     assert!(matches!(second, Err(Error::Storage(message)) if message.contains("broken")));
-    let (deltas, _) = backend
-        .sync(study, atune_core::storage::Cursor::BEGIN)
-        .unwrap();
+    let (deltas, _) = backend.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(
         deltas.len(),
         1,
@@ -1053,7 +1056,7 @@ fn response_drop_fixture(target: DropTarget) -> (Arc<MemStorage>, DropProxy) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let backend_addr = listener.local_addr().unwrap();
     let server_backend: Arc<dyn Storage> = Arc::<MemStorage>::clone(&backend);
-    thread::spawn(move || atune::remote::serve(server_backend, listener));
+    thread::spawn(move || remote::serve(server_backend, listener));
     (backend, DropProxy::spawn(backend_addr, target))
 }
 
@@ -1061,8 +1064,8 @@ fn terminal_source(
     remote: &RemoteStorage,
     name: &str,
     worker: u64,
-    intent: atune_core::storage::FinalizationIntent,
-) -> (atune_core::id::StudyId, atune_core::storage::OutboxKey) {
+    intent: FinalizationIntent,
+) -> (StudyId, OutboxKey) {
     use atune_core::id::WorkerId;
     use atune_core::storage::{
         ClaimRequest, ClaimTarget, ReservationOutcome, ReserveAndCreateRequest, TerminalOutcome,
@@ -1194,10 +1197,7 @@ fn outbox_context_response_loss_replays_without_duplicate_mutation() {
         .unwrap();
     let key = lifecycle
         .terminal_with_intent(
-            atune_core::storage::TerminalRequest::new(
-                source_token,
-                atune_core::storage::TerminalOutcome::Failed("complete".to_owned()),
-            ),
+            TerminalRequest::new(source_token, TerminalOutcome::Failed("complete".to_owned())),
             FinalizationIntent::new()
                 .with_effect(OutboxEffectIntent::new_with_resume(0, target.trial_id())),
         )
@@ -1237,8 +1237,7 @@ fn outbox_context_response_loss_replays_without_duplicate_mutation() {
         34,
         FinalizationIntent::new().with_effect(OutboxEffectIntent::new_with_replacement(
             0,
-            atune_core::storage::ReplacementSpec::new(TrialTemplate::default(), 0, None)
-                .with_max_trials(Some(8)),
+            ReplacementSpec::new(TrialTemplate::default(), 0, None).with_max_trials(Some(8)),
         )),
     );
     let lifecycle = remote.trial_lifecycle().unwrap();
@@ -1249,11 +1248,9 @@ fn outbox_context_response_loss_replays_without_duplicate_mutation() {
                 OperationId::new(81_003),
             )
             .unwrap(),
-        atune_core::storage::ReplacementOutcome::Created(_)
+        ReplacementOutcome::Created(_)
     ));
-    let (deltas, _) = backend
-        .sync(study, atune_core::storage::Cursor::BEGIN)
-        .unwrap();
+    let (deltas, _) = backend.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(
         deltas.len(),
         2,
@@ -1316,9 +1313,7 @@ fn reserve_response_drop_after_commit_replays_one_reservation() {
         ReservationOutcome::Created(reservation) => reservation,
         ReservationOutcome::Exhausted => panic!("fresh budget must have capacity"),
     };
-    let (deltas, _) = backend
-        .sync(study, atune_core::storage::Cursor::BEGIN)
-        .unwrap();
+    let (deltas, _) = backend.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(deltas.len(), 1, "a replay must not create a second trial");
     assert_eq!(
         backend.get_trial(reservation.trial_id()).unwrap().state,
@@ -1611,7 +1606,7 @@ fn backend_without_lifecycle_capability_stays_none() {
     let client = RemoteStorage::try_new_embedded(Arc::new(CrudOnly(MemStorage::new()))).unwrap();
     assert!(client.trial_lifecycle().is_none());
     assert!(matches!(
-        atune_core::storage::TrialLifecycleStorage::observe(&client, TrialId::new(1)),
+        TrialLifecycleStorage::observe(&client, TrialId::new(1)),
         Err(atune_core::Error::Unsupported(_))
     ));
     assert!(matches!(
@@ -1708,12 +1703,12 @@ fn a_wrong_v5_request_id_poisons_the_connection() {
     });
 
     let client = RemoteStorage::try_new(addr).expect("the handshake is valid");
-    let first = client.study_config(atune::id::StudyId::new(1));
+    let first = client.study_config(StudyId::new(1));
     assert!(
         matches!(&first, Err(atune_core::Error::Storage(message)) if message.contains("identity mismatch")),
         "a wrong request id must be named before the payload is trusted: {first:?}"
     );
-    let second = client.study_config(atune::id::StudyId::new(1));
+    let second = client.study_config(StudyId::new(1));
     assert!(
         matches!(&second, Err(atune_core::Error::Storage(message)) if message.contains("broken")),
         "the identity mismatch must poison the stream: {second:?}"

@@ -2,15 +2,18 @@
 //! `AtomicImportStorage` forwarding, and source-order chunk planning.
 
 use super::RemoteStorage;
+use crate::remote::wire;
 use crate::remote::wire::{
     ATOMIC_IMPORT_UNKNOWN_PREFIX, AtomicImportRequestEnvelope, AtomicImportToken,
-    AtomicImportV1Request, AtomicImportV1Response, Payload, Request, RequestEnvelopeRef,
-    encoded_len,
+    AtomicImportV1Request, AtomicImportV1Response, ImportTrialV2, Payload, Request,
+    RequestEnvelopeRef, encoded_len,
 };
 use atune_core::error::{Error, Result};
 use atune_core::storage::{
     AtomicImportStorage, ImportBatch, ImportBatchResult, ImportOutcome, ImportTrial,
 };
+use std::ops::Range;
+use std::{io, mem};
 
 impl RemoteStorage {
     /// Sends one atomic-import control request without replaying it. Begin and
@@ -124,7 +127,7 @@ impl AtomicImportStorage for RemoteStorage {
         let chunks = match plan_import_chunks(
             session,
             batch,
-            crate::remote::wire::DEFAULT_IMPORT_CHUNK_BYTES,
+            wire::DEFAULT_IMPORT_CHUNK_BYTES,
             self.atomic_import_version,
         ) {
             Ok(chunks) => chunks,
@@ -162,8 +165,8 @@ impl RemoteStorage {
 /// the chunk request that carries them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ImportChunkPlan {
-    pub(super) studies: std::ops::Range<usize>,
-    pub(super) trials: std::ops::Range<usize>,
+    pub(super) studies: Range<usize>,
+    pub(super) trials: Range<usize>,
     pub(super) bytes: usize,
 }
 
@@ -220,7 +223,7 @@ pub(super) fn import_chunk_request_len(
     .map_err(|error| import_chunk_sizing_error(&error))
 }
 
-fn import_chunk_sizing_error(error: &std::io::Error) -> Error {
+fn import_chunk_sizing_error(error: &io::Error) -> Error {
     Error::Storage(format!(
         "remote: atomic-import chunk sizing failed: {error}"
     ))
@@ -263,7 +266,7 @@ pub(super) fn plan_import_chunks(
         .map(|(index, study)| (ImportLane::Studies, index, encoded_len(study)))
         .chain(batch.trials.iter().enumerate().map(|(index, trial)| {
             let len = if version == 2 {
-                encoded_len(&crate::remote::wire::ImportTrialV2::from(trial))
+                encoded_len(&ImportTrialV2::from(trial))
             } else {
                 encoded_len(trial)
             };
@@ -272,7 +275,7 @@ pub(super) fn plan_import_chunks(
     for (lane, index, item) in items {
         let item = item.map_err(|error| import_chunk_sizing_error(&error))?;
         if let Some(next) = pack_import_item(&mut current, lane, index, item, empty, budget)? {
-            plans.push(std::mem::replace(&mut current, next));
+            plans.push(mem::replace(&mut current, next));
         }
     }
     if !current.is_empty() {
@@ -298,7 +301,7 @@ fn pack_import_item(
     };
     let grown = current
         .bytes
-        .saturating_add(usize::from(!std::ops::Range::is_empty(range)))
+        .saturating_add(usize::from(!Range::is_empty(range)))
         .saturating_add(item);
     if grown <= budget {
         range.end = index + 1;

@@ -24,12 +24,16 @@ use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::process::{Command, Output, Stdio};
 
+#[cfg(unix)]
+use assert_cmd::cargo;
 use atune::space::{
     Assignment, Distribution, Open, ParamSpec, ParamValue, Scale, SpacePolicy, SpaceSchema,
 };
 use atune::storage::JournalStorage;
 use atune::study::{Direction, Study, StudyConfig};
 use atune::trial::TrialTemplate;
+use std::path::PathBuf;
+use std::{fs, iter};
 
 /// Builds a small maximizing study in `path`: three complete trials (with an
 /// intermediate curve on the first), one pruned, one failed. Drops the write
@@ -69,7 +73,7 @@ fn output_with_closed_stdout(args: &[&str], study: &Path) -> Output {
     drop(reader);
     let stdout = Stdio::from(File::from(OwnedFd::from(writer)));
 
-    Command::new(assert_cmd::cargo::cargo_bin("atune"))
+    Command::new(cargo::cargo_bin("atune"))
         .args(args)
         .arg(study)
         .stdout(stdout)
@@ -152,7 +156,7 @@ fn populate_policy(path: &Path) {
     // makes the fixture deterministic instead of depending on sampler draws.
     for x in [99.5, 99.6, 99.7, 99.8]
         .into_iter()
-        .chain(std::iter::repeat_n(50.0, 12))
+        .chain(iter::repeat_n(50.0, 12))
     {
         let mut assignment = Assignment::new();
         assignment.insert("x", ParamValue::F64(x));
@@ -184,7 +188,7 @@ fn report_to_file_is_self_contained_and_correct() {
         .assert()
         .success();
 
-    let html = std::fs::read_to_string(&out).unwrap();
+    let html = fs::read_to_string(&out).unwrap();
 
     // The right facts: study name, best value, trial count, an inline chart.
     assert!(html.contains("cli-report-study"), "study name missing");
@@ -451,8 +455,8 @@ fn top_of_missing_study_is_a_usage_error() {
 }
 
 /// The journal's sibling file with `suffix` appended (e.g. `s.atj` + `.lock`).
-fn sibling(path: &Path, suffix: &str) -> std::path::PathBuf {
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
-    std::path::PathBuf::from(name)
+    PathBuf::from(name)
 }

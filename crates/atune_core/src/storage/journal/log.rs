@@ -11,11 +11,17 @@ use super::record::{
 use super::state::JournalState;
 use crate::error::{Error, Result};
 use crate::id::WorkerId;
+use crate::telemetry;
 use crate::telemetry::{Metric, OperationId, Outcome};
+#[cfg(test)]
+use std::cell::Cell;
+#[cfg(test)]
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 /// Widens a byte count. Infallible on every target `atune` builds for; the
 /// saturating fallback exists so that no arithmetic on this path can panic.
@@ -40,8 +46,8 @@ fn payload_after<'payload>(
 std::thread_local! {
     /// Runs once between a catch-up's refresh and its walk, so a test can
     /// compact the journal in exactly that window.
-    static AFTER_REFRESH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
+    static AFTER_REFRESH: RefCell<Option<Box<dyn FnOnce()>>> =
+        const { RefCell::new(None) };
 }
 
 /// Runs `hook` after the refresh of this thread's next catch-up.
@@ -54,8 +60,8 @@ pub(super) fn after_next_refresh(hook: impl FnOnce() + 'static) {
 std::thread_local! {
     /// Runs once immediately before a head rename, so a test can race the
     /// publication with a takeover or an unlinked ticket.
-    static BEFORE_HEAD_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
+    static BEFORE_HEAD_RENAME: RefCell<Option<Box<dyn FnOnce()>>> =
+        const { RefCell::new(None) };
 }
 
 /// Runs `hook` immediately before this thread's next head rename.
@@ -70,7 +76,7 @@ std::thread_local! {
     /// real filesystem fault fails that sync alone: the same directory is
     /// opened and synced before the rename, when its first data file is
     /// introduced.
-    static FAIL_COMPACTION_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_COMPACTION_DIR_SYNC: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Fails the directory sync of this thread's next compaction.
@@ -82,13 +88,13 @@ pub(super) fn fail_next_compaction_dir_sync() {
 #[cfg(test)]
 std::thread_local! {
     /// Heads this thread renamed into place: one per durable publication.
-    static PUBLICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PUBLICATIONS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
 std::thread_local! {
     /// Reports `NotFound` after this thread's next head rename took effect.
-    static REPORT_RENAMED_HEAD_MISSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REPORT_RENAMED_HEAD_MISSING: Cell<bool> = const { Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -104,7 +110,7 @@ pub(super) fn take_publications() -> usize {
 
 /// Wraps an I/O failure opening or inspecting the journal at `path`, before a
 /// [`Log`] exists to name it.
-fn path_io_error(path: &Path, err: &std::io::Error) -> Error {
+fn path_io_error(path: &Path, err: &io::Error) -> Error {
     Error::Storage(format!("journal {}: {err}", path.display()))
 }
 
@@ -451,7 +457,7 @@ impl Log {
         extent: &extent::Extent,
         payload: &[u8],
     ) -> Result<Vec<(u64, OpRecord)>> {
-        let mut reader = std::io::Cursor::new(payload);
+        let mut reader = Cursor::new(payload);
         let mut offset = extent.start;
         let mut seq = extent.first;
         let mut records = Vec::new();
@@ -1174,7 +1180,7 @@ impl Log {
         ticket
             .sync_all()
             .map_err(|error| self.io("syncing the head", &error))?;
-        crate::telemetry::record(
+        telemetry::record(
             Metric::JournalBytesStaged,
             Outcome::Ok,
             extent_bytes.saturating_add(as_u64(bytes.len())),
@@ -1400,16 +1406,16 @@ impl Log {
         for name in superseded {
             // Best effort: a file left behind is unreachable, and the next
             // compaction lists it again.
-            let _ = std::fs::remove_file(directory.join(name));
+            let _ = fs::remove_file(directory.join(name));
         }
     }
 
     /// Syncs the directory holding the head a compaction just renamed into
     /// place, before it deletes what that head superseded.
-    fn sync_compacted_head(&self) -> std::io::Result<()> {
+    fn sync_compacted_head(&self) -> io::Result<()> {
         #[cfg(test)]
         if FAIL_COMPACTION_DIR_SYNC.replace(false) {
-            return Err(std::io::Error::other(
+            return Err(io::Error::other(
                 "injected compaction directory sync failure",
             ));
         }
@@ -1418,7 +1424,7 @@ impl Log {
 
     /// The data files in the journal's data directory now.
     fn data_files(&self) -> Result<Vec<OsString>> {
-        let entries = match std::fs::read_dir(super::sibling(&self.path, ".d")) {
+        let entries = match fs::read_dir(super::sibling(&self.path, ".d")) {
             Ok(entries) => entries,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(self.io("listing the data files", &error)),
@@ -1595,7 +1601,7 @@ impl Log {
         if let Err(refresh_error) = refresh(self)
             && let Err(reconcile_error) = reconcile(self)
         {
-            crate::telemetry::record(
+            telemetry::record(
                 Metric::JournalCanonicalSize,
                 Outcome::Failed,
                 0,
@@ -1610,7 +1616,7 @@ impl Log {
         let size = match size(self) {
             Ok(size) => Some(size),
             Err(_error) => {
-                crate::telemetry::record(
+                telemetry::record(
                     Metric::JournalCanonicalSize,
                     Outcome::Failed,
                     0,
@@ -1623,7 +1629,7 @@ impl Log {
             }
         };
         if let Some(size) = size {
-            crate::telemetry::record(
+            telemetry::record(
                 Metric::JournalCanonicalSize,
                 Outcome::Ok,
                 size,
@@ -1641,10 +1647,10 @@ impl Log {
         if let Some(hook) = BEFORE_HEAD_RENAME.take() {
             hook();
         }
-        let rename = std::fs::rename(lock.append_ticket_path(), &self.path);
+        let rename = fs::rename(lock.append_ticket_path(), &self.path);
         #[cfg(test)]
         let rename = if rename.is_ok() && report_missing {
-            Err(std::io::Error::from(ErrorKind::NotFound))
+            Err(io::Error::from(ErrorKind::NotFound))
         } else {
             rename
         };
@@ -1870,7 +1876,7 @@ impl Log {
     }
 
     /// Wraps an I/O failure, naming the file and what was being done.
-    fn io(&self, what: &str, err: &std::io::Error) -> Error {
+    fn io(&self, what: &str, err: &io::Error) -> Error {
         Error::Storage(format!("journal {}: {what}: {err}", self.path.display()))
     }
 }

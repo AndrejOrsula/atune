@@ -4,6 +4,7 @@ use super::support;
 use super::support::{CountingSampler, CountingStorage, WalkingSampler};
 use crate::clock::ManualClock;
 use crate::error::{Error, Result};
+use crate::id::TrialNumber;
 use crate::objective::{Outcome, TrialCtx};
 use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
 use crate::study::{Budget, Study, StudyConfig};
@@ -40,7 +41,7 @@ fn an_enqueued_fixed_param_wins_over_sampling() {
     assert_ne!(sampled, 0.125, "the queue is FIFO and now empty");
 
     let view = study.view().unwrap();
-    let first = view.get(crate::id::TrialNumber::new(0)).unwrap();
+    let first = view.get(TrialNumber::new(0)).unwrap();
     assert_eq!(first.params.get("x"), Some(&ParamValue::F64(0.125)));
     assert!(
         first.distributions.contains_key("x"),
@@ -166,7 +167,7 @@ fn one_batch_write_covers_the_whole_relative_sample() {
     let trial = study
         .view()
         .unwrap()
-        .get(crate::id::TrialNumber::new(0))
+        .get(TrialNumber::new(0))
         .cloned()
         .unwrap();
     assert_eq!(trial.params.len(), 3);

@@ -4,7 +4,7 @@ fn replay_eviction_emits_a_closed_bounded_event() {
     let capture = RemoteEventCapture::default();
     let seen = capture.clone();
     let coordinator = ReplayCoordinator::new_with_limits(1, usize::MAX);
-    tracing::subscriber::with_default(capture, || {
+    subscriber::with_default(capture, || {
         for sequence in 1..=3 {
             let operation = LifecycleOperationId::new(sequence, 1);
             let super::ReplayDecision::Execute(owner) = coordinator
@@ -84,21 +84,21 @@ impl tracing::Subscriber for PanicOnReplayDiagnostic {
         true
     }
 
-    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
+    fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
     }
 
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record(&self, _span: &span::Id, _values: &Record<'_>) {}
 
-    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
 
     fn event(&self, _event: &tracing::Event<'_>) {
         panic!("replay diagnostic subscriber panic");
     }
 
-    fn enter(&self, _span: &tracing::span::Id) {}
+    fn enter(&self, _span: &span::Id) {}
 
-    fn exit(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &span::Id) {}
 }
 
 #[test]
@@ -129,7 +129,7 @@ fn replay_diagnostic_panic_cannot_replace_published_outcome() {
     let response = WireResult::Ok(Payload::Bool(true));
     let diagnostic_response = response.clone();
     let diagnostic = thread::spawn(move || {
-        tracing::subscriber::with_default(PanicOnReplayDiagnostic, || {
+        subscriber::with_default(PanicOnReplayDiagnostic, || {
             ReplayCoordinator::finish(owner, diagnostic_response);
         });
     });
@@ -176,7 +176,7 @@ fn socket_handlers_emit_replay_eviction_after_the_second_lifecycle_call() {
             let handler_replay = Arc::clone(&server_replay);
             let handler_pages = Arc::clone(&server_pages);
             handlers.push(thread::spawn(move || {
-                tracing::subscriber::with_default(handler_capture, || {
+                subscriber::with_default(handler_capture, || {
                     handle_connection(
                         stream,
                         handler_backend.as_ref(),
@@ -454,7 +454,7 @@ fn same_operation_waits_once_while_a_different_operation_executes() {
 struct PanicLifecycle {
     entered: Mutex<Option<mpsc::Sender<()>>>,
     release: Mutex<mpsc::Receiver<()>>,
-    calls: std::sync::atomic::AtomicUsize,
+    calls: AtomicUsize,
 }
 
 impl PanicLifecycle {
@@ -462,7 +462,7 @@ impl PanicLifecycle {
         Self {
             entered: Mutex::new(Some(entered)),
             release: Mutex::new(release),
-            calls: std::sync::atomic::AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
         }
     }
 }
@@ -472,7 +472,7 @@ impl TrialLifecycleStorage for PanicLifecycle {
         &self,
         _request: ReserveAndCreateRequest,
     ) -> Result<ReservationOutcome> {
-        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let call = self.calls.fetch_add(1, atomic::Ordering::SeqCst);
         if call == 0 {
             let sender = self.entered.lock().expect("test mutex is healthy").take();
             if let Some(sender) = sender {
@@ -492,7 +492,7 @@ impl TrialLifecycleStorage for PanicLifecycle {
         Err(Error::Unsupported("panic test lifecycle".to_owned()))
     }
 
-    fn observe(&self, _trial: TrialId) -> Result<atune_core::storage::LeaseObservation> {
+    fn observe(&self, _trial: TrialId) -> Result<LeaseObservation> {
         Err(Error::Unsupported("panic test lifecycle".to_owned()))
     }
 
@@ -500,7 +500,7 @@ impl TrialLifecycleStorage for PanicLifecycle {
         Err(Error::Unsupported("panic test lifecycle".to_owned()))
     }
 
-    fn renew(&self, _request: RenewRequest) -> Result<atune_core::storage::LeaseObservation> {
+    fn renew(&self, _request: RenewRequest) -> Result<LeaseObservation> {
         Err(Error::Unsupported("panic test lifecycle".to_owned()))
     }
 
@@ -552,7 +552,7 @@ impl Storage for PanicStorage {
     fn write_params(
         &self,
         trial: TrialId,
-        batch: &[(String, Distribution, atune_core::space::ParamValue)],
+        batch: &[(String, Distribution, ParamValue)],
     ) -> Result<()> {
         self.inner.write_params(trial, batch)
     }
@@ -708,7 +708,7 @@ fn a_panicking_lifecycle_wakes_waiters_without_reexecuting_or_deadlocking() {
         backend
             .lifecycle
             .calls
-            .load(std::sync::atomic::Ordering::SeqCst),
+            .load(atomic::Ordering::SeqCst),
         2,
         "the replay and waiter must not execute the backend again"
     );
@@ -773,7 +773,7 @@ fn a_single_snapshot_outbox_over_page_budget_is_typed_on_its_first_page() {
     let token = lifecycle
         .claim(ClaimRequest::new(
             ClaimTarget::Reservation(reservation),
-            atune_core::id::WorkerId::new(1),
+            WorkerId::new(1),
             10,
         ))
         .expect("the reservation is claimed");
@@ -839,7 +839,7 @@ fn terminal_and_stale_intents_preserve_duplicate_ids_for_core_conflict() {
         lifecycle
             .claim(ClaimRequest::new(
                 ClaimTarget::Reservation(reservation),
-                atune_core::id::WorkerId::new(worker),
+                WorkerId::new(worker),
                 10,
             ))
             .expect("the reservation is claimed")
@@ -916,7 +916,7 @@ fn passed_and_done_advance_payloads_keep_planner_noop_semantics() {
     let token = lifecycle
         .claim(ClaimRequest::new(
             ClaimTarget::Reservation(reservation),
-            atune_core::id::WorkerId::new(1),
+            WorkerId::new(1),
             10,
         ))
         .expect("the reservation is claimed");
@@ -1037,7 +1037,7 @@ fn replay_cache_bytes_and_page_sessions_stay_bounded_and_expire() {
 
     let trial = FrozenTrial::new(
         TrialId::new(1),
-        atune_core::id::TrialNumber::new(1),
+        TrialNumber::new(1),
         StudyId::new(1),
         0,
     );
@@ -1080,7 +1080,7 @@ fn replay_cache_bytes_and_page_sessions_stay_bounded_and_expire() {
             PageSessionData::Trial {
                 trial: FrozenTrial::new(
                     TrialId::new(2),
-                    atune_core::id::TrialNumber::new(2),
+                    TrialNumber::new(2),
                     StudyId::new(1),
                     0,
                 ),
@@ -1098,7 +1098,7 @@ fn replay_cache_bytes_and_page_sessions_stay_bounded_and_expire() {
             PageSessionData::Trial {
                 trial: FrozenTrial::new(
                     TrialId::new(3),
-                    atune_core::id::TrialNumber::new(3),
+                    TrialNumber::new(3),
                     StudyId::new(1),
                     0,
                 ),
@@ -1118,7 +1118,7 @@ fn borrowed_page_session_keeps_bytes_until_the_last_lease_drops() {
             PageSessionData::Trial {
                 trial: FrozenTrial::new(
                     TrialId::new(1),
-                    atune_core::id::TrialNumber::new(1),
+                    TrialNumber::new(1),
                     StudyId::new(1),
                     0,
                 ),
@@ -1133,7 +1133,7 @@ fn borrowed_page_session_keeps_bytes_until_the_last_lease_drops() {
             PageSessionData::Trial {
                 trial: FrozenTrial::new(
                     TrialId::new(2),
-                    atune_core::id::TrialNumber::new(2),
+                    TrialNumber::new(2),
                     StudyId::new(1),
                     0,
                 ),
@@ -1165,7 +1165,7 @@ fn expiring_a_borrowed_page_session_is_logical_until_release() {
             PageSessionData::Trial {
                 trial: FrozenTrial::new(
                     TrialId::new(1),
-                    atune_core::id::TrialNumber::new(1),
+                    TrialNumber::new(1),
                     StudyId::new(1),
                     0,
                 ),
@@ -1648,8 +1648,8 @@ fn poisoned_replay_shutdown_signal_releases_duration_max_waiter() {
 
 #[test]
 fn poisoned_inflight_result_and_condvar_wait_return_outcome_uncertain() {
-    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let poisoned_result = Arc::new(crate::remote::server::replay::InFlight::new(
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let poisoned_result = Arc::new(InFlight::new(
         b"result-lock".to_vec(),
     ));
     assert!(
@@ -1672,7 +1672,7 @@ fn poisoned_inflight_result_and_condvar_wait_return_outcome_uncertain() {
             if message.starts_with("remote outcome uncertain; it may have committed")
     ));
 
-    let inflight = Arc::new(crate::remote::server::replay::InFlight::new(
+    let inflight = Arc::new(InFlight::new(
         b"condvar".to_vec(),
     ));
     let waiter_inflight = Arc::clone(&inflight);

@@ -40,6 +40,7 @@ use atune_core::sampler::{Sampler, Tpe};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::{env, fs};
 
 /// The matched budget every comparison uses.
 const BUDGET: usize = 120;
@@ -219,15 +220,15 @@ fn tpe_curve_is_no_worse_than_the_pinned_baseline() {
 
     if bless_requested() {
         let baseline = compute_baseline();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut json = serde_json::to_string_pretty(&baseline).unwrap();
         json.push('\n');
-        std::fs::write(&path, json).unwrap();
+        fs::write(&path, json).unwrap();
         eprintln!("blessed TPE baseline -> {}", path.display());
         return;
     }
 
-    let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+    let raw = fs::read_to_string(&path).unwrap_or_else(|e| {
         panic!(
             "cannot read the TPE baseline at {} ({e}); regenerate with \
              ATUNE_BENCH_BLESS=1 cargo test -p atune_bench --test regression",
@@ -273,7 +274,7 @@ const BENCH_BLESS: &str = "ATUNE_BENCH_BLESS";
 /// mistyped variable must not turn a golden gate into a pass that compares
 /// nothing.
 fn bless_requested() -> bool {
-    let Some(value) = std::env::var_os(BENCH_BLESS) else {
+    let Some(value) = env::var_os(BENCH_BLESS) else {
         return false;
     };
     assert!(
@@ -282,7 +283,7 @@ fn bless_requested() -> bool {
         value.display()
     );
     assert!(
-        std::env::var_os("CI").is_none(),
+        env::var_os("CI").is_none(),
         "{BENCH_BLESS}=1 rewrites a committed golden; CI compares and never blesses"
     );
     true

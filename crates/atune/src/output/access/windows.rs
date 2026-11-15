@@ -3,8 +3,7 @@ use std::path::Path;
 
 use tempfile::NamedTempFile;
 use windows_permissions::constants::{SeObjectType, SecurityInformation};
-use windows_permissions::wrappers;
-use windows_permissions::{LocalBox, SecurityDescriptor};
+use windows_permissions::{LocalBox, SecurityDescriptor, wrappers};
 
 use crate::error::{Error, Result};
 

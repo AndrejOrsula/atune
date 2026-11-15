@@ -19,9 +19,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cli::{AggregateKind, PairingKind, RunArgs};
-use crate::common;
 use crate::common::{CliError, CliResult, ENV_SAMPLER};
-use crate::report;
+use crate::{common, report};
+use atune::space::{GrowthReason, Side};
+use atune::study::{StudyEvent, StudyObserver};
+use std::fs;
 
 /// Runs `atune run`.
 ///
@@ -398,7 +400,7 @@ fn build_executor(
     // executor's `ATUNE_TRIAL`). The canonical path survives the child's own
     // working directory; if it cannot be canonicalized, the given path is still
     // usable from the parent's directory.
-    let journal = std::fs::canonicalize(&args.study).unwrap_or_else(|_| args.study.clone());
+    let journal = fs::canonicalize(&args.study).unwrap_or_else(|_| args.study.clone());
     executor = executor.env("ATUNE_JOURNAL", journal);
     executor = executor.env(ENV_SAMPLER, args.sampler.to_string());
     Ok(executor)
@@ -473,7 +475,7 @@ fn validate_prune_code(code: Option<i32>) -> CliResult<Option<i32>> {
 fn growth_printer(
     exec_schema: &SpaceSchema,
     policy: Option<&SpacePolicy>,
-) -> Arc<dyn atune::study::StudyObserver> {
+) -> Arc<dyn StudyObserver> {
     let mut names: Vec<String> = exec_schema.names().map(str::to_owned).collect();
     if let Some(policy) = policy {
         for (name, _) in policy.iter() {
@@ -483,8 +485,8 @@ fn growth_printer(
         }
     }
     names.sort_unstable();
-    Arc::new(move |event: &atune::study::StudyEvent| {
-        if let atune::study::StudyEvent::SpaceGrowthDecided {
+    Arc::new(move |event: &StudyEvent| {
+        if let StudyEvent::SpaceGrowthDecided {
             param,
             side,
             reason,
@@ -495,21 +497,21 @@ fn growth_printer(
                 .get(*param as usize)
                 .map_or("<unknown>", String::as_str);
             let side = match side {
-                atune::space::Side::Low => "lower",
-                atune::space::Side::High => "upper",
+                Side::Low => "lower",
+                Side::High => "upper",
             };
             let verdict = match reason {
-                atune::space::GrowthReason::Crowding => "range grew (crowding)",
-                atune::space::GrowthReason::VetoRolledBack => {
+                GrowthReason::Crowding => "range grew (crowding)",
+                GrowthReason::VetoRolledBack => {
                     "range rolled back — the added region only ever failed"
                 }
-                atune::space::GrowthReason::VetoFrozen => {
+                GrowthReason::VetoFrozen => {
                     "growth stopped — most trials in the added region failed"
                 }
-                atune::space::GrowthReason::LimitReached => "growth stopped at the declared limit",
-                atune::space::GrowthReason::CapReached => "growth stopped (expansion cap)",
-                atune::space::GrowthReason::SignBarrier => "growth stopped at zero (sign barrier)",
-                atune::space::GrowthReason::NotRepresentable => {
+                GrowthReason::LimitReached => "growth stopped at the declared limit",
+                GrowthReason::CapReached => "growth stopped (expansion cap)",
+                GrowthReason::SignBarrier => "growth stopped at zero (sign barrier)",
+                GrowthReason::NotRepresentable => {
                     "growth stopped (the next range would not be representable)"
                 }
                 _ => "growth decision (unknown reason)",

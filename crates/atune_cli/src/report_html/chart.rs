@@ -1,8 +1,6 @@
 //! The report's inline SVG charts: the plot geometry, the per-parameter
 //! scatter series, and the chart drawing itself.
 
-use core::fmt::Write as _;
-
 use atune::trial::TrialState;
 
 use crate::summary::{self, StudySummary};
@@ -65,9 +63,19 @@ pub(super) fn param_points(summary: &StudySummary, name: &str) -> Vec<(f64, f64)
         .collect()
 }
 
-/// Draws a chart: axes, an optional connecting polyline, dots, and numeric tick
-/// labels. Empty input yields an empty-state paragraph rather than a blank SVG.
-pub(super) fn chart_svg(points: &[(f64, f64)], connect: bool) -> String {
+/// Selects how a chart series is drawn.
+#[derive(Clone, Copy)]
+pub(super) enum Marks {
+    /// Draws points connected by a polyline.
+    Line,
+    /// Draws points without connecting them.
+    Points,
+}
+
+/// Draws a chart: axes, series marks, and numeric tick labels. Empty input
+/// yields an empty-state paragraph rather than a blank SVG.
+pub(super) fn chart_svg(points: &[(f64, f64)], marks: Marks) -> String {
+    use core::fmt::Write as _;
     // Belt-and-braces: the series builders already drop non-finite objectives,
     // but a chart coordinate must never be `NaN`/`inf` (it emits invalid SVG
     // like `cy="NaN"`), so filter here too — no coordinate can escape.
@@ -114,7 +122,7 @@ pub(super) fn chart_svg(points: &[(f64, f64)], connect: bool) -> String {
         coord(plot_y(1.0)),
     );
     // The connecting line, for the (monotone) history curve.
-    if connect && mapped.len() > 1 {
+    if matches!(marks, Marks::Line) && mapped.len() > 1 {
         let path = mapped
             .iter()
             .map(|&(x, y)| format!("{},{}", coord(x), coord(y)))

@@ -16,6 +16,7 @@
 use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::id::{StudyId, WorkerId};
+use crate::pareto;
 use crate::pareto::{CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, TrialConstraints};
 use crate::storage::outbox::OutboxKey;
 use crate::storage::{
@@ -176,7 +177,7 @@ fn write_history(
             FencedMutationRequest::new(
                 token,
                 FencedMutation::PutConstraints {
-                    scope: crate::pareto::constraint_scope(study, token.trial_id()),
+                    scope: pareto::constraint_scope(study, token.trial_id()),
                     blob,
                     arity,
                 },
@@ -260,9 +261,12 @@ mod tests {
     use super::*;
     use crate::clock::ManualClock;
     use crate::id::{TrialId, TrialNumber};
+    use crate::pareto;
     use crate::space::{Distribution, ParamValue};
     use crate::storage::MemStorage;
     use crate::study::StudyConfig;
+    #[cfg(feature = "system")]
+    use crate::test_support::TempDir;
 
     fn source(state: TrialState) -> FrozenTrial {
         let mut trial =
@@ -299,7 +303,7 @@ mod tests {
         assert_eq!(stored.intermediates, trial.intermediates);
         assert_eq!(stored.user_attrs["note"], serde_json::json!("kept"));
         let constraints = storage
-            .get_state(crate::pareto::constraint_scope(study, TrialId::new(0)))
+            .get_state(pareto::constraint_scope(study, TrialId::new(0)))
             .unwrap()
             .expect("constraint blob");
         assert!(constraints.is(CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION));
@@ -388,7 +392,7 @@ mod tests {
     fn journal_append_survives_reopen() {
         use crate::storage::JournalStorage;
 
-        let dir = crate::test_support::TempDir::new("history");
+        let dir = TempDir::new("history");
         let path = dir.join("study.atj");
 
         let trial = source(TrialState::Complete);
@@ -404,10 +408,7 @@ mod tests {
         assert_eq!(stored.intermediates, trial.intermediates);
         assert!(
             reopened
-                .get_state(crate::pareto::constraint_scope(
-                    stored.study,
-                    TrialId::new(0)
-                ))
+                .get_state(pareto::constraint_scope(stored.study, TrialId::new(0)))
                 .unwrap()
                 .is_some()
         );

@@ -1317,6 +1317,7 @@ mod tests {
     use super::{Distribution, MAX_GRID_POINTS, Scale};
     use crate::error::Error;
     use crate::space::{CatChoices, ParamValue};
+    use core::cmp;
 
     fn f(v: f64) -> ParamValue {
         ParamValue::F64(v)
@@ -1945,7 +1946,7 @@ mod tests {
             for window in values.windows(2) {
                 assert_eq!(
                     window[0].total_cmp(&window[1]),
-                    core::cmp::Ordering::Less,
+                    cmp::Ordering::Less,
                     "{d:?} grid is not ascending"
                 );
             }

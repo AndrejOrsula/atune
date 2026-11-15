@@ -2,7 +2,7 @@
 
 use crate::data::StudyData;
 use std::collections::BTreeMap;
-use std::fmt;
+use std::{env, error, fmt};
 
 /// Which chart is on screen, in the order used by the sidebar and harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,7 +122,7 @@ impl fmt::Display for SelectionError {
     }
 }
 
-impl std::error::Error for SelectionError {}
+impl error::Error for SelectionError {}
 
 impl Selection {
     /// Builds a selection from query-style key/value lists.
@@ -215,7 +215,7 @@ impl Selection {
             ("ATUNE_GUI_TRIAL", "trial"),
             ("ATUNE_GUI_PARAM", "param"),
         ] {
-            if let Ok(value) = std::env::var(environment) {
+            if let Ok(value) = env::var(environment) {
                 map.insert(key.to_owned(), vec![value]);
             }
         }
@@ -263,7 +263,7 @@ mod tests {
     use crate::data::StudyData;
     use crate::demo;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
-    use atune_core::space::{Distribution, ParamSpec, ParamValue, SpaceSchema};
+    use atune_core::space::{Distribution, ParamSpec, ParamValue, SpacePolicy, SpaceSchema};
     use atune_core::storage::SnapshotConsistency;
     use atune_core::study::{Direction, StudyView};
     use atune_core::trial::{FrozenTrial, TrialState};
@@ -311,7 +311,7 @@ mod tests {
             consistency: SnapshotConsistency::Atomic,
             pending_finalizations: Vec::new(),
             view,
-            policies: atune_core::space::SpacePolicy::new(),
+            policies: SpacePolicy::new(),
             importances: Vec::new(),
             findings: Vec::new(),
         }]
@@ -396,7 +396,7 @@ mod tests {
             consistency: SnapshotConsistency::Atomic,
             pending_finalizations: Vec::new(),
             view: StudyView::new(study, vec![Direction::Minimize], None),
-            policies: atune_core::space::SpacePolicy::new(),
+            policies: SpacePolicy::new(),
             importances: Vec::new(),
             findings: Vec::new(),
         }];

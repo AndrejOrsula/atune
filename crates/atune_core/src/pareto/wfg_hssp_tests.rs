@@ -17,6 +17,7 @@
 use super::{MAX_EXACT_HYPERVOLUME_DIM, hssp, hypervolume, hypervolume_wfg, wfg};
 use crate::error::Error;
 use crate::study::Direction::{self, Maximize, Minimize};
+use core::cmp;
 
 // =========================================================================
 // Deterministic generation and brute-force references
@@ -27,10 +28,10 @@ struct SplitMix64(u64);
 
 impl SplitMix64 {
     fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
 
@@ -123,12 +124,12 @@ fn assert_close(actual: f64, expected: f64, context: &str) {
 }
 
 /// Lexicographic order on finite rows, for the brute-force tie-break.
-fn lex(a: &[f64], b: &[f64]) -> core::cmp::Ordering {
+fn lex(a: &[f64], b: &[f64]) -> cmp::Ordering {
     a.iter()
         .zip(b)
         .map(|(x, y)| x.partial_cmp(y).unwrap())
         .find(|order| order.is_ne())
-        .unwrap_or(core::cmp::Ordering::Equal)
+        .unwrap_or(cmp::Ordering::Equal)
 }
 
 /// The naive greedy on unique, contributing minimisation points: each step

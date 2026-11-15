@@ -1,6 +1,9 @@
 //! Command-line configuration for the multi-objective measurement suite.
 
 use atune_bench::nsga2_bench::{MoProblem, MoSearcher, POPULATION};
+use core::fmt;
+use core::str::FromStr;
+use std::thread;
 
 /// The default problem list: the whole continuous ZDT/DTLZ family.
 const DEFAULT_PROBLEMS: &str = "zdt1,zdt2,zdt3,zdt4,zdt6,dtlz1,dtlz2,dtlz3,dtlz4,dtlz5,dtlz6,dtlz7";
@@ -91,8 +94,8 @@ fn list(raw: &str, flag: &str) -> Result<Vec<String>, String> {
 /// Parses a strictly positive integer flag value.
 fn positive<T>(raw: &str, flag: &str) -> Result<T, String>
 where
-    T: core::str::FromStr + PartialEq + From<u8>,
-    T::Err: core::fmt::Display,
+    T: FromStr + PartialEq + From<u8>,
+    T::Err: fmt::Display,
 {
     match raw.parse::<T>() {
         Ok(value) if value == T::from(0) => Err(format!("{flag} must be at least 1\n{USAGE}")),
@@ -108,7 +111,7 @@ pub(super) fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Con
     let mut evaluations = DEFAULT_EVALUATIONS;
     let (mut seed_start, mut seed_count) = (DEFAULT_SEED_START, DEFAULT_SEED_COUNT);
     let mut population = POPULATION;
-    let mut jobs = std::thread::available_parallelism().map_or(1, usize::from);
+    let mut jobs = thread::available_parallelism().map_or(1, usize::from);
     let mut out = None;
 
     let mut args = args.into_iter();

@@ -20,25 +20,44 @@
 //! timeout, parallelism, and journal resume.
 
 use atune_core::clock::ManualClock;
+#[cfg(unix)]
+use atune_core::exec::CappedRun;
 use atune_core::exec::{
     CommandTemplate, DEFAULT_PARAM_PREFIX, ENV_CHECKPOINT, ENV_EVALUATE, ENV_RECIPE,
     ENV_RESTART_MODE, ENV_RESTART_NOISE, ENV_RESTART_SEED, ENV_RESTART_SHRINK, ENV_SEED, ENV_STUDY,
     ENV_TRIAL, ENV_TRIAL_EPOCH, ENV_TRIAL_NUMBER, ENV_TRIAL_WORKER, Subprocess,
 };
 use atune_core::id::TrialId;
+use atune_core::scheduler::{Decision, RestartMode, Scheduler};
 use atune_core::seed::Stream;
 use atune_core::seed_protocol::SeedProtocol;
-use atune_core::space::{Distribution, ParamSpec, ParamValue, SpaceSchema, dsl};
+use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema, dsl};
 use atune_core::storage::JournalStorage;
-use atune_core::study::{Budget, Study, StudyConfig};
-use atune_core::trial::{FrozenTrial, TrialState};
+use atune_core::study::{Budget, Study, StudyConfig, StudyView};
+use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
+use atune_core::{error, exec, seed, telemetry};
+#[cfg(unix)]
+use rustix::process as rustix_process;
+#[cfg(unix)]
+use rustix::process::Pid;
+#[cfg(unix)]
+use rustix::process::Signal;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::env::consts;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::Child;
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+#[cfg(unix)]
+use std::thread;
 use std::time::Duration;
+use std::{env, fmt, fs, io, process, time};
+use tracing::field::{Field, Visit};
+use tracing::span::Attributes;
+use tracing::{span, subscriber};
 
 /// The source of the helper child, compiled at test time.
 ///
@@ -165,12 +184,12 @@ fn child_bin() -> PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
         let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-        let pid = std::process::id();
+        let pid = process::id();
         sweep_dead_children(&tmp, pid);
         let src = tmp.join(format!("exec_child-{pid}.rs"));
-        std::fs::write(&src, CHILD_SRC).expect("write the child source");
-        let bin = tmp.join(format!("exec_child-{pid}{}", std::env::consts::EXE_SUFFIX));
-        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        fs::write(&src, CHILD_SRC).expect("write the child source");
+        let bin = tmp.join(format!("exec_child-{pid}{}", consts::EXE_SUFFIX));
+        let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
         let status = Command::new(rustc)
             .arg("--edition=2021")
             .arg(&src)
@@ -180,7 +199,7 @@ fn child_bin() -> PathBuf {
             .expect("run rustc to build the test child (rustc must be on PATH)");
         assert!(status.success(), "compiling the test child failed");
         // The source has done its job; only the binary is needed from here.
-        let _ = std::fs::remove_file(&src);
+        let _ = fs::remove_file(&src);
         bin
     })
     .clone()
@@ -202,7 +221,7 @@ fn sweep_dead_children(tmp: &Path, self_pid: u32) {
     if !PathBuf::from("/proc").is_dir() {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(tmp) else {
+    let Ok(entries) = fs::read_dir(tmp) else {
         return;
     };
     for entry in entries.flatten() {
@@ -216,7 +235,7 @@ fn sweep_dead_children(tmp: &Path, self_pid: u32) {
             continue;
         };
         if pid != self_pid && !PathBuf::from(format!("/proc/{pid}")).exists() {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = fs::remove_file(entry.path());
         }
     }
 }
@@ -227,10 +246,10 @@ fn fresh_dir(tag: &str) -> PathBuf {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     for _ in 0..1024 {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = root.join(format!("exec-{tag}-{}-{n}", std::process::id()));
-        match std::fs::create_dir(&dir) {
+        let dir = root.join(format!("exec-{tag}-{}-{n}", process::id()));
+        match fs::create_dir(&dir) {
             Ok(()) => return dir,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => panic!("create test directory {}: {error}", dir.display()),
         }
     }
@@ -239,20 +258,20 @@ fn fresh_dir(tag: &str) -> PathBuf {
 
 #[cfg(unix)]
 struct TestProcessGroup {
-    child: Option<std::process::Child>,
+    child: Option<Child>,
 }
 
 #[cfg(unix)]
 impl TestProcessGroup {
-    fn new(child: std::process::Child) -> Self {
+    fn new(child: Child) -> Self {
         Self { child: Some(child) }
     }
 
     fn kill_group_id(group_id: u32) {
         if let Ok(raw) = i32::try_from(group_id)
-            && let Some(pid) = rustix::process::Pid::from_raw(raw)
+            && let Some(pid) = Pid::from_raw(raw)
         {
-            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            let _ = rustix_process::kill_process_group(pid, Signal::KILL);
         }
     }
 
@@ -264,7 +283,7 @@ impl TestProcessGroup {
         let _ = child.kill();
     }
 
-    fn wait_without_reaping(child: &mut std::process::Child) -> std::io::Result<()> {
+    fn wait_without_reaping(child: &mut Child) -> io::Result<()> {
         use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
 
         let Ok(raw) = i32::try_from(child.id()) else {
@@ -280,11 +299,11 @@ impl TestProcessGroup {
             if waitid(WaitId::Pid(pid), options)?.is_some() {
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(5));
         }
     }
 
-    fn wait_and_cleanup(&mut self) -> std::io::Result<std::process::ExitStatus> {
+    fn wait_and_cleanup(&mut self) -> io::Result<process::ExitStatus> {
         let child = self
             .child
             .as_mut()
@@ -328,17 +347,17 @@ fn as_str(path: &Path) -> String {
 
 #[cfg(target_os = "linux")]
 fn proc_entries(path: &str) -> usize {
-    std::fs::read_dir(path)
+    fs::read_dir(path)
         .unwrap_or_else(|err| panic!("read {path}: {err}"))
         .count()
 }
 
 #[cfg(target_os = "linux")]
 fn run_isolated_resource_probe(test_name: &str) {
-    if std::env::var_os("ATUNE_EXEC_RESOURCE_PROBE").is_some() {
+    if env::var_os("ATUNE_EXEC_RESOURCE_PROBE").is_some() {
         return;
     }
-    let status = Command::new(std::env::current_exe().unwrap())
+    let status = Command::new(env::current_exe().unwrap())
         .args(["--exact", test_name, "--nocapture"])
         .env("ATUNE_EXEC_RESOURCE_PROBE", "1")
         .status()
@@ -364,8 +383,8 @@ struct Record {
 /// Reads the record a child wrote for `trial` into `dir`.
 fn read_record(dir: &Path, trial: TrialId) -> Record {
     let path = dir.join(format!("rec-{}.txt", trial.get()));
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+    let text =
+        fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
     let mut args = Vec::new();
     let mut env = BTreeMap::new();
     let mut concurrency = 0;
@@ -466,8 +485,7 @@ fn the_environment_handshake_sets_the_identity_and_seed_vars() {
         Some(&trial.number.get().to_string())
     );
     // The child seed is a pure function of the trial number — determinism.
-    let expected_seed =
-        atune_core::seed::seed_for(seed, trial.number.get(), Stream::Objective).to_string();
+    let expected_seed = seed::seed_for(seed, trial.number.get(), Stream::Objective).to_string();
     assert_eq!(record.env.get(ENV_SEED), Some(&expected_seed));
     // The parameter was exported under the default prefix.
     let sampled = render_f64(trial.params.get("lr").unwrap());
@@ -512,7 +530,7 @@ fn a_framework_key_cannot_be_used_for_an_exported_parameter() {
         "preflight creates no trial"
     );
     assert!(
-        std::fs::read_dir(&dir).unwrap().next().is_none(),
+        fs::read_dir(&dir).unwrap().next().is_none(),
         "preflight must not launch the child"
     );
 }
@@ -553,7 +571,7 @@ fn a_framework_key_cannot_be_used_for_the_deadline_environment() {
         "preflight creates no trial"
     );
     assert!(
-        std::fs::read_dir(&dir).unwrap().next().is_none(),
+        fs::read_dir(&dir).unwrap().next().is_none(),
         "preflight must not launch the child"
     );
 }
@@ -587,7 +605,7 @@ fn malformed_deadline_environment_keys_are_rejected_before_trial_allocation() {
             .expect_err("malformed deadline environment key must be refused");
         assert!(matches!(error, atune_core::Error::InvalidSpace(_)));
         assert_eq!(study.trial_count().unwrap(), 0);
-        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        assert!(fs::read_dir(&dir).unwrap().next().is_none());
     }
 }
 
@@ -620,7 +638,7 @@ fn direct_objective_rejects_malformed_deadline_keys_before_child_launch() {
     assert!(trial.error.as_deref().is_some_and(|message| {
         message.contains("BAD=KEY") && message.contains("empty or contains")
     }));
-    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+    assert!(fs::read_dir(&dir).unwrap().next().is_none());
 }
 
 #[test]
@@ -654,7 +672,7 @@ fn deadline_environment_cannot_replace_an_exported_parameter() {
         matches!(error, atune_core::Error::InvalidSpace(message) if message.contains("CUSTOM_PARAM_x"))
     );
     assert_eq!(study.trial_count().unwrap(), 0);
-    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+    assert!(fs::read_dir(&dir).unwrap().next().is_none());
 }
 
 #[test]
@@ -686,7 +704,7 @@ fn deadline_environment_cannot_replace_a_default_namespace_export() {
         .expect_err("deadline environment must not replace a default export");
     assert!(matches!(error, atune_core::Error::InvalidSpace(_)));
     assert_eq!(study.trial_count().unwrap(), 0);
-    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+    assert!(fs::read_dir(&dir).unwrap().next().is_none());
 }
 
 #[test]
@@ -719,7 +737,7 @@ fn direct_objective_rejects_deadline_export_collisions_before_child_launch() {
     assert!(trial.error.as_deref().is_some_and(|message| {
         message.contains("CUSTOM_PARAM_x") && message.contains("exported parameter")
     }));
-    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+    assert!(fs::read_dir(&dir).unwrap().next().is_none());
 }
 
 #[test]
@@ -782,7 +800,7 @@ fn direct_objective_rejects_reserved_exports_before_child_launch() {
         trial.error
     );
     assert!(
-        std::fs::read_dir(&dir).unwrap().next().is_none(),
+        fs::read_dir(&dir).unwrap().next().is_none(),
         "direct Objective validation must precede child launch"
     );
 }
@@ -822,7 +840,7 @@ fn direct_objective_rejects_reserved_deadline_keys_before_child_launch() {
         trial.error
     );
     assert!(
-        std::fs::read_dir(&dir).unwrap().next().is_none(),
+        fs::read_dir(&dir).unwrap().next().is_none(),
         "direct Objective validation must precede child launch"
     );
 }
@@ -964,24 +982,24 @@ fn deadline_export_key_collision_is_case_insensitive_on_windows() {
 /// Restarts the first reporting trial once, in a fixed mode.
 #[derive(Debug)]
 struct RestartFirst {
-    fired: std::sync::atomic::AtomicBool,
-    mode: atune_core::scheduler::RestartMode,
+    fired: AtomicBool,
+    mode: RestartMode,
 }
 
-impl atune_core::scheduler::Scheduler for RestartFirst {
+impl Scheduler for RestartFirst {
     fn on_report(
         &self,
-        _study: &atune_core::study::StudyView,
-        trial: &atune_core::trial::TrialMeta,
+        _study: &StudyView,
+        trial: &TrialMeta,
         _step: u64,
         _values: &[f64],
-    ) -> atune_core::error::Result<atune_core::scheduler::Decision> {
+    ) -> error::Result<Decision> {
         if self.fired.swap(true, Ordering::SeqCst) {
-            return Ok(atune_core::scheduler::Decision::Continue);
+            return Ok(Decision::Continue);
         }
-        Ok(atune_core::scheduler::Decision::Restart {
+        Ok(Decision::Restart {
             parent: trial.id,
-            mutation: atune_core::space::Assignment::new(),
+            mutation: Assignment::new(),
             mode: self.mode,
         })
     }
@@ -1008,7 +1026,7 @@ fn a_restart_child_receives_the_restart_environment() {
         let study = Study::builder()
             .clock(Arc::new(ManualClock::new(0)))
             .scheduler(Arc::new(RestartFirst {
-                fired: std::sync::atomic::AtomicBool::new(false),
+                fired: AtomicBool::new(false),
                 mode,
             }))
             .budget(Budget::new_with_trials(3))
@@ -1017,18 +1035,15 @@ fn a_restart_child_receives_the_restart_environment() {
         // Trial 0 trains in process, checkpoints, and is restarted; trial 1 (the
         // restart child) and trial 2 (an ordinary trial) run the child program.
         study
-            .optimize(
-                |ctx: &mut TrialCtx<'_>| -> atune_core::error::Result<Outcome> {
-                    if ctx.meta().number.get() == 0 {
-                        let _ =
-                            ctx.suggest_f64("lr", 0.0..=1.0, atune_core::space::Scale::Linear)?;
-                        ctx.record_checkpoint(4, "ckpt/0")?;
-                        ctx.report(4, &[1.0])?;
-                        return Ok(1.0.into());
-                    }
-                    exec.evaluate(ctx)
-                },
-            )
+            .optimize(|ctx: &mut TrialCtx<'_>| -> error::Result<Outcome> {
+                if ctx.meta().number.get() == 0 {
+                    let _ = ctx.suggest_f64("lr", 0.0..=1.0, Scale::Linear)?;
+                    ctx.record_checkpoint(4, "ckpt/0")?;
+                    ctx.report(4, &[1.0])?;
+                    return Ok(1.0.into());
+                }
+                exec.evaluate(ctx)
+            })
             .unwrap();
 
         let trials = sorted_trials(&study);
@@ -1037,7 +1052,7 @@ fn a_restart_child_receives_the_restart_environment() {
             child.env.get(ENV_RESTART_MODE).map(String::as_str),
             Some(mode.name())
         );
-        let expected_seed = atune_core::seed::seed_for(seed, 1, Stream::Restart).to_string();
+        let expected_seed = seed::seed_for(seed, 1, Stream::Restart).to_string();
         assert_eq!(child.env.get(ENV_RESTART_SEED), Some(&expected_seed));
         if matches!(mode, RestartMode::ShrinkPerturb { .. }) {
             assert_eq!(
@@ -1094,7 +1109,7 @@ fn an_estimand_child_receives_the_estimand_environment() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .scheduler(Arc::new(RestartFirst {
-            fired: std::sync::atomic::AtomicBool::new(false),
+            fired: AtomicBool::new(false),
             mode: RestartMode::try_new_with_shrink_perturb(0.5, 0.25).unwrap(),
         }))
         .budget(Budget::new_with_trials(2))
@@ -1105,17 +1120,15 @@ fn an_estimand_child_receives_the_estimand_environment() {
     // trial 1 (the restart child, scoring 1.0) runs the child program and
     // records no checkpoint of its own.
     study
-        .optimize(
-            |ctx: &mut TrialCtx<'_>| -> atune_core::error::Result<Outcome> {
-                if ctx.meta().number.get() == 0 {
-                    let _ = ctx.suggest_f64("lr", 0.0..=1.0, atune_core::space::Scale::Linear)?;
-                    ctx.record_checkpoint(4, "ckpt/0")?;
-                    ctx.report(4, &[2.0])?;
-                    return Ok(2.0.into());
-                }
-                exec.evaluate(ctx)
-            },
-        )
+        .optimize(|ctx: &mut TrialCtx<'_>| -> error::Result<Outcome> {
+            if ctx.meta().number.get() == 0 {
+                let _ = ctx.suggest_f64("lr", 0.0..=1.0, Scale::Linear)?;
+                ctx.record_checkpoint(4, "ckpt/0")?;
+                ctx.report(4, &[2.0])?;
+                return Ok(2.0.into());
+            }
+            exec.evaluate(ctx)
+        })
         .unwrap();
     let trials = sorted_trials(&study);
     let live = read_record(&dir, trials[1].id);
@@ -1129,7 +1142,7 @@ fn an_estimand_child_receives_the_estimand_environment() {
 
     // A replay has no owner token, so the child records it under `none`.
     let replay = || -> BTreeMap<String, String> {
-        std::fs::read_to_string(dir.join("rec-none.txt"))
+        fs::read_to_string(dir.join("rec-none.txt"))
             .unwrap()
             .lines()
             .filter_map(
@@ -1179,8 +1192,8 @@ fn an_estimand_child_receives_the_estimand_environment() {
 fn parameter_environment_is_rebuilt_and_process_marker_is_not_injected() {
     const TEST_NAME: &str = "parameter_environment_is_rebuilt_and_process_marker_is_not_injected";
     const PROCESS_GROUP_MARKER: &str = "ATUNE_EXEC_PARENT_GROUP";
-    if std::env::var_os("ATUNE_EXEC_ENV_PROBE").is_none() {
-        let mut probe = Command::new(std::env::current_exe().unwrap());
+    if env::var_os("ATUNE_EXEC_ENV_PROBE").is_none() {
+        let mut probe = Command::new(env::current_exe().unwrap());
         probe.args(["--exact", TEST_NAME, "--nocapture"]);
         probe
             .env("ATUNE_EXEC_ENV_PROBE", "1")
@@ -1304,7 +1317,7 @@ fn invalid_export_key_is_rejected_before_the_study_claims_a_trial() {
 fn explicit_parent_group_timeout_leaves_descendants_to_the_trusted_owner() {
     use std::os::unix::process::CommandExt as _;
 
-    let mut args = std::env::args();
+    let mut args = env::args();
     while let Some(arg) = args.next() {
         if arg == "atune-parent-group-owner" {
             let dir = PathBuf::from(args.next().unwrap());
@@ -1319,7 +1332,7 @@ fn explicit_parent_group_timeout_leaves_descendants_to_the_trusted_owner() {
     let ready = dir.join("owner-ready");
     let release = dir.join("owner-release");
 
-    let mut owner = Command::new(std::env::current_exe().unwrap());
+    let mut owner = Command::new(env::current_exe().unwrap());
     owner
         .args([
             "explicit_parent_group_timeout_leaves_descendants_to_the_trusted_owner",
@@ -1331,19 +1344,19 @@ fn explicit_parent_group_timeout_leaves_descendants_to_the_trusted_owner() {
     owner.process_group(0);
     let mut owner = TestProcessGroup::new(owner.spawn().unwrap());
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !ready.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
+    let deadline = time::Instant::now() + Duration::from_secs(5);
+    while !ready.exists() && time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
     }
     let owner_observed_descendant = marker.exists();
 
     owner.kill_group();
-    let _ = std::fs::write(&release, b"");
+    let _ = fs::write(&release, b"");
     let _ = owner.wait_and_cleanup();
-    std::thread::sleep(Duration::from_secs(5));
+    thread::sleep(Duration::from_secs(5));
     let descendant_was_cleaned = !late_marker.exists();
     let owner_ready = ready.exists();
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 
     assert!(owner_ready, "the nested timeout owner never became ready");
     assert!(
@@ -1371,24 +1384,20 @@ fn parent_group_owner_child(dir: &Path) {
         .arg(&late_marker);
 
     let result =
-        atune_core::exec::run_capped_in_parent_group(command, Some(Duration::from_millis(100)), 16)
-            .unwrap();
-    assert!(matches!(
-        result,
-        atune_core::exec::CappedRun::TimedOut { .. }
-    ));
+        exec::run_capped_in_parent_group(command, Some(Duration::from_millis(100)), 16).unwrap();
+    assert!(matches!(result, CappedRun::TimedOut { .. }));
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(4);
-    while !marker.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
+    let deadline = time::Instant::now() + Duration::from_secs(4);
+    while !marker.exists() && time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
     }
     assert!(
         marker.exists(),
         "the nested descendant did not outlive its shell"
     );
-    std::fs::write(dir.join("owner-ready"), b"").unwrap();
+    fs::write(dir.join("owner-ready"), b"").unwrap();
     while !dir.join("owner-release").exists() {
-        std::thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -1424,7 +1433,7 @@ fn held_out_subprocess_replay_does_not_require_a_live_owner_token() {
     );
     let trial = study.view().unwrap().all().next().unwrap().clone();
     assert_eq!(study.trial_fan(trial.id).unwrap().unwrap().test.len(), 1);
-    let replay = std::fs::read_to_string(dir.join("rec-none.txt")).unwrap();
+    let replay = fs::read_to_string(dir.join("rec-none.txt")).unwrap();
     assert!(
         replay
             .lines()
@@ -1600,7 +1609,7 @@ fn a_timeout_kills_the_child_and_fails_the_trial() {
         .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new("timeout").with_seed(1).with_space(schema))
         .unwrap();
-    let started = std::time::Instant::now();
+    let started = time::Instant::now();
     exec.run(&study).unwrap();
     // Half the child's own 30 s: a missed kill cannot pass, and a loaded
     // runner has seconds of headroom over the 200 ms timeout.
@@ -1638,7 +1647,7 @@ fn a_backgrounded_pipe_holder_does_not_stall_the_run() {
         .create(StudyConfig::new("bg").with_seed(1).with_space(schema))
         .unwrap();
 
-    let started = std::time::Instant::now();
+    let started = time::Instant::now();
     exec.run(&study).unwrap();
     let elapsed = started.elapsed();
     assert!(
@@ -1686,7 +1695,7 @@ fn a_timeout_kills_a_surviving_descendant_within_a_bounded_margin() {
         )
         .unwrap();
 
-    let started = std::time::Instant::now();
+    let started = time::Instant::now();
     exec.run(&study).unwrap();
     let elapsed = started.elapsed();
     // 1 s deadline + a generous drain margin, and nowhere near the 5 s marker
@@ -1703,7 +1712,7 @@ fn a_timeout_kills_a_surviving_descendant_within_a_bounded_margin() {
 
     // Wait past the descendant's 5 s marker delay, then confirm the group kill
     // reached it: a working kill prevents the marker from ever appearing.
-    std::thread::sleep(Duration::from_secs(6).saturating_sub(started.elapsed()));
+    thread::sleep(Duration::from_secs(6).saturating_sub(started.elapsed()));
     assert!(
         !marker.exists(),
         "the descendant survived the group kill — marker {marker:?} was written"
@@ -1716,7 +1725,7 @@ fn repeated_normal_exit_background_children_do_not_accumulate_resources() {
     run_isolated_resource_probe(
         "repeated_normal_exit_background_children_do_not_accumulate_resources",
     );
-    if std::env::var_os("ATUNE_EXEC_RESOURCE_PROBE").is_none() {
+    if env::var_os("ATUNE_EXEC_RESOURCE_PROBE").is_none() {
         return;
     }
     let dir = fresh_dir("repeated-normal");
@@ -1747,7 +1756,7 @@ fn repeated_normal_exit_background_children_do_not_accumulate_resources() {
             .iter()
             .all(|trial| trial.state == TrialState::Complete)
     );
-    std::thread::sleep(Duration::from_secs(2));
+    thread::sleep(Duration::from_secs(2));
     assert!(
         !marker.exists(),
         "a normal-exit descendant survived ownership cleanup"
@@ -1766,7 +1775,7 @@ fn repeated_normal_exit_background_children_do_not_accumulate_resources() {
 #[test]
 fn repeated_timeouts_do_not_accumulate_reader_resources() {
     run_isolated_resource_probe("repeated_timeouts_do_not_accumulate_reader_resources");
-    if std::env::var_os("ATUNE_EXEC_RESOURCE_PROBE").is_none() {
+    if env::var_os("ATUNE_EXEC_RESOURCE_PROBE").is_none() {
         return;
     }
     let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
@@ -1922,8 +1931,8 @@ struct MetricEvent {
 // one measurement" a statement about the whole test binary rather than about
 // one child.
 thread_local! {
-    static THREAD_METRICS: std::cell::RefCell<Vec<MetricEvent>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static THREAD_METRICS: RefCell<Vec<MetricEvent>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 #[derive(Debug, Default)]
@@ -1931,14 +1940,14 @@ struct MetricFields {
     fields: BTreeMap<String, String>,
 }
 
-impl tracing::field::Visit for MetricFields {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+impl Visit for MetricFields {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         self.fields
             .insert(field.name().to_owned(), format!("{value:?}"));
     }
 
     // An exporter reads a label as the bare string, not its `Debug` rendering.
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+    fn record_str(&mut self, field: &Field, value: &str) {
         self.fields
             .insert(field.name().to_owned(), value.to_owned());
     }
@@ -1950,17 +1959,16 @@ struct ThreadLocalMetrics;
 
 impl tracing::Subscriber for ThreadLocalMetrics {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.target() == atune_core::telemetry::METRICS_TARGET
-            || metadata.target() == "atune_core::exec"
+        metadata.target() == telemetry::METRICS_TARGET || metadata.target() == "atune_core::exec"
     }
 
-    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
+    fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
     }
 
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record(&self, _span: &span::Id, _values: &span::Record<'_>) {}
 
-    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
 
     fn event(&self, event: &tracing::Event<'_>) {
         let mut visitor = MetricFields::default();
@@ -1975,9 +1983,9 @@ impl tracing::Subscriber for ThreadLocalMetrics {
         THREAD_METRICS.with(|events| events.borrow_mut().push(captured));
     }
 
-    fn enter(&self, _span: &tracing::span::Id) {}
+    fn enter(&self, _span: &span::Id) {}
 
-    fn exit(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &span::Id) {}
 }
 
 /// Installs the capture once, process-wide.
@@ -1991,7 +1999,7 @@ impl tracing::Subscriber for ThreadLocalMetrics {
 fn install_metric_capture() {
     static INSTALLED: OnceLock<()> = OnceLock::new();
     INSTALLED.get_or_init(|| {
-        let _ = tracing::subscriber::set_global_default(ThreadLocalMetrics);
+        let _ = subscriber::set_global_default(ThreadLocalMetrics);
     });
 }
 
@@ -2102,7 +2110,7 @@ fn stderr_limit_bounds_stderr_and_leaves_stdout_to_capture_limit() {
 
 #[test]
 fn an_out_of_range_stderr_limit_is_refused_by_run_and_by_evaluate() {
-    for bytes in [0, atune_core::exec::MAX_OUTPUT_CAPTURE_LIMIT + 1] {
+    for bytes in [0, exec::MAX_OUTPUT_CAPTURE_LIMIT + 1] {
         let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
         let exec = probe_exec().stderr_limit(bytes).env("CHILD_STDOUT", "0.5");
         let study = || {
@@ -2184,7 +2192,7 @@ fn a_capture_limit_above_the_ceiling_is_refused() {
     let template = CommandTemplate::try_new(child_bin(), NO_ARGS).unwrap();
     let exec = Subprocess::try_new(schema.clone(), template)
         .unwrap()
-        .capture_limit(atune_core::exec::MAX_OUTPUT_CAPTURE_LIMIT + 1);
+        .capture_limit(exec::MAX_OUTPUT_CAPTURE_LIMIT + 1);
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .budget(Budget::new_with_trials(1))

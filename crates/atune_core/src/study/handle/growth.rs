@@ -2,8 +2,10 @@ use super::{
     Distribution, Error, OperationId, Result, SpacePolicy, SpaceSchema, Storage, Study,
     StudyBuilder, StudyEvent, StudyId, StudyView,
 };
-use crate::space::GrowthReplay;
+use crate::space;
+use crate::space::{GrowthReplay, Open, ParamSpec};
 use crate::study::space_policy;
+use core::mem;
 use std::collections::BTreeSet;
 
 impl Study {
@@ -97,7 +99,7 @@ impl Study {
     /// fault from the on-demand policy reads.
     pub fn live_distribution(&self, name: &str, seed: &Distribution) -> Result<Distribution> {
         let view = self.view()?;
-        let schema = SpaceSchema::try_new([crate::space::ParamSpec::try_new(name, seed.clone())?])?;
+        let schema = SpaceSchema::try_new([ParamSpec::try_new(name, seed.clone())?])?;
         let widened = self.widened_space(&view, schema, OperationId::next())?;
         Ok(widened
             .distribution(name)
@@ -189,7 +191,7 @@ impl Study {
         };
         replay.advance(snapshot.view());
 
-        let widened = crate::space::widen_with(replay, &policy, space)?;
+        let widened = space::widen_with(replay, &policy, space)?;
         // One event per new decision, the parameter as an index into
         // the widened space's name-sorted list.
         let mut sorted: Vec<&str> = widened.names().collect();
@@ -223,7 +225,7 @@ impl Study {
     ///
     /// A foreign blob kind or a future version is [`Error::Incompatible`];
     /// [`Error::Storage`] on a backend fault or an undecodable payload.
-    pub fn policy_for(&self, name: &str) -> Result<Option<crate::space::Open>> {
+    pub fn policy_for(&self, name: &str) -> Result<Option<Open>> {
         space_policy::read(&*self.storage, self.id, name)
     }
 }
@@ -298,7 +300,7 @@ impl GrowthCache {
             match space_policy::read(storage, study, &name)? {
                 Some(open) => {
                     self.absent.remove(&name);
-                    self.policy = core::mem::take(&mut self.policy).insert(name, open)?;
+                    self.policy = mem::take(&mut self.policy).insert(name, open)?;
                 }
                 None if seen_before => {
                     // Second miss, and the name is in a trial now: closed.

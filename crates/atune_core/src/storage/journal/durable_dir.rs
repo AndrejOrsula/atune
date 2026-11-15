@@ -48,11 +48,17 @@
 //! case anyway. The non-Unix build is therefore a documented no-op rather than a
 //! best-effort guess that would report a durability it did not obtain.
 
+#[cfg(test)]
+use std::cell::Cell;
+#[cfg(unix)]
+use std::fs::File;
+#[cfg(unix)]
+use std::io;
 use std::path::Path;
 
 #[cfg(test)]
 thread_local! {
-    static TEST_SYNC_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_SYNC_COUNT: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -62,7 +68,7 @@ fn note_test_sync() {
 
 #[cfg(test)]
 pub(super) fn take_test_sync_count() -> usize {
-    TEST_SYNC_COUNT.with(std::cell::Cell::take)
+    TEST_SYNC_COUNT.with(Cell::take)
 }
 
 /// Requests persistence of the directory entry created by a `rename` into the
@@ -85,13 +91,13 @@ pub(super) fn take_test_sync_count() -> usize {
 /// over its cache). Both losses it declines to prevent fail in the safe
 /// direction; the undo would not.
 #[cfg(unix)]
-pub(super) fn sync_containing_dir(path: &Path) -> std::io::Result<()> {
+pub(super) fn sync_containing_dir(path: &Path) -> io::Result<()> {
     #[cfg(test)]
     note_test_sync();
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     // Read-only is the right mode: a directory cannot be opened for writing, and
     // `fsync` on a read-only descriptor is what flushes its metadata.
-    std::fs::File::open(parent.unwrap_or_else(|| Path::new(".")))?.sync_all()
+    File::open(parent.unwrap_or_else(|| Path::new(".")))?.sync_all()
 }
 
 /// The non-Unix no-op. See the module documentation for why it is one.
@@ -109,14 +115,16 @@ pub(super) fn sync_containing_dir(_path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::sync_containing_dir;
+    use std::fs;
+    use std::path::Path;
 
     #[test]
     fn syncing_the_directory_of_a_published_file_succeeds() {
         let dir = super::super::tests::temp_dir("durable-dir-publish");
         let staged = dir.path().join("staged");
         let published = dir.path().join("published");
-        std::fs::write(&staged, b"bytes").unwrap();
-        std::fs::rename(&staged, &published).unwrap();
+        fs::write(&staged, b"bytes").unwrap();
+        fs::rename(&staged, &published).unwrap();
         sync_containing_dir(&published).expect("a real directory syncs");
     }
 
@@ -125,7 +133,7 @@ mod tests {
         // The `parent()` of a bare name is `Some("")`, which is not openable.
         // Falling through to `.` is what keeps that a success rather than an
         // `ENOENT` on a path the caller never named.
-        sync_containing_dir(std::path::Path::new("bare-name")).expect("`.` syncs");
+        sync_containing_dir(Path::new("bare-name")).expect("`.` syncs");
     }
 
     // `sync_containing_dir` is a documented no-op on non-Unix platforms.

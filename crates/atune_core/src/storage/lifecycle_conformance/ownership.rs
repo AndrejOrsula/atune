@@ -5,6 +5,7 @@ use super::support;
 use crate::direction::Direction;
 use crate::error::Error;
 use crate::id::WorkerId;
+use crate::pareto::constraint;
 use crate::pareto::constraint::{CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, TrialConstraints};
 use crate::space::{Distribution, ParamValue};
 use crate::storage::lifecycle::{
@@ -13,7 +14,8 @@ use crate::storage::lifecycle::{
     TerminalOutcome, TerminalRequest,
 };
 use crate::storage::{Cursor, Scope, StateBlob, Storage};
-use crate::trial::TrialState;
+use crate::trial::{TrialDelta, TrialState};
+use crate::{checkpoint, seed_protocol, storage};
 use std::sync::Arc;
 
 /// Checks global budget accounting and contiguous numbers under reservation
@@ -80,26 +82,33 @@ pub fn check_budget_concurrency(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     numbers.sort_unstable();
     assert_eq!(
         numbers,
-        (0..u64::try_from(numbers.len()).unwrap()).collect::<Vec<_>>()
+        (0..u64::try_from(numbers.len()).unwrap()).collect::<Vec<_>>(),
+        "reservation numbers are contiguous from zero"
     );
     assert_eq!(numbers.len(), 7, "exactly the budget may be created");
-    assert!(matches!(
-        support::lifecycle(&*storage)
-            .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(7)))
-            .expect("exhausted reservation"),
-        ReservationOutcome::Exhausted
-    ));
+    assert!(
+        matches!(
+            support::lifecycle(&*storage)
+                .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(7)))
+                .expect("exhausted reservation"),
+            ReservationOutcome::Exhausted
+        ),
+        "the global reservation budget is exhausted"
+    );
 
     // A raw record is also durable budget consumption. It remains a valid raw
     // CRUD operation, but future lifecycle reservations see it globally.
     let other = support::make_study(&*storage, "lifecycle-budget-raw", &[Direction::Minimize]);
     storage.create_trial(other, None).expect("raw trial");
-    assert!(matches!(
-        support::lifecycle(&*storage)
-            .reserve_and_create_if_budget(ReserveAndCreateRequest::new(other, Some(1)))
-            .expect("raw budget reservation"),
-        ReservationOutcome::Exhausted
-    ));
+    assert!(
+        matches!(
+            support::lifecycle(&*storage)
+                .reserve_and_create_if_budget(ReserveAndCreateRequest::new(other, Some(1)))
+                .expect("raw budget reservation"),
+            ReservationOutcome::Exhausted
+        ),
+        "raw trials consume the global budget"
+    );
 }
 
 /// Checks that claim atomically writes initial parameters/state and the first
@@ -112,7 +121,7 @@ pub fn check_claim_and_heartbeat(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         .sync(study, Cursor::BEGIN)
         .expect("sync before claim")
         .1;
-    let scope = crate::checkpoint::checkpoint_scope(study, reservation.trial_id());
+    let scope = checkpoint::checkpoint_scope(study, reservation.trial_id());
     let params = vec![ParamWrite {
         name: "lr".into(),
         distribution: Distribution::try_new_with_float(0.0, 1.0).expect("distribution"),
@@ -132,21 +141,54 @@ pub fn check_claim_and_heartbeat(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     let frozen = storage
         .get_trial(reservation.trial_id())
         .expect("trial after claim");
-    assert_eq!(frozen.state, TrialState::Running);
-    assert_eq!(frozen.worker, Some(WorkerId::new(3)));
-    assert_eq!(frozen.heartbeat_millis, Some(41));
-    assert_eq!(frozen.params.get("lr"), Some(&ParamValue::F64(0.25)));
+    assert_eq!(
+        frozen.state,
+        TrialState::Running,
+        "a claim starts the trial running"
+    );
+    assert_eq!(
+        frozen.worker,
+        Some(WorkerId::new(3)),
+        "the claimant becomes the lease owner"
+    );
+    assert_eq!(
+        frozen.heartbeat_millis,
+        Some(41),
+        "claim records its initial heartbeat"
+    );
+    assert_eq!(
+        frozen.params.get("lr"),
+        Some(&ParamValue::F64(0.25)),
+        "claim persists the supplied parameters"
+    );
     assert_eq!(
         storage.get_state(scope).expect("state read").unwrap().data,
-        serde_json::json!("p")
+        serde_json::json!("p"),
+        "claim persists the supplied checkpoint state"
     );
     let observation = support::lifecycle(&*storage)
         .observe(reservation.trial_id())
         .expect("observe claim");
-    assert_eq!(observation.owner(), Some(WorkerId::new(3)));
-    assert_eq!(observation.epoch(), token.epoch());
-    assert_eq!(observation.heartbeat_millis(), Some(41));
-    assert_eq!(observation.heartbeat_seq(), 1);
+    assert_eq!(
+        observation.owner(),
+        Some(WorkerId::new(3)),
+        "observation reports the lease owner"
+    );
+    assert_eq!(
+        observation.epoch(),
+        token.epoch(),
+        "observation reports the claim epoch"
+    );
+    assert_eq!(
+        observation.heartbeat_millis(),
+        Some(41),
+        "observation reports the initial heartbeat"
+    );
+    assert_eq!(
+        observation.heartbeat_seq(),
+        1,
+        "claim starts the heartbeat sequence at one"
+    );
     let (_, after) = storage.sync(study, before).expect("sync after claim");
     assert_eq!(after.get(), before.get() + 1, "claim emits one delta");
 }
@@ -203,11 +245,13 @@ pub fn check_batched_renewal(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     };
     assert_eq!(
         (renewed(0).heartbeat_millis(), renewed(0).heartbeat_seq()),
-        (Some(30), 2)
+        (Some(30), 2),
+        "a live renewal advances its heartbeat"
     );
     assert_eq!(
         (renewed(2).heartbeat_millis(), renewed(2).heartbeat_seq()),
-        (Some(31), 2)
+        (Some(31), 2),
+        "each batch request renews its own trial"
     );
     assert_eq!(
         [renewed(0).owner(), renewed(2).owner()],
@@ -243,7 +287,8 @@ pub fn check_batched_renewal(new_storage: &dyn Fn() -> Box<dyn Storage>) {
             .observe(reclaimed.trial_id())
             .expect("observe the successor")
             .epoch(),
-        successor.epoch()
+        successor.epoch(),
+        "reclaim transfers the trial to a newer epoch"
     );
 }
 
@@ -258,17 +303,27 @@ pub fn check_abandon(new_storage: &dyn Fn() -> Box<dyn Storage>) {
                 reservation,
                 "context construction failed"
             ))
-            .expect("abandon")
+            .expect("abandon"),
+        "the reservation can be abandoned once"
     );
     let failed = storage
         .get_trial(reservation.trial_id())
         .expect("failed trial");
-    assert_eq!(failed.state, TrialState::Failed);
-    assert_eq!(failed.error.as_deref(), Some("context construction failed"));
+    assert_eq!(
+        failed.state,
+        TrialState::Failed,
+        "abandonment fails the unclaimed trial"
+    );
+    assert_eq!(
+        failed.error.as_deref(),
+        Some("context construction failed"),
+        "abandonment preserves its failure reason"
+    );
     assert!(
         !support::lifecycle(&*storage)
             .abandon(AbandonRequest::new(reservation, "second attempt"))
-            .expect("conditional second abandon")
+            .expect("conditional second abandon"),
+        "a reservation cannot be abandoned twice"
     );
 }
 
@@ -284,58 +339,91 @@ pub fn check_raw_mutators_reject_lifecycle_records(new_storage: &dyn Fn() -> Box
         .expect("raw bypass cursor");
     let before = storage.get_trial(trial).expect("raw bypass baseline");
 
-    assert!(matches!(
-        storage.try_transition(trial, TrialState::Waiting, TrialState::Running),
-        Err(Error::Unsupported(_))
-    ));
-    assert!(matches!(
-        storage.write_params(trial, &[("x".into(), distribution, ParamValue::F64(0.5))],),
-        Err(Error::Unsupported(_))
-    ));
-    assert!(matches!(
-        storage.report(trial, 1, &[0.5]),
-        Err(Error::Unsupported(_))
-    ));
-    assert!(matches!(
-        storage.set_values(trial, &[0.5]),
-        Err(Error::Unsupported(_))
-    ));
-    assert!(matches!(
-        storage.set_error(trial, "bypass"),
-        Err(Error::Unsupported(_))
-    ));
-    assert!(matches!(
-        storage.heartbeat(trial, 5),
-        Err(Error::Unsupported(_))
-    ));
-    assert!(matches!(
-        storage.set_trial_user_attr(trial, "bypass", serde_json::json!(true)),
-        Err(Error::Unsupported(_))
-    ));
-    assert!(matches!(
-        storage.put_state(
-            Scope::Trial(trial),
-            StateBlob::new("bypass", 1, serde_json::json!(true)),
+    assert!(
+        matches!(
+            storage.try_transition(trial, TrialState::Waiting, TrialState::Running),
+            Err(Error::Unsupported(_))
         ),
-        Err(Error::Unsupported(_))
-    ));
-    assert!(matches!(
-        storage.put_state(
-            crate::checkpoint::checkpoint_scope(study, trial),
-            StateBlob::new("bypass", 1, serde_json::json!(true)),
+        "raw transitions cannot start a reserved trial"
+    );
+    assert!(
+        matches!(
+            storage.write_params(trial, &[("x".into(), distribution, ParamValue::F64(0.5))],),
+            Err(Error::Unsupported(_))
         ),
-        Err(Error::Unsupported(_))
-    ));
-    assert_eq!(storage.get_trial(trial).expect("raw bypass read"), before);
+        "raw parameter writes cannot bypass lease ownership"
+    );
+    assert!(
+        matches!(storage.report(trial, 1, &[0.5]), Err(Error::Unsupported(_))),
+        "raw reports cannot bypass lease ownership"
+    );
+    assert!(
+        matches!(
+            storage.set_values(trial, &[0.5]),
+            Err(Error::Unsupported(_))
+        ),
+        "raw values cannot bypass lease ownership"
+    );
+    assert!(
+        matches!(
+            storage.set_error(trial, "bypass"),
+            Err(Error::Unsupported(_))
+        ),
+        "raw errors cannot bypass lease ownership"
+    );
+    assert!(
+        matches!(storage.heartbeat(trial, 5), Err(Error::Unsupported(_))),
+        "raw heartbeats cannot bypass lease ownership"
+    );
+    assert!(
+        matches!(
+            storage.set_trial_user_attr(trial, "bypass", serde_json::json!(true)),
+            Err(Error::Unsupported(_))
+        ),
+        "raw attributes cannot bypass lease ownership"
+    );
+    assert!(
+        matches!(
+            storage.put_state(
+                Scope::Trial(trial),
+                StateBlob::new("bypass", 1, serde_json::json!(true)),
+            ),
+            Err(Error::Unsupported(_))
+        ),
+        "trial state requires the lifecycle fence"
+    );
+    assert!(
+        matches!(
+            storage.put_state(
+                checkpoint::checkpoint_scope(study, trial),
+                StateBlob::new("bypass", 1, serde_json::json!(true)),
+            ),
+            Err(Error::Unsupported(_))
+        ),
+        "checkpoint state requires the lifecycle fence"
+    );
+    assert_eq!(
+        storage.get_trial(trial).expect("raw bypass read"),
+        before,
+        "rejected raw writes leave trial data unchanged"
+    );
     assert!(
         storage
             .get_state(Scope::Trial(trial))
             .expect("raw state read")
-            .is_none()
+            .is_none(),
+        "raw mutation cannot create trial state"
     );
     let (deltas, after) = storage.sync(study, cursor).expect("raw sync");
-    assert_eq!(deltas, [] as [crate::trial::TrialDelta; 0]);
-    assert_eq!(after, cursor);
+    assert_eq!(
+        deltas,
+        [] as [TrialDelta; 0],
+        "rejected raw mutations emit no deltas"
+    );
+    assert_eq!(
+        after, cursor,
+        "rejected raw mutations do not advance the cursor"
+    );
 }
 
 /// Checks that a renewal and stale failover race has exactly one committed
@@ -395,11 +483,27 @@ pub fn check_renew_vs_stale_fail_race(new_storage: &dyn Fn() -> Box<dyn Storage>
         .get_trial(reservation.trial_id())
         .expect("race result");
     if renewed_ok {
-        assert_eq!(frozen.state, TrialState::Running);
-        assert_eq!(frozen.heartbeat_millis, Some(11));
+        assert_eq!(
+            frozen.state,
+            TrialState::Running,
+            "a winning renewal keeps the trial running"
+        );
+        assert_eq!(
+            frozen.heartbeat_millis,
+            Some(11),
+            "the winning renewal records its heartbeat"
+        );
     } else {
-        assert_eq!(frozen.state, TrialState::Failed);
-        assert_eq!(frozen.error.as_deref(), Some("heartbeat expired"));
+        assert_eq!(
+            frozen.state,
+            TrialState::Failed,
+            "a winning stale failover fails the trial"
+        );
+        assert_eq!(
+            frozen.error.as_deref(),
+            Some("heartbeat expired"),
+            "stale failover preserves its failure reason"
+        );
     }
 }
 
@@ -427,14 +531,17 @@ pub fn check_stale_token_rejection(new_storage: &dyn Fn() -> Box<dyn Storage>) {
             20,
         ))
         .expect("reclaim");
-    assert!(second.epoch() > first.epoch());
+    assert!(
+        second.epoch() > first.epoch(),
+        "reclaim fences the previous ownership epoch"
+    );
     let (_, before_state_cursor) = storage
         .sync(study, Cursor::BEGIN)
         .expect("before state cursor");
     let trial_scope = Scope::Trial(reservation.trial_id());
     let live_fan = StateBlob::new(
-        crate::seed_protocol::FAN_BLOB_KIND,
-        crate::seed_protocol::FAN_BLOB_VERSION,
+        seed_protocol::FAN_BLOB_KIND,
+        seed_protocol::FAN_BLOB_VERSION,
         serde_json::json!({"owner": "current"}),
     );
     support::lifecycle(&*storage)
@@ -455,16 +562,19 @@ pub fn check_stale_token_rejection(new_storage: &dyn Fn() -> Box<dyn Storage>) {
             },
         ))
         .expect("current user attr");
-    assert!(matches!(
-        support::lifecycle(&*storage).fenced_mutate(FencedMutationRequest::new(
-            second,
-            FencedMutation::SetUserAttr {
-                key: "atune:trial_id".into(),
-                value: serde_json::json!(99),
-            },
-        )),
-        Err(Error::Conflict(_))
-    ));
+    assert!(
+        matches!(
+            support::lifecycle(&*storage).fenced_mutate(FencedMutationRequest::new(
+                second,
+                FencedMutation::SetUserAttr {
+                    key: "atune:trial_id".into(),
+                    value: serde_json::json!(99),
+                },
+            )),
+            Err(Error::Conflict(_))
+        ),
+        "lifecycle identity attributes are immutable"
+    );
     let (state_deltas, _) = storage
         .sync(study, before_state_cursor)
         .expect("state mutation delta");
@@ -478,7 +588,8 @@ pub fn check_stale_token_rejection(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         .expect("before stale");
     assert_eq!(
         before.user_attrs.get("fold"),
-        Some(&serde_json::json!({"index": 2}))
+        Some(&serde_json::json!({"index": 2})),
+        "current owner mutations persist user attributes"
     );
 
     let valid_params = vec![ParamWrite {
@@ -499,21 +610,21 @@ pub fn check_stale_token_rejection(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         FencedMutation::PutState {
             scope: trial_scope.clone(),
             blob: StateBlob::new(
-                crate::seed_protocol::FAN_BLOB_KIND,
-                crate::seed_protocol::FAN_BLOB_VERSION,
+                seed_protocol::FAN_BLOB_KIND,
+                seed_protocol::FAN_BLOB_VERSION,
                 serde_json::json!({"owner": "stale"}),
             ),
         },
         FencedMutation::PutState {
-            scope: crate::checkpoint::checkpoint_scope(study, reservation.trial_id()),
+            scope: checkpoint::checkpoint_scope(study, reservation.trial_id()),
             blob: StateBlob::new("checkpoint", 1, serde_json::json!("stale")),
         },
         FencedMutation::PutState {
-            scope: crate::storage::replacement_scope(study, reservation.trial_id()),
+            scope: storage::replacement_scope(study, reservation.trial_id()),
             blob: StateBlob::new("replacement", 1, serde_json::json!("stale")),
         },
         FencedMutation::PutConstraints {
-            scope: crate::pareto::constraint::constraint_scope(study, reservation.trial_id()),
+            scope: constraint::constraint_scope(study, reservation.trial_id()),
             blob: StateBlob::encode(
                 CONSTRAINT_BLOB_KIND,
                 CONSTRAINT_BLOB_VERSION,
@@ -529,16 +640,20 @@ pub fn check_stale_token_rejection(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         },
     ];
     for mutation in stale_mutations {
-        assert!(matches!(
-            support::lifecycle(&*storage)
-                .fenced_mutate(FencedMutationRequest::new(first, mutation)),
-            Err(Error::LeaseLost)
-        ));
+        assert!(
+            matches!(
+                support::lifecycle(&*storage)
+                    .fenced_mutate(FencedMutationRequest::new(first, mutation)),
+                Err(Error::LeaseLost)
+            ),
+            "stale mutations lose the ownership fence"
+        );
         assert_eq!(
             storage
                 .get_trial(reservation.trial_id())
                 .expect("stale read"),
-            before
+            before,
+            "rejected stale writes leave the trial unchanged"
         );
     }
     assert_eq!(
@@ -550,60 +665,68 @@ pub fn check_stale_token_rejection(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     );
     assert!(
         storage
-            .get_state(crate::checkpoint::checkpoint_scope(
-                study,
-                reservation.trial_id(),
-            ))
+            .get_state(checkpoint::checkpoint_scope(study, reservation.trial_id(),))
             .expect("checkpoint after stale write")
-            .is_none()
+            .is_none(),
+        "stale writes cannot create checkpoint state"
     );
     assert!(
         storage
-            .get_state(crate::storage::replacement_scope(
-                study,
-                reservation.trial_id(),
-            ))
+            .get_state(storage::replacement_scope(study, reservation.trial_id(),))
             .expect("replacement after stale write")
-            .is_none()
+            .is_none(),
+        "stale writes cannot create replacement state"
     );
     assert!(
         storage
             .get_state(Scope::Sampler(study))
             .expect("sampler state")
-            .is_none()
+            .is_none(),
+        "stale writes cannot create sampler state"
     );
     assert!(
         storage
             .get_state(Scope::Scheduler(study))
             .expect("scheduler state")
-            .is_none()
+            .is_none(),
+        "stale writes cannot create scheduler state"
     );
-    assert!(matches!(
-        support::lifecycle(&*storage).renew(RenewRequest::new(first, 30)),
-        Err(Error::LeaseLost)
-    ));
-    assert!(matches!(
-        support::lifecycle(&*storage).terminal(TerminalRequest::new(
-            first,
-            TerminalOutcome::Complete(vec![1.0]),
-        )),
-        Err(Error::LeaseLost)
-    ));
+    assert!(
+        matches!(
+            support::lifecycle(&*storage).renew(RenewRequest::new(first, 30)),
+            Err(Error::LeaseLost)
+        ),
+        "a stale owner cannot renew its lease"
+    );
+    assert!(
+        matches!(
+            support::lifecycle(&*storage).terminal(TerminalRequest::new(
+                first,
+                TerminalOutcome::Complete(vec![1.0]),
+            )),
+            Err(Error::LeaseLost)
+        ),
+        "a stale owner cannot complete its trial"
+    );
     assert_eq!(
         storage
             .get_trial(reservation.trial_id())
             .expect("stale terminal read"),
-        before
+        before,
+        "a rejected stale terminal leaves the trial unchanged"
     );
-    assert!(matches!(
-        support::lifecycle(&*storage).fail_stale(FailStaleRequest::new(
-            old_observation,
-            100,
-            1,
-            "old observation",
-        )),
-        Ok(false)
-    ));
+    assert!(
+        matches!(
+            support::lifecycle(&*storage).fail_stale(FailStaleRequest::new(
+                old_observation,
+                100,
+                1,
+                "old observation",
+            )),
+            Ok(false)
+        ),
+        "an old observation cannot fail the reclaimed trial"
+    );
 
     let other = support::make_reservation(&*storage, study, Some(2));
     // A current token still cannot write a study or another trial's scope.
@@ -612,18 +735,21 @@ pub fn check_stale_token_rejection(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         Scope::Sampler(study),
         Scope::Scheduler(study),
         Scope::Trial(other.trial_id()),
-        crate::checkpoint::checkpoint_scope(study, other.trial_id()),
+        checkpoint::checkpoint_scope(study, other.trial_id()),
     ] {
-        assert!(matches!(
-            support::lifecycle(&*storage).fenced_mutate(FencedMutationRequest::new(
-                second,
-                FencedMutation::PutState {
-                    scope,
-                    blob: StateBlob::new("bad", 1, serde_json::json!(0)),
-                },
-            )),
-            Err(Error::Conflict(_))
-        ));
+        assert!(
+            matches!(
+                support::lifecycle(&*storage).fenced_mutate(FencedMutationRequest::new(
+                    second,
+                    FencedMutation::PutState {
+                        scope,
+                        blob: StateBlob::new("bad", 1, serde_json::json!(0)),
+                    },
+                )),
+                Err(Error::Conflict(_))
+            ),
+            "a lease cannot write state outside its trial"
+        );
     }
 }
 
@@ -634,7 +760,7 @@ pub fn check_constraint_arity(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     let study = support::make_study(&*storage, "lifecycle-constraints", &[Direction::Minimize]);
     let first = support::make_reservation(&*storage, study, Some(2));
     let first_token = support::claim(&*storage, first, 1, 1);
-    let first_scope = crate::pareto::constraint::constraint_scope(study, first.trial_id());
+    let first_scope = constraint::constraint_scope(study, first.trial_id());
     let first_blob = StateBlob::encode(
         CONSTRAINT_BLOB_KIND,
         CONSTRAINT_BLOB_VERSION,
@@ -653,38 +779,45 @@ pub fn check_constraint_arity(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         .expect("first exact-arity constraint write");
     assert_eq!(
         storage.get_state(first_scope.clone()).expect("first state"),
-        Some(first_blob)
+        Some(first_blob),
+        "constraint writes persist their canonical blob"
     );
-    assert!(matches!(
-        support::lifecycle(&*storage).fenced_mutate(FencedMutationRequest::new(
-            first_token,
-            FencedMutation::PutState {
-                scope: first_scope,
-                blob: StateBlob::new("bypass", 1, serde_json::json!([0.0])),
-            },
-        )),
-        Err(Error::Conflict(_))
-    ));
+    assert!(
+        matches!(
+            support::lifecycle(&*storage).fenced_mutate(FencedMutationRequest::new(
+                first_token,
+                FencedMutation::PutState {
+                    scope: first_scope,
+                    blob: StateBlob::new("bypass", 1, serde_json::json!([0.0])),
+                },
+            )),
+            Err(Error::Conflict(_))
+        ),
+        "generic state cannot bypass constraint arity enforcement"
+    );
 
     let second = support::make_reservation(&*storage, study, Some(2));
     let second_token = support::claim(&*storage, second, 2, 1);
-    let second_scope = crate::pareto::constraint::constraint_scope(study, second.trial_id());
-    assert!(matches!(
-        support::lifecycle(&*storage).fenced_mutate(FencedMutationRequest::new(
-            second_token,
-            FencedMutation::PutConstraints {
-                scope: second_scope.clone(),
-                blob: StateBlob::encode(
-                    CONSTRAINT_BLOB_KIND,
-                    CONSTRAINT_BLOB_VERSION,
-                    &TrialConstraints::new(vec![0.0]),
-                )
-                .expect("second constraint blob"),
-                arity: 1,
-            },
-        )),
-        Err(Error::Conflict(_))
-    ));
+    let second_scope = constraint::constraint_scope(study, second.trial_id());
+    assert!(
+        matches!(
+            support::lifecycle(&*storage).fenced_mutate(FencedMutationRequest::new(
+                second_token,
+                FencedMutation::PutConstraints {
+                    scope: second_scope.clone(),
+                    blob: StateBlob::encode(
+                        CONSTRAINT_BLOB_KIND,
+                        CONSTRAINT_BLOB_VERSION,
+                        &TrialConstraints::new(vec![0.0]),
+                    )
+                    .expect("second constraint blob"),
+                    arity: 1,
+                },
+            )),
+            Err(Error::Conflict(_))
+        ),
+        "constraint arity is consistent across the study"
+    );
     assert!(
         storage
             .get_state(second_scope)
@@ -704,7 +837,11 @@ pub fn check_pause_and_reclaim_epoch(new_storage: &dyn Fn() -> Box<dyn Storage>)
         .fenced_mutate(FencedMutationRequest::new(first, FencedMutation::Pause))
         .expect("pause");
     let paused = storage.get_trial(reservation.trial_id()).expect("paused");
-    assert_eq!(paused.state, TrialState::Paused);
+    assert_eq!(
+        paused.state,
+        TrialState::Paused,
+        "pause leaves the trial reclaimable"
+    );
     let second = support::lifecycle(&*storage)
         .claim(ClaimRequest::new(
             ClaimTarget::Paused(reservation.trial_id()),
@@ -712,15 +849,34 @@ pub fn check_pause_and_reclaim_epoch(new_storage: &dyn Fn() -> Box<dyn Storage>)
             99,
         ))
         .expect("reclaim");
-    assert_eq!(second.epoch(), first.epoch() + 1);
+    assert_eq!(
+        second.epoch(),
+        first.epoch() + 1,
+        "reclaim increments the ownership epoch"
+    );
     let running = storage.get_trial(reservation.trial_id()).expect("running");
-    assert_eq!(running.state, TrialState::Running);
-    assert_eq!(running.worker, Some(WorkerId::new(9)));
-    assert_eq!(running.heartbeat_millis, Some(99));
-    assert!(matches!(
-        support::lifecycle(&*storage).renew(RenewRequest::new(first, 100)),
-        Err(Error::LeaseLost)
-    ));
+    assert_eq!(
+        running.state,
+        TrialState::Running,
+        "reclaim resumes the trial"
+    );
+    assert_eq!(
+        running.worker,
+        Some(WorkerId::new(9)),
+        "the reclaimer becomes the lease owner"
+    );
+    assert_eq!(
+        running.heartbeat_millis,
+        Some(99),
+        "reclaim records its initial heartbeat"
+    );
+    assert!(
+        matches!(
+            support::lifecycle(&*storage).renew(RenewRequest::new(first, 100)),
+            Err(Error::LeaseLost)
+        ),
+        "the previous owner loses its lease after reclaim"
+    );
 }
 
 /// Checks that pausing and replacing both study seam states share one fence.
@@ -746,21 +902,24 @@ pub fn check_pause_with_state_atomicity(new_storage: &dyn Fn() -> Box<dyn Storag
             .get_trial(reservation.trial_id())
             .expect("paused trial")
             .state,
-        TrialState::Paused
+        TrialState::Paused,
+        "pause commits the trial state"
     );
     assert_eq!(
         storage
             .get_state(Scope::Sampler(study))
             .expect("sampler state")
             .expect("sampler blob"),
-        sampler
+        sampler,
+        "pause atomically persists sampler state"
     );
     assert_eq!(
         storage
             .get_state(Scope::Scheduler(study))
             .expect("scheduler state")
             .expect("scheduler blob"),
-        scheduler
+        scheduler,
+        "pause atomically persists scheduler state"
     );
 
     let second = support::lifecycle(&*storage)
@@ -772,34 +931,43 @@ pub fn check_pause_with_state_atomicity(new_storage: &dyn Fn() -> Box<dyn Storag
         .expect("reclaim");
     let stale_sampler = StateBlob::new("sampler", 3, serde_json::json!({"generation": 9}));
     let stale_scheduler = StateBlob::new("scheduler", 3, serde_json::json!({"rung": 6}));
-    assert!(matches!(
-        support::lifecycle(&*storage).fenced_mutate(FencedMutationRequest::new(
-            first,
-            FencedMutation::PauseWithState {
-                sampler_state: Some(stale_sampler),
-                scheduler_state: Some(stale_scheduler),
-            },
-        )),
-        Err(Error::LeaseLost)
-    ));
+    assert!(
+        matches!(
+            support::lifecycle(&*storage).fenced_mutate(FencedMutationRequest::new(
+                first,
+                FencedMutation::PauseWithState {
+                    sampler_state: Some(stale_sampler),
+                    scheduler_state: Some(stale_scheduler),
+                },
+            )),
+            Err(Error::LeaseLost)
+        ),
+        "stale pause state cannot overwrite the reclaimed lease"
+    );
     assert_eq!(
         storage
             .get_trial(reservation.trial_id())
             .expect("live trial")
             .state,
-        TrialState::Running
+        TrialState::Running,
+        "rejected stale pause leaves the reclaimed trial running"
     );
     assert_eq!(
         storage
             .get_state(Scope::Sampler(study))
             .expect("stale sampler read"),
-        Some(sampler)
+        Some(sampler),
+        "rejected stale pause preserves sampler state"
     );
     assert_eq!(
         storage
             .get_state(Scope::Scheduler(study))
             .expect("stale scheduler read"),
-        Some(scheduler)
+        Some(scheduler),
+        "rejected stale pause preserves scheduler state"
     );
-    assert!(second.epoch() > first.epoch());
+    assert!(
+        second.epoch() > first.epoch(),
+        "the reclaimed lease has a newer epoch"
+    );
 }

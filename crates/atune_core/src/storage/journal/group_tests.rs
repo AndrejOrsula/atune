@@ -34,6 +34,8 @@ use crate::telemetry::OperationId;
 use crate::telemetry::tests::capture_metrics;
 use crate::test_support::TempDir;
 use crate::trial::{FrozenTrial, TrialMeta, TrialTemplate};
+use std::cell::Cell;
+use std::iter;
 use std::sync::{Arc, Mutex};
 
 /// Queued finalizations in the backlog tests.
@@ -57,8 +59,8 @@ fn seen_state(seen: &Mutex<Seen>, kind: &str) -> Result<Option<StateBlob>> {
 
 std::thread_local! {
     /// The state kind whose next restore on this thread fails.
-    static REFUSED_RESTORE: std::cell::Cell<Option<&'static str>> =
-        const { std::cell::Cell::new(None) };
+    static REFUSED_RESTORE: Cell<Option<&'static str>> =
+        const { Cell::new(None) };
 }
 
 /// Fails, once, when this thread refused the next restore of `kind`.
@@ -266,7 +268,7 @@ fn every_phase(key: OutboxKey, state: impl Into<serde_json::Value>) -> Vec<Outbo
         OutboxPhase::Effects,
     ]
     .map(|phase| OutboxAdvanceRequest::new(key, phase));
-    std::iter::once(initial).chain(rest).collect()
+    iter::once(initial).chain(rest).collect()
 }
 
 /// The phases [`every_phase`] advances to, for each of `records` records.

@@ -1,7 +1,8 @@
 //! Deterministic model jobs shared by the sliced canvas and browser worker.
 
-use crate::belief::{Belief, ModelMap};
+use crate::belief::{Belief, ModelMap, Prediction};
 use crate::heatmap::Field;
+use core::fmt;
 
 /// The run generation, completed trial count, and map a model describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,7 +58,7 @@ pub fn fit(
 
 /// The exact posterior mean and standard deviation for a hover query.
 #[must_use]
-pub fn hover(belief: &Belief, unit: [f64; 2]) -> (f64, f64) {
+pub fn hover(belief: &Belief, unit: [f64; 2]) -> Prediction {
     belief.predict(unit)
 }
 
@@ -99,13 +100,13 @@ pub enum ModelReply {
         /// Position read.
         unit: [f64; 2],
         /// Mean and standard deviation.
-        prediction: Option<(f64, f64)>,
+        prediction: Option<Prediction>,
     },
 }
 
 /// Optional off-thread executor. Errors permanently select the inline path.
 /// Implementations wake the canvas when a reply or failure arrives.
-pub trait ModelService: core::fmt::Debug {
+pub trait ModelService: fmt::Debug {
     /// Sends one request. An error means the service is unavailable.
     ///
     /// # Errors

@@ -3,8 +3,9 @@
 use crate::error::{Error, Result};
 use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
+use core::{fmt, mem, result, slice};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::collections::BTreeSet;
 
 /// One parameter's value, **typed**.
@@ -158,8 +159,8 @@ impl From<bool> for ParamValue {
     }
 }
 
-impl core::fmt::Display for ParamValue {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Display for ParamValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::F64(v) => write!(f, "{v}"),
             Self::I64(v) => write!(f, "{v}"),
@@ -232,7 +233,7 @@ struct CatChoiceValueRecord {
 }
 
 impl<'de> Deserialize<'de> for CatChoiceValue {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
+    fn deserialize<D>(deserializer: D) -> result::Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -242,24 +243,24 @@ impl<'de> Deserialize<'de> for CatChoiceValue {
         match kind {
             "bool" => decode_choice_payload(value, kind)
                 .map(Self::Bool)
-                .map_err(serde::de::Error::custom),
+                .map_err(de::Error::custom),
             "i64" => decode_choice_payload(value, kind)
                 .map(Self::I64)
-                .map_err(serde::de::Error::custom),
+                .map_err(de::Error::custom),
             "f64" => decode_choice_payload(value, kind)
                 .map(Self::F64)
-                .map_err(serde::de::Error::custom),
+                .map_err(de::Error::custom),
             "string" => decode_choice_payload(value, kind)
                 .map(Self::String)
-                .map_err(serde::de::Error::custom),
-            other => Err(serde::de::Error::custom(format!(
+                .map_err(de::Error::custom),
+            other => Err(de::Error::custom(format!(
                 "{CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER}: incompatible categorical choice value tag `{other}`"
             ))),
         }
     }
 }
 
-fn decode_choice_payload<T>(value: serde_json::Value, kind: &str) -> core::result::Result<T, String>
+fn decode_choice_payload<T>(value: serde_json::Value, kind: &str) -> result::Result<T, String>
 where
     T: DeserializeOwned,
 {
@@ -283,7 +284,7 @@ impl Eq for CatChoiceValue {}
 
 impl Hash for CatChoiceValue {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        core::mem::discriminant(self).hash(state);
+        mem::discriminant(self).hash(state);
         match self {
             Self::Bool(value) => value.hash(state),
             Self::I64(value) => value.hash(state),
@@ -462,7 +463,7 @@ impl CatChoices {
     }
 
     /// Iterates over the labels, in order.
-    pub fn iter(&self) -> core::slice::Iter<'_, String> {
+    pub fn iter(&self) -> slice::Iter<'_, String> {
         self.labels.iter()
     }
 
@@ -505,7 +506,7 @@ impl From<CatChoices> for Vec<String> {
 }
 
 impl Serialize for CatChoices {
-    fn serialize<S>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error>
+    fn serialize<S>(&self, serializer: S) -> result::Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
@@ -524,40 +525,40 @@ impl Serialize for CatChoices {
 }
 
 impl<'de> Deserialize<'de> for CatChoices {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
+    fn deserialize<D>(deserializer: D) -> result::Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
         match serde_json::Value::deserialize(deserializer)? {
             serde_json::Value::Array(labels) => {
                 let labels: Vec<String> = serde_json::from_value(serde_json::Value::Array(labels))
-                    .map_err(serde::de::Error::custom)?;
-                Self::try_from(labels).map_err(serde::de::Error::custom)
+                    .map_err(de::Error::custom)?;
+                Self::try_from(labels).map_err(de::Error::custom)
             }
             serde_json::Value::Object(object) => {
                 let version = object
                     .get("version")
                     .and_then(serde_json::Value::as_u64)
                     .ok_or_else(|| {
-                        serde::de::Error::custom("categorical choice schema is missing its version")
+                        de::Error::custom("categorical choice schema is missing its version")
                     })?;
                 if version != u64::from(CAT_CHOICES_VERSION) {
-                    return Err(serde::de::Error::custom(format!(
+                    return Err(de::Error::custom(format!(
                         "{CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER}: incompatible categorical choice schema version {version}; supported version is {CAT_CHOICES_VERSION}"
                     )));
                 }
                 let versioned: VersionedCatChoices =
                     serde_json::from_value(serde_json::Value::Object(object))
-                        .map_err(serde::de::Error::custom)?;
+                        .map_err(de::Error::custom)?;
                 Self::try_new_with_typed_choices(
                     versioned
                         .choices
                         .into_iter()
                         .map(|choice| (choice.label, choice.value)),
                 )
-                .map_err(serde::de::Error::custom)
+                .map_err(de::Error::custom)
             }
-            other => Err(serde::de::Error::custom(format!(
+            other => Err(de::Error::custom(format!(
                 "expected a legacy categorical string array or a versioned categorical object, got {other}"
             ))),
         }
@@ -566,7 +567,7 @@ impl<'de> Deserialize<'de> for CatChoices {
 
 impl<'a> IntoIterator for &'a CatChoices {
     type Item = &'a String;
-    type IntoIter = core::slice::Iter<'a, String>;
+    type IntoIter = slice::Iter<'a, String>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
@@ -577,6 +578,7 @@ impl<'a> IntoIterator for &'a CatChoices {
 mod tests {
     use super::{CatChoiceValue, CatChoices, ParamValue};
     use crate::error::Error;
+    use core::cmp;
 
     /// The headline fix: a boolean is not an integer is not a category.
     #[test]
@@ -592,7 +594,7 @@ mod tests {
         assert_ne!(ParamValue::F64(f64::NAN), ParamValue::F64(f64::NAN));
         assert_eq!(
             ParamValue::F64(f64::NAN).total_cmp(&ParamValue::F64(f64::NAN)),
-            core::cmp::Ordering::Equal
+            cmp::Ordering::Equal
         );
         assert!(!ParamValue::F64(f64::NAN).is_finite());
         assert!(ParamValue::I64(3).is_finite());

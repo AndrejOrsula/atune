@@ -6,8 +6,10 @@ use std::rc::Rc;
 use super::{Pace, Session};
 use crate::belief::{self, ModelMap};
 use crate::controller::{Controller, RunConfig, SamplerChoice, SchedulerChoice};
+use crate::heatmap::Field;
 use crate::model_job::{self, ModelKey, ModelReply, ModelRequest, ModelService};
 use crate::problem::Problem;
+use core::mem;
 
 #[derive(Debug, Default)]
 struct FakeState {
@@ -35,7 +37,7 @@ impl ModelService for Fake {
         if state.failed {
             Err("worker failed".into())
         } else {
-            Ok(core::mem::take(&mut state.replies))
+            Ok(mem::take(&mut state.replies))
         }
     }
 }
@@ -62,11 +64,16 @@ fn attach(session: &mut Session) -> Rc<RefCell<FakeState>> {
 }
 
 fn reply(session: &Session, key: ModelKey) -> ModelReply {
-    let (inputs, targets) = belief::training_data(&session.controller);
+    let data = belief::training_data(&session.controller);
     ModelReply::Fit {
         key,
-        raster: model_job::fit(key.map, model_job::size(inputs.len()), &inputs, &targets)
-            .map(|(_, raster)| raster),
+        raster: model_job::fit(
+            key.map,
+            model_job::size(data.inputs.len()),
+            &data.inputs,
+            &data.targets,
+        )
+        .map(|(_, raster)| raster),
     }
 }
 
@@ -77,11 +84,11 @@ fn worker_samples_match_each_inline_slice_bit_for_bit() {
     let ctx = egui::Context::default();
     for points in [20, 129] {
         let mut session = session(points);
-        let (inputs, targets) = belief::training_data(&session.controller);
+        let data = belief::training_data(&session.controller);
         for map in [ModelMap::Mean, ModelMap::Deviation, ModelMap::Improvement] {
             session.view.map = map;
             let (belief, raster) =
-                model_job::fit(map, model_job::size(points), &inputs, &targets).unwrap();
+                model_job::fit(map, model_job::size(points), &data.inputs, &data.targets).unwrap();
             assert_eq!(raster.points, points);
             let calls = Cell::new(0);
             let clock = || {
@@ -99,15 +106,13 @@ fn worker_samples_match_each_inline_slice_bit_for_bit() {
                 let actual = model_job::hover(&belief, unit);
                 let expected = job.belief.predict(unit);
                 assert_eq!(
-                    (actual.0.to_bits(), actual.1.to_bits()),
-                    (expected.0.to_bits(), expected.1.to_bits())
+                    (actual.mean.to_bits(), actual.deviation.to_bits()),
+                    (expected.mean.to_bits(), expected.deviation.to_bits())
                 );
             }
             // Include the final row, which refresh_model consumes into a texture.
             let job = &session.model.job.as_ref().unwrap().1;
-            let row = crate::heatmap::Field::row(job.size, job.size - 1, |unit| {
-                job.belief.sample(map, unit)
-            });
+            let row = Field::row(job.size, job.size - 1, |unit| job.belief.sample(map, unit));
             for (inline, worker) in row
                 .into_iter()
                 .zip(&raster.values[(raster.size - 1) * raster.size..])
@@ -176,7 +181,10 @@ fn hover_coalesces_to_latest_pointer_and_requires_exact_key_and_unit() {
     fake.borrow_mut().replies.push(ModelReply::Hover {
         key,
         unit: first,
-        prediction: Some((1.0, 2.0)),
+        prediction: Some(belief::Prediction {
+            mean: 1.0,
+            deviation: 2.0,
+        }),
     });
     session.refresh_model(&ctx, &|| 0.0);
     assert_eq!(
@@ -190,10 +198,19 @@ fn hover_coalesces_to_latest_pointer_and_requires_exact_key_and_unit() {
     fake.borrow_mut().replies.push(ModelReply::Hover {
         key,
         unit: latest,
-        prediction: Some((3.0, 4.0)),
+        prediction: Some(belief::Prediction {
+            mean: 3.0,
+            deviation: 4.0,
+        }),
     });
     session.refresh_model(&ctx, &|| 0.0);
-    assert_eq!(session.model_prediction(latest), Some((3.0, 4.0)));
+    assert_eq!(
+        session.model_prediction(latest),
+        Some(belief::Prediction {
+            mean: 3.0,
+            deviation: 4.0,
+        })
+    );
     assert_eq!(fake.borrow().requests.len(), 3, "cached exact answer");
     session.view.map = ModelMap::Improvement;
     session.refresh_model(&ctx, &|| 0.0);

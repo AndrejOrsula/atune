@@ -6,6 +6,9 @@
 )]
 
 use atune_core::clock::ManualClock;
+use atune_core::pareto;
+#[cfg(feature = "system")]
+use atune_core::storage::JournalStorage;
 use atune_core::storage::{MemStorage, Storage};
 use atune_core::study::{Budget, Study, StudyConfig};
 use std::sync::Arc;
@@ -22,7 +25,7 @@ fn empty_then_nonempty_and_objective_only(storage: &Arc<dyn Storage>, name: &str
 
     let mut ctx = study.ask().expect("ask first trial").expect("trial exists");
     let trial = ctx.meta().id;
-    let scope = atune_core::pareto::constraint_scope(study.id(), trial);
+    let scope = pareto::constraint_scope(study.id(), trial);
     assert_eq!(storage.get_state(scope.clone()).expect("read state"), None);
 
     ctx.record_constraints(&[])
@@ -98,8 +101,7 @@ fn memory_empty_constraints_are_undeclared_and_later_declaration_works() {
 #[test]
 fn journal_empty_constraints_are_undeclared_and_later_declaration_works() {
     let dir = support::TempDir::new("empty-constraints");
-    let storage: Arc<dyn Storage> = Arc::new(
-        atune_core::storage::JournalStorage::try_new(dir.join("study.atj")).expect("open journal"),
-    );
+    let storage: Arc<dyn Storage> =
+        Arc::new(JournalStorage::try_new(dir.join("study.atj")).expect("open journal"));
     empty_then_nonempty_and_objective_only(&storage, "journal-constraints");
 }

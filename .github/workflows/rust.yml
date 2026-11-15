@@ -82,6 +82,8 @@ jobs:
     timeout-minutes: 60
     env:
       EXPECTED_TOOLCHAIN: "1.98.0"
+      # Same pin as `RUST_NIGHTLY` in docs.yml and the pre-commit hooks.
+      RUSTFMT_NIGHTLY: "nightly-2026-07-26"
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-1.98
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -128,6 +130,20 @@ jobs:
 
       - name: cargo fmt
         run: cargo fmt --all --check
+
+      # The Google Rust Style Guide's import, hex-literal and macro-matcher
+      # rules exist only as unstable rustfmt options, so this check runs the
+      # pinned nightly rustfmt. The PATH above puts 1.98's binaries first, so
+      # name the nightly binaries exactly instead of relying on `+toolchain`.
+      - name: cargo fmt (style-guide options)
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${RUSTFMT_NIGHTLY:?}"
+          rustup toolchain install "${RUSTFMT_NIGHTLY}" --profile minimal --component rustfmt
+          RUSTFMT="$(rustup which --toolchain "${RUSTFMT_NIGHTLY}" rustfmt)" \
+            "$(rustup which --toolchain "${RUSTFMT_NIGHTLY}" cargo-fmt)" --all --check -- \
+            --config imports_granularity=Module,hex_literal_case=Lower,format_macro_matchers=true
 
       - name: cargo clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings

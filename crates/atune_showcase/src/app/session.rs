@@ -4,7 +4,7 @@ use atune_gui::StudyObservation;
 use egui::{Color32, Rect, Sense, TextureHandle, pos2, vec2};
 
 use super::ModelKey;
-use crate::belief::{Belief, ModelMap};
+use crate::belief::{Belief, ModelMap, Prediction};
 use crate::cartpole;
 use crate::chart::ChartKind;
 use crate::controller::{Controller, Status};
@@ -12,6 +12,7 @@ use crate::heatmap::{Sampling, Shaded};
 use crate::landscape::{BrushKind, BrushSize, Landscape};
 use crate::model_job::ModelService;
 use crate::problem::Problem;
+use core::fmt;
 
 /// How quickly a running study advances.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -219,9 +220,9 @@ pub(in crate::app) struct ModelJob {
 #[derive(Default)]
 pub(in crate::app) struct ModelHover {
     pub(in crate::app) pending: Option<(ModelKey, [f64; 2])>,
-    pub(in crate::app) answer: Option<(ModelKey, [f64; 2], (f64, f64))>,
-    /// The mean and standard deviation the tooltip last drew.
-    pub(in crate::app) reading: Option<(f64, f64)>,
+    pub(in crate::app) answer: Option<(ModelKey, [f64; 2], Prediction)>,
+    /// The prediction the tooltip last drew.
+    pub(in crate::app) reading: Option<Prediction>,
 }
 
 /// The chart's observation of the run and the controller state it reflects.
@@ -272,8 +273,8 @@ pub struct Session {
     pub(in crate::app) painted: Painted,
 }
 
-impl core::fmt::Debug for Session {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
             .field("controller", &self.controller)
             .field("pace", &self.pace)
@@ -377,11 +378,10 @@ impl Session {
         }
     }
 
-    /// The model's mean and standard deviation in the hover reading the model
-    /// panel last drew: `None` while the pointer is elsewhere or the exact
-    /// answer is still pending.
+    /// The model's hover prediction the panel last drew: `None` while the
+    /// pointer is elsewhere or the exact answer is still pending.
     #[must_use]
-    pub const fn model_reading(&self) -> Option<(f64, f64)> {
+    pub const fn model_reading(&self) -> Option<Prediction> {
         self.model.hover.reading
     }
 
@@ -815,6 +815,7 @@ mod tests {
 
     use super::{Pace, Session, View, compact, layout, tick};
     use crate::belief::ModelMap;
+    use crate::cartpole;
     use crate::chart::ChartKind;
     use crate::controller::{Controller, RunConfig, SamplerChoice, SchedulerChoice, Status};
     use crate::landscape::{BrushKind, BrushSize, Landscape};
@@ -1365,10 +1366,7 @@ mod tests {
         let _ = render_timed(&ctx, &mut s, size, 10.0);
         let replay = s.replay.as_ref().expect("a completed trial has a policy");
         assert_eq!(replay.number, best.number);
-        assert_eq!(
-            replay.states,
-            crate::cartpole::replay(&best.policy.unwrap())
-        );
+        assert_eq!(replay.states, cartpole::replay(&best.policy.unwrap()));
         let steps = replay.states.len() - 1;
         assert!(steps > 0);
         // Half a second in (step 25), the replay still wants frames.

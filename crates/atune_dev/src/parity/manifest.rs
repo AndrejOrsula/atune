@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::parity::block::Compare;
+use std::fs;
 
 /// The manifest, relative to the repository root.
 pub const MANIFEST: &str = "examples/parity.toml";
@@ -60,7 +61,7 @@ impl Manifest {
     /// manifest, because it reads as coverage.
     pub fn load(root: &Path) -> Result<Self> {
         let path = root.join(MANIFEST);
-        let text = std::fs::read_to_string(&path).map_err(|source| Error::io(MANIFEST, source))?;
+        let text = fs::read_to_string(&path).map_err(|source| Error::io(MANIFEST, source))?;
         let document: toml_edit::DocumentMut = text
             .parse()
             .map_err(|error| Error::manifest(MANIFEST, format!("not valid TOML: {error}")))?;
@@ -301,8 +302,8 @@ fn string_value(item: &toml_edit::Item, key: &str, context: &str) -> Result<Stri
 /// fused form is avoided.
 fn forbid_fused_multiply_add(root: &Path, pair: &Pair) -> Result<()> {
     let relative = format!("{RUST_DIR}/{}.rs", pair.rust);
-    let source = std::fs::read_to_string(root.join(&relative))
-        .map_err(|source| Error::io(&relative, source))?;
+    let source =
+        fs::read_to_string(root.join(&relative)).map_err(|source| Error::io(&relative, source))?;
     for (number, line) in source.lines().enumerate() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("//") || !trimmed.contains("mul_add") {
@@ -371,7 +372,7 @@ fn sources(
     extension: &str,
     into: &mut Vec<String>,
 ) -> Result<()> {
-    let entries = std::fs::read_dir(path).map_err(|source| Error::io(origin, source))?;
+    let entries = fs::read_dir(path).map_err(|source| Error::io(origin, source))?;
     for entry in entries {
         let entry = entry.map_err(|source| Error::io(origin, source))?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -432,9 +433,12 @@ fn unclaimed(
 mod tests {
     use super::{Manifest, PYTHON_DIR, RUST_DIR, rust_sources, sources, unclaimed};
     use crate::parity::block::Compare;
+    use crate::test_support::TempDir;
+    use crate::{error, generated_doc};
     use std::collections::BTreeSet;
+    use std::fs;
 
-    fn pair_with_tolerance(tolerance: &str) -> crate::error::Result<super::Pair> {
+    fn pair_with_tolerance(tolerance: &str) -> error::Result<super::Pair> {
         let source = format!(
             "[[pair]]\nname = \"test\"\nrust = \"test\"\npython = \"test.py\"\
              \ncompare = \"params-only\"\ntolerance = {tolerance}\nreason = \"test\"\n"
@@ -474,14 +478,14 @@ mod tests {
         // directory down was in no `pair`, in no `unpaired`, and invisible to the
         // rule that exists to make silent exclusion impossible — the one way to add
         // an unexamined example was to put it in a folder.
-        let dir = crate::test_support::TempDir::new("parity");
+        let dir = TempDir::new("parity");
         let root = dir.path();
         let examples = root.join(RUST_DIR);
-        std::fs::create_dir_all(examples.join("nested")).unwrap();
-        std::fs::create_dir_all(examples.join("__pycache__")).unwrap();
-        std::fs::write(examples.join("top.rs"), "fn main() {}\n").unwrap();
-        std::fs::write(examples.join("nested/deep.rs"), "fn main() {}\n").unwrap();
-        std::fs::write(examples.join("__pycache__/cached.rs"), "").unwrap();
+        fs::create_dir_all(examples.join("nested")).unwrap();
+        fs::create_dir_all(examples.join("__pycache__")).unwrap();
+        fs::write(examples.join("top.rs"), "fn main() {}\n").unwrap();
+        fs::write(examples.join("nested/deep.rs"), "fn main() {}\n").unwrap();
+        fs::write(examples.join("__pycache__/cached.rs"), "").unwrap();
 
         let mut found = Vec::new();
         sources(&examples, RUST_DIR, "", "rs", &mut found).unwrap();
@@ -503,7 +507,7 @@ mod tests {
         // when they found nothing, which reads in a CI log exactly like the gate
         // having held. Both refuse the empty case now; this is the measurement that
         // the case is not the one the repository is in.
-        let root = crate::generated_doc::repo_root();
+        let root = generated_doc::repo_root();
         assert!(
             !rust_sources(root).unwrap().is_empty(),
             "{RUST_DIR} is empty"

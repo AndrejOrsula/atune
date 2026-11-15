@@ -216,7 +216,8 @@ fn extreme_points(
                     .fold(f64::NEG_INFINITY, f64::max)
             };
             let mut best: Option<(f64, &[f64])> = None;
-            for row in objectives.iter().map(Vec::as_slice) {
+            let objective_rows = objectives.iter().map(Vec::as_slice);
+            for row in objective_rows {
                 let value = asf(row);
                 if best.is_none_or(|(incumbent, _)| value < incumbent) {
                     best = Some((value, row));

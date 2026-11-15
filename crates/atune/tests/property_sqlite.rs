@@ -64,6 +64,7 @@
 //! [`property_journal.rs`]: https://github.com/AndrejOrsula/atune
 
 use atune::atune_core;
+use atune::storage::{SqliteOptions, SqliteStorage};
 use atune_core::clock::{Clock, ManualClock};
 use atune_core::error::Error;
 use atune_core::id::{StudyId, TrialId, WorkerId};
@@ -79,6 +80,7 @@ use atune_core::storage::{
 use atune_core::study::{Direction, StudyConfig};
 use atune_core::trial::{TrialState, TrialTemplate};
 use proptest::prelude::*;
+use std::fmt;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -100,14 +102,13 @@ const PROGRESS: [TrialState; 6] = [
 // the two backends
 // =========================================================================
 
-fn backends() -> (Arc<ManualClock>, MemStorage, atune::storage::SqliteStorage) {
+fn backends() -> (Arc<ManualClock>, MemStorage, SqliteStorage) {
     let clock = Arc::new(ManualClock::new(1_000));
     let model = MemStorage::new_with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
-    let options = atune::storage::SqliteOptions::new()
+    let options = SqliteOptions::new()
         .clock(Arc::clone(&clock) as Arc<dyn Clock>)
         .worker(WorkerId::new(0));
-    let db = atune::storage::SqliteStorage::try_new_in_memory_with_options(options)
-        .expect("in-memory database");
+    let db = SqliteStorage::try_new_in_memory_with_options(options).expect("in-memory database");
     (clock, model, db)
 }
 
@@ -147,7 +148,7 @@ fn outcome<T>(result: Result<T, Error>, ok: impl FnOnce(T) -> Outcome) -> Outcom
     }
 }
 
-fn rendered<T: std::fmt::Debug>(result: Result<T, Error>) -> Outcome {
+fn rendered<T: fmt::Debug>(result: Result<T, Error>) -> Outcome {
     match result {
         Ok(value) => Outcome::Rendered(format!("{value:?}")),
         Err(error) => Outcome::Err(label(&error)),

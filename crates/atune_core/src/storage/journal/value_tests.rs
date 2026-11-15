@@ -3,21 +3,20 @@
 use super::tests::temp_dir;
 use super::{JournalOptions, JournalStorage, sibling, test_support};
 use crate::clock::ManualClock;
+use crate::error;
 use crate::id::{TrialId, WorkerId};
 use crate::storage::{
     ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest, FinalizationIntent,
-    ReservationOutcome, ReserveAndCreateRequest, Storage, TerminalOutcome, TerminalRequest,
+    OutboxKey, ReservationOutcome, ReserveAndCreateRequest, Storage, TerminalOutcome,
+    TerminalRequest,
 };
 use crate::study::{Direction, StudyConfig};
 use crate::trial::TrialState;
 use std::path::Path;
 use std::sync::Arc;
+use std::{env, fs};
 
-fn write_pruned(
-    storage: &JournalStorage,
-    values: Option<Vec<f64>>,
-    report: bool,
-) -> crate::storage::OutboxKey {
+fn write_pruned(storage: &JournalStorage, values: Option<Vec<f64>>, report: bool) -> OutboxKey {
     let study = storage
         .create_study(
             StudyConfig::new("pruned-values")
@@ -58,7 +57,7 @@ fn write_pruned(
         .unwrap()
 }
 
-fn assert_pruned(storage: &JournalStorage, key: crate::storage::OutboxKey, report: bool) {
+fn assert_pruned(storage: &JournalStorage, key: OutboxKey, report: bool) {
     let trial = storage.get_trial(key.trial_id()).unwrap();
     assert_eq!(trial.state, TrialState::Pruned);
     assert_eq!(trial.values, Some(vec![0.7, 3.0]));
@@ -97,14 +96,9 @@ fn pruned_values_survive_live_replay_and_handle_sync() {
         drop(storage);
         let reopened = JournalStorage::try_new(&path).unwrap();
         assert_pruned(&reopened, key, report);
-        let header: serde_json::Value = serde_json::from_str(
-            std::fs::read_to_string(&path)
-                .unwrap()
-                .lines()
-                .next()
-                .unwrap(),
-        )
-        .unwrap();
+        let header: serde_json::Value =
+            serde_json::from_str(fs::read_to_string(&path).unwrap().lines().next().unwrap())
+                .unwrap();
         assert_eq!(header["format"], 8);
         assert!(matches!(
             super::record::check_format_version(
@@ -113,7 +107,7 @@ fn pruned_values_survive_live_replay_and_handle_sync() {
                 "<journal>",
                 "v7 reader"
             ),
-            Err(crate::error::Error::Incompatible { .. })
+            Err(error::Error::Incompatible { .. })
         ));
     }
 }
@@ -129,11 +123,11 @@ fn golden(path: &Path, name: &str, actual: &[u8]) {
     if expected.last() != Some(&b'\n') {
         expected.push(b'\n');
     }
-    if std::env::var_os("ATUNE_BLESS_JOURNAL_GOLDEN").is_some() {
-        std::fs::write(&fixture, &expected).unwrap();
+    if env::var_os("ATUNE_BLESS_JOURNAL_GOLDEN").is_some() {
+        fs::write(&fixture, &expected).unwrap();
     }
     assert_eq!(
-        std::fs::read(fixture).unwrap(),
+        fs::read(fixture).unwrap(),
         expected,
         "{}: {name}",
         path.display()
@@ -158,7 +152,7 @@ fn valueless_pruning_keeps_v7_stream_snapshot_and_compaction_bytes() {
     golden(
         &path,
         "journal_pruned_v7.snapshot",
-        &std::fs::read(sibling(&path, ".snapshot")).unwrap(),
+        &fs::read(sibling(&path, ".snapshot")).unwrap(),
     );
     storage.compact().unwrap();
     golden(
@@ -179,7 +173,7 @@ fn pruned_values_survive_snapshot_reload_and_compaction() {
         storage.snapshot().unwrap();
         let snapshot_path = sibling(&path, ".snapshot");
         let snapshot: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
+            serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
         let reopened = JournalStorage::try_new(&path).unwrap();
         assert_pruned(&reopened, key, report);
         assert_eq!(snapshot["format"], 8);
@@ -190,10 +184,10 @@ fn pruned_values_survive_snapshot_reload_and_compaction() {
                 "<journal snapshot>",
                 "v7 snapshot reader"
             ),
-            Err(crate::error::Error::Incompatible { .. })
+            Err(error::Error::Incompatible { .. })
         ));
         // The cache loader must accept this document, rather than a full replay hiding a broken encoding.
-        let header = std::fs::read_to_string(&path)
+        let header = fs::read_to_string(&path)
             .unwrap()
             .lines()
             .next()
@@ -211,7 +205,7 @@ fn pruned_values_survive_snapshot_reload_and_compaction() {
         );
         storage.compact().unwrap();
         assert_pruned(&reopened, key, report);
-        std::fs::remove_file(snapshot_path).unwrap();
+        fs::remove_file(snapshot_path).unwrap();
         assert_pruned(
             &JournalStorage::try_new_read_only(&path).unwrap(),
             key,
@@ -233,12 +227,12 @@ fn future_snapshot_version_is_a_typed_refusal() {
     storage.snapshot().unwrap();
     let snapshot_path = sibling(&path, ".snapshot");
     let mut snapshot: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
     snapshot["format"] = serde_json::json!(9);
-    std::fs::write(snapshot_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    fs::write(snapshot_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
     let error = JournalStorage::try_new_read_only(&path).unwrap_err();
     assert!(
-        matches!(error, crate::error::Error::Incompatible { .. }),
+        matches!(error, error::Error::Incompatible { .. }),
         "{error}"
     );
 }
@@ -261,14 +255,8 @@ fn raw_value_bearing_pruning_requires_v8() {
             .try_transition(trial, TrialState::Running, TrialState::Pruned)
             .unwrap()
     );
-    let header: serde_json::Value = serde_json::from_str(
-        std::fs::read_to_string(&path)
-            .unwrap()
-            .lines()
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
+    let header: serde_json::Value =
+        serde_json::from_str(fs::read_to_string(&path).unwrap().lines().next().unwrap()).unwrap();
     assert_eq!(header["format"], 8);
     let reopened = JournalStorage::try_new_read_only(&path).unwrap();
     assert_eq!(reopened.get_trial(trial).unwrap().values, Some(vec![0.7]));
@@ -281,9 +269,9 @@ fn v7_fixture_replays_snapshots_and_appends() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens");
     test_support::write_v6(
         &path,
-        &std::fs::read(fixtures.join("journal_pruned_v7.jsonl")).unwrap(),
+        &fs::read(fixtures.join("journal_pruned_v7.jsonl")).unwrap(),
     );
-    std::fs::copy(
+    fs::copy(
         fixtures.join("journal_pruned_v7.snapshot"),
         sibling(&path, ".snapshot"),
     )
@@ -298,14 +286,8 @@ fn v7_fixture_replays_snapshots_and_appends() {
     let storage = JournalStorage::try_new_read_only(&path).unwrap();
     assert_eq!(storage.study_config(study).unwrap().name(), "appended");
     assert_eq!(storage.get_trial(trial.id).unwrap(), trial);
-    let header: serde_json::Value = serde_json::from_str(
-        std::fs::read_to_string(&path)
-            .unwrap()
-            .lines()
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
+    let header: serde_json::Value =
+        serde_json::from_str(fs::read_to_string(&path).unwrap().lines().next().unwrap()).unwrap();
     assert_eq!(header["format"], 7);
 }
 
@@ -322,14 +304,8 @@ fn first_pruned_values_can_publish_with_automatic_compaction() {
     let key = write_pruned(&storage, Some(vec![0.7, 3.0]), false);
     assert_pruned(&observer, key, false);
     assert_eq!(storage.ops().unwrap(), 2);
-    let header: serde_json::Value = serde_json::from_str(
-        std::fs::read_to_string(&path)
-            .unwrap()
-            .lines()
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
+    let header: serde_json::Value =
+        serde_json::from_str(fs::read_to_string(&path).unwrap().lines().next().unwrap()).unwrap();
     assert_eq!(header["format"], 8);
     assert_pruned(
         &JournalStorage::try_new_read_only(&path).unwrap(),
@@ -373,7 +349,7 @@ fn header_format(path: &Path) -> serde_json::Value {
 }
 
 fn snapshot_format(path: &Path) -> serde_json::Value {
-    serde_json::from_slice::<serde_json::Value>(&std::fs::read(sibling(path, ".snapshot")).unwrap())
+    serde_json::from_slice::<serde_json::Value>(&fs::read(sibling(path, ".snapshot")).unwrap())
         .unwrap()["format"]
         .clone()
 }
@@ -438,10 +414,10 @@ fn a_newer_snapshot_of_this_journal_is_refused_and_a_foreign_one_ignored() {
     storage.snapshot().unwrap();
     let snapshot_path = sibling(&path, ".snapshot");
     let mut snapshot: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
     snapshot["format"] = serde_json::json!(super::snapshot::SNAPSHOT_VERSION + 1);
-    std::fs::write(&snapshot_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
-    let header = std::fs::read_to_string(&path)
+    fs::write(&snapshot_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    let header = fs::read_to_string(&path)
         .unwrap()
         .lines()
         .next()
@@ -457,7 +433,7 @@ fn a_newer_snapshot_of_this_journal_is_refused_and_a_foreign_one_ignored() {
     };
     assert!(matches!(
         load(&header),
-        Err(crate::error::Error::Incompatible { .. })
+        Err(error::Error::Incompatible { .. })
     ));
     assert!(load("{\"another\":\"journal\"}\n").unwrap().is_none());
 }

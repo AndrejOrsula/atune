@@ -70,6 +70,7 @@ pub(crate) fn slice_geometry(points: &[SlicePoint]) -> SliceGeometry {
 mod tests {
     use super::{slice_geometry, slice_points};
     use crate::demo;
+    use crate::geometry::slice::SlicePoint;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
     use atune_core::space::ParamValue;
     use atune_core::study::{Direction, StudyView};
@@ -106,10 +107,7 @@ mod tests {
     fn a_missing_param_yields_no_points() {
         let mut view = StudyView::new(StudyId::new(0), vec![Direction::Minimize], None);
         view.upsert(trial(0, 0.1, 5.0));
-        assert_eq!(
-            slice_points(&view, "nonexistent", 0),
-            [] as [crate::geometry::slice::SlicePoint; 0]
-        );
+        assert_eq!(slice_points(&view, "nonexistent", 0), [] as [SlicePoint; 0]);
     }
 
     #[test]

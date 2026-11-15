@@ -20,6 +20,7 @@ use crate::sampler::nsga2::variation::GeneKind;
 use crate::space::{Assignment, Distribution, SpaceSchema};
 use crate::trial::TrialState;
 use crate::view::StudyView;
+use core::iter;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -219,12 +220,12 @@ fn fitness_key<'a>(
     directions: &'a [Direction],
 ) -> impl Iterator<Item = u64> + 'a {
     let members = elite.iter().flat_map(|individual| {
-        core::iter::once(individual.values.len() as u64)
+        iter::once(individual.values.len() as u64)
             .chain(individual.values.iter().map(|value| value.to_bits()))
-            .chain(core::iter::once(individual.constraints.len() as u64))
+            .chain(iter::once(individual.constraints.len() as u64))
             .chain(individual.constraints.iter().map(|value| value.to_bits()))
     });
-    core::iter::once(elite.len() as u64).chain(members).chain(
+    iter::once(elite.len() as u64).chain(members).chain(
         directions
             .iter()
             .map(|direction| u64::from(matches!(direction, Direction::Maximize))),
@@ -290,12 +291,15 @@ pub(super) fn breed(
 #[cfg(test)]
 mod tests {
     use super::{FitnessCache, Individual, Operators, breed};
+    use crate::pareto;
+    use crate::pareto::Point;
     use crate::space::{Distribution, ParamSpec, SpaceSchema};
     use crate::study::Direction;
     use rand::{RngExt, SeedableRng};
     use rand_chacha::ChaCha8Rng;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
 
     #[test]
     fn poisoned_fitness_cache_recomputes_without_changing_child_or_rng() {
@@ -331,7 +335,7 @@ mod tests {
         let poisonable = Arc::new(FitnessCache::default());
         let poisoner = Arc::clone(&poisonable);
         assert!(
-            std::thread::spawn(move || {
+            thread::spawn(move || {
                 let mut fitness = poisoner.0.lock().expect("fresh cache lock");
                 fitness.ranks = vec![99, 0, 99];
                 fitness.crowding = vec![0.0, f64::INFINITY, 0.0];
@@ -343,9 +347,9 @@ mod tests {
         assert!(poisonable.0.is_poisoned());
 
         let recomputed = AtomicBool::new(false);
-        let fitness = |points: &[crate::pareto::Point<'_>], directions: &[Direction]| {
+        let fitness = |points: &[Point<'_>], directions: &[Direction]| {
             recomputed.store(true, Ordering::Relaxed);
-            let ranks = crate::pareto::non_domination_ranks(points, directions);
+            let ranks = pareto::non_domination_ranks(points, directions);
             let crowding = vec![0.0; ranks.len()];
             (ranks, crowding)
         };
@@ -372,7 +376,7 @@ mod tests {
             &healthy,
             &mut healthy_rng,
             |points, directions| {
-                let ranks = crate::pareto::non_domination_ranks(points, directions);
+                let ranks = pareto::non_domination_ranks(points, directions);
                 let crowding = vec![0.0; ranks.len()];
                 (ranks, crowding)
             },

@@ -129,12 +129,14 @@ fn continuation(
 #[cfg(test)]
 mod tests {
     use super::{continuation, next_position, pin_horizon};
+    use crate::error;
     use crate::error::Error;
     use crate::id::{StudyId, TrialId, WorkerId};
     use crate::storage::{
         FinalizationIntent, OutboxCursor, OutboxKey, OutboxPageItem, OutboxPhase, OutboxRecord,
         TerminalOutcome,
     };
+    use std::fmt;
 
     const STUDY: StudyId = StudyId::new(1);
 
@@ -157,7 +159,7 @@ mod tests {
         OutboxPageItem::new(cursor, record)
     }
 
-    fn refusal<T: std::fmt::Debug>(outcome: crate::error::Result<T>) -> String {
+    fn refusal<T: fmt::Debug>(outcome: error::Result<T>) -> String {
         match outcome {
             Err(Error::Conflict(message)) => message,
             other => panic!("expected a conflict, got {other:?}"),

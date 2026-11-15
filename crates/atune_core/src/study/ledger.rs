@@ -195,7 +195,7 @@ mod tests {
     use crate::seed_protocol::{ReplicateFan, ReplicateResult};
     use crate::study::estimate::{EstimateRecord, EstimateSource, Evaluation, TrialEstimates};
     use crate::study::lineage::{ForkOrigin, Restart};
-    use crate::study::{Direction, ResourceUnit, StudyView};
+    use crate::study::{Direction, ResourceUnit, StudyView, handle};
     use crate::trial::{FrozenTrial, TrialState};
     use std::collections::BTreeMap;
 
@@ -273,9 +273,7 @@ mod tests {
         );
         assert_eq!(ledger.trials[2].state, TrialState::Failed);
         assert_eq!(ledger.trials[3].state, TrialState::Pruned);
-        let charged = crate::study::handle::fidelity_used(&view, |trial| {
-            super::charge_base(origins.get(&trial))
-        });
+        let charged = handle::fidelity_used(&view, |trial| super::charge_base(origins.get(&trial)));
         assert_eq!(ledger.total, charged);
         assert_eq!(ledger.total, 16 + 4 + 2 + 2 + 6 + 6);
     }

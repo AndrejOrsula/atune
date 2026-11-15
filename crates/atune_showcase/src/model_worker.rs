@@ -5,7 +5,7 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{DedicatedWorkerGlobalScope, MessageEvent};
 
-use crate::belief::{Belief, ModelMap};
+use crate::belief::{Belief, ModelMap, Prediction};
 use crate::model_job::{self, ModelKey, ModelRaster, ModelReply, ModelRequest};
 
 fn set(object: &Object, name: &str, value: &JsValue) -> Result<(), JsValue> {
@@ -132,8 +132,12 @@ fn encode_reply(reply: ModelReply) -> Result<JsValue, JsValue> {
             let message = object("hover")?;
             set_key(&message, key)?;
             set_array(&message, "unit", &unit)?;
-            if let Some((mean, sd)) = prediction {
-                set_array(&message, "prediction", &[mean, sd])?;
+            if let Some(prediction) = prediction {
+                set_array(
+                    &message,
+                    "prediction",
+                    &[prediction.mean, prediction.deviation],
+                )?;
             }
             message
         }
@@ -169,7 +173,10 @@ pub(crate) fn decode_reply(message: &JsValue) -> Result<ModelReply, JsValue> {
                 let [mean, sd]: [f64; 2] = array(message, "prediction")?
                     .try_into()
                     .map_err(|_| invalid())?;
-                Some((mean, sd))
+                Some(Prediction {
+                    mean,
+                    deviation: sd,
+                })
             };
             Ok(ModelReply::Hover {
                 key,

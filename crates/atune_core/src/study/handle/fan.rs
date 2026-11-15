@@ -3,6 +3,8 @@ use super::{
     FrozenTrial, Objective, ReplicateFan, ReplicateResult, Result, Study, TrialConstraints,
     TrialCtx, TrialId,
 };
+use crate::pareto::constraint;
+use crate::seed_protocol;
 use crate::telemetry::OperationId;
 
 impl Study {
@@ -308,15 +310,14 @@ impl Study {
         let expected = self.config.directions().len();
         // Aggregate per objective dimension, then persist the fan and tell.
         let rows: Vec<Vec<f64>> = replicates.iter().map(|r| r.values.clone()).collect();
-        let aggregate =
-            match crate::seed_protocol::aggregate_columns(&rows, self.protocol.aggregate()) {
-                Ok(values) => values,
-                Err(err) => {
-                    let message = err.to_string();
-                    Self::charge_fan_fidelity(&ctx, consumed, expected);
-                    return self.fail(ctx, &message, trial, attempt);
-                }
-            };
+        let aggregate = match seed_protocol::aggregate_columns(&rows, self.protocol.aggregate()) {
+            Ok(values) => values,
+            Err(err) => {
+                let message = err.to_string();
+                Self::charge_fan_fidelity(&ctx, consumed, expected);
+                return self.fail(ctx, &message, trial, attempt);
+            }
+        };
         // A synced fan the scheduler stopped at its last sync step has no
         // further aggregate to hand it.
         let reported = if ctx.is_pruned() || ctx.is_paused() {
@@ -435,8 +436,7 @@ impl Study {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let aggregate =
-                crate::seed_protocol::aggregate_columns(&values, self.protocol.aggregate())?;
+            let aggregate = seed_protocol::aggregate_columns(&values, self.protocol.aggregate())?;
             last_aggregate = Some(aggregate.clone());
             match ctx.report_fan_aggregate(step, &aggregate) {
                 Ok(()) => {}
@@ -458,7 +458,7 @@ impl Study {
             .iter()
             .map(|replicate| replicate.constraints.as_slice())
             .collect();
-        let worst = crate::pareto::constraint::worst_constraints(&per_replicate);
+        let worst = constraint::worst_constraints(&per_replicate);
         if worst.is_empty() {
             return Ok(());
         }

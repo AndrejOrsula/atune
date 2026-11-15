@@ -213,7 +213,7 @@ fn n103_params_and_attrs_after_a_finish_are_ignored() {
     assert!(trial.user_attrs.is_empty(), "{:?}", trial.user_attrs);
     assert!(
         storage
-            .get_state(atune_core::pareto::constraint_scope(
+            .get_state(pareto::constraint_scope(
                 StudyId::new(0),
                 TrialId::new(0),
             ))

@@ -80,13 +80,15 @@
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, WorkerId};
 use atune_core::storage::{
-    ClaimRequest, ClaimTarget, Cursor, FencedMutation, FencedMutationRequest, FinalizationIntent,
-    ParamWrite, ReservationOutcome, ReserveAndCreateRequest, Storage, TerminalOutcome,
-    TerminalRequest, TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
+    AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FencedMutation, FencedMutationRequest,
+    FinalizationIntent, ParamWrite, ReservationOutcome, ReserveAndCreateRequest, Storage,
+    TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
 };
 use atune_core::study::StudyView;
 use atune_core::trial::FrozenTrial;
+use core::result;
 use std::collections::BTreeSet;
+use std::{error, fmt};
 
 /// The outcome counters for one warm-start transfer.
 //
@@ -175,8 +177,8 @@ impl TransferError {
     }
 }
 
-impl std::fmt::Display for TransferError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for TransferError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let report = self.report;
         write!(
             f,
@@ -191,8 +193,8 @@ impl std::fmt::Display for TransferError {
     }
 }
 
-impl std::error::Error for TransferError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl error::Error for TransferError {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         Some(&self.error)
     }
 }
@@ -312,7 +314,7 @@ pub fn seed_study_detailed(
     prior_study: StudyId,
     into: &dyn Storage,
     into_study: StudyId,
-) -> core::result::Result<TransferReport, TransferError> {
+) -> result::Result<TransferReport, TransferError> {
     // Build a read view of the prior study, exactly as `StudyBuilder::load`
     // does: config for the directions/space, then a full sync from the start.
     let prior_cfg = prior
@@ -576,7 +578,7 @@ fn abort_reservation(
     reservation: TrialReservation,
     error: Error,
 ) -> Result<SeedOutcome> {
-    match lifecycle.abandon(atune_core::storage::AbandonRequest::new(
+    match lifecycle.abandon(AbandonRequest::new(
         reservation,
         format!("warm-start claim failed: {error}"),
     )) {
@@ -623,14 +625,14 @@ mod tests {
     use super::{TransferReport, seed_study, seed_study_detailed, seed_study_with_report};
     use atune_core::error::{Error, Result};
     use atune_core::id::{StudyId, TrialId, WorkerId};
-    use atune_core::space::{Distribution, ParamValue};
+    use atune_core::space::{Distribution, ParamValue, Scale};
     use atune_core::storage::{
         AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FencedMutation,
-        FencedMutationRequest, FinalizationIntent, LeaseObservation, MemStorage, RenewRequest,
-        ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage, TerminalOutcome,
-        TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+        FencedMutationRequest, FinalizationIntent, LeaseObservation, MemStorage, OutboxKey,
+        RenewRequest, ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage,
+        TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
     };
-    use atune_core::study::{Direction, StudyConfig};
+    use atune_core::study::{Direction, Study, StudyConfig, StudyView};
     use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
 
     /// Builds a prior study with `values` completed trials, each carrying one
@@ -639,13 +641,7 @@ mod tests {
         let study = storage
             .create_study(StudyConfig::new(name).with_seed(7))
             .unwrap();
-        let dist = Distribution::try_new_with_float_options(
-            0.0,
-            1.0,
-            atune_core::space::Scale::Linear,
-            None,
-        )
-        .unwrap();
+        let dist = Distribution::try_new_with_float_options(0.0, 1.0, Scale::Linear, None).unwrap();
         for (x, y) in points {
             let id = storage.create_trial(study, None).unwrap().id;
             storage
@@ -670,13 +666,7 @@ mod tests {
         let study = storage
             .create_study(StudyConfig::new("prior-curve").with_seed(7))
             .unwrap();
-        let dist = Distribution::try_new_with_float_options(
-            0.0,
-            1.0,
-            atune_core::space::Scale::Linear,
-            None,
-        )
-        .unwrap();
+        let dist = Distribution::try_new_with_float_options(0.0, 1.0, Scale::Linear, None).unwrap();
         let id = storage.create_trial(study, None).unwrap().id;
         storage
             .write_params(id, &[("x".to_owned(), dist, ParamValue::F64(0.4))])
@@ -705,10 +695,9 @@ mod tests {
     }
 
     /// A completed view over `storage`'s study `id`.
-    fn view_of(storage: &dyn Storage, id: StudyId) -> atune_core::study::StudyView {
+    fn view_of(storage: &dyn Storage, id: StudyId) -> StudyView {
         let cfg = storage.study_config(id).unwrap();
-        let mut view =
-            atune_core::study::StudyView::new(id, cfg.directions().to_vec(), cfg.space().cloned());
+        let mut view = StudyView::new(id, cfg.directions().to_vec(), cfg.space().cloned());
         let (deltas, cursor) = storage.sync(id, Cursor::BEGIN).unwrap();
         view.apply(deltas, cursor).unwrap();
         view
@@ -950,7 +939,7 @@ mod tests {
             &self,
             request: TerminalRequest,
             intent: FinalizationIntent,
-        ) -> Result<atune_core::storage::OutboxKey> {
+        ) -> Result<OutboxKey> {
             if matches!(&request.outcome, TerminalOutcome::Complete(_))
                 && self.take_fault(FAULT_TERMINAL)
             {
@@ -1005,7 +994,7 @@ mod tests {
         let seeded = seed_study(&prior_storage, prior, dest_storage.as_ref(), dest).unwrap();
         assert_eq!(seeded, 3);
 
-        let study = atune_core::study::Study::builder()
+        let study = Study::builder()
             .storage(Arc::clone(&dest_storage))
             .load(dest)
             .unwrap();
@@ -1179,13 +1168,8 @@ mod tests {
         let prior = prior_storage
             .create_study(StudyConfig::new("prior"))
             .unwrap();
-        let float_dist = Distribution::try_new_with_float_options(
-            0.0,
-            1.0,
-            atune_core::space::Scale::Linear,
-            None,
-        )
-        .unwrap();
+        let float_dist =
+            Distribution::try_new_with_float_options(0.0, 1.0, Scale::Linear, None).unwrap();
         let id = prior_storage.create_trial(prior, None).unwrap().id;
         prior_storage
             .write_params(id, &[("x".to_owned(), float_dist, ParamValue::F64(0.4))])

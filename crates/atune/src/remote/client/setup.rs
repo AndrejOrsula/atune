@@ -3,6 +3,7 @@
 use super::connection::CallFailure;
 use super::{Connection, RemoteStorage};
 use crate::remote::server::EmbeddedServer;
+use crate::remote::wire;
 use crate::remote::wire::{
     AtomicImportCapability, CONNECT_TIMEOUT, ClientHello, ClientRole,
     FinalizationOwnershipCapability, HANDSHAKE_TIMEOUT, LifecycleCapability, MAX_FRAME_BYTES,
@@ -12,10 +13,12 @@ use crate::remote::wire::{
 };
 use atune_core::error::{Error, Result};
 use atune_core::storage::Storage;
+use atune_core::telemetry;
 use atune_core::telemetry::{Metric, OperationId, Outcome};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufReader;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::result;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -194,9 +197,7 @@ impl RemoteStorage {
 
         let lifecycle_v1 = match hello.lifecycle {
             None => false,
-            Some(capability) if capability.version == crate::remote::wire::LIFECYCLE_VERSION => {
-                true
-            }
+            Some(capability) if capability.version == wire::LIFECYCLE_VERSION => true,
             Some(capability) => {
                 return Err(Error::Incompatible {
                     param: "remote.lifecycle".to_owned(),
@@ -210,9 +211,7 @@ impl RemoteStorage {
 
         let outbox_pages = match hello.outbox_pages {
             None => false,
-            Some(capability) if capability.version == crate::remote::wire::OUTBOX_PAGES_VERSION => {
-                true
-            }
+            Some(capability) if capability.version == wire::OUTBOX_PAGES_VERSION => true,
             Some(capability) => {
                 return Err(Error::Incompatible {
                     param: "remote.outbox_pages".to_owned(),
@@ -227,8 +226,7 @@ impl RemoteStorage {
         let atomic_import_version = match hello.atomic_import {
             None => 0,
             Some(capability)
-                if (1..=crate::remote::wire::ATOMIC_IMPORT_VERSION)
-                    .contains(&capability.version)
+                if (1..=wire::ATOMIC_IMPORT_VERSION).contains(&capability.version)
                     && capability.max_version.is_none() =>
             {
                 capability.version
@@ -246,11 +244,7 @@ impl RemoteStorage {
 
         let finalization_ownership_v1 = match hello.finalization_ownership {
             None => false,
-            Some(capability)
-                if capability.version == crate::remote::wire::FINALIZATION_OWNERSHIP_VERSION =>
-            {
-                true
-            }
+            Some(capability) if capability.version == wire::FINALIZATION_OWNERSHIP_VERSION => true,
             Some(capability) => {
                 return Err(Error::Incompatible {
                     param: "remote.finalization_ownership".to_owned(),
@@ -264,11 +258,7 @@ impl RemoteStorage {
 
         let storage_error_escaping_v1 = match hello.storage_error_escaping {
             None => false,
-            Some(capability)
-                if capability.version == crate::remote::wire::STORAGE_ERROR_ESCAPING_VERSION =>
-            {
-                true
-            }
+            Some(capability) if capability.version == wire::STORAGE_ERROR_ESCAPING_VERSION => true,
             Some(capability) => {
                 return Err(Error::Incompatible {
                     param: "remote.storage_error_escaping".to_owned(),
@@ -323,17 +313,14 @@ impl RemoteStorage {
 
     /// Runs one call while retaining the transport's commit certainty for a
     /// non-replayed mutation. Lock failure is known to happen before send.
-    pub(super) fn call_tracked(
-        &self,
-        request: &Request,
-    ) -> std::result::Result<Payload, CallFailure> {
+    pub(super) fn call_tracked(&self, request: &Request) -> result::Result<Payload, CallFailure> {
         let operation = OperationId::next();
         let queued = Instant::now();
         let mut conn = self
             .conn
             .lock()
             .map_err(|_| CallFailure::definite(super::poisoned_lock("connection")))?;
-        atune_core::telemetry::record(
+        telemetry::record(
             Metric::RemoteQueueTime,
             Outcome::Ok,
             super::micros(queued.elapsed()),
@@ -342,7 +329,7 @@ impl RemoteStorage {
 
         let started = Instant::now();
         let result = conn.call_tracked(request);
-        atune_core::telemetry::record(
+        telemetry::record(
             Metric::RemoteRequestLatency,
             if result.is_ok() {
                 Outcome::Ok

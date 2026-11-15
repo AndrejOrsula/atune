@@ -17,7 +17,7 @@ struct RecordDef {
 }
 
 #[derive(Serialize)]
-struct RecordRef<'a>(#[serde(with = "RecordDef")] &'a OutboxRecord);
+struct RecordRef<'record>(#[serde(with = "RecordDef")] &'record OutboxRecord);
 
 #[derive(Deserialize)]
 struct Record(#[serde(with = "RecordDef")] OutboxRecord);

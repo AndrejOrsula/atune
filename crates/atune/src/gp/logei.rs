@@ -57,6 +57,7 @@
 
 use atune_core::special;
 use atune_core::study::Direction;
+use std::f64::consts;
 
 /// `½·ln(2π)`, the additive constant of `ln φ`.
 pub const HALF_LN_2PI: f64 = special::HALF_LN_2PI;
@@ -73,9 +74,9 @@ pub const ASYMPTOTIC_THRESHOLD: f64 = special::ERFCX_ASYMPTOTIC_THRESHOLD;
 /// `½·ln(π/2)`, the additive constant of the middle branch's `erfcx` term.
 pub const HALF_LN_PI_2: f64 = 0.225_791_352_644_727_4;
 /// `√2`.
-const SQRT2: f64 = std::f64::consts::SQRT_2;
+const SQRT2: f64 = consts::SQRT_2;
 /// `ln 2`, the split point of [`log1mexp`].
-const LN2: f64 = std::f64::consts::LN_2;
+const LN2: f64 = consts::LN_2;
 
 /// The lower edge of the middle branch: below it, the `erfcx` term has rounded
 /// away and `log_h` uses the closed-form asymptote `log φ(u) − 2·ln|u|`.
@@ -250,6 +251,7 @@ mod tests {
         log_std_normal_pdf, log1mexp, std_normal_cdf,
     };
     use atune_core::study::Direction;
+    use std::f64::consts;
 
     fn close(got: f64, want: f64, tol: f64, what: &str) {
         let bound = tol + tol * want.abs();
@@ -339,7 +341,7 @@ mod tests {
         let with_sigma = log_ei(2.0, 2.0, 0.0, Direction::Maximize); // u=1, +ln2
         let dropped_lnsigma = log_h(1.0); // the bug: forgot + ln σ
         assert!(
-            (with_sigma - dropped_lnsigma - std::f64::consts::LN_2).abs() < 1e-12,
+            (with_sigma - dropped_lnsigma - consts::LN_2).abs() < 1e-12,
             "logEI must carry + ln σ"
         );
 

@@ -1,8 +1,7 @@
 //! Pareto dominance and Deb's fast non-dominated sort.
 
 use crate::direction::Direction;
-use crate::pareto::constraint;
-use crate::pareto::{Point, ViolationRank};
+use crate::pareto::{Point, ViolationRank, constraint};
 use core::cmp::Ordering;
 use std::collections::BTreeMap;
 

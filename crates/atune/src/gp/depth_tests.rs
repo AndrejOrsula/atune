@@ -13,6 +13,7 @@
 
 use super::{Gp, GpEi, MAX_PENDING};
 use atune_core::id::{StudyId, TrialId, TrialNumber};
+use atune_core::pareto;
 use atune_core::sampler::{Qmc, Sampler};
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use atune_core::study::{Direction, StudyView};
@@ -248,7 +249,7 @@ fn all_infeasible_history_searches_for_feasibility() {
     let view = populated(&space, vec![Direction::Minimize], 12, objective, constraint);
     assert!(
         view.completed()
-            .all(|t| !atune_core::pareto::is_feasible(&t.constraints)),
+            .all(|t| !pareto::is_feasible(&t.constraints)),
         "the fixture has no feasible trial"
     );
     let got = GpEi::new()

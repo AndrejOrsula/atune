@@ -4,9 +4,10 @@
 use std::net::TcpListener;
 use std::sync::Arc;
 
-use atune_facade::Storage;
+use atune_facade::{Storage, remote};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use std::thread;
 
 /// A Python study on an in-process `atune serve` loop writes through to the
 /// served backend: the trials Rust reads straight from that backend are the
@@ -22,7 +23,7 @@ fn a_python_study_runs_on_an_atune_server() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let spec = format!("atune://{}", listener.local_addr().unwrap());
     let backend = Arc::clone(&served);
-    std::thread::spawn(move || atune_facade::remote::serve(backend, listener));
+    thread::spawn(move || remote::serve(backend, listener));
 
     crate::init_python();
     let (values, widths, refused): (Vec<f64>, Vec<i64>, String) = Python::attach(|py| {

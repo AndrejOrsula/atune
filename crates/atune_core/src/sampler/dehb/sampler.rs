@@ -2,8 +2,9 @@ use super::de::BoundaryFix;
 use super::state::{DehbState, Job, Schedule, ScheduleCursor, SubPop};
 use crate::direction::Direction;
 use crate::error::{Error, Result};
-use crate::sampler::{Random, Sampler, SamplerState};
+use crate::sampler::{Random, Sampler, SamplerState, genetic};
 use crate::scheduler::DEFAULT_REDUCTION_FACTOR;
+use crate::seed;
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use crate::storage::StateBlob;
 use crate::trial::{FrozenTrial, TrialMeta};
@@ -249,10 +250,8 @@ impl Dehb {
         state.subpops = (0..n_fid)
             .map(|i| {
                 let size = self.schedule.pop_size(i);
-                let mut rng = crate::seed::rng_from_seed(crate::seed::seed_for_name(
-                    base_seed,
-                    &format!("dehb-init-{i}"),
-                ));
+                let mut rng =
+                    seed::rng_from_seed(seed::seed_for_name(base_seed, &format!("dehb-init-{i}")));
                 let vectors = (0..size)
                     .map(|_| super::de::random_unit_vector(&mut rng, dim))
                     .collect();
@@ -328,8 +327,7 @@ impl Sampler for Dehb {
                 }
                 return Ok(assignment);
             }
-            let mut rng =
-                crate::seed::rng_from_seed(crate::seed::seed_for_name(trial.sampler_seed, "dehb"));
+            let mut rng = seed::rng_from_seed(seed::seed_for_name(trial.sampler_seed, "dehb"));
             let (fidelity, slot, vector) =
                 state.next_job(&self.schedule, &self.params, &mut rng)?;
             state.trial_jobs.insert(
@@ -412,7 +410,7 @@ impl Sampler for Dehb {
         let Some(space) = study.space() else {
             return Ok(());
         };
-        if !crate::sampler::genetic::evaluated_the_bred_config(space, &trial.params, &job.vector) {
+        if !genetic::evaluated_the_bred_config(space, &trial.params, &job.vector) {
             return Ok(());
         }
         state.select(&job, normalize_loss(value, *direction));

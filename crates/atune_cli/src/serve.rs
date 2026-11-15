@@ -6,13 +6,15 @@
 //! and hands off to the `RemoteStorage` accept loop — which never returns. The
 //! security posture is deliberate: no auth, no TLS; identity and access
 //! control belong to an outer VPN/firewall/ACL or layer-4 mTLS proxy.
-// Design provenance: the storage seam and its threat model —
-// `docs/concepts/storage.md`.
+// The CLI opens storage and configures the listener; the remote backend owns
+// the request protocol and storage operations.
 
 use std::net::TcpListener;
 
 use crate::cli::ServeArgs;
 use crate::common::{self, CliError, CliResult};
+use atune::remote;
+use atune::remote::ServeConfig;
 
 /// Runs the server until the process is stopped.
 ///
@@ -23,7 +25,7 @@ use crate::common::{self, CliError, CliResult};
 pub(crate) fn serve(args: &ServeArgs) -> CliResult<()> {
     let storage = common::open_storage(&args.storage, &args.journal)?;
 
-    let bind = args.bind.as_deref().unwrap_or(atune::remote::DEFAULT_BIND);
+    let bind = args.bind.as_deref().unwrap_or(remote::DEFAULT_BIND);
     let listener = TcpListener::bind(bind)
         .map_err(|err| CliError::usage(format!("cannot bind `{bind}`: {err}")))?;
     let local = listener.local_addr().map_err(CliError::Io)?;
@@ -31,7 +33,7 @@ pub(crate) fn serve(args: &ServeArgs) -> CliResult<()> {
     // Bounded concurrency is policy the operator chose, so the banner states it:
     // a worker refused at the limit reports that limit, and the two numbers
     // should be readable in the same place.
-    let config = atune::remote::ServeConfig::new().with_max_connections(args.max_connections);
+    let config = ServeConfig::new().with_max_connections(args.max_connections);
     let limit = config.max_connections();
     let display_storage = common::escape_plain_text(&args.storage);
 
@@ -54,5 +56,5 @@ pub(crate) fn serve(args: &ServeArgs) -> CliResult<()> {
     }
 
     // The accept loop never returns; the `!` coerces to `CliResult<()>`.
-    atune::remote::serve_with(storage, listener, config)
+    remote::serve_with(storage, listener, config)
 }

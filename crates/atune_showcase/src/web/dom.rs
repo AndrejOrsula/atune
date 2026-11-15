@@ -464,7 +464,9 @@ impl Dom {
             "data-model-hover",
             session
                 .model_reading()
-                .map_or_else(String::new, |(mean, sd)| format!("{mean:?} {sd:?}")),
+                .map_or_else(String::new, |prediction| {
+                    format!("{:?} {:?}", prediction.mean, prediction.deviation)
+                }),
         );
     }
 

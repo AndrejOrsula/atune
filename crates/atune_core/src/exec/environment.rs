@@ -5,6 +5,7 @@ use crate::id::StudyId;
 use crate::objective::TrialCtx;
 use crate::scheduler::RestartMode;
 use std::collections::BTreeMap;
+use std::env;
 use std::ffi::{OsStr, OsString};
 use std::process::Command;
 
@@ -361,7 +362,7 @@ pub(super) fn set_child_env(
 /// the namespace would otherwise impersonate a sampled parameter the search
 /// never chose, so it is not applied either.
 pub(super) fn apply_fixed_env(command: &mut Command, fixed: &[(OsString, OsString)]) {
-    for (key, _) in std::env::vars_os() {
+    for (key, _) in env::vars_os() {
         if is_reserved_param_env_key(&key) {
             command.env_remove(key);
         }

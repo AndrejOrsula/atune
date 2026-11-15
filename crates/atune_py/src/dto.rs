@@ -10,6 +10,8 @@ use pyo3::types::{PyAny, PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTup
 use serde_json::{Map, Value};
 
 use crate::convert;
+use crate::errors::AtuneError;
+use atune_facade::trial::FrozenTrial;
 
 /// Converts the parameters currently resolved by a live context into the
 /// Python dict shape shared with [`FrozenTrial.params`](crate::frozen::FrozenTrial).
@@ -46,7 +48,7 @@ pub(crate) fn params_dict<'py>(
 /// `Study.trials_dataframe`.
 pub(crate) fn categorical_column<'py>(
     py: Python<'py>,
-    trials: &[atune_facade::trial::FrozenTrial],
+    trials: &[FrozenTrial],
     name: &str,
 ) -> PyResult<Bound<'py, PyList>> {
     let column = PyList::empty(py);
@@ -75,7 +77,7 @@ pub(crate) fn categorical_column<'py>(
 /// Adds a numeric parameter column to a dataframe DTO.
 pub(crate) fn numeric_column<'py>(
     py: Python<'py>,
-    trials: &[atune_facade::trial::FrozenTrial],
+    trials: &[FrozenTrial],
     name: &str,
     kind: Option<ValueKind>,
 ) -> Bound<'py, PyAny> {
@@ -191,7 +193,7 @@ fn type_name(value: &Bound<'_, PyAny>) -> PyResult<String> {
 }
 
 fn invalid_json_value(path: &str, reason: &str) -> PyErr {
-    crate::errors::AtuneError::new_err(format!(
+    AtuneError::new_err(format!(
         "user attribute value at {path} must be JSON-compatible: {reason}"
     ))
 }
@@ -222,7 +224,7 @@ fn json_to_py<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny>
             } else if let Some(value) = value.as_f64() {
                 value.into_bound_py_any(py)
             } else {
-                Err(crate::errors::AtuneError::new_err(
+                Err(AtuneError::new_err(
                     "stored user attribute contains an invalid JSON number",
                 ))
             }

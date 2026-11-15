@@ -87,10 +87,13 @@
 //!   a real `cargo doc` tree by hand.
 
 use crate::error::{Error, Result};
-use crate::generate_all;
 use crate::markdown::{self, SITE_PAGE_PREFIX};
+use crate::{generate_all, generated_doc};
+use core::result;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
+use std::{env, fs, io};
 
 /// This command's name, for fail-closed error messages.
 const CHECKER: &str = "check-guide-links";
@@ -204,10 +207,10 @@ const NOT_A_PAGE: [&str; 3] = ["api/rust/", "demo/", "bench/"];
 /// One [`Error`] per offending link, each naming the file, the line and the link.
 /// Collected rather than short-circuited, for the reason `check-api-links` collects
 /// them: whoever has just renamed a page wants the whole list.
-pub fn run() -> core::result::Result<(), Vec<Error>> {
-    let root = crate::generated_doc::repo_root();
+pub fn run() -> result::Result<(), Vec<Error>> {
+    let root = generated_doc::repo_root();
     let mut files: Vec<PathBuf> = Vec::new();
-    let mut visited = walked_before_the_scan(std::env::var_os("CARGO_TARGET_DIR").as_deref());
+    let mut visited = walked_before_the_scan(env::var_os("CARGO_TARGET_DIR").as_deref());
     if let Err(error) = collect_files(root, &mut files, &mut visited) {
         return Err(vec![error]);
     }
@@ -314,7 +317,7 @@ fn check_page_exists(root: &Path, relative: &str, line: usize, citation: &str) -
     }
     let page = page_source(citation);
     let page_path = root.join(&page);
-    let Ok(text) = std::fs::read_to_string(&page_path) else {
+    let Ok(text) = fs::read_to_string(&page_path) else {
         return Some(unclassifiable(format!(
             "{relative}:{line} cites `{SITE_PAGE_PREFIX}{citation}`, and `{page}` does not exist or cannot be read"
         )));
@@ -445,9 +448,7 @@ fn has_unsafe_page_path(citation: &str) -> bool {
         || path.components().any(|component| {
             matches!(
                 component,
-                std::path::Component::ParentDir
-                    | std::path::Component::RootDir
-                    | std::path::Component::Prefix(_)
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
             )
         })
 }
@@ -472,7 +473,7 @@ fn check_generated_pages(root: &Path) -> Vec<Error> {
         if !page.starts_with(DOCS_DIR) || !markdown::is_markdown(page) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(root.join(page)) else {
+        let Ok(text) = fs::read_to_string(root.join(page)) else {
             failures.push(unclassifiable(format!(
                 "the `{}` generator writes `{page}`, which cannot be read; run \
                  `cargo dev generate-all --mode write`",
@@ -634,7 +635,7 @@ fn collect_files(
     {
         return Ok(());
     }
-    let entries = std::fs::read_dir(directory)
+    let entries = fs::read_dir(directory)
         .map_err(|io| Error::io(directory.to_string_lossy().into_owned(), io))?;
     for entry in entries {
         let entry = entry.map_err(|io| Error::io(directory.to_string_lossy().into_owned(), io))?;
@@ -646,20 +647,20 @@ fn collect_files(
         // `metadata` follows the link; `file_type` would not. A broken link resolves
         // to nothing and is silently dropped, which is the one case that costs
         // nothing: it carries no text and names no file.
-        let kind = match std::fs::metadata(&path) {
+        let kind = match fs::metadata(&path) {
             Ok(kind) => kind,
             // A dangling symlink has no target to scan. `DirEntry::file_type` does not
             // follow the link, so a regular file deleted mid-walk is not mistaken for
             // one. Every other metadata error means the walk is incomplete and is
             // reported with its repo-relative path.
             Err(error)
-                if error.kind() == std::io::ErrorKind::NotFound
+                if error.kind() == io::ErrorKind::NotFound
                     && entry.file_type().is_ok_and(|kind| kind.is_symlink()) =>
             {
                 continue;
             }
             Err(error) => {
-                let relative = relative_to_root(crate::generated_doc::repo_root(), &path)
+                let relative = relative_to_root(generated_doc::repo_root(), &path)
                     .unwrap_or_else(|| path.display().to_string());
                 return Err(Error::io(relative, error));
             }
@@ -685,7 +686,7 @@ fn collect_files(
 /// existed before Cargo first ran in it — the docs job's `target-docs-build/`,
 /// which maturin creates — so the build output Cargo is writing right now is
 /// named here instead.
-fn walked_before_the_scan(target_dir: Option<&std::ffi::OsStr>) -> BTreeSet<PathBuf> {
+fn walked_before_the_scan(target_dir: Option<&OsStr>) -> BTreeSet<PathBuf> {
     target_dir
         .and_then(|dir| Path::new(dir).canonicalize().ok())
         .into_iter()
@@ -710,9 +711,9 @@ fn relative_to_root(root: &Path, path: &Path) -> Option<String> {
 
 /// Reads one discovered file, skipping only content that is not UTF-8.
 fn read_scanned_file(path: &Path, relative: &str, failures: &mut Vec<Error>) -> Option<String> {
-    match std::fs::read_to_string(path) {
+    match fs::read_to_string(path) {
         Ok(text) => Some(text),
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => None,
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => None,
         Err(error) => {
             failures.push(Error::io(relative, error));
             None
@@ -731,7 +732,14 @@ mod tests {
         NOT_A_PAGE, REPOSITORY_DOCS_PREFIXES, SITE_PAGE_PREFIX, VERSION_EXEMPT, check_page_exists,
         check_repository_form, heading_ids, page_source, site_citations,
     };
-    use crate::markdown;
+    use crate::test_support::TempDir;
+    use crate::{generated_doc, markdown};
+    use std::collections::BTreeSet;
+    use std::fs;
+    #[cfg(unix)]
+    use std::fs::Permissions;
+    #[cfg(unix)]
+    use std::slice;
 
     /// The file form, which is the one the sweep met and the tests quote.
     const REPOSITORY_DOCS_PREFIX: &str = REPOSITORY_DOCS_PREFIXES[0].1;
@@ -871,10 +879,10 @@ mod tests {
         // added here is swept by nothing.
         use super::REGISTRY_CRATES;
         for src in REGISTRY_CRATES {
-            let manifest = crate::generated_doc::repo_root()
+            let manifest = generated_doc::repo_root()
                 .join(src.trim_end_matches("/src"))
                 .join("Cargo.toml");
-            let text = std::fs::read_to_string(&manifest).unwrap();
+            let text = fs::read_to_string(&manifest).unwrap();
             // `atune_py` is `publish = false` and still reaches PyPI through the
             // wheel — the one entry the manifest cannot justify on its own.
             let publishable = !text.contains("publish = false");
@@ -911,7 +919,7 @@ mod tests {
         // passing vacuously.
         assert_eq!(VERSION_EXEMPT.len(), 1);
         let (path, _) = VERSION_EXEMPT[0];
-        let text = std::fs::read_to_string(crate::generated_doc::repo_root().join(path)).unwrap();
+        let text = fs::read_to_string(generated_doc::repo_root().join(path)).unwrap();
         let has_offending = text
             .lines()
             .flat_map(site_citations)
@@ -954,7 +962,7 @@ mod tests {
             );
             // Without the skip the check would demand this, which nothing writes.
             assert!(
-                !crate::generated_doc::repo_root()
+                !generated_doc::repo_root()
                     .join(page_source(&format!("{tree}atune/trait.Storage.html")))
                     .is_file()
             );
@@ -963,7 +971,7 @@ mod tests {
 
     #[test]
     fn a_citation_of_a_missing_page_names_the_file_it_looked_for() {
-        let root = crate::generated_doc::repo_root();
+        let root = generated_doc::repo_root();
         assert!(
             check_page_exists(root, "crates/atune/src/lib.rs", 7, "concepts/storage/").is_none()
         );
@@ -976,10 +984,10 @@ mod tests {
 
     #[test]
     fn a_cited_heading_anchor_is_checked_on_the_cited_markdown_page() {
-        let fixture = crate::test_support::TempDir::new("guide-link-anchors");
+        let fixture = TempDir::new("guide-link-anchors");
         let page = fixture.path().join("docs/reference/example.md");
-        std::fs::create_dir_all(page.parent().unwrap()).unwrap();
-        std::fs::write(
+        fs::create_dir_all(page.parent().unwrap()).unwrap();
+        fs::write(
             &page,
             "# Example Page\n\n## Stable title {#stable-anchor}\n",
         )
@@ -1058,7 +1066,7 @@ mod tests {
     #[test]
     fn a_parent_path_citation_is_rejected() {
         let error = check_page_exists(
-            crate::generated_doc::repo_root(),
+            generated_doc::repo_root(),
             "crates/atune/src/lib.rs",
             12,
             "../repository-only/",
@@ -1074,16 +1082,16 @@ mod tests {
     fn unreadable_scanned_file_is_a_failure_when_permissions_are_enforced() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = crate::test_support::TempDir::new("guide-links-unreadable");
+        let dir = TempDir::new("guide-links-unreadable");
         let root = dir.path();
         let path = root.join("unreadable.md");
-        std::fs::write(&path, "content\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(&path, "content\n").unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o000)).unwrap();
 
         let mut files = Vec::new();
-        let mut visited = std::collections::BTreeSet::new();
+        let mut visited = BTreeSet::new();
         super::collect_files(root, &mut files, &mut visited).unwrap();
-        assert_eq!(files.as_slice(), std::slice::from_ref(&path));
+        assert_eq!(files.as_slice(), slice::from_ref(&path));
 
         let mut failures = Vec::new();
         let result = super::read_scanned_file(&files[0], "docs/unreadable.md", &mut failures);
@@ -1103,19 +1111,19 @@ mod tests {
         // `…/latest/&quot`, which the scan read as a citation of `docs/&quot.md`
         // (Documentation run 41743623063). Cargo marks every target directory it
         // creates with a `CACHEDIR.TAG`, whatever the directory is called.
-        let dir = crate::test_support::TempDir::new("guide-links-target-dir");
+        let dir = TempDir::new("guide-links-target-dir");
         let root = dir.path();
-        std::fs::create_dir_all(root.join("target-docs-build/doc")).unwrap();
-        std::fs::write(
+        fs::create_dir_all(root.join("target-docs-build/doc")).unwrap();
+        fs::write(
             root.join("target-docs-build/CACHEDIR.TAG"),
             "Signature: 8a477f597d28d172789f06886806bc55\n",
         )
         .unwrap();
-        std::fs::write(root.join("target-docs-build/doc/page.html"), "x\n").unwrap();
-        std::fs::write(root.join("page.md"), "text\n").unwrap();
+        fs::write(root.join("target-docs-build/doc/page.html"), "x\n").unwrap();
+        fs::write(root.join("page.md"), "text\n").unwrap();
 
         let mut files = Vec::new();
-        let mut visited = std::collections::BTreeSet::new();
+        let mut visited = BTreeSet::new();
         super::collect_files(root, &mut files, &mut visited).unwrap();
 
         assert_eq!(files, vec![root.join("page.md")]);
@@ -1127,12 +1135,12 @@ mod tests {
         // the docs job maturin creates `target-docs-build/maturin/` first, so the
         // tag never appears and Documentation run 41758081315 (an earlier source revision) still
         // scanned the rustdoc HTML there. `CARGO_TARGET_DIR` names it either way.
-        let dir = crate::test_support::TempDir::new("guide-links-active-target");
+        let dir = TempDir::new("guide-links-active-target");
         let root = dir.path();
-        std::fs::create_dir_all(root.join("target-docs-build/maturin")).unwrap();
-        std::fs::create_dir_all(root.join("target-docs-build/doc")).unwrap();
-        std::fs::write(root.join("target-docs-build/doc/page.html"), "x\n").unwrap();
-        std::fs::write(root.join("page.md"), "text\n").unwrap();
+        fs::create_dir_all(root.join("target-docs-build/maturin")).unwrap();
+        fs::create_dir_all(root.join("target-docs-build/doc")).unwrap();
+        fs::write(root.join("target-docs-build/doc/page.html"), "x\n").unwrap();
+        fs::write(root.join("page.md"), "text\n").unwrap();
 
         let target = root.join("target-docs-build");
         let mut visited = super::walked_before_the_scan(Some(target.as_os_str()));
@@ -1172,10 +1180,10 @@ mod tests {
         use std::os::unix::fs::symlink;
         use std::path::PathBuf;
 
-        let dir = crate::test_support::TempDir::new("guide-links-symlinks");
+        let dir = TempDir::new("guide-links-symlinks");
         let root = dir.path();
-        std::fs::create_dir_all(root.join("real")).unwrap();
-        std::fs::write(root.join("real/page.md"), "text\n").unwrap();
+        fs::create_dir_all(root.join("real")).unwrap();
+        fs::write(root.join("real/page.md"), "text\n").unwrap();
         symlink(root.join("real/page.md"), root.join("linked.md")).unwrap();
         symlink(root.join("real"), root.join("linked-dir")).unwrap();
         symlink(root.join("absent.md"), root.join("broken.md")).unwrap();

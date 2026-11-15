@@ -18,6 +18,8 @@ use crate::common::{self, CliError, CliResult};
 
 use super::pending_session::{self, PendingSession, SessionSource};
 use super::session::{self, ScriptSession};
+use atune::objective::TrialCtx;
+use std::env;
 
 /// Runs `atune ask`: sample one parameter and print its value.
 ///
@@ -45,7 +47,16 @@ pub(crate) fn ask(args: &AskArgs) -> CliResult<()> {
                 declared_open,
             )
         },
-        |session| join_and_sample(&storage, &sampler, &study, &session, &args.name, &dist),
+        |session| {
+            join_and_sample(
+                &storage,
+                sampler.as_ref(),
+                &study,
+                &session,
+                &args.name,
+                &dist,
+            )
+        },
     )?;
 
     // Only the value on stdout — a shell captures exactly this and nothing else.
@@ -76,7 +87,7 @@ fn scripted_sampler(
         .as_ref()
         .is_none_or(|pending| pending.source != SessionSource::Environment)
     {
-        pending_session::reject_stateful_script_sampler(&sampler)?;
+        pending_session::reject_stateful_script_sampler(sampler.as_ref())?;
     }
     Ok((pending, kind, sampler))
 }
@@ -212,7 +223,7 @@ fn resolve_ask_target(
 /// Samples onto an existing owner-fenced running trial.
 fn join_and_sample(
     storage: &JournalStorage,
-    sampler: &Arc<dyn Sampler>,
+    sampler: &dyn Sampler,
     study: &Study,
     session: &ScriptSession,
     name: &str,
@@ -248,7 +259,7 @@ fn join_and_sample(
 /// Draws `name` outside any relative space, refusing a draw that changed the
 /// sampler's state: the joined write carries only the parameter.
 fn draw_independent(
-    sampler: &Arc<dyn Sampler>,
+    sampler: &dyn Sampler,
     view: &StudyView,
     meta: &TrialMeta,
     name: &str,
@@ -327,8 +338,8 @@ fn create_and_sample(
 ///
 /// Debug builds honour `ATUNE_HANDOFF_TOKEN_FAIL`, the CLI tests' fault
 /// hook; release builds never read it.
-fn handoff_token(ctx: &atune::objective::TrialCtx<'_>) -> CliResult<TrialOwnerToken> {
-    if cfg!(debug_assertions) && std::env::var_os("ATUNE_HANDOFF_TOKEN_FAIL").is_some() {
+fn handoff_token(ctx: &TrialCtx<'_>) -> CliResult<TrialOwnerToken> {
+    if cfg!(debug_assertions) && env::var_os("ATUNE_HANDOFF_TOKEN_FAIL").is_some() {
         return Err(CliError::Atune(atune::Error::Storage(
             "injected scripted-handoff token failure".into(),
         )));
@@ -337,11 +348,7 @@ fn handoff_token(ctx: &atune::objective::TrialCtx<'_>) -> CliResult<TrialOwnerTo
 }
 
 /// Makes a failed pointer handoff diagnosable instead of leaving Running work.
-fn retire_failed_handoff(
-    study: &Study,
-    ctx: &mut atune::objective::TrialCtx<'_>,
-    cause: &CliError,
-) -> CliResult<()> {
+fn retire_failed_handoff(study: &Study, ctx: &mut TrialCtx<'_>, cause: &CliError) -> CliResult<()> {
     study.tell_failed_recoverable(ctx, &format!("scripted handoff failed: {cause}"))?;
     Ok(())
 }

@@ -137,7 +137,8 @@ fn render_best(buf: &mut Buffer, area: Rect, summary: &StudySummary) {
         lines.push(Line::from(
             Span::raw(format!("best trial #{}   f = {value}", trial.number.get())).bold(),
         ));
-        for (name, param) in trial.params.iter().take(MAX_BEST_PARAMS) {
+        let best_params = trial.params.iter().take(MAX_BEST_PARAMS);
+        for (name, param) in best_params {
             lines.push(Line::from(format!(
                 "  {name} = {}",
                 common::render_value(trial.distributions.get(name), param)
@@ -180,7 +181,8 @@ fn render_pareto_lines(lines: &mut Vec<Line<'static>>, summary: &StudySummary) {
         .cyan(),
     ));
     let shown = summary.pareto_front.len().min(MAX_PARETO_LINES);
-    for trial in summary.pareto_front.iter().take(shown) {
+    let shown_trials = summary.pareto_front.iter().take(shown);
+    for trial in shown_trials {
         lines.push(Line::from(format!(
             "  #{}   {}",
             trial.number.get(),

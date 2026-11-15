@@ -31,8 +31,11 @@ use atune::atune_core::id::StudyId;
 use atune::atune_core::space::{ParamValue, Side, SpaceSchema};
 use atune::atune_core::study::{Direction, StudyView};
 use atune::atune_core::trial::TrialState;
+use atune_bench::harness;
 use atune_bench::problem::Problem;
 use atune_bench::sampler::SamplerKind;
+use atune_core::space;
+use std::slice;
 
 const STUDY: StudyId = StudyId::new(0);
 const BUDGET: usize = 150;
@@ -64,9 +67,9 @@ fn run_trace(problem: &Problem, kind: SamplerKind, seed: u64, pressed: Option<Si
 
     for n in 0..BUDGET {
         let number = n as u64;
-        let params = atune_bench::harness::suggest(&*sampler, &view, seed, number).unwrap();
+        let params = harness::suggest(&*sampler, &view, seed, number).unwrap();
         let value = problem.eval(&params);
-        atune_bench::harness::record(
+        harness::record(
             &mut view,
             &schema,
             number,
@@ -75,7 +78,7 @@ fn run_trace(problem: &Problem, kind: SamplerKind, seed: u64, pressed: Option<Si
             Some(value),
         );
 
-        let top = atune_core::space::top_set(&view);
+        let top = space::top_set(&view);
         if top.is_empty() {
             continue;
         }
@@ -91,8 +94,7 @@ fn run_trace(problem: &Problem, kind: SamplerKind, seed: u64, pressed: Option<Si
                 continue;
             }
             for side in [Side::Low, Side::High] {
-                let Ok(crowding) =
-                    atune_core::space::pressure(spec.distribution(), side, &values, top.len())
+                let Ok(crowding) = space::pressure(spec.distribution(), side, &values, top.len())
                 else {
                     continue;
                 };
@@ -109,13 +111,8 @@ fn run_trace(problem: &Problem, kind: SamplerKind, seed: u64, pressed: Option<Si
                             .as_ref()
                             .filter(|(name, _)| name == spec.name())
                             .map(|(_, v)| {
-                                atune_core::space::pressure(
-                                    spec.distribution(),
-                                    side,
-                                    std::slice::from_ref(v),
-                                    1,
-                                )
-                                .unwrap_or(0.0)
+                                space::pressure(spec.distribution(), side, slice::from_ref(v), 1)
+                                    .unwrap_or(0.0)
                             })
                             .is_some_and(|p| p >= 1.0);
                         if best_in_band {

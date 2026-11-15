@@ -4,24 +4,34 @@ use super::{
     DEFAULT_IMPORT_MAX_LINE_BYTES, DEFAULT_IMPORT_MAX_MODEL_ENTRIES, DEFAULT_IMPORT_MAX_OPERATIONS,
     DEFAULT_IMPORT_MAX_SOURCE_BYTES, ImportOptions, import_journal, import_journal_with_options,
 };
+use crate::optuna_compat;
 use atune_core::error::{Error, Result};
-use atune_core::id::{StudyId, TrialId};
+use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::objective::{Outcome, TrialCtx};
+use atune_core::pareto::TrialConstraints;
 use atune_core::seed_protocol::{Aggregate, Pairing, SeedProtocol};
 use atune_core::space::{Distribution, ParamValue};
-use atune_core::storage as import_batch;
 use atune_core::storage::{
     AbandonRequest, AtomicImportStorage, ClaimRequest, Cursor as StorageCursor, FailStaleRequest,
-    FencedMutation, FencedMutationRequest, ImportBatch, ImportBatchResult,
+    FencedMutation, FencedMutationRequest, FinalizationIntent, ImportBatch, ImportBatchResult,
     ImportOutcome as BatchOutcome, ImportStudy, ImportTrial, ImportTrialOutcome, LeaseObservation,
     MemStorage, OutboxAdvanceRequest, OutboxKey, OutboxPhase, ParamWrite, RenewRequest,
     ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage, TerminalRequest,
     TrialLifecycleStorage, TrialOwnerToken,
 };
+#[cfg(feature = "system")]
+use atune_core::storage::{JournalStorage, TerminalOutcome};
 use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyReader};
 use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use atune_core::{pareto, seed_protocol, storage as import_batch};
 use serde_json::Value as JsonValue;
+use std::borrow::Cow;
+#[cfg(feature = "system")]
+use std::fs;
 use std::io::{self, BufRead, Cursor, Read};
+#[cfg(feature = "optuna-rdb")]
+use std::result;
+use std::str;
 use std::sync::{Arc, Mutex};
 
 /// Imports a journal string into a fresh `MemStorage`, returning it plus the
@@ -433,23 +443,18 @@ fn exported_user_attrs_import_back_without_entering_the_reserved_namespace() {
     let config = StudyConfig::new("attrs-round-trip");
     let mut study_attrs = atune_core::UserAttrs::new();
     study_attrs.insert("dataset".into(), serde_json::json!({"sha": "abc"}));
-    let mut trial = FrozenTrial::new(
-        TrialId::new(7),
-        atune_core::id::TrialNumber::new(0),
-        StudyId::new(3),
-        0,
-    );
+    let mut trial = FrozenTrial::new(TrialId::new(7), TrialNumber::new(0), StudyId::new(3), 0);
     trial.state = TrialState::Complete;
     trial.values = Some(vec![1.0]);
     trial
         .user_attrs
         .insert("note".into(), serde_json::json!({"owner": "user"}));
     let mut journal = Vec::new();
-    crate::optuna_compat::write_journal_with_attrs(
+    optuna_compat::write_journal_with_attrs(
         &mut journal,
         &config,
         &study_attrs,
-        &[crate::optuna_compat::ExportTrial::new(&trial, None)],
+        &[optuna_compat::ExportTrial::new(&trial, None)],
     )
     .unwrap();
 
@@ -487,11 +492,7 @@ fn exported_constraints_import_as_typed_trial_state() {
     assert_eq!(report.incompatible, 0);
 
     let reader = StudyReader::try_new(storage, StudyId::new(0)).unwrap();
-    let trial = reader
-        .snapshot()
-        .view()
-        .get(atune_core::id::TrialNumber::new(0))
-        .unwrap();
+    let trial = reader.snapshot().view().get(TrialNumber::new(0)).unwrap();
     assert_eq!(trial.constraints, vec![0.5]);
 }
 
@@ -527,7 +528,7 @@ fn public_export_import_snapshot_preserves_constraints_best_and_front() {
         .collect();
 
     let mut journal = Vec::new();
-    crate::optuna_compat::export_study(&source, &mut journal).unwrap();
+    optuna_compat::export_study(&source, &mut journal).unwrap();
 
     let destination_storage = Arc::new(MemStorage::new());
     let report = import_journal(Cursor::new(journal), destination_storage.as_ref()).unwrap();
@@ -569,10 +570,7 @@ fn empty_constraint_vector_remains_undeclared() {
     assert_eq!(report.committed, 1);
     assert_eq!(
         storage
-            .get_state(atune_core::pareto::constraint_scope(
-                StudyId::new(0),
-                TrialId::new(0),
-            ))
+            .get_state(pareto::constraint_scope(StudyId::new(0), TrialId::new(0),))
             .unwrap(),
         None
     );
@@ -601,10 +599,7 @@ fn non_finite_constraint_is_rejected_before_destination_mutation() {
     assert_eq!(storage.trial_count().unwrap(), 0);
     assert_eq!(
         storage
-            .get_state(atune_core::pareto::constraint_scope(
-                StudyId::new(0),
-                TrialId::new(0),
-            ))
+            .get_state(pareto::constraint_scope(StudyId::new(0), TrialId::new(0),))
             .unwrap(),
         None
     );
@@ -628,10 +623,7 @@ fn ragged_constraint_widths_abort_before_destination_mutation() {
     assert_eq!(storage.trial_count().unwrap(), 0);
     assert_eq!(
         storage
-            .get_state(atune_core::pareto::constraint_scope(
-                StudyId::new(0),
-                TrialId::new(0),
-            ))
+            .get_state(pareto::constraint_scope(StudyId::new(0), TrialId::new(0),))
             .unwrap(),
         None
     );
@@ -666,10 +658,7 @@ fn incompatible_and_accepted_ragged_rows_abort_before_destination_mutation() {
     assert_eq!(storage.trial_count().unwrap(), 0);
     assert_eq!(
         storage
-            .get_state(atune_core::pareto::constraint_scope(
-                StudyId::new(0),
-                TrialId::new(0),
-            ))
+            .get_state(pareto::constraint_scope(StudyId::new(0), TrialId::new(0),))
             .unwrap(),
         None
     );
@@ -709,10 +698,7 @@ fn two_incompatible_ragged_rows_abort_before_destination_mutation() {
     assert_eq!(storage.trial_count().unwrap(), 0);
     assert_eq!(
         storage
-            .get_state(atune_core::pareto::constraint_scope(
-                StudyId::new(0),
-                TrialId::new(0),
-            ))
+            .get_state(pareto::constraint_scope(StudyId::new(0), TrialId::new(0),))
             .unwrap(),
         None
     );
@@ -756,26 +742,20 @@ fn constraint_widths_are_independent_between_source_studies() {
     assert_eq!(report.incompatible, 0);
     assert_eq!(
         storage
-            .get_state(atune_core::pareto::constraint_scope(
-                StudyId::new(0),
-                TrialId::new(0),
-            ))
+            .get_state(pareto::constraint_scope(StudyId::new(0), TrialId::new(0),))
             .unwrap()
             .unwrap()
-            .decode::<atune_core::pareto::TrialConstraints>()
+            .decode::<TrialConstraints>()
             .unwrap()
             .values,
         vec![0.5]
     );
     assert_eq!(
         storage
-            .get_state(atune_core::pareto::constraint_scope(
-                StudyId::new(1),
-                TrialId::new(1),
-            ))
+            .get_state(pareto::constraint_scope(StudyId::new(1), TrialId::new(1),))
             .unwrap()
             .unwrap()
-            .decode::<atune_core::pareto::TrialConstraints>()
+            .decode::<TrialConstraints>()
             .unwrap()
             .values,
         vec![0.25, 0.75]
@@ -816,13 +796,10 @@ fn deleted_study_skips_constraint_metadata_and_width_validation() {
     assert_eq!(surviving.single_objective_value(), Some(4.0));
     assert_eq!(
         storage
-            .get_state(atune_core::pareto::constraint_scope(
-                StudyId::new(0),
-                TrialId::new(0),
-            ))
+            .get_state(pareto::constraint_scope(StudyId::new(0), TrialId::new(0),))
             .unwrap()
             .unwrap()
-            .decode::<atune_core::pareto::TrialConstraints>()
+            .decode::<TrialConstraints>()
             .unwrap()
             .values,
         vec![-1.0]
@@ -1069,7 +1046,7 @@ impl TrialLifecycleStorage for FaultLifecycle {
     fn terminal_with_intent(
         &self,
         request: TerminalRequest,
-        intent: atune_core::storage::FinalizationIntent,
+        intent: FinalizationIntent,
     ) -> Result<OutboxKey> {
         if self.take(FaultPoint::Terminal) {
             return Err(Error::Storage("injected terminal failure".to_owned()));

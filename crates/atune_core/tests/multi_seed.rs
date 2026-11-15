@@ -10,10 +10,12 @@
 )]
 
 use atune_core::clock::ManualClock;
+use atune_core::id::TrialNumber;
+use atune_core::objective::{Outcome, TrialCtx};
 use atune_core::sampler::Grid;
-use atune_core::scheduler::{Decision, Scheduler};
-use atune_core::seed_protocol::{Aggregate, Pairing, ReplicateFan, SeedProtocol};
-use atune_core::space::{Distribution, ParamSpec, Scale, SpaceSchema};
+use atune_core::scheduler::{Decision, FanReportMode, Scheduler};
+use atune_core::seed_protocol::{Aggregate, Pairing, ReplicateFan, ReplicateResult, SeedProtocol};
+use atune_core::space::{Assignment, Distribution, ParamSpec, Scale, SpaceSchema};
 use atune_core::storage::{MemStorage, Storage};
 use atune_core::study::{Budget, Direction, FinalReport, Study, StudyConfig, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
@@ -38,9 +40,7 @@ fn study(protocol: SeedProtocol, trials: u64) -> Study {
 
 /// A deterministic objective whose value depends on both the sampled `x` and the
 /// replicate seed — so a fan's per-seed values genuinely differ by seed.
-fn seed_dependent(
-    ctx: &mut atune_core::objective::TrialCtx<'_>,
-) -> atune_core::Result<atune_core::objective::Outcome> {
+fn seed_dependent(ctx: &mut TrialCtx<'_>) -> atune_core::Result<Outcome> {
     let x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
     let seed = ctx.replicate_seed();
     #[expect(clippy::cast_precision_loss, reason = "a small deterministic jitter")]
@@ -185,10 +185,7 @@ fn k1_is_byte_identical_to_a_non_multi_seed_study() {
             single.trial_fan(trial.id).unwrap().is_none(),
             "a k=1 study stores no fan"
         );
-        assert_eq!(
-            trial.replicates,
-            [] as [atune_core::seed_protocol::ReplicateResult; 0]
-        );
+        assert_eq!(trial.replicates, [] as [ReplicateResult; 0]);
     }
 }
 
@@ -209,7 +206,7 @@ fn the_tune_test_split_reranks_the_overfit_configuration() {
     // Two configurations, enumerated by a grid over c in {0, 1}.
     // Config 0 overfits: 10 on tune seeds, 0 on test seeds.
     // Config 1 is consistent: 5 everywhere.
-    let objective = move |ctx: &mut atune_core::objective::TrialCtx<'_>| {
+    let objective = move |ctx: &mut TrialCtx<'_>| {
         let c = ctx.suggest_int("c", 0..=1, Scale::Linear)?;
         let is_test = test_seed_values.contains(&ctx.replicate_seed());
         let value = if c == 0 {
@@ -217,7 +214,7 @@ fn the_tune_test_split_reranks_the_overfit_configuration() {
         } else {
             5.0
         };
-        Ok(atune_core::objective::Outcome::from(value))
+        Ok(Outcome::from(value))
     };
 
     let space = SpaceSchema::try_new([ParamSpec::try_new(
@@ -250,7 +247,7 @@ fn the_tune_test_split_reranks_the_overfit_configuration() {
 
     // The final stage re-ranks the top-2 on the disjoint test seeds.
     let report = study.reevaluate_with(&objective, 2).unwrap();
-    assert_eq!(report.best, Some(atune_core::id::TrialNumber::new(1)));
+    assert_eq!(report.best, Some(TrialNumber::new(1)));
     assert!(
         report.best_changed_under_test(),
         "held-out seeds must move a different config to the top"
@@ -296,7 +293,7 @@ fn reevaluation_does_not_select_an_infeasible_objective_winner() {
         )
         .unwrap();
 
-    let objective = |ctx: &mut atune_core::objective::TrialCtx<'_>| {
+    let objective = |ctx: &mut TrialCtx<'_>| {
         let c = ctx.suggest_int("c", 0..=1, Scale::Linear)?;
         // Trial 0 has the better objective but violates; trial 1 is feasible.
         ctx.record_constraints(if c == 0 { &[1.0] } else { &[-1.0] })?;
@@ -314,7 +311,7 @@ fn reevaluation_does_not_select_an_infeasible_objective_winner() {
         vec![1],
         "feasible trial must be selected despite its worse objective"
     );
-    assert_eq!(report.best, Some(atune_core::id::TrialNumber::new(1)));
+    assert_eq!(report.best, Some(TrialNumber::new(1)));
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -358,7 +355,7 @@ fn heldout_eligibility_case(
         )
         .unwrap();
 
-    let objective = move |ctx: &mut atune_core::objective::TrialCtx<'_>| {
+    let objective = move |ctx: &mut TrialCtx<'_>| {
         let c = ctx.suggest_int("c", 0..=1, Scale::Linear)?;
         let test_index = test_seed_values
             .iter()
@@ -404,7 +401,7 @@ fn robust_heldout_aggregates_require_all_finite_expected_arity_replicates() {
 
             assert_eq!(
                 report.best,
-                Some(atune_core::id::TrialNumber::new(1)),
+                Some(TrialNumber::new(1)),
                 "{aggregate:?} must exclude {fault:?} from the test ranking"
             );
             assert_eq!(
@@ -512,7 +509,7 @@ fn a_nan_replicate_is_clean_not_a_panic() {
         } else {
             1.0
         };
-        Ok(atune_core::objective::Outcome::from(value))
+        Ok(Outcome::from(value))
     })
     .unwrap();
 
@@ -718,9 +715,7 @@ fn a_seed_protocol_round_trips_through_journal_storage() {
 fn the_fidelity_budget_counts_a_whole_fan() {
     // Each replicate reports steps 1..=10, so it consumes 10 fidelity units;
     // the objective's value is its sampled x.
-    fn reports_ten_steps(
-        ctx: &mut atune_core::objective::TrialCtx<'_>,
-    ) -> atune_core::Result<atune_core::objective::Outcome> {
+    fn reports_ten_steps(ctx: &mut TrialCtx<'_>) -> atune_core::Result<Outcome> {
         let x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
         for step in 1..=10 {
             ctx.report(step, &[x])?;
@@ -729,9 +724,7 @@ fn the_fidelity_budget_counts_a_whole_fan() {
     }
 
     // Reports 10 steps, then fails at replicate 0 — a diverged RL run.
-    fn reports_then_fails(
-        ctx: &mut atune_core::objective::TrialCtx<'_>,
-    ) -> atune_core::Result<atune_core::objective::Outcome> {
+    fn reports_then_fails(ctx: &mut TrialCtx<'_>) -> atune_core::Result<Outcome> {
         let _x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
         for step in 1..=10 {
             ctx.report(step, &[0.0])?;
@@ -795,8 +788,8 @@ fn the_fidelity_budget_counts_a_whole_fan() {
 struct ForkAtParentStep;
 
 impl Scheduler for ForkAtParentStep {
-    fn fan_report_mode(&self) -> atune_core::scheduler::FanReportMode {
-        atune_core::scheduler::FanReportMode::AlignedAggregate
+    fn fan_report_mode(&self) -> FanReportMode {
+        FanReportMode::AlignedAggregate
     }
 
     fn on_report(
@@ -809,7 +802,7 @@ impl Scheduler for ForkAtParentStep {
         if trial.number.get() == 0 && step == 10 {
             return Ok(Decision::Fork {
                 parent: trial.id,
-                mutation: atune_core::space::Assignment::new(),
+                mutation: Assignment::new(),
             });
         }
         Ok(Decision::Continue)
@@ -873,7 +866,7 @@ fn reevaluate_reuses_a_complete_stored_test_set_and_reruns_a_failed_one() {
     let counted = {
         let calls = Arc::clone(&calls);
         let fail_once = Arc::clone(&fail_once);
-        move |ctx: &mut atune_core::objective::TrialCtx<'_>| {
+        move |ctx: &mut TrialCtx<'_>| {
             calls.fetch_add(1, Ordering::SeqCst);
             if ctx.meta().number.get() == 0
                 && ctx.replicate_index() == Some(2)

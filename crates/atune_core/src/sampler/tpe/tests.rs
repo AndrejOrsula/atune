@@ -25,11 +25,15 @@ use crate::id::{StudyId, TrialId, TrialNumber};
 use crate::objective::{Outcome, TrialCtx};
 use crate::pareto::ViolationRank;
 use crate::sampler::{Random, Sampler};
-use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
+use crate::space::{Assignment, Distribution, Open, ParamSpec, ParamValue, Scale, SpaceSchema};
+use crate::storage::MemStorage;
 use crate::study::{Budget, Direction, Study, StudyConfig};
+#[cfg(feature = "system")]
+use crate::test_support::TempDir;
 use crate::trial::{FrozenTrial, TrialMeta, TrialState};
 use crate::view::StudyView;
 use std::collections::BTreeMap;
+use std::f64::consts;
 use std::sync::Arc;
 
 const STUDY: StudyId = StudyId::new(1);
@@ -661,7 +665,7 @@ fn a_journal_reopen_reconstructs_tpe_deterministically() {
     // Run the whole tear-down-and-resume procedure on a fresh journal: 20
     // trials, drop *everything*, reopen the file, load, run 20 more.
     let split_run = |tag: &str| -> BTreeMap<u64, Assignment> {
-        let dir = crate::test_support::TempDir::new(&format!("tpe-{tag}"));
+        let dir = TempDir::new(&format!("tpe-{tag}"));
         let id = {
             let first = Study::builder()
                 .storage(Arc::new(
@@ -828,7 +832,7 @@ fn tpe_beats_random_on_rastrigin() {
     assert_tpe_beats_random("rastrigin", space, 200, 3.0, |ctx| {
         let x = ctx.suggest_f64("x", -5.12..=5.12, Scale::Linear)?;
         let y = ctx.suggest_f64("y", -5.12..=5.12, Scale::Linear)?;
-        let term = |v: f64| v.mul_add(v, -10.0 * (std::f64::consts::TAU * v).cos());
+        let term = |v: f64| v.mul_add(v, -10.0 * (consts::TAU * v).cos());
         Ok((20.0 + term(x) + term(y)).into())
     });
 }
@@ -991,9 +995,9 @@ fn a_constraint_aware_study_concentrates_on_the_constrained_optimum() {
 /// later syncs, and only for a sampler that reads constraints.
 #[test]
 fn a_loaded_study_hydrates_constraints_only_for_a_sampler_that_reads_them() {
-    let storage = Arc::new(crate::storage::MemStorage::new());
+    let storage = Arc::new(MemStorage::new());
     let first = Study::builder()
-        .storage(Arc::<crate::storage::MemStorage>::clone(&storage))
+        .storage(Arc::<MemStorage>::clone(&storage))
         .clock(Arc::new(ManualClock::new(0)))
         .budget(Budget::new_with_trials(5))
         .create(
@@ -1015,7 +1019,7 @@ fn a_loaded_study_hydrates_constraints_only_for_a_sampler_that_reads_them() {
 
     let constraint_rows = |tpe: Tpe| {
         let loaded = Study::builder()
-            .storage(Arc::<crate::storage::MemStorage>::clone(&storage))
+            .storage(Arc::<MemStorage>::clone(&storage))
             .sampler(Arc::new(tpe))
             .clock(Arc::new(ManualClock::new(0)))
             .load(id)
@@ -1338,9 +1342,7 @@ fn the_default_grows_an_open_range_to_a_distant_optimum() {
             .optimize(|ctx| {
                 let x = ctx.suggest_open_f64(
                     "x",
-                    crate::space::Open::new_with_linear(0.0..=10.0)
-                        .up()
-                        .limit(..=200.0),
+                    Open::new_with_linear(0.0..=10.0).up().limit(..=200.0),
                 )?;
                 Ok(Outcome::from((x - 100.0) * (x - 100.0)))
             })

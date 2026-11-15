@@ -4,7 +4,7 @@ use super::support;
 use super::support::{ForkOnce, StateFailsOncePauseScheduler, StateFailsOnceSampler};
 use crate::clock::ManualClock;
 use crate::error::{Error, Result};
-use crate::id::{TrialId, WorkerId};
+use crate::id::{TrialId, TrialNumber, WorkerId};
 use crate::objective::{Outcome, TrialCtx};
 use crate::sampler::Random;
 use crate::scheduler::{Command, Decision, NopScheduler, Scheduler};
@@ -113,8 +113,8 @@ fn a_paused_trial_is_resumed_from_its_checkpoint_and_completes() {
         .unwrap();
 
     let view = study.view().unwrap();
-    let trial0 = view.get(crate::id::TrialNumber::new(0)).unwrap();
-    let trial1 = view.get(crate::id::TrialNumber::new(1)).unwrap();
+    let trial0 = view.get(TrialNumber::new(0)).unwrap();
+    let trial1 = view.get(TrialNumber::new(1)).unwrap();
 
     // Trial 0 was paused on its first report, then resumed and completed.
     assert_eq!(
@@ -172,8 +172,8 @@ fn a_fork_creates_a_child_with_the_parent_lineage_and_mutation() {
         .unwrap();
 
     let view = study.view().unwrap();
-    let parent = view.get(crate::id::TrialNumber::new(0)).unwrap();
-    let child = view.get(crate::id::TrialNumber::new(1)).unwrap();
+    let parent = view.get(TrialNumber::new(0)).unwrap();
+    let child = view.get(TrialNumber::new(1)).unwrap();
 
     // The lineage is recorded and readable: the child points at its parent.
     assert_eq!(

@@ -19,6 +19,7 @@ use crate::attrs::UserAttrs;
 use crate::clock::{Clock, ManualClock};
 use crate::id::{StudyId, TrialId, TrialNumber, WorkerId};
 use crate::space::{Assignment, Distribution, ParamValue};
+use crate::storage;
 use crate::storage::lifecycle::{
     ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest, RenewRequest,
     ReservationOutcome, ReserveAndCreateRequest, TerminalOutcome, TerminalRequest,
@@ -46,14 +47,14 @@ struct CapturedMetric {
     value: Option<u64>,
 }
 
-impl tracing::field::Visit for CapturedMetric {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+impl Visit for CapturedMetric {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         if field.name() == "value" {
             self.value = format!("{value:?}").parse().ok();
         }
     }
 
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+    fn record_str(&mut self, field: &Field, value: &str) {
         match field.name() {
             "metric" => self.metric = value.to_owned(),
             "outcome" => self.outcome = value.to_owned(),
@@ -61,7 +62,7 @@ impl tracing::field::Visit for CapturedMetric {
         }
     }
 
-    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+    fn record_u64(&mut self, field: &Field, value: u64) {
         if field.name() == "value" {
             self.value = Some(value);
         }
@@ -78,13 +79,13 @@ impl tracing::Subscriber for MetricCapture {
         metadata.target() == METRICS_TARGET
     }
 
-    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
+    fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
     }
 
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record(&self, _span: &span::Id, _values: &Record<'_>) {}
 
-    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
 
     fn event(&self, event: &tracing::Event<'_>) {
         let mut captured = CapturedMetric::default();
@@ -95,15 +96,15 @@ impl tracing::Subscriber for MetricCapture {
             .push(captured);
     }
 
-    fn enter(&self, _span: &tracing::span::Id) {}
+    fn enter(&self, _span: &span::Id) {}
 
-    fn exit(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &span::Id) {}
 }
 
 fn capture_metrics(f: impl FnOnce()) -> Vec<CapturedMetric> {
-    crate::telemetry::tests::open_global_gates();
+    tests::open_global_gates();
     let events = Arc::new(Mutex::new(Vec::new()));
-    tracing::subscriber::with_default(
+    subscriber::with_default(
         MetricCapture {
             events: Arc::clone(&events),
         },
@@ -119,7 +120,31 @@ fn capture_metrics(f: impl FnOnce()) -> Vec<CapturedMetric> {
 // a self-cleaning temp directory
 // =========================================================================
 
+use crate::clock::SystemClock;
+use crate::error;
+use crate::pareto::constraint;
+use crate::storage::{FinalizationAcquireRequest, ReplacementOutcome, SyncPage, TrialOwnerToken};
+use crate::study::runtime;
+use crate::telemetry::tests;
 pub(super) use crate::test_support::TempDir;
+use crate::trial::TrialDelta;
+use std::cell::RefCell;
+#[cfg(unix)]
+use std::ffi::OsString;
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::fs::Permissions;
+#[cfg(unix)]
+use std::os::unix;
+use std::process::Command;
+use std::rc::Rc;
+use std::sync::atomic::AtomicU64;
+use std::sync::{OnceLock, atomic};
+use std::time::SystemTime;
+use std::{env, fmt, fs, io, process, thread, time};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Record};
+use tracing::{span, subscriber};
 
 /// Creates a fresh temp directory whose name carries `journal-<tag>`.
 pub(super) fn temp_dir(tag: &str) -> TempDir {
@@ -147,12 +172,11 @@ const CONFORMANCE_PREFIX: &str = "atune-journal-conformance";
 /// bounds a run at one directory; sweeping stale siblings when that root is
 /// created bounds the history at one, which is the part that actually mattered.
 fn conformance_root() -> &'static Path {
-    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
         sweep_stale_conformance_dirs();
-        let path =
-            std::env::temp_dir().join(format!("{CONFORMANCE_PREFIX}-{}", std::process::id()));
-        std::fs::create_dir_all(&path).expect("create the conformance root");
+        let path = env::temp_dir().join(format!("{CONFORMANCE_PREFIX}-{}", process::id()));
+        fs::create_dir_all(&path).expect("create the conformance root");
         path
     })
 }
@@ -165,13 +189,14 @@ fn conformance_root() -> &'static Path {
 /// ignored, because a tidy-up must never be able to fail a test.
 fn sweep_stale_conformance_dirs() {
     /// Older than this and no run can still be using it.
-    const STALE: std::time::Duration = std::time::Duration::from_mins(10);
+    const STALE: time::Duration = time::Duration::from_mins(10);
 
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+    let Ok(entries) = fs::read_dir(env::temp_dir()) else {
         return;
     };
-    let now = std::time::SystemTime::now();
-    for entry in entries.flatten() {
+    let now = SystemTime::now();
+    let readable_entries = entries.flatten();
+    for entry in readable_entries {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         if !name.starts_with(CONFORMANCE_PREFIX) || !entry.file_type().is_ok_and(|k| k.is_dir()) {
@@ -184,7 +209,7 @@ fn sweep_stale_conformance_dirs() {
             .and_then(|when| now.duration_since(when).ok())
             .is_some_and(|age| age > STALE);
         if stale {
-            let _ = std::fs::remove_dir_all(entry.path());
+            let _ = fs::remove_dir_all(entry.path());
         }
     }
 }
@@ -213,7 +238,7 @@ fn journal_with(
 /// Captures every entry below `root`, including side-file contents.
 fn directory_snapshot(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
     fn visit(root: &Path, directory: &Path, entries: &mut Vec<(PathBuf, Option<Vec<u8>>)>) {
-        for entry in std::fs::read_dir(directory).unwrap() {
+        for entry in fs::read_dir(directory).unwrap() {
             let entry = entry.unwrap();
             let path = entry.path();
             let relative = path.strip_prefix(root).unwrap().to_path_buf();
@@ -222,7 +247,7 @@ fn directory_snapshot(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
                 entries.push((relative, None));
                 visit(root, &path, entries);
             } else {
-                entries.push((relative, Some(std::fs::read(path).unwrap())));
+                entries.push((relative, Some(fs::read(path).unwrap())));
             }
         }
     }
@@ -290,13 +315,13 @@ mod location_conformance {
 #[test]
 fn the_aggregate_conformance_runner_is_green() {
     let root = conformance_root();
-    let counter = std::sync::atomic::AtomicU64::new(0);
+    let counter = AtomicU64::new(0);
     let factory = || {
-        let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let n = counter.fetch_add(1, atomic::Ordering::Relaxed);
         Box::new(JournalStorage::try_new(root.join(format!("agg-{n}.jsonl"))).unwrap())
             as Box<dyn Storage>
     };
-    crate::storage::conformance::run_all(&factory);
+    storage::conformance::run_all(&factory);
 }
 
 /// The conformance factories must leave **one** directory per run, not one per
@@ -315,8 +340,8 @@ fn the_conformance_factories_leave_at_most_one_directory_behind() {
         drop(JournalStorage::try_new(path).expect("open a fresh journal"));
     }
 
-    let mine = format!("{CONFORMANCE_PREFIX}-{}", std::process::id());
-    let count = std::fs::read_dir(std::env::temp_dir())
+    let mine = format!("{CONFORMANCE_PREFIX}-{}", process::id());
+    let count = fs::read_dir(env::temp_dir())
         .expect("read the temp directory")
         .flatten()
         .filter(|entry| {
@@ -477,7 +502,7 @@ fn lifecycle_metadata_replays_through_snapshot_and_stale_tokens_are_fenced() {
             .renew(RenewRequest::new(first, 202))
             .unwrap();
         assert_eq!(renewed.heartbeat_seq(), 2);
-        let constraint_scope = crate::pareto::constraint::constraint_scope(study, trial);
+        let constraint_scope = constraint::constraint_scope(study, trial);
         storage
             .trial_lifecycle()
             .unwrap()
@@ -526,7 +551,7 @@ fn lifecycle_metadata_replays_through_snapshot_and_stale_tokens_are_fenced() {
             .data,
         serde_json::json!({"step": 1})
     );
-    let constraint_scope = crate::pareto::constraint::constraint_scope(study, trial);
+    let constraint_scope = constraint::constraint_scope(study, trial);
     assert_eq!(
         resumed
             .get_state(constraint_scope.clone())
@@ -551,7 +576,7 @@ fn lifecycle_metadata_replays_through_snapshot_and_stale_tokens_are_fenced() {
                     arity: 3,
                 },
             )),
-        Err(crate::error::Error::Conflict(_))
+        Err(error::Error::Conflict(_))
     ));
     assert!(matches!(
         resumed
@@ -564,7 +589,7 @@ fn lifecycle_metadata_replays_through_snapshot_and_stale_tokens_are_fenced() {
                     blob: StateBlob::new("bypass", 1, serde_json::json!({"values": [9.0, 9.0]}),),
                 },
             )),
-        Err(crate::error::Error::Conflict(_))
+        Err(error::Error::Conflict(_))
     ));
 
     resumed
@@ -588,7 +613,7 @@ fn lifecycle_metadata_replays_through_snapshot_and_stale_tokens_are_fenced() {
             .trial_lifecycle()
             .unwrap()
             .renew(RenewRequest::new(first, 404)),
-        Err(crate::error::Error::LeaseLost)
+        Err(error::Error::LeaseLost)
     ));
     assert!(matches!(
         resumed
@@ -601,7 +626,7 @@ fn lifecycle_metadata_replays_through_snapshot_and_stale_tokens_are_fenced() {
                     values: vec![0.5],
                 },
             )),
-        Err(crate::error::Error::LeaseLost)
+        Err(error::Error::LeaseLost)
     ));
     assert!(matches!(
         resumed
@@ -611,7 +636,7 @@ fn lifecycle_metadata_replays_through_snapshot_and_stale_tokens_are_fenced() {
                 first,
                 TerminalOutcome::Complete(vec![0.5]),
             )),
-        Err(crate::error::Error::LeaseLost)
+        Err(error::Error::LeaseLost)
     ));
     assert_eq!(resumed.ops().unwrap(), before_stale);
     assert_eq!(resumed.get_trial(trial).unwrap().state, TrialState::Running);
@@ -670,7 +695,7 @@ fn atomic_import_under_a_tight_records_cap_refuses_with_the_typed_limit() {
         let path = dir.join("study.jsonl");
         let options = JournalOptions::new().snapshot_every(None).max_records(cap);
         let storage = JournalStorage::try_new_with_options(&path, options).unwrap();
-        let before = std::fs::read(&path).unwrap();
+        let before = fs::read(&path).unwrap();
         match storage.atomic_import().unwrap().import_batch(&batch) {
             Ok(_) => {
                 assert!(cap > 1, "a one-record cap cannot hold a study and a trial");
@@ -681,12 +706,12 @@ fn atomic_import_under_a_tight_records_cap_refuses_with_the_typed_limit() {
                 assert!(
                     matches!(
                         &error,
-                        crate::error::Error::ResourceLimit { resource, limit }
+                        error::Error::ResourceLimit { resource, limit }
                             if resource == "journal records" && *limit == cap
                     ),
                     "cap {cap}: {error}"
                 );
-                assert_eq!(std::fs::read(&path).unwrap(), before, "cap {cap}");
+                assert_eq!(fs::read(&path).unwrap(), before, "cap {cap}");
                 assert!(storage.list_studies().unwrap().is_empty(), "cap {cap}");
                 refused.push(cap);
             }
@@ -709,7 +734,7 @@ fn atomic_import_publishes_once_and_rolls_back_shadow_failures() {
     let storage = JournalStorage::try_new_with_options(&path, options.clone()).unwrap();
     let existing = storage.create_study(StudyConfig::new("existing")).unwrap();
     let existing_trial = storage.create_trial(existing, None).unwrap();
-    let before = std::fs::read(&path).unwrap();
+    let before = fs::read(&path).unwrap();
 
     let too_large = ImportBatch {
         studies: vec![ImportStudy {
@@ -726,12 +751,12 @@ fn atomic_import_publishes_once_and_rolls_back_shadow_failures() {
         .unwrap()
         .import_batch(&too_large)
         .unwrap_err();
-    assert!(matches!(error, crate::error::Error::ResourceLimit { .. }));
-    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(matches!(error, error::Error::ResourceLimit { .. }));
+    assert_eq!(fs::read(&path).unwrap(), before);
     assert_eq!(storage.list_studies().unwrap().len(), 1);
     assert_eq!(storage.study_config(existing).unwrap().name(), "existing");
     assert!(
-        !std::fs::read_dir(dir.path())
+        !fs::read_dir(dir.path())
             .unwrap()
             .flatten()
             .any(|entry| entry.file_name().to_string_lossy().contains(".import-"))
@@ -783,14 +808,14 @@ fn atomic_import_publishes_once_and_rolls_back_shadow_failures() {
 /// Leaves what a process killed mid-import leaves: the private shadow
 /// directory with its journal copy, extents, snapshot and released lock.
 fn plant_killed_import_shadow(directory: &Path, journal: &[u8]) {
-    std::fs::create_dir(directory).unwrap();
+    fs::create_dir(directory).unwrap();
     let shadow = directory.join("journal.jsonl");
-    std::fs::write(&shadow, journal).unwrap();
+    fs::write(&shadow, journal).unwrap();
     let extents = super::sibling(&shadow, ".d");
-    std::fs::create_dir(&extents).unwrap();
-    std::fs::write(extents.join("extent"), b"copied records").unwrap();
-    std::fs::write(super::sibling(&shadow, ".snapshot"), b"{}").unwrap();
-    std::fs::create_dir(super::sibling(&shadow, ".lock")).unwrap();
+    fs::create_dir(&extents).unwrap();
+    fs::write(extents.join("extent"), b"copied records").unwrap();
+    fs::write(super::sibling(&shadow, ".snapshot"), b"{}").unwrap();
+    fs::create_dir(super::sibling(&shadow, ".lock")).unwrap();
 }
 
 /// the open after a killed import removes the shadow it left.
@@ -802,13 +827,13 @@ fn opening_removes_the_shadow_a_killed_import_left() {
     let study = storage.create_study(StudyConfig::new("kept")).unwrap();
     drop(storage);
     let shadow = super::sibling(&path, ".import-7");
-    plant_killed_import_shadow(&shadow, &std::fs::read(&path).unwrap());
+    plant_killed_import_shadow(&shadow, &fs::read(&path).unwrap());
 
     let reopened = JournalStorage::try_new(&path).unwrap();
 
     assert_eq!(
-        std::fs::symlink_metadata(&shadow).unwrap_err().kind(),
-        std::io::ErrorKind::NotFound,
+        fs::symlink_metadata(&shadow).unwrap_err().kind(),
+        io::ErrorKind::NotFound,
         "the abandoned import shadow survived the open"
     );
     assert_eq!(reopened.study_config(study).unwrap().name(), "kept");
@@ -822,7 +847,7 @@ fn opening_keeps_what_no_import_of_this_journal_left() {
     let dir = temp_dir("import-shadow-lookalikes");
     let path = dir.join("study.jsonl");
     drop(JournalStorage::try_new(&path).unwrap());
-    let journal = std::fs::read(&path).unwrap();
+    let journal = fs::read(&path).unwrap();
     let lookalikes = [".import-", ".import-x", ".import-9a"].map(|suffix| {
         let directory = super::sibling(&path, suffix);
         plant_killed_import_shadow(&directory, &journal);
@@ -831,19 +856,20 @@ fn opening_keeps_what_no_import_of_this_journal_left() {
     let other = dir.join("other.jsonl.import-3");
     plant_killed_import_shadow(&other, &journal);
     let file = super::sibling(&path, ".import-6");
-    std::fs::write(&file, b"not a directory").unwrap();
+    fs::write(&file, b"not a directory").unwrap();
     let target = dir.join("linked");
     plant_killed_import_shadow(&target, &journal);
     let link = super::sibling(&path, ".import-5");
-    std::os::unix::fs::symlink(&target, &link).unwrap();
+    unix::fs::symlink(&target, &link).unwrap();
     let familiar = super::sibling(&path, ".import-8");
     plant_killed_import_shadow(&familiar, &journal);
     let foreign = familiar.join("notes");
-    std::fs::write(&foreign, b"preserve me").unwrap();
+    fs::write(&foreign, b"preserve me").unwrap();
 
     drop(JournalStorage::try_new(&path).unwrap());
 
-    for directory in lookalikes.iter().chain([&other, &target]) {
+    let shadow_directories = lookalikes.iter().chain([&other, &target]);
+    for directory in shadow_directories {
         assert!(
             directory.join("journal.jsonl").exists(),
             "{} is not this journal's shadow",
@@ -852,7 +878,7 @@ fn opening_keeps_what_no_import_of_this_journal_left() {
     }
     assert!(file.is_file(), "a file is never a shadow");
     assert!(
-        std::fs::symlink_metadata(&link).unwrap().is_symlink(),
+        fs::symlink_metadata(&link).unwrap().is_symlink(),
         "a symlink is never followed or removed"
     );
     assert!(!familiar.join("journal.jsonl").exists());
@@ -869,14 +895,14 @@ fn an_alias_import_shadows_and_sweeps_beside_the_resolved_journal() {
     drop(JournalStorage::try_new(&path).unwrap());
     let aliases = temp_dir("alias-import-shadow-link");
     let alias = aliases.join("alias.jsonl");
-    std::os::unix::fs::symlink(&path, &alias).unwrap();
+    unix::fs::symlink(&path, &alias).unwrap();
     let shadow = super::sibling(&path, ".import-2");
-    plant_killed_import_shadow(&shadow, &std::fs::read(&path).unwrap());
+    plant_killed_import_shadow(&shadow, &fs::read(&path).unwrap());
 
     let storage = JournalStorage::try_new(&alias).unwrap();
     assert_eq!(
-        std::fs::symlink_metadata(&shadow).unwrap_err().kind(),
-        std::io::ErrorKind::NotFound,
+        fs::symlink_metadata(&shadow).unwrap_err().kind(),
+        io::ErrorKind::NotFound,
         "the shadow beside the resolved journal survived the open"
     );
     let batch = ImportBatch {
@@ -892,7 +918,7 @@ fn an_alias_import_shadows_and_sweeps_beside_the_resolved_journal() {
         .import_batch(&batch)
         .unwrap();
 
-    assert_eq!(std::fs::read_dir(aliases.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(aliases.path()).unwrap().count(), 1);
     assert_eq!(storage.list_studies().unwrap().len(), 1);
 }
 
@@ -905,11 +931,11 @@ fn an_unwritable_directory_refuses_an_import_shadow() {
 
     let dir = temp_dir("import-shadow-unwritable");
     let sealed = dir.join("sealed");
-    std::fs::create_dir(&sealed).unwrap();
-    std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o500)).unwrap();
+    fs::create_dir(&sealed).unwrap();
+    fs::set_permissions(&sealed, Permissions::from_mode(0o500)).unwrap();
 
     let outcome = super::create_import_shadow(&sealed.join("study.jsonl"));
-    std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&sealed, Permissions::from_mode(0o700)).unwrap();
 
     let Err(error) = outcome else {
         // Privileged users write through the mode; nothing to observe.
@@ -928,7 +954,7 @@ fn an_open_waiting_on_the_lease_keeps_an_import_shadow() {
     let dir = temp_dir("live-import-shadow");
     let path = dir.join("study.jsonl");
     drop(JournalStorage::try_new(&path).unwrap());
-    let clock: Arc<dyn Clock> = Arc::new(crate::clock::SystemClock);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let held = FileLock::acquire(
         &super::sibling(&path, ".lock"),
         WorkerId::new(1),
@@ -938,7 +964,7 @@ fn an_open_waiting_on_the_lease_keeps_an_import_shadow() {
     )
     .unwrap();
     let shadow = super::sibling(&path, ".import-4");
-    plant_killed_import_shadow(&shadow, &std::fs::read(&path).unwrap());
+    plant_killed_import_shadow(&shadow, &fs::read(&path).unwrap());
 
     let error =
         JournalStorage::try_new_with_options(&path, JournalOptions::new().lock_timeout_millis(50))
@@ -966,7 +992,7 @@ fn handles_sharing_a_worker_snapshot_at_once_without_clobbering() {
     handles[0].create_study(StudyConfig::new("shared")).unwrap();
     let barrier = Barrier::new(HANDLES);
 
-    let failures: Vec<String> = std::thread::scope(|scope| {
+    let failures: Vec<String> = thread::scope(|scope| {
         let workers: Vec<_> = handles
             .iter()
             .map(|handle| {
@@ -994,7 +1020,7 @@ fn handles_sharing_a_worker_snapshot_at_once_without_clobbering() {
         HANDLES * ROUNDS,
         failures.first()
     );
-    let staging_left = std::fs::read_dir(dir.path())
+    let staging_left = fs::read_dir(dir.path())
         .unwrap()
         .flatten()
         .any(|entry| entry.file_name().to_string_lossy().contains(".tmp."));
@@ -1008,12 +1034,12 @@ fn import_shadow_is_private_before_journal_copy() {
 
     let dir = temp_dir("import-shadow-permissions");
     let source = dir.join("study.jsonl");
-    std::fs::write(&source, b"secret journal").unwrap();
-    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&source, b"secret journal").unwrap();
+    fs::set_permissions(&source, Permissions::from_mode(0o600)).unwrap();
 
     let (shadow_dir, shadow, file) = super::create_import_shadow(&source).unwrap();
-    std::fs::write(&shadow, b"secret journal").unwrap();
-    let mode = std::fs::metadata(&shadow_dir).unwrap().permissions().mode() & 0o777;
+    fs::write(&shadow, b"secret journal").unwrap();
+    let mode = fs::metadata(&shadow_dir).unwrap().permissions().mode() & 0o777;
     let clock = Arc::new(ManualClock::new(1_000));
     let lock_path = super::sibling(&shadow, ".lock");
     let lock = FileLock::acquire(
@@ -1031,7 +1057,7 @@ fn import_shadow_is_private_before_journal_copy() {
     );
     drop(lock);
     let foreign = shadow_dir.join(".unfamiliar-sidecar");
-    std::fs::write(&foreign, b"preserve me").unwrap();
+    fs::write(&foreign, b"preserve me").unwrap();
     drop(file);
     super::cleanup_import_shadow(&shadow_dir, &shadow);
     assert_eq!(
@@ -1039,7 +1065,7 @@ fn import_shadow_is_private_before_journal_copy() {
         "shadow directory must not expose copied journal data"
     );
     assert!(foreign.exists(), "unfamiliar sidecars must be preserved");
-    std::fs::remove_file(foreign).unwrap();
+    fs::remove_file(foreign).unwrap();
 }
 
 #[test]
@@ -1072,7 +1098,7 @@ fn finalization_claim_replays_and_fences_canonical_writes() {
         .unwrap();
 
     let owner = lifecycle
-        .acquire_finalization(crate::storage::FinalizationAcquireRequest::new(study))
+        .acquire_finalization(FinalizationAcquireRequest::new(study))
         .unwrap();
     assert!(lifecycle.observe_finalization(study).unwrap().held());
     let reopened_held =
@@ -1090,7 +1116,7 @@ fn finalization_claim_replays_and_fences_canonical_writes() {
             Scope::Sampler(study),
             StateBlob::new("sampler", 1, serde_json::json!({}))
         ),
-        Err(crate::error::Error::LeaseLost)
+        Err(error::Error::LeaseLost)
     ));
     drop(reopened_held);
     assert!(matches!(
@@ -1098,7 +1124,7 @@ fn finalization_claim_replays_and_fences_canonical_writes() {
             Scope::Sampler(study),
             StateBlob::new("sampler", 1, serde_json::json!({}))
         ),
-        Err(crate::error::Error::LeaseLost)
+        Err(error::Error::LeaseLost)
     ));
 
     let intent = FinalizationIntent::new()
@@ -1113,7 +1139,7 @@ fn finalization_claim_replays_and_fences_canonical_writes() {
         .unwrap();
     assert!(matches!(
         lifecycle.advance_outbox(OutboxAdvanceRequest::new(key, OutboxPhase::Initial)),
-        Err(crate::error::Error::LeaseLost)
+        Err(error::Error::LeaseLost)
     ));
     assert_eq!(
         lifecycle
@@ -1224,7 +1250,7 @@ fn outbox_replay_preserves_phases_effects_and_finalized_state() {
             .create_replacement(OutboxEffectKey::new(key, 9))
             .unwrap();
         let replacement = match replacement {
-            crate::storage::ReplacementOutcome::Created(reservation) => reservation.trial_id(),
+            ReplacementOutcome::Created(reservation) => reservation.trial_id(),
             other => panic!("unexpected replacement outcome: {other:?}"),
         };
         assert_eq!(
@@ -1430,7 +1456,7 @@ fn bounded_outbox_pages_keep_terminal_order_horizon_and_reopen_cursor() {
             OutboxPageRequest::new(other_study, 1, DEFAULT_OUTBOX_PAGE_MAX_BYTES,)
                 .with_after(cursor)
         ),
-        Err(crate::error::Error::Conflict(_))
+        Err(error::Error::Conflict(_))
     ));
 }
 
@@ -1466,7 +1492,7 @@ fn bounded_outbox_page_counts_encoded_bytes_before_clone() {
     assert!(encoded > 0);
     assert!(matches!(
         lifecycle.list_outbox_page(OutboxPageRequest::new(study, 1, encoded - 1)),
-        Err(crate::error::Error::ResourceLimit { resource, limit })
+        Err(error::Error::ResourceLimit { resource, limit })
             if resource == "outbox record bytes" && limit == encoded - 1
     ));
     let page = lifecycle
@@ -1546,7 +1572,7 @@ fn pause_with_state_replays_both_seams_and_releases_the_owner() {
     );
     assert!(matches!(
         lifecycle.renew(RenewRequest::new(token, 11)),
-        Err(crate::error::Error::LeaseLost)
+        Err(error::Error::LeaseLost)
     ));
 }
 
@@ -1602,7 +1628,7 @@ fn read_only_rejects_storage_and_snapshot_mutations_without_touching_files() {
         .expect_err("read-only create_trial must fail");
     assert!(matches!(
         error,
-        crate::error::Error::Storage(message) if message.contains("read-only")
+        error::Error::Storage(message) if message.contains("read-only")
     ));
     assert_eq!(directory_snapshot(dir.path()), before);
 
@@ -1613,7 +1639,7 @@ fn read_only_rejects_storage_and_snapshot_mutations_without_touching_files() {
         .expect_err("read-only lifecycle mutation must fail");
     assert!(matches!(
         error,
-        crate::error::Error::Storage(message) if message.contains("read-only")
+        error::Error::Storage(message) if message.contains("read-only")
     ));
     assert_eq!(directory_snapshot(dir.path()), before);
 
@@ -1622,7 +1648,7 @@ fn read_only_rejects_storage_and_snapshot_mutations_without_touching_files() {
         .expect_err("read-only fail_over_stale must fail");
     assert!(matches!(
         error,
-        crate::error::Error::Storage(message) if message.contains("read-only")
+        error::Error::Storage(message) if message.contains("read-only")
     ));
     assert_eq!(directory_snapshot(dir.path()), before);
 
@@ -1631,7 +1657,7 @@ fn read_only_rejects_storage_and_snapshot_mutations_without_touching_files() {
         .expect_err("read-only snapshot must fail");
     assert!(matches!(
         error,
-        crate::error::Error::Storage(message) if message.contains("read-only")
+        error::Error::Storage(message) if message.contains("read-only")
     ));
     assert_eq!(directory_snapshot(dir.path()), before);
 }
@@ -1645,10 +1671,7 @@ fn read_only_rejects_storage_and_snapshot_mutations_without_touching_files() {
 fn corrupt_tail(path: &Path, garbage: &[u8]) {
     use std::io::Write as _;
     let data_path = super::test_support::tip_path(path);
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(data_path)
-        .unwrap();
+    let mut file = OpenOptions::new().append(true).open(data_path).unwrap();
     file.write_all(garbage).unwrap();
     file.flush().unwrap();
 }
@@ -1665,10 +1688,10 @@ fn a_torn_final_record_is_discarded_and_repaired() {
     };
 
     let data_path = super::test_support::tip_path(&path);
-    let before = std::fs::read(&data_path).unwrap();
+    let before = fs::read(&data_path).unwrap();
     // A worker died halfway through serializing the next record.
     corrupt_tail(&path, br#"{"record":"op","seq":9,"worker":0,"at_mil"#);
-    assert!(std::fs::metadata(&data_path).unwrap().len() > before.len() as u64);
+    assert!(fs::metadata(&data_path).unwrap().len() > before.len() as u64);
 
     // Opening does not choke on the stump; it replays the good prefix.
     let resumed = JournalStorage::try_new(&path).unwrap();
@@ -1680,7 +1703,7 @@ fn a_torn_final_record_is_discarded_and_repaired() {
     assert_eq!(second.number.get(), 1);
     drop(resumed);
     // The orphan tail stays untouched. The resumed writer uses its own file.
-    assert_eq!(&std::fs::read(&data_path).unwrap()[..before.len()], before);
+    assert_eq!(&fs::read(&data_path).unwrap()[..before.len()], before);
     assert_ne!(super::test_support::tip_path(&path), data_path);
 
     // And it all replays cleanly one more time.
@@ -1712,10 +1735,9 @@ fn a_torn_record_before_a_snapshot_boundary_still_recovers() {
 /// Rewrites one metadata field in a snapshot without changing its state or
 /// journal identity.
 fn rewrite_snapshot(path: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
-    let mut snapshot: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let mut snapshot: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     edit(&mut snapshot);
-    std::fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
 }
 
 #[test]
@@ -1781,7 +1803,7 @@ fn a_corrupt_snapshot_falls_back_to_a_full_replay() {
     };
     assert!(snapshot_path.exists());
     // Clobber the optimization; the log is untouched.
-    std::fs::write(&snapshot_path, b"this is not a snapshot").unwrap();
+    fs::write(&snapshot_path, b"this is not a snapshot").unwrap();
 
     let resumed = JournalStorage::try_new(&path).unwrap();
     assert_eq!(resumed.get_trial(trial).unwrap().state, TrialState::Waiting);
@@ -1799,8 +1821,8 @@ fn a_failed_snapshot_waits_a_full_interval_before_retrying() {
     let path = dir.join("study.jsonl");
     let snapshot_path = dir.join("study.jsonl.snapshot");
     // A non-empty directory at the published name fails the final rename.
-    std::fs::create_dir(&snapshot_path).unwrap();
-    std::fs::write(snapshot_path.join("blocker"), b"x").unwrap();
+    fs::create_dir(&snapshot_path).unwrap();
+    fs::write(snapshot_path.join("blocker"), b"x").unwrap();
     let storage = JournalStorage::try_new_with_options(
         &path,
         JournalOptions::new().snapshot_every(Some(EVERY)),
@@ -1811,7 +1833,7 @@ fn a_failed_snapshot_waits_a_full_interval_before_retrying() {
         storage.create_trial(study, None).unwrap();
     }
     let failed_at = storage.ops().unwrap();
-    std::fs::remove_dir_all(&snapshot_path).unwrap();
+    fs::remove_dir_all(&snapshot_path).unwrap();
 
     loop {
         storage.create_trial(study, None).unwrap();
@@ -1860,7 +1882,7 @@ fn a_compaction_by_another_handle_restarts_the_snapshot_interval() {
             .unwrap();
     compactor.compact().unwrap();
     drop(compactor);
-    std::fs::remove_file(&snapshot_path).unwrap();
+    fs::remove_file(&snapshot_path).unwrap();
 
     loop {
         snapshotting.create_trial(study, None).unwrap();
@@ -1903,7 +1925,7 @@ fn a_state_with_more_entries_than_records_still_snapshots_compacts_and_reopens()
     let ops = storage.ops().unwrap();
     assert!(ops < RECORDS as u64);
     let snapshot: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
     assert_eq!(
         snapshot["ops"].as_u64(),
         Some(ops),
@@ -1953,7 +1975,7 @@ fn a_snapshot_with_falsified_ops_cannot_reuse_a_sequence_number() {
         let study = storage.create_study(StudyConfig::new("stale-ops")).unwrap();
         storage.create_trial(study, None).unwrap();
         let snapshot: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
+            serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
         (
             study,
             snapshot["ops"].as_u64().unwrap(),
@@ -1965,7 +1987,7 @@ fn a_snapshot_with_falsified_ops_cannot_reuse_a_sequence_number() {
         snapshot["ops"] = serde_json::json!(snapshot_ops - 1);
     });
     let tampered: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
     assert_eq!(tampered["byte_offset"].as_u64(), Some(snapshot_offset));
 
     // The stale metadata must be rejected before this append can reuse the
@@ -1977,7 +1999,7 @@ fn a_snapshot_with_falsified_ops_cannot_reuse_a_sequence_number() {
 
     // Force an authoritative full replay: a duplicate sequence would make
     // this open fail, which is the corruption the regression prevents.
-    std::fs::remove_file(&snapshot_path).unwrap();
+    fs::remove_file(&snapshot_path).unwrap();
     let replayed = JournalStorage::try_new(&path).unwrap();
     assert_eq!(replayed.ops().unwrap(), snapshot_ops + 1);
     assert_eq!(replayed.get_trial(next.id).unwrap().number.get(), 1);
@@ -1998,7 +2020,7 @@ fn a_snapshot_offset_moved_to_another_valid_boundary_is_rejected() {
             .unwrap();
         storage.snapshot().unwrap();
         let snapshot: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
+            serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
         let trial = storage.create_trial(study, None).unwrap().id;
         (
             study,
@@ -2067,7 +2089,7 @@ fn a_snapshot_from_a_different_journal_is_ignored() {
         storage.create_study(StudyConfig::new("other")).unwrap();
     }
     // …and drop it next to a different one.
-    std::fs::copy(alien.join("study.jsonl.snapshot"), &snapshot_path).unwrap();
+    fs::copy(alien.join("study.jsonl.snapshot"), &snapshot_path).unwrap();
 
     let storage = JournalStorage::try_new(&path).unwrap();
     // The alien snapshot's study must not leak in.
@@ -2290,7 +2312,7 @@ fn an_unchanged_claimed_lease_is_failed_after_the_local_grace() {
 fn a_newer_format_version_is_refused() {
     let dir = temp_dir("newer-format");
     let path = dir.join("study.jsonl");
-    std::fs::write(
+    fs::write(
         &path,
         b"{\"record\":\"header\",\"format\":999,\"atune\":\"99.0.0\",\"created_at_millis\":0,\"created_by\":0}\n",
     )
@@ -2303,7 +2325,7 @@ fn a_newer_format_version_is_refused() {
 fn a_first_line_that_is_not_a_header_is_refused() {
     let dir = temp_dir("no-header");
     let path = dir.join("study.jsonl");
-    std::fs::write(
+    fs::write(
         &path,
         b"{\"record\":\"op\",\"seq\":1,\"worker\":0,\"at_millis\":0,\"op\":{\"kind\":\"heartbeat\",\"trial\":0,\"at_millis\":0}}\n",
     )
@@ -2322,11 +2344,8 @@ fn a_sequence_gap_is_refused() {
     }
     // Keep the legacy gap regression: v6 has a separate committed-extent test.
     super::test_support::write_legacy(&path);
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .unwrap();
-    std::io::Write::write_all(&mut file,
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    io::Write::write_all(&mut file,
         b"{\"record\":\"op\",\"seq\":99,\"worker\":0,\"at_millis\":0,\"op\":{\"kind\":\"heartbeat\",\"trial\":0,\"at_millis\":0}}\n",
     ).unwrap();
     let err = JournalStorage::try_new(&path).unwrap_err();
@@ -2356,7 +2375,7 @@ fn legacy_catch_up_keeps_the_records_it_applied_before_a_failing_one() {
         assert!(String::from_utf8_lossy(line).contains("\"kind\":\"create-trial\""));
     }
     let base = base.concat();
-    std::fs::write(&path, &base).unwrap();
+    fs::write(&path, &base).unwrap();
     let reader = JournalStorage::try_new_read_only(&path).unwrap();
     let base_ops = reader.ops().unwrap();
 
@@ -2364,7 +2383,7 @@ fn legacy_catch_up_keeps_the_records_it_applied_before_a_failing_one() {
     // expose before another writer's bytes arrive.
     let mut zeroed = vec![0_u8; late.len() - 1];
     zeroed.push(b'\n');
-    std::fs::write(&path, [base.as_slice(), valid, &zeroed].concat()).unwrap();
+    fs::write(&path, [base.as_slice(), valid, &zeroed].concat()).unwrap();
     let corrupt_at = format!("bad record at byte {}", base.len() + valid.len());
     let err = reader.ops().unwrap_err();
     assert!(err.to_string().contains(&corrupt_at), "{err}");
@@ -2384,7 +2403,7 @@ fn legacy_catch_up_keeps_the_records_it_applied_before_a_failing_one() {
 
     // Once the real bytes arrive, the reader continues without duplicating
     // or rejecting the already-applied trial.
-    std::fs::write(&path, [base.as_slice(), valid, late].concat()).unwrap();
+    fs::write(&path, [base.as_slice(), valid, late].concat()).unwrap();
     assert_eq!(reader.ops().unwrap(), base_ops + 2);
     let (trials, _) = reader.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(trials.len(), 3);
@@ -2500,7 +2519,7 @@ fn deterministic_ab_takeover_fences_a_staged_append() {
     // A: validation and staging succeed while the old generation is current.
     log.stage_append(&record, Durability::Record, &old).unwrap();
     old.assert_current().unwrap();
-    let before = std::fs::read(&path).unwrap();
+    let before = fs::read(&path).unwrap();
 
     // Pause A's renewal, then let B prove the old epoch unchanged over the
     // local grace. The successor removes A's nonce-specific ticket.
@@ -2528,14 +2547,14 @@ fn deterministic_ab_takeover_fences_a_staged_append() {
     successor_log
         .append(&successor_record, Durability::Record, &successor)
         .unwrap();
-    let after_successor = std::fs::read(&path).unwrap();
+    let after_successor = fs::read(&path).unwrap();
 
     assert!(matches!(
         log.publish_append(&old),
-        Err(crate::error::Error::LeaseLost)
+        Err(error::Error::LeaseLost)
     ));
     assert_ne!(after_successor, before);
-    assert_eq!(std::fs::read(&path).unwrap(), after_successor);
+    assert_eq!(fs::read(&path).unwrap(), after_successor);
 
     assert_eq!(reader.ops().unwrap(), 2);
     assert_eq!(
@@ -2696,7 +2715,7 @@ fn a_lock_that_cannot_be_taken_times_out_cleanly() {
     let err = storage.create_trial(study, None).unwrap_err();
     assert!(err.to_string().contains("timed out"), "{err}");
     // Remove it and the backend recovers.
-    std::fs::remove_file(&lock_path).unwrap();
+    fs::remove_file(&lock_path).unwrap();
     assert_eq!(storage.create_trial(study, None).unwrap().number.get(), 0);
 }
 
@@ -2742,7 +2761,7 @@ fn staged_bytes_and_canonical_size_match_each_fixed_image() {
     );
     assert_eq!(
         canonical.last().copied(),
-        Some(std::fs::metadata(&path).unwrap().len())
+        Some(fs::metadata(&path).unwrap().len())
     );
 }
 
@@ -2788,18 +2807,18 @@ fn canonical_size_failure_after_publish_is_a_failed_metric() {
     };
     log.stage_append(&record, Durability::Record, &lock)
         .unwrap();
-    let before = std::fs::read(&path).unwrap();
+    let before = fs::read(&path).unwrap();
 
     let events = capture_metrics(|| {
         let error = log.publish_append_with_size(&lock, |_| {
-            Err(crate::error::Error::Storage(
+            Err(error::Error::Storage(
                 "injected canonical-size lookup failure".into(),
             ))
         });
         error.expect("a post-publish observer failure is not a write failure");
     });
 
-    let after = std::fs::read(&path).unwrap();
+    let after = fs::read(&path).unwrap();
     assert_ne!(after, before, "publication happened before size lookup");
     let canonical: Vec<&CapturedMetric> = events
         .iter()
@@ -2946,8 +2965,8 @@ fn takeover_before_head_rename_is_lease_lost() {
         mut log,
         record,
     } = staged_append("takeover-before-head-rename");
-    let successor_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let slot = std::rc::Rc::clone(&successor_slot);
+    let successor_slot = Rc::new(RefCell::new(None));
+    let slot = Rc::clone(&successor_slot);
     let (hook_path, hook_clock, hook_record) = (path.clone(), Arc::clone(&clock), record.clone());
     // The renewer stops first; the successor proves the stale epoch only
     // once the hook advances the clock, after the old owner's lease check.
@@ -2982,7 +3001,7 @@ fn takeover_before_head_rename_is_lease_lost() {
     let result = log.append(&record, Durability::Record, &lock);
 
     assert!(
-        matches!(result, Err(crate::error::Error::LeaseLost)),
+        matches!(result, Err(error::Error::LeaseLost)),
         "a takeover before the rename is a lease loss: {result:?}"
     );
     assert!(successor_slot.borrow().is_some(), "the takeover ran");
@@ -3007,12 +3026,12 @@ fn vanished_ticket_under_a_current_lease_is_outcome_uncertain() {
         ..
     } = staged_append("vanished-ticket-current-lease");
     let ticket = lock.append_ticket_path().to_path_buf();
-    super::log::before_next_head_rename(move || std::fs::remove_file(&ticket).unwrap());
+    super::log::before_next_head_rename(move || fs::remove_file(&ticket).unwrap());
 
     let result = log.append(&record, Durability::Record, &lock);
 
     assert!(
-        matches!(result, Err(crate::error::Error::OutcomeUncertain(_))),
+        matches!(result, Err(error::Error::OutcomeUncertain(_))),
         "an unverifiable rename under a current lease is uncertain: {result:?}"
     );
     lock.assert_current().unwrap();
@@ -3106,32 +3125,29 @@ fn refresh_failure_reconciles_or_reports_a_committed_unknown_publication() {
     };
     log.stage_append(&record, Durability::Record, &lock)
         .unwrap();
-    let before = std::fs::read(&path).unwrap();
+    let before = fs::read(&path).unwrap();
 
     let events = capture_metrics(|| {
         let result = log.publish_append_with_refresh_and_size(
             &lock,
             |_| {
-                Err(crate::error::Error::Storage(
+                Err(error::Error::Storage(
                     "injected first refresh failure".into(),
                 ))
             },
             Log::reconcile,
-            |_| Ok(std::fs::metadata(&path).unwrap().len()),
+            |_| Ok(fs::metadata(&path).unwrap().len()),
         );
         result.expect("a successful reconciliation keeps a committed publication successful");
     });
-    assert_ne!(std::fs::read(&path).unwrap(), before);
+    assert_ne!(fs::read(&path).unwrap(), before);
     let canonical: Vec<&CapturedMetric> = events
         .iter()
         .filter(|event| event.metric == "journal_canonical_size")
         .collect();
     assert_eq!(canonical.len(), 1);
     assert_eq!(canonical[0].outcome, "ok");
-    assert_eq!(
-        canonical[0].value,
-        Some(std::fs::metadata(&path).unwrap().len())
-    );
+    assert_eq!(canonical[0].value, Some(fs::metadata(&path).unwrap().len()));
 
     // A FileLock owns one generation-bound append ticket. The first publish
     // consumed it, so the next append must acquire a fresh lease/ticket just
@@ -3159,17 +3175,13 @@ fn refresh_failure_reconciles_or_reports_a_committed_unknown_publication() {
     };
     log.stage_append(&second, Durability::Record, &lock)
         .unwrap();
-    let before_unknown = std::fs::read(&path).unwrap();
+    let before_unknown = fs::read(&path).unwrap();
     let events = capture_metrics(|| {
         let error = log.publish_append_with_refresh_and_size(
             &lock,
+            |_| Err(error::Error::Storage("injected refresh failure".into())),
             |_| {
-                Err(crate::error::Error::Storage(
-                    "injected refresh failure".into(),
-                ))
-            },
-            |_| {
-                Err(crate::error::Error::Storage(
+                Err(error::Error::Storage(
                     "injected reconciliation failure".into(),
                 ))
             },
@@ -3180,7 +3192,7 @@ fn refresh_failure_reconciles_or_reports_a_committed_unknown_publication() {
         assert!(message.contains("publication committed"), "{message}");
         assert!(message.contains("reopen before retrying"), "{message}");
     });
-    assert_ne!(std::fs::read(&path).unwrap(), before_unknown);
+    assert_ne!(fs::read(&path).unwrap(), before_unknown);
     let canonical: Vec<&CapturedMetric> = events
         .iter()
         .filter(|event| event.metric == "journal_canonical_size")
@@ -3255,14 +3267,14 @@ fn journal_lease_guard_renews_with_the_real_worker() {
     let gauge = Box::leak(Box::new(ActiveTrialLeaseGauge::new()));
     let mut guard = LeaseGuard::start_with_gauge(
         &storage_dyn,
-        &crate::study::runtime::lease_renewals(&storage_dyn, &clock_dyn),
+        &runtime::lease_renewals(&storage_dyn, &clock_dyn),
         token,
         OperationId::NONE,
         gauge,
     )
     .unwrap();
 
-    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = Instant::now() + time::Duration::from_secs(30);
     while storage
         .trial_lifecycle()
         .unwrap()
@@ -3275,7 +3287,7 @@ fn journal_lease_guard_renews_with_the_real_worker() {
             Instant::now() < deadline,
             "diagnostic timeout: Journal lease worker did not renew"
         );
-        std::thread::yield_now();
+        thread::yield_now();
     }
     guard.stop();
 
@@ -3293,10 +3305,7 @@ fn journal_lease_guard_renews_with_the_real_worker() {
 }
 
 /// Opens a journal at `path` and claims `trials` live trials in one study.
-fn journal_with_live_trials(
-    path: &Path,
-    trials: u64,
-) -> (JournalStorage, Vec<crate::storage::TrialOwnerToken>) {
+fn journal_with_live_trials(path: &Path, trials: u64) -> (JournalStorage, Vec<TrialOwnerToken>) {
     let storage =
         JournalStorage::try_new_with_options(path, JournalOptions::new().snapshot_every(None))
             .unwrap();
@@ -3343,7 +3352,7 @@ fn a_batched_renewal_is_one_locked_durable_write() {
     let path = dir.join("study.jsonl");
     let (storage, tokens) = journal_with_live_trials(&path, 8);
     let lifecycle = storage.trial_lifecycle().unwrap();
-    let stale = crate::storage::TrialOwnerToken::new(
+    let stale = TrialOwnerToken::new(
         tokens[3].trial_id(),
         tokens[3].worker(),
         tokens[3].epoch() + 1,
@@ -3364,10 +3373,7 @@ fn a_batched_renewal_is_one_locked_durable_write() {
     assert_eq!(storage.ops().unwrap(), ops + 7, "one record per renewal");
     for (index, result) in results.iter().enumerate() {
         if index == 3 {
-            assert!(
-                matches!(result, Err(crate::error::Error::LeaseLost)),
-                "{result:?}"
-            );
+            assert!(matches!(result, Err(error::Error::LeaseLost)), "{result:?}");
         } else {
             assert_eq!(result.as_ref().unwrap().heartbeat_seq(), 2);
         }
@@ -3394,7 +3400,7 @@ fn a_refused_batch_writes_nothing_and_a_repeat_writes_again() {
     let path = dir.join("study.jsonl");
     let (storage, tokens) = journal_with_live_trials(&path, 2);
     let lifecycle = storage.trial_lifecycle().unwrap();
-    let stale = crate::storage::TrialOwnerToken::new(
+    let stale = TrialOwnerToken::new(
         tokens[0].trial_id(),
         tokens[0].worker(),
         tokens[0].epoch() + 1,
@@ -3408,7 +3414,7 @@ fn a_refused_batch_writes_nothing_and_a_repeat_writes_again() {
             .unwrap();
     });
     assert_eq!(published, 0, "a refused batch writes nothing");
-    assert!(matches!(refused[..], [Err(crate::error::Error::LeaseLost)]));
+    assert!(matches!(refused[..], [Err(error::Error::LeaseLost)]));
     assert_eq!(storage.ops().unwrap(), ops);
 
     let mut results = Vec::new();
@@ -3452,7 +3458,7 @@ fn a_batch_that_fails_to_apply_writes_nothing_and_rereads() {
 
     super::journal_storage::fail_apply_after(1);
     match lifecycle.renew_batch(&requests) {
-        Err(crate::error::Error::Storage(detail)) => {
+        Err(error::Error::Storage(detail)) => {
             assert!(detail.contains("injected apply failure"), "{detail}");
         }
         other => panic!("an unapplied batch fails the call: {other:?}"),
@@ -3515,7 +3521,7 @@ fn lock_wait_metric_records_success_and_timeout() {
         "terminal timeout is failed even though acquisition was contended"
     );
     assert!(failure[0].value.is_some());
-    std::fs::remove_file(lock_path).unwrap();
+    fs::remove_file(lock_path).unwrap();
 }
 
 /// Child-process entry point for the structural journal metric proof below.
@@ -3528,16 +3534,16 @@ fn lock_wait_metric_records_success_and_timeout() {
 /// successful publication metrics.
 #[test]
 fn journal_metric_child() {
-    let Ok(journal) = std::env::var("ATUNE_JOURNAL_METRIC_PATH") else {
+    let Ok(journal) = env::var("ATUNE_JOURNAL_METRIC_PATH") else {
         return;
     };
-    let attempted = std::env::var("ATUNE_JOURNAL_METRIC_ATTEMPTED").unwrap();
-    let release = std::env::var("ATUNE_JOURNAL_METRIC_RELEASE").unwrap();
-    let output = std::env::var("ATUNE_JOURNAL_METRIC_OUTPUT").unwrap();
+    let attempted = env::var("ATUNE_JOURNAL_METRIC_ATTEMPTED").unwrap();
+    let release = env::var("ATUNE_JOURNAL_METRIC_RELEASE").unwrap();
+    let output = env::var("ATUNE_JOURNAL_METRIC_OUTPUT").unwrap();
 
-    crate::telemetry::tests::open_global_gates();
+    tests::open_global_gates();
     let events = Arc::new(Mutex::new(Vec::new()));
-    tracing::subscriber::with_default(
+    subscriber::with_default(
         MetricCapture {
             events: Arc::clone(&events),
         },
@@ -3551,14 +3557,14 @@ fn journal_metric_child() {
                     .lock_timeout_millis(0),
             );
             let _ = contended.expect_err("parent must hold the append lease");
-            std::fs::write(&attempted, b"attempted").unwrap();
-            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            fs::write(&attempted, b"attempted").unwrap();
+            let deadline = Instant::now() + time::Duration::from_secs(5);
             while !Path::new(&release).exists() {
                 assert!(
                     Instant::now() < deadline,
                     "diagnostic timeout: parent did not release the Journal lease"
                 );
-                std::thread::yield_now();
+                thread::yield_now();
             }
             let storage = JournalStorage::try_new_with_options(
                 &journal,
@@ -3589,7 +3595,7 @@ fn journal_metric_child() {
             );
             lines
         });
-    std::fs::write(output, lines).unwrap();
+    fs::write(output, lines).unwrap();
 }
 
 #[test]
@@ -3611,7 +3617,7 @@ fn spawned_journal_worker_emits_contention_and_publish_metrics() {
         .create_study(StudyConfig::new("spawned-metric-contention"))
         .unwrap();
     assert_eq!(study, StudyId::new(0));
-    let before = std::fs::metadata(&path).unwrap().len();
+    let before = fs::metadata(&path).unwrap().len();
 
     let attempted = dir.join("child-attempted");
     let release = dir.join("child-release");
@@ -3630,7 +3636,7 @@ fn spawned_journal_worker_emits_contention_and_publish_metrics() {
         60_000,
     )
     .unwrap();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut child = Command::new(env::current_exe().unwrap())
         .arg("journal_metric_child")
         .arg("--nocapture")
         .arg("--test-threads=1")
@@ -3641,7 +3647,7 @@ fn spawned_journal_worker_emits_contention_and_publish_metrics() {
         .spawn()
         .unwrap();
 
-    let attempted_deadline = Instant::now() + std::time::Duration::from_secs(5);
+    let attempted_deadline = Instant::now() + time::Duration::from_secs(5);
     loop {
         if attempted.exists() {
             break;
@@ -3653,12 +3659,12 @@ fn spawned_journal_worker_emits_contention_and_publish_metrics() {
             Instant::now() < attempted_deadline,
             "diagnostic timeout: Journal metric child did not report contention"
         );
-        std::thread::yield_now();
+        thread::yield_now();
     }
     drop(held);
-    std::fs::write(&release, b"release").unwrap();
+    fs::write(&release, b"release").unwrap();
 
-    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = Instant::now() + time::Duration::from_secs(5);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
@@ -3667,10 +3673,10 @@ fn spawned_journal_worker_emits_contention_and_publish_metrics() {
             Instant::now() < deadline,
             "diagnostic timeout: Journal metric child did not exit"
         );
-        std::thread::yield_now();
+        thread::yield_now();
     };
     assert!(status.success(), "metric child failed: {status}");
-    let events: Vec<CapturedMetric> = std::fs::read_to_string(output)
+    let events: Vec<CapturedMetric> = fs::read_to_string(output)
         .unwrap()
         .lines()
         .map(|line| {
@@ -3728,7 +3734,7 @@ fn spawned_journal_worker_emits_contention_and_publish_metrics() {
     );
     assert_eq!(
         canonical[0].value,
-        Some(std::fs::metadata(&path).unwrap().len()),
+        Some(fs::metadata(&path).unwrap().len()),
         "canonical-size event matches the published file"
     );
 }
@@ -3747,7 +3753,7 @@ fn default_lock_wait_can_reach_local_reclaim_grace() {
 /// this platform represents a lock.
 #[cfg(unix)]
 fn plant_lock(path: &Path, worker: u64, at_millis: u64) {
-    std::os::unix::fs::symlink(
+    unix::fs::symlink(
         format!("atune-journal-lock worker={worker} at={at_millis}"),
         path,
     )
@@ -3776,20 +3782,20 @@ fn v6_append_writes_one_extent_and_bounded_head_at_small_and_large_history() {
     for history in 0..4097 {
         if history == 0 || history == 4096 {
             let data_path = super::test_support::tip_path(&path);
-            let before = std::fs::read(&data_path).unwrap();
+            let before = fs::read(&data_path).unwrap();
             let events = capture_metrics(|| {
                 storage
                     .set_study_user_attr(study, "fixed", serde_json::json!(7))
                     .unwrap();
             });
-            let after = std::fs::read(&data_path).unwrap();
+            let after = fs::read(&data_path).unwrap();
             assert_eq!(
                 &after[..before.len()],
                 before,
                 "committed bytes must never be rewritten"
             );
             let extent_bytes = after.len() - before.len();
-            let head_bytes = std::fs::metadata(&path).unwrap().len();
+            let head_bytes = fs::metadata(&path).unwrap().len();
             assert!(head_bytes <= 2 * super::extent::METADATA_BYTES as u64);
             let staged = events
                 .iter()
@@ -3820,16 +3826,16 @@ fn v6_failed_partial_extent_rotates_without_rewriting_any_byte() {
             .unwrap();
     let study = storage.create_study(StudyConfig::new("rotate")).unwrap();
     let data_path = super::test_support::tip_path(&path);
-    let before = std::fs::read(&data_path).unwrap();
-    let head = std::fs::read(&path).unwrap();
+    let before = fs::read(&data_path).unwrap();
+    let head = fs::read(&path).unwrap();
     super::extent::fail_next_payload_write();
     let _ = storage
         .create_trial(study, None)
         .expect_err("failed append does not create a trial");
-    let sealed = std::fs::read(&data_path).unwrap();
+    let sealed = fs::read(&data_path).unwrap();
     assert!(sealed.len() > before.len(), "failure leaves a torn extent");
     assert_eq!(&sealed[..before.len()], before);
-    assert_eq!(std::fs::read(&path).unwrap(), head);
+    assert_eq!(fs::read(&path).unwrap(), head);
     let reader = JournalStorage::try_new_read_only(&path).unwrap();
     assert_eq!(
         reader.ops().unwrap(),
@@ -3839,7 +3845,7 @@ fn v6_failed_partial_extent_rotates_without_rewriting_any_byte() {
     let trial = storage.create_trial(study, None).unwrap();
     assert_ne!(super::test_support::tip_path(&path), data_path);
     assert_eq!(
-        std::fs::read(&data_path).unwrap(),
+        fs::read(&data_path).unwrap(),
         sealed,
         "sealed file is never repaired"
     );
@@ -3857,21 +3863,21 @@ fn v6_failed_extent_sync_keeps_head_and_rotates_without_replay() {
         .create_study(StudyConfig::new("sync-failure"))
         .unwrap();
     let data_path = super::test_support::tip_path(&path);
-    let before = std::fs::read(&data_path).unwrap();
-    let head = std::fs::read(&path).unwrap();
+    let before = fs::read(&data_path).unwrap();
+    let head = fs::read(&path).unwrap();
 
     super::extent::fail_next_data_sync();
     let _ = storage
         .create_trial(study, None)
         .expect_err("failed sync does not create a trial");
 
-    let dangling = std::fs::read(&data_path).unwrap();
+    let dangling = fs::read(&data_path).unwrap();
     assert!(
         dangling.len() > before.len(),
         "complete extent remains dangling"
     );
     assert_eq!(&dangling[..before.len()], before);
-    assert_eq!(std::fs::read(&path).unwrap(), head);
+    assert_eq!(fs::read(&path).unwrap(), head);
     let reader = JournalStorage::try_new_read_only(&path).unwrap();
     assert_eq!(reader.ops().unwrap(), 1, "failed append stays unpublished");
     assert_eq!(reader.list_studies().unwrap().len(), 1);
@@ -3883,7 +3889,7 @@ fn v6_failed_extent_sync_keeps_head_and_rotates_without_replay() {
         "retry rotates away from dangling extent"
     );
     assert_eq!(
-        std::fs::read(&data_path).unwrap(),
+        fs::read(&data_path).unwrap(),
         dangling,
         "dangling file survives"
     );
@@ -3906,24 +3912,24 @@ fn v6_missing_short_and_corrupt_committed_extents_are_hard_errors() {
         let reader = JournalStorage::try_new_read_only(&path).unwrap();
         storage.create_trial(study, None).unwrap();
         let data_path = super::test_support::tip_path(&path);
-        let mut bytes = std::fs::read(&data_path).unwrap();
+        let mut bytes = fs::read(&data_path).unwrap();
         match fault {
-            "missing" => std::fs::remove_file(&data_path).unwrap(),
-            "short" => std::fs::write(&data_path, &bytes[..bytes.len() - 1]).unwrap(),
+            "missing" => fs::remove_file(&data_path).unwrap(),
+            "short" => fs::write(&data_path, &bytes[..bytes.len() - 1]).unwrap(),
             _ => {
                 let last = bytes.len() - 2;
                 bytes[last] ^= 1;
-                std::fs::write(&data_path, bytes).unwrap();
+                fs::write(&data_path, bytes).unwrap();
             }
         }
-        assert!(matches!(reader.ops(), Err(crate::error::Error::Storage(_))));
+        assert!(matches!(reader.ops(), Err(error::Error::Storage(_))));
         assert!(matches!(
             JournalStorage::try_new_read_only(&path),
-            Err(crate::error::Error::Storage(_))
+            Err(error::Error::Storage(_))
         ));
         assert!(matches!(
             JournalStorage::try_new(&path),
-            Err(crate::error::Error::Storage(_))
+            Err(error::Error::Storage(_))
         ));
     }
 }
@@ -3935,17 +3941,17 @@ fn v1_through_v5_read_only_stay_legacy_and_writable_migrate_once() {
         let path = dir.join("study.jsonl");
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(format!("tests/goldens/journal_full_study_v{version}.jsonl"));
-        std::fs::copy(fixture, &path).unwrap();
-        let before = std::fs::read(&path).unwrap();
+        fs::copy(fixture, &path).unwrap();
+        let before = fs::read(&path).unwrap();
         let reader = JournalStorage::try_new_read_only(&path).unwrap();
         let ops = reader.ops().unwrap();
         drop(reader);
-        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read(&path).unwrap(), before);
         assert!(!super::test_support::data_dir(&path).exists());
         let writer = JournalStorage::try_new(&path).unwrap();
         assert_eq!(writer.ops().unwrap(), ops);
         assert!(
-            std::fs::read_to_string(&path)
+            fs::read_to_string(&path)
                 .unwrap()
                 .starts_with("{\"record\":\"header\",\"format\":7")
         );
@@ -3957,14 +3963,14 @@ fn v1_through_v5_read_only_stay_legacy_and_writable_migrate_once() {
         );
         assert_eq!(migrated, expected.as_bytes());
         drop(writer);
-        let head = std::fs::read(&path).unwrap();
-        let files = std::fs::read_dir(super::test_support::data_dir(&path))
+        let head = fs::read(&path).unwrap();
+        let files = fs::read_dir(super::test_support::data_dir(&path))
             .unwrap()
             .count();
         drop(JournalStorage::try_new(&path).unwrap());
-        assert_eq!(std::fs::read(&path).unwrap(), head);
+        assert_eq!(fs::read(&path).unwrap(), head);
         assert_eq!(
-            std::fs::read_dir(super::test_support::data_dir(&path))
+            fs::read_dir(super::test_support::data_dir(&path))
                 .unwrap()
                 .count(),
             files
@@ -3978,22 +3984,21 @@ fn v6_reader_revalidates_newer_header_on_every_refresh() {
     let path = dir.join("study.jsonl");
     let storage = JournalStorage::try_new(&path).unwrap();
     let reader = JournalStorage::try_new_read_only(&path).unwrap();
-    let newer =
-        std::fs::read_to_string(&path)
-            .unwrap()
-            .replacen("\"format\":7", "\"format\":99", 1);
-    std::fs::write(&path, newer).unwrap();
+    let newer = fs::read_to_string(&path)
+        .unwrap()
+        .replacen("\"format\":7", "\"format\":99", 1);
+    fs::write(&path, newer).unwrap();
     assert!(matches!(
         reader.ops(),
-        Err(crate::error::Error::Incompatible { .. })
+        Err(error::Error::Incompatible { .. })
     ));
     assert!(matches!(
         storage.ops(),
-        Err(crate::error::Error::Incompatible { .. })
+        Err(error::Error::Incompatible { .. })
     ));
     assert!(matches!(
         JournalStorage::try_new(&path),
-        Err(crate::error::Error::Incompatible { .. })
+        Err(error::Error::Incompatible { .. })
     ));
 }
 
@@ -4040,7 +4045,7 @@ fn v6_takeover_after_rename_before_refresh_keeps_the_applied_tip_exact() {
         serde_json::from_value(super::test_support::head(old.append_ticket_path())).unwrap();
     let old_data_path =
         super::test_support::data_dir(&path).join(&committed.tip.as_ref().unwrap().file);
-    let old_data = std::fs::read(&old_data_path).unwrap();
+    let old_data = fs::read(&old_data_path).unwrap();
     old.stop_renewer_for_test();
     log.publish_append_with_refresh_and_size(
         &old,
@@ -4071,7 +4076,7 @@ fn v6_takeover_after_rename_before_refresh_keeps_the_applied_tip_exact() {
             log.reconcile()
         },
         Log::reconcile,
-        |_| Ok(std::fs::metadata(&path).unwrap().len()),
+        |_| Ok(fs::metadata(&path).unwrap().len()),
     )
     .unwrap();
     // Match the production append's post-publication bookkeeping, then apply
@@ -4102,7 +4107,7 @@ fn v6_takeover_after_rename_before_refresh_keeps_the_applied_tip_exact() {
     log.append(&third, Durability::Record, &next_lock).unwrap();
     assert_ne!(super::test_support::tip_path(&path), old_data_path);
     assert_eq!(
-        std::fs::read(old_data_path).unwrap(),
+        fs::read(old_data_path).unwrap(),
         old_data,
         "takeover seals the predecessor's data file"
     );
@@ -4115,7 +4120,7 @@ fn v6_empty_head_reopens_at_its_exact_logical_byte_cap() {
     let options = JournalOptions::new().clock(Arc::new(ManualClock::new(0)));
     drop(JournalStorage::try_new_with_options(&path, options.clone()).unwrap());
     let logical = usize::try_from(super::test_support::logical_len(&path)).unwrap();
-    assert!(std::fs::metadata(&path).unwrap().len() > logical as u64);
+    assert!(fs::metadata(&path).unwrap().len() > logical as u64);
     let exact = options.clone().max_journal_bytes(logical);
     drop(JournalStorage::try_new_read_only_with_options(&path, exact.clone()).unwrap());
     drop(JournalStorage::try_new_with_options(&path, exact).unwrap());
@@ -4124,15 +4129,15 @@ fn v6_empty_head_reopens_at_its_exact_logical_byte_cap() {
             &path,
             options.clone().max_journal_bytes(logical - 1)
         ),
-        Err(crate::error::Error::ResourceLimit { .. })
+        Err(error::Error::ResourceLimit { .. })
     ));
     let fresh = dir.join("too-small.jsonl");
     assert!(matches!(
         JournalStorage::try_new_with_options(&fresh, options.max_journal_bytes(logical - 1)),
-        Err(crate::error::Error::ResourceLimit { .. })
+        Err(error::Error::ResourceLimit { .. })
     ));
     assert_eq!(
-        std::fs::metadata(fresh).unwrap().len(),
+        fs::metadata(fresh).unwrap().len(),
         0,
         "refused initial head was never published"
     );
@@ -4145,7 +4150,7 @@ fn v6_preserves_non_utf8_journal_paths() {
     let dir = temp_dir("v6-non-utf8");
     let path = dir
         .path()
-        .join(std::ffi::OsString::from_vec(b"study-\xff.atj".to_vec()));
+        .join(OsString::from_vec(b"study-\xff.atj".to_vec()));
     let storage = JournalStorage::try_new(&path).unwrap();
     let study = storage
         .create_study(StudyConfig::new("opaque-path"))
@@ -4262,7 +4267,7 @@ fn v6_snapshot_resume_keeps_committed_legacy_blank_line_offsets() {
     drop(storage);
     let mut legacy = super::test_support::legacy_bytes(&path);
     legacy.extend(b"\n  \n");
-    std::fs::write(&path, legacy).unwrap();
+    fs::write(&path, legacy).unwrap();
     let migrated =
         JournalStorage::try_new_with_options(&path, JournalOptions::new().snapshot_every(None))
             .unwrap();
@@ -4329,7 +4334,7 @@ fn v6_symlink_source_uses_the_resolved_head_data_and_lease() {
     let alias = dir.join("alias.jsonl");
     let original = JournalStorage::try_new(&path).unwrap();
     let study = original.create_study(StudyConfig::new("alias")).unwrap();
-    std::os::unix::fs::symlink(&path, &alias).unwrap();
+    unix::fs::symlink(&path, &alias).unwrap();
     let reader = JournalStorage::try_new_read_only(&alias).unwrap();
     assert_eq!(reader.path(), alias);
     assert_eq!(reader.study_config(study).unwrap().name(), "alias");
@@ -4339,7 +4344,7 @@ fn v6_symlink_source_uses_the_resolved_head_data_and_lease() {
     let trial = writer.create_trial(study, None).unwrap();
     assert_eq!(original.get_trial(trial.id).unwrap().number.get(), 0);
     assert_eq!(reader.get_trial(trial.id).unwrap().number.get(), 0);
-    assert!(std::fs::symlink_metadata(&alias).unwrap().is_symlink());
+    assert!(fs::symlink_metadata(&alias).unwrap().is_symlink());
     assert!(!super::test_support::data_dir(&alias).exists());
 }
 
@@ -4462,8 +4467,8 @@ fn journal_state_with_trials(trials: u64) -> (super::state::JournalState, StudyI
 fn walk_sync_pages(
     from: Cursor,
     page_size: usize,
-    sync_limited: impl Fn(Cursor, usize) -> crate::storage::SyncPage,
-) -> Vec<crate::storage::SyncPage> {
+    sync_limited: impl Fn(Cursor, usize) -> SyncPage,
+) -> Vec<SyncPage> {
     let mut cursor = from;
     let mut pages = Vec::new();
     loop {
@@ -4488,7 +4493,7 @@ fn walk_sync_pages(
 }
 
 /// The deltas of `pages`, folded in order.
-fn folded(pages: &[crate::storage::SyncPage]) -> Vec<crate::trial::TrialDelta> {
+fn folded(pages: &[SyncPage]) -> Vec<TrialDelta> {
     pages
         .iter()
         .flat_map(|page| page.deltas.iter().cloned())
@@ -4508,7 +4513,8 @@ fn journal_sync_limited_pages_fold_to_one_full_sync() {
     storage.create_trial(other, None).unwrap();
     // Touch trials out of number order, one of them twice, so the feed's
     // sequence order differs from creation order and coalescing is exercised.
-    for (at_millis, index) in (100..).zip([3_usize, 0, 5, 3, 1]) {
+    let heartbeat_times_and_indices = (100..).zip([3_usize, 0, 5, 3, 1]);
+    for (at_millis, index) in heartbeat_times_and_indices {
         storage.heartbeat(trials[index], at_millis).unwrap();
     }
     let (full, head) = storage.sync(study, Cursor::BEGIN).unwrap();
@@ -4553,7 +4559,7 @@ fn journal_sync_limited_pages_fold_to_one_full_sync() {
     assert!(ahead.deltas.is_empty() && !ahead.more && ahead.cursor == future);
     assert!(matches!(
         storage.sync_limited(StudyId::new(99), Cursor::BEGIN, 1),
-        Err(crate::error::Error::NotFound(_))
+        Err(error::Error::NotFound(_))
     ));
 }
 
@@ -4717,7 +4723,7 @@ fn a_snapshot_repeating_a_state_scope_is_refused_as_corrupt() {
         JournalStorage::try_new_read_only(&path).map(drop),
     ] {
         match opened {
-            Err(crate::error::Error::Storage(message)) => {
+            Err(error::Error::Storage(message)) => {
                 assert!(
                     message.contains("repeats state scope") && message.contains(&name),
                     "{message}"
@@ -4790,7 +4796,7 @@ fn a_planted_staging_symlink_is_never_written_through() {
     let dir = temp_dir("snapshot-staging-symlink");
     let path = dir.join("study.jsonl.snapshot");
     let victim = dir.join("victim");
-    std::fs::write(&victim, b"keep").unwrap();
+    fs::write(&victim, b"keep").unwrap();
     let snapshot = Snapshot {
         format: SNAPSHOT_VERSION,
         journal_header: "header".to_owned(),
@@ -4802,25 +4808,22 @@ fn a_planted_staging_symlink_is_never_written_through() {
         state: JournalState::default().to_repr(),
     };
     let staging = super::sibling(&path, ".tmp.3.7.11");
-    std::os::unix::fs::symlink(&victim, &staging).unwrap();
+    unix::fs::symlink(&victim, &staging).unwrap();
     super::snapshot::stage_next_snapshot_under(11);
 
     store_with_limits(&path, &snapshot, JournalLimits::default()).unwrap();
 
     assert_eq!(
-        std::fs::read(&victim).unwrap(),
+        fs::read(&victim).unwrap(),
         b"keep",
         "the target is untouched"
     );
     assert!(
-        std::fs::symlink_metadata(&path)
-            .unwrap()
-            .file_type()
-            .is_file(),
+        fs::symlink_metadata(&path).unwrap().file_type().is_file(),
         "the published snapshot is a regular file, not the planted link"
     );
     assert!(
-        std::fs::symlink_metadata(&staging).is_err(),
+        fs::symlink_metadata(&staging).is_err(),
         "the staging name is gone after the rename"
     );
 }
@@ -4888,7 +4891,7 @@ fn a_read_only_legacy_observer_follows_the_migration_to_v6() {
         let path = dir.join("study.jsonl");
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(format!("tests/goldens/journal_full_study_v{version}.jsonl"));
-        std::fs::copy(fixture, &path).unwrap();
+        fs::copy(fixture, &path).unwrap();
         let observer = JournalStorage::try_new_read_only(&path).unwrap();
         let before = observer.ops().unwrap();
 
@@ -5002,8 +5005,7 @@ fn a_catch_up_whose_extents_a_compaction_collected_follows_it() {
     let dir = temp_dir("compaction-race");
     let path = dir.join("study.jsonl");
     let options = JournalOptions::new().snapshot_every(None);
-    let writer =
-        std::rc::Rc::new(JournalStorage::try_new_with_options(&path, options.clone()).unwrap());
+    let writer = Rc::new(JournalStorage::try_new_with_options(&path, options.clone()).unwrap());
     let study = writer.create_study(StudyConfig::new("race")).unwrap();
     let reader = JournalStorage::try_new_read_only_with_options(&path, options).unwrap();
     writer.create_trial(study, None).unwrap();
@@ -5011,7 +5013,7 @@ fn a_catch_up_whose_extents_a_compaction_collected_follows_it() {
 
     // The reader has read the old head when the writer compacts and deletes
     // the data file that head names, before the reader walks it.
-    let compactor = std::rc::Rc::clone(&writer);
+    let compactor = Rc::clone(&writer);
     super::log::after_next_refresh(move || compactor.compact().unwrap());
     let (deltas, _) = reader.sync(study, Cursor::BEGIN).unwrap();
     assert!(!collected.exists(), "the walk raced a collected data file");
@@ -5029,7 +5031,7 @@ fn a_legacy_reader_follows_a_migration_and_compaction() {
     let path = dir.join("study.jsonl");
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/journal_full_study_v5.jsonl");
-    std::fs::copy(fixture, &path).unwrap();
+    fs::copy(fixture, &path).unwrap();
     let reader = JournalStorage::try_new_read_only(&path).unwrap();
     let study = StudyId::new(0);
     let (before, _) = reader.sync(study, Cursor::BEGIN).unwrap();
@@ -5057,7 +5059,7 @@ fn a_legacy_reader_follows_a_migration_and_compaction() {
 #[test]
 fn compaction_keeps_superseded_data_files_until_its_head_is_synced() {
     let data_files = |path: &Path| {
-        let mut names: Vec<_> = std::fs::read_dir(super::sibling(path, ".d"))
+        let mut names: Vec<_> = fs::read_dir(super::sibling(path, ".d"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
@@ -5129,7 +5131,7 @@ fn a_base_record_anywhere_but_a_compacted_journals_first_record_is_corruption() 
         let path = dir.join(&format!("forged-{}.jsonl", stream.len()));
         super::test_support::write_v6(&path, stream.as_bytes());
         match JournalStorage::try_new_read_only(&path) {
-            Err(crate::error::Error::Storage(detail)) => detail,
+            Err(error::Error::Storage(detail)) => detail,
             other => panic!("a misplaced base must be corruption: {other:?}"),
         }
     };
@@ -5201,7 +5203,7 @@ fn a_published_record_that_fails_to_apply_is_uncertain_and_reread() {
 
     super::journal_storage::fail_next_apply();
     match storage.set_study_user_attr(study, "written", serde_json::json!(1)) {
-        Err(crate::error::Error::OutcomeUncertain(detail)) => {
+        Err(error::Error::OutcomeUncertain(detail)) => {
             assert!(detail.contains("record 22 was written"), "{detail}");
         }
         other => panic!("an unapplied record is an uncertain outcome: {other:?}"),
@@ -5246,7 +5248,7 @@ fn a_record_that_fails_to_apply_in_its_group_is_not_published() {
     super::journal_storage::fail_next_apply();
     let failed = storage.set_study_user_attr(study, "planned", serde_json::json!(1));
     assert!(
-        matches!(&failed, Err(crate::error::Error::Storage(detail)) if detail.contains("injected apply failure")),
+        matches!(&failed, Err(error::Error::Storage(detail)) if detail.contains("injected apply failure")),
         "{failed:?}"
     );
     // Memory had applied the record; only a re-read forgets it.
@@ -5280,12 +5282,12 @@ fn a_snapshot_from_a_forked_copy_is_ignored() {
         .create_study(StudyConfig::new("fork"))
         .unwrap();
     // Fork: the journal and its data files, as a backup or a copy would.
-    std::fs::copy(&path, &fork).unwrap();
+    fs::copy(&path, &fork).unwrap();
     let fork_data = super::sibling(&fork, ".d");
-    std::fs::create_dir(&fork_data).unwrap();
-    for entry in std::fs::read_dir(super::sibling(&path, ".d")).unwrap() {
+    fs::create_dir(&fork_data).unwrap();
+    for entry in fs::read_dir(super::sibling(&path, ".d")).unwrap() {
         let entry = entry.unwrap();
-        std::fs::copy(entry.path(), fork_data.join(entry.file_name())).unwrap();
+        fs::copy(entry.path(), fork_data.join(entry.file_name())).unwrap();
     }
     // Same-length records, so both branches end at the same op and offset.
     for (journal, branch) in [(&path, "left"), (&fork, "rite")] {
@@ -5295,7 +5297,7 @@ fn a_snapshot_from_a_forked_copy_is_ignored() {
             .unwrap();
         storage.snapshot().unwrap();
     }
-    std::fs::copy(
+    fs::copy(
         super::sibling(&fork, ".snapshot"),
         super::sibling(&path, ".snapshot"),
     )
@@ -5331,10 +5333,7 @@ fn the_state_entry_cap_admits_exactly_its_count() {
         )
     };
     at(3).unwrap();
-    assert!(matches!(
-        at(2),
-        Err(crate::error::Error::ResourceLimit { .. })
-    ));
+    assert!(matches!(at(2), Err(error::Error::ResourceLimit { .. })));
 }
 
 /// the record cap bounds operation lines, not identifiers. After
@@ -5357,7 +5356,7 @@ fn counters_past_the_record_cap_survive_compaction_and_reload() {
     let reopened = JournalStorage::try_new_with_options(&path, options()).unwrap();
     let last = TrialId::new(TRIALS - 1);
     assert_eq!(reopened.get_trial(last).unwrap().id, last);
-    std::fs::remove_file(super::sibling(&path, ".snapshot")).unwrap();
+    fs::remove_file(super::sibling(&path, ".snapshot")).unwrap();
     let replayed = JournalStorage::try_new_with_options(&path, options()).unwrap();
     assert_eq!(replayed.get_trial(last).unwrap().id, last);
 }
@@ -5386,7 +5385,7 @@ fn a_counter_past_the_entry_cap_is_refused() {
         assert!(
             matches!(
                 &refused,
-                Err(crate::error::Error::ResourceLimit { resource, limit: 64 })
+                Err(error::Error::ResourceLimit { resource, limit: 64 })
                     if resource == super::admission::RECORD_ENTRIES_RESOURCE
             ),
             "{pointer}"

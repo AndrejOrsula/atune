@@ -26,6 +26,7 @@
 //! (`docs/concepts/determinism.md`). The `online_oracle` integration test
 //! turns these reports into the seed-sweep ablation.
 
+use crate::synthetic;
 use atune_core::online::{Mabc, OnlineTuner, PbtLite};
 use atune_core::study::Direction;
 
@@ -228,9 +229,8 @@ pub fn ablation_row(seed: u64, noise_amp: f64, window: u32, c: f64, period: u32)
     reason = "only the top 53 bits are taken, which form an exact f64 mantissa"
 )]
 fn unit_noise(seed: u64, round: u64) -> f64 {
-    let hashed = crate::synthetic::splitmix64(
-        seed ^ crate::synthetic::splitmix64(round.wrapping_add(0x9E37_79B9)),
-    );
+    let hashed =
+        synthetic::splitmix64(seed ^ synthetic::splitmix64(round.wrapping_add(0x9e37_79b9)));
     let unit = (hashed >> 11) as f64 / ((1_u64 << 53) as f64);
     2.0_f64.mul_add(unit, -1.0)
 }

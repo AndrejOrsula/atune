@@ -154,9 +154,21 @@ pub fn check_one_owner_across_handles(
         ))
         .expect("the current owner's terminal commit");
     let seen = two.get_trial(trial).expect("read the terminal commit");
-    assert_eq!(seen.state, TrialState::Complete);
-    assert_eq!(seen.values, Some(vec![0.25]));
-    assert_eq!(seen.worker, Some(WorkerId::new(2)));
+    assert_eq!(
+        seen.state,
+        TrialState::Complete,
+        "the terminal commit completes the trial"
+    );
+    assert_eq!(
+        seen.values,
+        Some(vec![0.25]),
+        "every handle reads the committed result"
+    );
+    assert_eq!(
+        seen.worker,
+        Some(WorkerId::new(2)),
+        "the reclaiming owner owns the terminal trial"
+    );
     assert!(
         seen.intermediates.is_empty(),
         "the stale owner's refused report left nothing behind: {seen:?}"

@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+// Google Rust Style Guide: library assertions carry a context string that
+// names the broken contract. Clippy exempts test code from this lint.
+#![warn(clippy::missing_assert_message)]
 //! Procedural macros for `atune`.
 //!
 //! This crate provides `#[derive(Space)]`, which turns a flat configuration

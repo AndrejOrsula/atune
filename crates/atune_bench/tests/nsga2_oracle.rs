@@ -110,7 +110,9 @@
     reason = "an integration test may unwrap and casts tiny counts"
 )]
 
+use atune_bench::nsga2_bench;
 use atune_bench::nsga2_bench::{MoProblem, MoReport, MoSearcher, POPULATION};
+use std::ops::Range;
 
 mod support;
 
@@ -119,7 +121,7 @@ mod support;
 /// A margin that holds for one seed is not a result, and neither is one that
 /// holds for eight (`docs/project/contributing.md#numerical-validation`). Thresholds come from a
 /// 256-seed sweep; the gate runs an eighth of it.
-const SEEDS: std::ops::Range<u64> = 0..32;
+const SEEDS: Range<u64> = 0..32;
 
 /// The matched trial budget on the two-objective fixtures.
 ///
@@ -293,10 +295,7 @@ fn seed_count() -> usize {
 fn sweep(searcher: MoSearcher, problem: &MoProblem, budget: u64) -> Vec<MoReport> {
     SEEDS
         .map(|seed| {
-            atune_bench::nsga2_bench::run_with_population(
-                searcher, problem, budget, seed, POPULATION,
-            )
-            .unwrap()
+            nsga2_bench::run_with_population(searcher, problem, budget, seed, POPULATION).unwrap()
         })
         .collect()
 }
@@ -869,32 +868,17 @@ fn a_front_is_reproducible_from_its_seed() {
     let problem = MoProblem::try_new_with_zdt1(ZDT_DIM).unwrap();
     let budget = 240;
 
-    let first = atune_bench::nsga2_bench::run_with_population(
-        MoSearcher::Nsga2,
-        &problem,
-        budget,
-        7,
-        POPULATION,
-    )
-    .unwrap();
-    let again = atune_bench::nsga2_bench::run_with_population(
-        MoSearcher::Nsga2,
-        &problem,
-        budget,
-        7,
-        POPULATION,
-    )
-    .unwrap();
+    let first =
+        nsga2_bench::run_with_population(MoSearcher::Nsga2, &problem, budget, 7, POPULATION)
+            .unwrap();
+    let again =
+        nsga2_bench::run_with_population(MoSearcher::Nsga2, &problem, budget, 7, POPULATION)
+            .unwrap();
     assert_eq!(first, again, "a run must be a pure function of its inputs");
 
-    let other = atune_bench::nsga2_bench::run_with_population(
-        MoSearcher::Nsga2,
-        &problem,
-        budget,
-        8,
-        POPULATION,
-    )
-    .unwrap();
+    let other =
+        nsga2_bench::run_with_population(MoSearcher::Nsga2, &problem, budget, 8, POPULATION)
+            .unwrap();
     assert_ne!(
         first.values, other.values,
         "the study seed must move the search"
@@ -902,14 +886,9 @@ fn a_front_is_reproducible_from_its_seed() {
 
     // The trip-wire. Recorded from this fixture at this budget; a change here
     // means the sampled trajectory changed.
-    let pinned = atune_bench::nsga2_bench::run_with_population(
-        MoSearcher::Nsga2,
-        &problem,
-        budget,
-        0,
-        POPULATION,
-    )
-    .unwrap();
+    let pinned =
+        nsga2_bench::run_with_population(MoSearcher::Nsga2, &problem, budget, 0, POPULATION)
+            .unwrap();
     let hv = pinned.hypervolume(problem.reference()).unwrap();
     assert!(
         (hv - 0.254_497_571_312_685).abs() < 1e-12,
@@ -933,22 +912,10 @@ fn a_front_is_reproducible_from_its_seed() {
 #[test]
 fn tpe_is_uniform_random_search_on_a_multi_objective_study() {
     let problem = MoProblem::try_new_with_zdt1(ZDT_DIM).unwrap();
-    let tpe = atune_bench::nsga2_bench::run_with_population(
-        MoSearcher::Tpe,
-        &problem,
-        120,
-        3,
-        POPULATION,
-    )
-    .unwrap();
-    let random = atune_bench::nsga2_bench::run_with_population(
-        MoSearcher::Random,
-        &problem,
-        120,
-        3,
-        POPULATION,
-    )
-    .unwrap();
+    let tpe =
+        nsga2_bench::run_with_population(MoSearcher::Tpe, &problem, 120, 3, POPULATION).unwrap();
+    let random =
+        nsga2_bench::run_with_population(MoSearcher::Random, &problem, 120, 3, POPULATION).unwrap();
     assert_eq!(
         tpe.values, random.values,
         "TPE must degenerate to the uniform draw on a multi-objective study"

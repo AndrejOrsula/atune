@@ -28,13 +28,17 @@
 //! (`docs/concepts/determinism.md`).
 
 use crate::scheduler_bench::curve_at;
+use crate::synthetic;
 use crate::synthetic::LabeledCurve;
+use atune_core::clock::ManualClock;
 use atune_core::id::TrialId;
 use atune_core::objective::{Outcome, TrialCtx};
 use atune_core::scheduler::{Command, Decision, Scheduler};
-use atune_core::study::{Budget, Direction, Study, StudyConfig};
-use atune_core::trial::{FrozenTrial, TrialState};
+use atune_core::storage::StateBlob;
+use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyView};
+use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
 use atune_core::{Error, Result};
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The decisions a [`RecordingScheduler`] observed, keyed by trial id.
@@ -58,8 +62,8 @@ pub struct RecordingScheduler {
     log: Mutex<DecisionLog>,
 }
 
-impl std::fmt::Debug for RecordingScheduler {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for RecordingScheduler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RecordingScheduler")
             .field("log", &self.log)
             .finish_non_exhaustive()
@@ -94,8 +98,8 @@ impl RecordingScheduler {
 impl Scheduler for RecordingScheduler {
     fn on_report(
         &self,
-        study: &atune_core::study::StudyView,
-        trial: &atune_core::trial::TrialMeta,
+        study: &StudyView,
+        trial: &TrialMeta,
         step: u64,
         values: &[f64],
     ) -> Result<Decision> {
@@ -111,11 +115,7 @@ impl Scheduler for RecordingScheduler {
         Ok(decision)
     }
 
-    fn on_trial_end(
-        &self,
-        study: &atune_core::study::StudyView,
-        trial: &FrozenTrial,
-    ) -> Result<Vec<Command>> {
+    fn on_trial_end(&self, study: &StudyView, trial: &FrozenTrial) -> Result<Vec<Command>> {
         let commands = self.inner.on_trial_end(study, trial)?;
         for command in &commands {
             match command {
@@ -126,7 +126,7 @@ impl Scheduler for RecordingScheduler {
         Ok(commands)
     }
 
-    fn resume_candidates(&self, study: &atune_core::study::StudyView) -> Result<Vec<Command>> {
+    fn resume_candidates(&self, study: &StudyView) -> Result<Vec<Command>> {
         // The slot-driven resume path (FIX B) is a decision like any other, so the
         // recorder must delegate and log it too — otherwise a trial thawed on a
         // freed slot (rather than on a terminal completion) would go unseen and
@@ -141,11 +141,11 @@ impl Scheduler for RecordingScheduler {
         Ok(commands)
     }
 
-    fn state(&self) -> Result<Option<atune_core::storage::StateBlob>> {
+    fn state(&self) -> Result<Option<StateBlob>> {
         self.inner.state()
     }
 
-    fn restore_state(&self, blob: &atune_core::storage::StateBlob) -> Result<()> {
+    fn restore_state(&self, blob: &StateBlob) -> Result<()> {
         self.inner.restore_state(blob)
     }
 }
@@ -265,7 +265,7 @@ pub fn run(
         .with_seed(seed)
         .with_directions([direction])?;
     let study = Study::builder()
-        .clock(Arc::new(atune_core::clock::ManualClock::new(0)))
+        .clock(Arc::new(ManualClock::new(0)))
         .scheduler(Arc::<RecordingScheduler>::clone(&recording))
         .budget(Budget::new_with_trials(count))
         .create(config)?;
@@ -273,7 +273,7 @@ pub fn run(
     study.optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
         let number = ctx.meta().number.get();
         let curve = &curve_at(curves, number)?.curve;
-        let trial_seed = crate::synthetic::noise_seed(seed, number);
+        let trial_seed = synthetic::noise_seed(seed, number);
         let id = ctx.meta().id.get();
         // Continue from the checkpoint a resume handed us, so a thawed trial
         // advances rather than replays (`docs/extending/objective-and-executor.md`).
@@ -342,6 +342,7 @@ mod tests {
     use atune_core::scheduler::{FreezeThaw, NopScheduler};
     use atune_core::study::Direction;
     use std::sync::Arc;
+    use std::thread;
 
     /// With the no-op scheduler nothing is frozen: every trial completes and
     /// spends the full budget.
@@ -383,7 +384,7 @@ mod tests {
         let recorder = Arc::new(super::RecordingScheduler::new(
             Arc::new(NopScheduler::new()),
         ));
-        let joined = std::thread::scope(|scope| {
+        let joined = thread::scope(|scope| {
             scope
                 .spawn(|| {
                     let _guard = recorder.log.lock().expect("fresh log mutex");

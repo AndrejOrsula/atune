@@ -11,6 +11,7 @@ use super::{
     DEFAULT_PAGE_BYTES, DEFAULT_PAGE_INTERMEDIATES, DEFAULT_PAGE_TRIALS, MAX_FRAME_BYTES,
     PageToken, Payload,
 };
+use core::{fmt, mem};
 
 /// The floor a byte budget is clamped to, so a hostile or clumsy peer cannot
 /// ask for pages too small to carry one trial head and make progress.
@@ -68,7 +69,7 @@ impl<'de> Deserialize<'de> for WireF64 {
         impl Visitor<'_> for AnyFloat {
             type Value = WireF64;
 
-            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str(r#"a number, or "NaN", "Infinity" or "-Infinity""#)
             }
 
@@ -342,7 +343,7 @@ impl TrialChunkRepr {
     /// Consumes the chunk into its trial head and that trial's intermediates.
     pub(crate) fn split(self) -> (FrozenTrialRepr, Vec<(u64, Vec<WireF64>)>) {
         let mut trial = self.trial;
-        let intermediates = core::mem::take(&mut trial.intermediates);
+        let intermediates = mem::take(&mut trial.intermediates);
         (trial, intermediates)
     }
 }

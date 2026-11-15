@@ -8,8 +8,10 @@ use crate::storage::{
     AbandonRequest, ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest,
     FinalizationIntent, OutboxAdvanceRequest, OutboxPhase, ReservationOutcome,
     ReserveAndCreateRequest, StateBlob, Storage, TerminalOutcome, TerminalRequest,
-    TrialLifecycleStorage,
+    TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
 };
+use crate::{attrs, pareto};
+use core::result;
 
 const IMPORT_WORKER: WorkerId = WorkerId::new(0);
 const IMPORT_HEARTBEAT_MILLIS: u64 = 0;
@@ -106,7 +108,7 @@ fn validate_trial(index: usize, trial: &ImportTrial, arity: usize) -> Result<()>
 
 fn validate_attrs(attrs: &UserAttrs, owner: &str) -> Result<()> {
     for key in attrs.keys() {
-        crate::attrs::validate_user_attr_key(key).map_err(|error| match error {
+        attrs::validate_user_attr_key(key).map_err(|error| match error {
             Error::Conflict(reason) => Error::Conflict(format!("{owner}: {reason}")),
             other => other,
         })?;
@@ -134,9 +136,9 @@ fn reconstruct_trial(
 /// reservation and returns the safe-skip outcome a claim refusal maps to.
 fn claim_reserved(
     lifecycle: &dyn TrialLifecycleStorage,
-    reservation: crate::storage::TrialReservation,
+    reservation: TrialReservation,
     trial: &ImportTrial,
-) -> Result<core::result::Result<crate::storage::TrialOwnerToken, ImportTrialOutcome>> {
+) -> Result<result::Result<TrialOwnerToken, ImportTrialOutcome>> {
     let claim = ClaimRequest::new(
         ClaimTarget::Reservation(reservation),
         IMPORT_WORKER,
@@ -153,7 +155,7 @@ fn claim_reserved(
 fn commit_claimed(
     lifecycle: &dyn TrialLifecycleStorage,
     study: StudyId,
-    token: crate::storage::TrialOwnerToken,
+    token: TrialOwnerToken,
     trial: &ImportTrial,
 ) -> Result<ImportTrialOutcome> {
     match write_claimed(lifecycle, study, token, trial) {
@@ -171,7 +173,7 @@ fn commit_claimed(
 fn reserve(
     lifecycle: &dyn TrialLifecycleStorage,
     study: StudyId,
-) -> Result<core::result::Result<crate::storage::TrialReservation, ImportTrialOutcome>> {
+) -> Result<result::Result<TrialReservation, ImportTrialOutcome>> {
     match lifecycle.reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None)) {
         Ok(ReservationOutcome::Created(reservation)) => Ok(Ok(reservation)),
         Ok(ReservationOutcome::Exhausted) => Err(Error::Conflict(
@@ -188,7 +190,7 @@ fn reserve(
 fn put_constraints(
     lifecycle: &dyn TrialLifecycleStorage,
     study: StudyId,
-    token: crate::storage::TrialOwnerToken,
+    token: TrialOwnerToken,
     values: &[f64],
 ) -> Result<()> {
     let arity = u32::try_from(values.len()).map_err(|_| Error::OutOfRange {
@@ -203,7 +205,7 @@ fn put_constraints(
     lifecycle.fenced_mutate(FencedMutationRequest::new(
         token,
         FencedMutation::PutConstraints {
-            scope: crate::pareto::constraint_scope(study, token.trial_id()),
+            scope: pareto::constraint_scope(study, token.trial_id()),
             blob,
             arity,
         },
@@ -214,7 +216,7 @@ fn put_constraints(
 fn write_side_data(
     lifecycle: &dyn TrialLifecycleStorage,
     study: StudyId,
-    token: crate::storage::TrialOwnerToken,
+    token: TrialOwnerToken,
     trial: &ImportTrial,
 ) -> Result<()> {
     let mutate = |mutation| lifecycle.fenced_mutate(FencedMutationRequest::new(token, mutation));
@@ -242,7 +244,7 @@ fn write_side_data(
 fn write_claimed(
     lifecycle: &dyn TrialLifecycleStorage,
     study: StudyId,
-    token: crate::storage::TrialOwnerToken,
+    token: TrialOwnerToken,
     trial: &ImportTrial,
 ) -> Result<Option<OutboxKey>> {
     write_side_data(lifecycle, study, token, trial)?;
@@ -266,7 +268,7 @@ fn write_claimed(
 /// Abandons a reservation after a claim attempt failed.
 fn after_reservation_failure(
     lifecycle: &dyn TrialLifecycleStorage,
-    reservation: crate::storage::TrialReservation,
+    reservation: TrialReservation,
     error: Error,
 ) -> Result<ImportTrialOutcome> {
     let cleanup = lifecycle.abandon(AbandonRequest::new(
@@ -283,7 +285,7 @@ fn after_reservation_failure(
 /// Converts a post-claim failure into a terminal cleanup.
 fn after_claim_failure(
     lifecycle: &dyn TrialLifecycleStorage,
-    token: crate::storage::TrialOwnerToken,
+    token: TrialOwnerToken,
     error: Error,
 ) -> Result<ImportTrialOutcome> {
     let cleanup = TerminalRequest::new(

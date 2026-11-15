@@ -224,6 +224,17 @@ exceeds the page budget; a policy-discovery retry is bounded to one additional
 pass. `StudyReader::user_attrs()` is a separate read and can observe different
 metadata from the snapshot.
 
+A remote `sync` walk does not materialize the feed. Its first page pins a
+read epoch, `Storage::sync_head`, the cursor a full `sync` would return; every
+page is then one bounded `sync_limited` backend read of trials whose latest
+change is at or before that epoch. A trial changed after the epoch is left to
+the next `sync`, at its new state, so a walk never serves one trial twice and
+nothing is lost: the walk and the next `sync` fold to a full re-read. Pages can
+therefore mix states from before and after page one. Between pages the server
+keeps only an incomplete trial's report window and same-sequence ties. A custom
+backend should override `sync_head` and `sync_limited`; their defaults are
+correct but read the whole feed.
+
 ## Writing your own backend
 
 The storage seam has a written contract, backed by a **conformance suite** that

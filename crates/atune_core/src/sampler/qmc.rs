@@ -77,7 +77,7 @@
 // the determinism contract — `docs/concepts/determinism.md`.
 
 use crate::error::{Error, Result};
-use crate::sampler::Random;
+use crate::sampler::{Random, random};
 use crate::seed;
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use crate::trial::TrialMeta;
@@ -397,9 +397,7 @@ impl Qmc {
             // Discrete supports take the cell the point falls in, so a
             // stratified sequence stays stratified over the support's values
             // `from_unit` alone rounds, halving both endpoints.
-            Some(coordinate) => {
-                dist.from_unit(crate::sampler::random::cell_coordinate(dist, coordinate))
-            }
+            Some(coordinate) => dist.from_unit(random::cell_coordinate(dist, coordinate)),
             None => Random::new().draw(meta.sampler_seed, name, dist),
         }
     }
@@ -761,14 +759,16 @@ mod tests {
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::sampler::{Random, Sampler};
     use crate::space::{Distribution, ParamSpec, ParamValue, SpaceSchema};
+    use crate::study::Direction;
     use crate::trial::{FrozenTrial, TrialMeta, TrialState};
     use crate::view::StudyView;
     use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
 
     const STUDY: StudyId = StudyId::new(1);
 
     fn view(space: Option<SpaceSchema>) -> StudyView {
-        StudyView::new(STUDY, vec![crate::study::Direction::Minimize], space)
+        StudyView::new(STUDY, vec![Direction::Minimize], space)
     }
 
     fn meta(number: u64) -> TrialMeta {
@@ -1008,7 +1008,7 @@ mod tests {
         assert_eq!(before, after);
         assert!(qmc.state().unwrap().is_none());
 
-        let boxed: std::sync::Arc<dyn Sampler> = std::sync::Arc::new(qmc);
+        let boxed: Arc<dyn Sampler> = Arc::new(qmc);
         assert_eq!(
             boxed
                 .infer_relative_space(&view(Some(space.clone())))

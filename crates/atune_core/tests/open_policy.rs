@@ -21,14 +21,18 @@ mod support;
 
 use std::sync::Arc;
 
+use atune_core::error;
 use atune_core::error::Error;
 use atune_core::id::StudyId;
-use atune_core::objective::TrialCtx;
-use atune_core::space::{Distribution, Open, ParamSpec, SpacePolicy, SpaceSchema};
+use atune_core::objective::{Outcome, TrialCtx};
+use atune_core::space::{Distribution, Open, ParamSpec, Scale, SpacePolicy, SpaceSchema};
 #[cfg(feature = "system")]
 use atune_core::storage::{JournalStorage, OutboxPhase};
 use atune_core::storage::{MemStorage, Storage};
 use atune_core::study::{Budget, Study, StudyConfig};
+use atune_core::trial::TrialTemplate;
+#[cfg(feature = "system")]
+use std::thread;
 #[cfg(feature = "system")]
 use support::TempDir;
 
@@ -62,7 +66,7 @@ fn builder_policy_persists_and_the_closed_suggest_is_refused() {
     // A caller-owned range on the open parameter is a contradiction the
     // closed suggest refuses, and the message names the fix.
     let mut ctx = study.ask().unwrap().unwrap();
-    let refused = ctx.suggest_f64("lr", 1e-5..=1e-2, atune_core::space::Scale::Log);
+    let refused = ctx.suggest_f64("lr", 1e-5..=1e-2, Scale::Log);
     match refused {
         Err(Error::Incompatible { param, reason }) => {
             assert_eq!(param, "lr");
@@ -183,7 +187,7 @@ fn two_workers_registering_different_parameters_lose_neither() {
             .unwrap();
         (name, worker)
     });
-    std::thread::scope(|scope| {
+    thread::scope(|scope| {
         for (name, worker) in workers {
             scope.spawn(move || {
                 let mut ctx = worker.ask().unwrap().unwrap();
@@ -262,9 +266,7 @@ fn a_held_out_replay_answers_from_the_record_and_registers_nothing() {
 
     let report = study
         .reevaluate(
-            move |ctx: &mut TrialCtx<'_>| -> atune_core::error::Result<
-                atune_core::objective::Outcome,
-            > {
+            move |ctx: &mut TrialCtx<'_>| -> error::Result<Outcome> {
                 let replayed = ctx.suggest_open_f64("lr", lr_policy())?;
                 assert_eq!(replayed, tuned, "the replay answers by value");
                 // A name the record never drew is a typed refusal, not a
@@ -337,9 +339,7 @@ fn an_open_bound_grows_through_the_real_study_loop() {
         let mut fixed = Assignment::new();
         fixed.insert("x", ParamValue::F64(x));
         study
-            .enqueue(atune_core::trial::TrialTemplate::new_with_fixed_params(
-                fixed,
-            ))
+            .enqueue(TrialTemplate::new_with_fixed_params(fixed))
             .unwrap();
     }
     for _ in 0..80 {
@@ -440,9 +440,7 @@ fn create_pressed_constrained_study(storage: &Arc<dyn Storage>) -> StudyId {
         let mut fixed = Assignment::new();
         fixed.insert("x", ParamValue::F64(value));
         study
-            .enqueue(atune_core::trial::TrialTemplate::new_with_fixed_params(
-                fixed,
-            ))
+            .enqueue(TrialTemplate::new_with_fixed_params(fixed))
             .unwrap();
     }
     for _ in 0..16 {

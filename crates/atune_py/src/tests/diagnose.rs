@@ -1,8 +1,11 @@
 //! `Study.diagnose`: the `atune doctor` engine through the Python binding.
 
+use crate::errors::AtuneError;
+use crate::test_support::TempDir;
 use atune_facade::auto_sampler::SamplerChoice;
 use atune_facade::diagnose::Diagnosis;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
 /// Python writes the `diagnose` boundary-pressure fixture to a journal and
 /// diagnoses it; the result equals what `atune doctor --format json` computes
@@ -10,11 +13,11 @@ use pyo3::prelude::*;
 #[test]
 fn diagnose_matches_the_doctor_engine_on_the_same_journal() {
     crate::init_python();
-    let dir = crate::test_support::TempDir::new("diagnose");
+    let dir = TempDir::new("diagnose");
     let path = dir.join("study.atj");
     let spec = path.to_str().unwrap_or_else(|| panic!("utf-8 path"));
     let (plain, tpe): (String, String) = Python::attach(|py| {
-        let globals = pyo3::types::PyDict::new(py);
+        let globals = PyDict::new(py);
         globals.set_item("path", spec).unwrap();
         py.run(
             cr#"
@@ -77,7 +80,7 @@ fn diagnose_sampler_names_follow_the_cli() {
     Python::attach(|py| {
         let error = sampler_choice_from_str("Tpe").err();
         assert!(
-            error.is_some_and(|error| error.is_instance_of::<crate::errors::AtuneError>(py)),
+            error.is_some_and(|error| error.is_instance_of::<AtuneError>(py)),
             "an unknown sampler name is an AtuneError"
         );
     });

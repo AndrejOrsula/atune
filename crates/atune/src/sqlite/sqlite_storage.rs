@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{connection, encode, schema};
+use std::time;
 
 /// How long a worker waits for `SQLite`'s write lock before giving up.
 pub const DEFAULT_BUSY_TIMEOUT_MILLIS: u64 = 5_000;
@@ -91,8 +92,8 @@ impl SqliteOptions {
     /// Clamped to [`MAX_BUSY_TIMEOUT_MILLIS`]: `rusqlite`'s
     /// `Connection::busy_timeout` converts to `i32` with an `expect`, so an
     /// unclamped value would abort the caller's thread from a library path.
-    fn busy_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.busy_timeout_millis.min(MAX_BUSY_TIMEOUT_MILLIS))
+    fn busy_timeout(&self) -> time::Duration {
+        time::Duration::from_millis(self.busy_timeout_millis.min(MAX_BUSY_TIMEOUT_MILLIS))
     }
 }
 

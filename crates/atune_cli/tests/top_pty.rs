@@ -17,13 +17,15 @@
 //! That gives crossterm a real PTY, so the assertions cover the terminal setup
 //! and teardown that ratatui's `TestBackend` cannot observe.
 
+#[cfg(target_os = "linux")]
+use assert_cmd::cargo;
 use atune::atune_core::id::{StudyId, WorkerId};
 use atune::atune_core::space::{Distribution, ParamValue};
 use atune::atune_core::storage::{
-    ClaimRequest, ClaimTarget, FinalizationIntent, JournalStorage, OutboxAdvanceRequest,
-    OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey, OutboxPhase, ParamWrite,
-    ReservationOutcome, ReserveAndCreateRequest, Storage, TerminalOutcome, TerminalRequest,
-    TrialLifecycleStorage,
+    ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest, FinalizationIntent,
+    JournalStorage, OutboxAdvanceRequest, OutboxEffectCompletion, OutboxEffectIntent,
+    OutboxEffectKey, OutboxPhase, ParamWrite, ReservationOutcome, ReserveAndCreateRequest, Storage,
+    TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialReservation,
 };
 use atune::atune_core::study::{Direction, StudyConfig};
 use atune::atune_core::trial::TrialState;
@@ -31,9 +33,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::thread;
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
+use std::{fs, thread};
 
 const TOP_PTY_FIXTURE: &str = "top-pty-fixture";
 const TOP_PTY_EFFECT: u32 = 17;
@@ -81,9 +83,9 @@ fn populate(path: &Path) {
         ))
         .expect("claim target");
     lifecycle
-        .fenced_mutate(atune::atune_core::storage::FencedMutationRequest::new(
+        .fenced_mutate(FencedMutationRequest::new(
             target_token,
-            atune::atune_core::storage::FencedMutation::Pause,
+            FencedMutation::Pause,
         ))
         .expect("pause target");
 
@@ -154,7 +156,7 @@ fn reserve(
     lifecycle: &dyn TrialLifecycleStorage,
     study: StudyId,
     max_trials: u64,
-) -> atune::atune_core::storage::TrialReservation {
+) -> TrialReservation {
     match lifecycle
         .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(max_trials)))
         .expect("reserve fixture trial")
@@ -169,13 +171,13 @@ fn directory_snapshot(dir: &Path) -> BTreeMap<String, (bool, Vec<u8>)> {
     let mut snapshot = BTreeMap::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(directory) = pending.pop() {
-        for entry in std::fs::read_dir(directory).expect("read fixture directory") {
+        for entry in fs::read_dir(directory).expect("read fixture directory") {
             let entry = entry.expect("read fixture directory entry");
             let path = entry.path();
-            let metadata = std::fs::symlink_metadata(&path).expect("stat fixture entry");
+            let metadata = fs::symlink_metadata(&path).expect("stat fixture entry");
             let is_file = metadata.file_type().is_file();
             let bytes = if is_file {
-                std::fs::read(&path).expect("read fixture entry")
+                fs::read(&path).expect("read fixture entry")
             } else {
                 Vec::new()
             };
@@ -203,7 +205,7 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn git_output(workspace: &Path, args: &[&str]) -> std::process::Output {
+fn git_output(workspace: &Path, args: &[&str]) -> Output {
     Command::new("git")
         .args(args)
         .current_dir(workspace)
@@ -315,7 +317,7 @@ fn tool_version(name: &str) -> String {
 }
 
 fn remove_stale_evidence(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path) {
+    if let Err(error) = fs::remove_file(path) {
         assert_eq!(
             error.kind(),
             io::ErrorKind::NotFound,
@@ -415,8 +417,7 @@ fn write_evidence_manifest(
         )
         .expect("write manifest source hash");
     }
-    std::fs::write(evidence.join("top-pty.manifest"), manifest)
-        .expect("write PTY evidence manifest");
+    fs::write(evidence.join("top-pty.manifest"), manifest).expect("write PTY evidence manifest");
 }
 
 /// Drops `script(1)`'s opening header line, if it wrote one.
@@ -513,7 +514,7 @@ fn wait_for_top(mut child: Child, input: &mut impl Write, capture: &Path) -> io:
     let deadline = Instant::now() + TOP_PTY_TIMEOUT;
     let mut quit_sent = false;
     loop {
-        let bytes = std::fs::read(capture).unwrap_or_default();
+        let bytes = fs::read(capture).unwrap_or_default();
         if !quit_sent
             && bytes
                 .windows(b"pending finalizations".len())
@@ -537,7 +538,7 @@ fn wait_for_top(mut child: Child, input: &mut impl Write, capture: &Path) -> io:
                 status.success(),
                 "script/top exited unsuccessfully: {status}"
             );
-            return std::fs::read(capture);
+            return fs::read(capture);
         }
         if Instant::now() >= deadline {
             terminate_process_group(&mut child);
@@ -621,7 +622,7 @@ fn top_real_pty_renders_pending_effects_and_restores_terminal() {
     let workspace = workspace_root();
     let head = git_text(&workspace, &["rev-parse", "HEAD"]);
     let evidence = workspace.join("target/visual").join(head).join("top-pty");
-    std::fs::create_dir_all(&evidence).expect("create PTY evidence directory");
+    fs::create_dir_all(&evidence).expect("create PTY evidence directory");
     let capture = evidence.join("top-pty.transcript");
     let manifest = evidence.join("top-pty.manifest");
     remove_stale_evidence(&capture);
@@ -645,10 +646,10 @@ fn top_real_pty_renders_pending_effects_and_restores_terminal() {
     let dir = tempfile::tempdir().expect("create fixture directory");
     let journal = dir.path().join("study.atj");
     populate(&journal);
-    let before_bytes = std::fs::read(&journal).expect("read fixture journal before top");
+    let before_bytes = fs::read(&journal).expect("read fixture journal before top");
     let before_dir = directory_snapshot(dir.path());
 
-    let binary = assert_cmd::cargo::cargo_bin("atune");
+    let binary = cargo::cargo_bin("atune");
     let command = "if ! stty rows 24 cols 100; then exit 125; fi; before=$(stty -g) || exit 126; if [ -z \"$before\" ]; then exit 127; fi; \"$ATUNE_TOP_BIN\" top --study \"$ATUNE_TOP_STUDY\" --interval 100; status=$?; after=$(stty -g) || exit 128; if [ -z \"$after\" ]; then exit 129; fi; printf '\\n__ATUNE_TOP_STATUS__%s\\n__ATUNE_TOP_BEFORE__%s\\n__ATUNE_TOP_AFTER__%s\\n' \"$status\" \"$before\" \"$after\"; exit \"$status\"";
     let mut child = Command::new("setsid")
         .arg("script")
@@ -690,7 +691,7 @@ fn top_real_pty_renders_pending_effects_and_restores_terminal() {
 
     assert_terminal_cleanup(transcript, &transcript_text);
     assert_eq!(
-        std::fs::read(&journal).expect("read fixture journal after top"),
+        fs::read(&journal).expect("read fixture journal after top"),
         before_bytes
     );
     assert_eq!(directory_snapshot(dir.path()), before_dir);

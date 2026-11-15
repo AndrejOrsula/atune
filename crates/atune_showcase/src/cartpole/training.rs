@@ -1,11 +1,12 @@
 //! Augmented Random Search training state and objective for `CartPole`.
 
-use super::environment;
 use super::{
     DIRECTIONS, Hyper, INITIAL_WEIGHTS, ITERATIONS, MAX_STEPS, START_SPREAD, State, TRAIN_SEED,
-    WEIGHTS,
+    WEIGHTS, environment,
 };
+use crate::training;
 use crate::training::STEPS;
+use core::array;
 
 /// Training draws per epoch: per iteration and direction, one sign per weight
 /// and one start-state component per state variable.
@@ -63,7 +64,7 @@ impl Learner {
 
     /// The next training draw, in `[−1, 1)`.
     fn draw(&mut self) -> f64 {
-        let value = crate::training::unit_noise(TRAIN_SEED, self.draws);
+        let value = training::unit_noise(TRAIN_SEED, self.draws);
         self.draws += 1;
         value
     }
@@ -77,9 +78,9 @@ impl Learner {
             for component in delta.iter_mut() {
                 *component = if self.draw() < 0.0 { -1.0 } else { 1.0 };
             }
-            let start: State = core::array::from_fn(|_| START_SPREAD * self.draw());
-            let plus = core::array::from_fn(|w| self.weights[w] + hyper.noise * delta[w]);
-            let minus = core::array::from_fn(|w| self.weights[w] - hyper.noise * delta[w]);
+            let start: State = array::from_fn(|_| START_SPREAD * self.draw());
+            let plus = array::from_fn(|w| self.weights[w] + hyper.noise * delta[w]);
+            let minus = array::from_fn(|w| self.weights[w] - hyper.noise * delta[w]);
             *pair = [
                 f64::from(environment::episode(&plus, start)),
                 f64::from(environment::episode(&minus, start)),

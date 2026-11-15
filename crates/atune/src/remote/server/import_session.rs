@@ -2,7 +2,7 @@
 
 use crate::remote::wire::{self, AtomicImportToken};
 use atune_core::error::{Error, Result};
-use atune_core::storage::{ImportBatch, ImportStudy, ImportTrial};
+use atune_core::storage::{ImportBatch, ImportOutcome, ImportStudy, ImportTrial};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -54,12 +54,10 @@ struct ImportChunkRef<'chunk, T> {
 /// Charge value-bearing trials with their V2 encoding, preserving V1's
 /// existing accounting for batches that do not need the new grammar.
 fn import_chunk_bytes(studies: &[ImportStudy], trials: &[ImportTrial]) -> Result<usize> {
-    let bytes = if trials.iter().any(|trial| {
-        matches!(
-            trial.outcome,
-            atune_core::storage::ImportOutcome::Pruned(Some(_))
-        )
-    }) {
+    let bytes = if trials
+        .iter()
+        .any(|trial| matches!(trial.outcome, ImportOutcome::Pruned(Some(_))))
+    {
         let trials: Vec<_> = trials.iter().map(wire::ImportTrialV2::from).collect();
         wire::encoded_len(&ImportChunkRef {
             studies,

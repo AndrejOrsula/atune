@@ -3,6 +3,13 @@
 use pyo3::prelude::*;
 
 use super::support;
+use crate::test_support::TempDir;
+use atune_facade::importance;
+use atune_facade::space::{Assignment, ParamValue, Scale};
+use atune_facade::storage::{JournalStorage, Storage};
+use atune_facade::trial::TrialTemplate;
+use std::path::Path;
+use std::sync::Arc;
 
 /// `param_importance(conditional=True)` scores a parameter that only one branch
 /// suggests, which the default PED-ANOVA leaves out.
@@ -390,7 +397,7 @@ raw_top = list(raw.keys())[0]
 #[test]
 fn constrained_python_analysis_uses_the_snapshot_population() {
     crate::init_python();
-    let dir = crate::test_support::TempDir::new("py-constrained");
+    let dir = TempDir::new("py-constrained");
     let path = dir.join("study.atj");
     let expected = write_constrained_python_analysis_study(&path);
 
@@ -484,36 +491,29 @@ fn constrained_python_analysis_uses_the_snapshot_population() {
 /// not win `best_trial`, `pareto_front`, or the importance population, while
 /// `trials`/`get_trials` retain listing semantics while exposing the hydrated
 /// constraint state.
-fn write_constrained_python_analysis_study(path: &std::path::Path) -> Vec<(String, f64)> {
-    let storage =
-        std::sync::Arc::new(atune_facade::storage::JournalStorage::try_new(path).unwrap());
+fn write_constrained_python_analysis_study(path: &Path) -> Vec<(String, f64)> {
+    let storage = Arc::new(JournalStorage::try_new(path).unwrap());
     let study = atune_facade::Study::builder()
-        .storage(
-            std::sync::Arc::clone(&storage) as std::sync::Arc<dyn atune_facade::storage::Storage>
-        )
+        .storage(Arc::clone(&storage) as Arc<dyn Storage>)
         .budget(atune_facade::Budget::new_with_trials(4))
         .create(atune_facade::StudyConfig::new("constrained"))
         .unwrap();
     for (x, y) in [(0.0, 1.0), (1.0, 0.0), (2.0, 0.0), (3.0, 0.0)] {
-        let mut params = atune_facade::space::Assignment::new();
-        params.insert("x", atune_facade::space::ParamValue::F64(x));
-        params.insert("y", atune_facade::space::ParamValue::F64(y));
+        let mut params = Assignment::new();
+        params.insert("x", ParamValue::F64(x));
+        params.insert("y", ParamValue::F64(y));
         study
-            .enqueue(atune_facade::trial::TrialTemplate::new_with_fixed_params(
-                params,
-            ))
+            .enqueue(TrialTemplate::new_with_fixed_params(params))
             .unwrap();
     }
     study
         .optimize(|ctx| {
-            let x = ctx.suggest_f64("x", 0.0..=3.0, atune_facade::space::Scale::Linear)?;
-            ctx.suggest_f64("y", 0.0..=1.0, atune_facade::space::Scale::Linear)?;
+            let x = ctx.suggest_f64("x", 0.0..=3.0, Scale::Linear)?;
+            ctx.suggest_f64("y", 0.0..=1.0, Scale::Linear)?;
             ctx.record_constraints(if x == 0.0 { &[1.0] } else { &[-1.0] })?;
             Ok(x.into())
         })
         .unwrap();
     let snapshot = study.snapshot().unwrap();
-    atune_facade::normalized(
-        &atune_facade::importance::param_importances_snapshot(&snapshot, 0).unwrap(),
-    )
+    atune_facade::normalized(&importance::param_importances_snapshot(&snapshot, 0).unwrap())
 }

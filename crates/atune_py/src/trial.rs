@@ -18,10 +18,9 @@ use atune_facade::study::Evaluation;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
 
-use crate::convert;
 use crate::errors::{self, AtuneError};
-use crate::ownership;
 use crate::ownership::{BorrowedCtx, ParkedTrial};
+use crate::{constraints, convert, dto, ownership};
 
 /// The handle a Python objective receives for the trial under evaluation.
 ///
@@ -113,14 +112,14 @@ impl Trial {
     pub(crate) fn flush_constraints(&self) -> PyResult<()> {
         self.with_ctx(|ctx| {
             let values = lock_constraints(&self.constraints)?.clone();
-            let (keys, values) = crate::constraints::ordered(&values);
-            crate::constraints::validate_keys(&self.study, &keys)?;
+            let (keys, values) = constraints::ordered(&values);
+            constraints::validate_keys(&self.study, &keys)?;
             if !keys.is_empty()
                 && !self
                     .study
                     .user_attrs()
                     .map_err(errors::err_to_py)?
-                    .contains_key(crate::constraints::KEYS_ATTR)
+                    .contains_key(constraints::KEYS_ATTR)
             {
                 // A held-out replay can declare test constraints, but must not
                 // establish metadata on its finished source study.
@@ -130,11 +129,11 @@ impl Trial {
                     .all()
                     .any(|trial| trial.id == ctx.meta().id && trial.state.is_finished());
                 if !replay {
-                    crate::constraints::remember_keys(&self.study, &keys)?;
+                    constraints::remember_keys(&self.study, &keys)?;
                 }
             }
             if !keys.is_empty() {
-                ctx.set_user_attr(crate::constraints::KEYS_ATTR, serde_json::json!(keys))
+                ctx.set_user_attr(constraints::KEYS_ATTR, serde_json::json!(keys))
                     .map_err(errors::err_to_py)?;
             }
             ctx.record_constraints(&values).map_err(errors::err_to_py)
@@ -157,11 +156,12 @@ mod tests {
     use pyo3::Python;
     use std::collections::BTreeMap;
     use std::sync::Mutex;
+    use std::thread;
 
     #[test]
     fn poisoned_constraint_state_returns_typed_error() {
         let constraints = Mutex::new(BTreeMap::<String, f64>::new());
-        let joined = std::thread::scope(|scope| {
+        let joined = thread::scope(|scope| {
             scope
                 .spawn(|| {
                     let _guard = constraints.lock().unwrap();
@@ -214,7 +214,7 @@ impl Trial {
     /// about a choice's recorded scalar type.
     #[getter]
     fn params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        self.with_ctx(|ctx| crate::dto::params_dict(py, ctx))
+        self.with_ctx(|ctx| dto::params_dict(py, ctx))
     }
 
     /// User-owned JSON metadata attached to this live trial.
@@ -227,7 +227,7 @@ impl Trial {
                 ownership::trial_user_attrs(study, id).map_err(errors::err_to_py)?
             }
         };
-        crate::dto::user_attrs_dict(py, &attrs)
+        dto::user_attrs_dict(py, &attrs)
     }
 
     /// Inserts or replaces one JSON-compatible user attribute on this trial.
@@ -236,13 +236,13 @@ impl Trial {
     /// reserved `atune:` namespace remain authoritative for both ask/tell and
     /// objective-created trials.
     fn set_user_attr(&self, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        if key == crate::constraints::KEYS_ATTR {
+        if key == constraints::KEYS_ATTR {
             return Err(AtuneError::new_err(
                 "atune_py.constraint_keys is binding-owned metadata",
             ));
         }
         let py = value.py();
-        let value = crate::dto::json_from_py(value)?;
+        let value = dto::json_from_py(value)?;
         let key = key.to_owned();
         self.with_ctx_detached(py, move |ctx| {
             ctx.set_user_attr(key, value).map_err(errors::err_to_py)
@@ -256,7 +256,7 @@ impl Trial {
     /// order matching Optuna import. Infinities are refused unlike Optuna.
     fn set_constraint(&self, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let duplicate = self.with_ctx(|_| {
-            let value = crate::constraints::finite_float(value)?;
+            let value = constraints::finite_float(value)?;
             let mut values = lock_constraints(&self.constraints)?;
             if values.contains_key(key) {
                 return Ok(true);

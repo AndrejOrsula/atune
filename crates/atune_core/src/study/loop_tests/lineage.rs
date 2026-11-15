@@ -3,24 +3,33 @@
 use super::support::ForkOnce;
 use crate::clock::ManualClock;
 use crate::error::{Error, Result};
-use crate::id::{StudyId, TrialId};
+use crate::id::{StudyId, TrialId, TrialNumber};
 use crate::objective::{Outcome, TrialCtx};
 #[cfg(feature = "system")]
 use crate::scheduler::NopScheduler;
-use crate::scheduler::{Decision, Scheduler};
+use crate::scheduler::{Decision, RestartMode, Scheduler};
+use crate::seed;
+use crate::seed::Stream;
+use crate::seed_protocol::SeedProtocol;
 use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
-use crate::storage::{MemStorage, Storage, TrialLifecycleStorage};
-use crate::study::{Budget, Direction, Study, StudyConfig, StudyView};
+use crate::storage::{FinalizedStateRequest, MemStorage, Storage, TrialLifecycleStorage};
+use crate::study::{
+    Budget, Direction, Evaluation, FinalReport, ForkOrigin, Recipe, ResourceUnit, Restart, Study,
+    StudyConfig, StudyView, handle, ledger,
+};
+#[cfg(feature = "system")]
+use crate::test_support::TempDir;
 use crate::trial::{FrozenTrial, TrialMeta, TrialState, TrialTemplate};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 /// Restarts the first reporting trial exactly once, with a fixed mutation.
 #[derive(Debug)]
 struct RestartOnce {
     fired: AtomicBool,
-    mode: crate::scheduler::RestartMode,
+    mode: RestartMode,
 }
 
 impl Scheduler for RestartOnce {
@@ -45,8 +54,7 @@ impl Scheduler for RestartOnce {
 }
 
 /// What each trial's objective saw: its inherited checkpoint and restart.
-type Inherited =
-    Arc<Mutex<BTreeMap<u64, (Option<String>, Option<u64>, Option<crate::study::Restart>)>>>;
+type Inherited = Arc<Mutex<BTreeMap<u64, (Option<String>, Option<u64>, Option<Restart>)>>>;
 
 /// Reports two four-step segments from wherever the trial starts, recording a
 /// checkpoint at each, and notes what the trial inherited.
@@ -104,18 +112,10 @@ fn a_fork_records_its_fork_step() {
     study.optimize(segment_objective(&inherited)).unwrap();
 
     let snapshot = study.snapshot().unwrap();
-    let parent = snapshot
-        .view()
-        .get(crate::id::TrialNumber::new(0))
-        .unwrap()
-        .id;
-    let child = snapshot
-        .view()
-        .get(crate::id::TrialNumber::new(1))
-        .unwrap()
-        .id;
+    let parent = snapshot.view().get(TrialNumber::new(0)).unwrap().id;
+    let child = snapshot.view().get(TrialNumber::new(1)).unwrap().id;
     let origin = snapshot.fork_origin(child).copied().unwrap();
-    assert_eq!(origin, crate::study::ForkOrigin::new(parent, Some(8), None));
+    assert_eq!(origin, ForkOrigin::new(parent, Some(8), None));
     assert!(
         snapshot.fork_origin(parent).is_none(),
         "a root has no record"
@@ -143,7 +143,7 @@ fn a_fresh_restart_starts_cold_with_a_seeded_donor_edge() {
         .clock(Arc::new(ManualClock::new(0)))
         .scheduler(Arc::new(RestartOnce {
             fired: AtomicBool::new(false),
-            mode: crate::scheduler::RestartMode::Fresh,
+            mode: RestartMode::Fresh,
         }))
         .budget(Budget::new_with_trials(2))
         .create(StudyConfig::new("fresh").with_seed(5).with_space(x_space()))
@@ -152,18 +152,15 @@ fn a_fresh_restart_starts_cold_with_a_seeded_donor_edge() {
     study.optimize(segment_objective(&inherited)).unwrap();
 
     let snapshot = study.snapshot().unwrap();
-    let donor = snapshot.view().get(crate::id::TrialNumber::new(0)).unwrap();
-    let child = snapshot.view().get(crate::id::TrialNumber::new(1)).unwrap();
+    let donor = snapshot.view().get(TrialNumber::new(0)).unwrap();
+    let child = snapshot.view().get(TrialNumber::new(1)).unwrap();
     assert_eq!(child.parent, None, "a fresh restart inherits no checkpoint");
     assert_eq!(child.params.get("x"), Some(&ParamValue::F64(0.9)));
-    let restart = crate::study::Restart::new(
-        crate::scheduler::RestartMode::Fresh,
-        crate::seed::seed_for(5, 1, crate::seed::Stream::Restart),
-    );
+    let restart = Restart::new(RestartMode::Fresh, seed::seed_for(5, 1, Stream::Restart));
     assert_eq!(inherited.lock().unwrap()[&1], (None, None, Some(restart)));
     assert_eq!(
         snapshot.fork_origin(child.id).copied(),
-        Some(crate::study::ForkOrigin::new(donor.id, None, Some(restart)))
+        Some(ForkOrigin::new(donor.id, None, Some(restart)))
     );
     let lineage = study.lineage().unwrap();
     assert_eq!(lineage[1].parent, Some(donor.id));
@@ -182,7 +179,7 @@ fn a_fresh_restart_starts_cold_with_a_seeded_donor_edge() {
 /// and carries its mode and seed.
 #[test]
 fn a_shrink_perturb_restart_inherits_the_checkpoint() {
-    let mode = crate::scheduler::RestartMode::try_new_with_shrink_perturb(0.4, 0.1).unwrap();
+    let mode = RestartMode::try_new_with_shrink_perturb(0.4, 0.1).unwrap();
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .scheduler(Arc::new(RestartOnce {
@@ -200,12 +197,8 @@ fn a_shrink_perturb_restart_inherits_the_checkpoint() {
     study.optimize(segment_objective(&inherited)).unwrap();
 
     let snapshot = study.snapshot().unwrap();
-    let donor = snapshot
-        .view()
-        .get(crate::id::TrialNumber::new(0))
-        .unwrap()
-        .id;
-    let child = snapshot.view().get(crate::id::TrialNumber::new(1)).unwrap();
+    let donor = snapshot.view().get(TrialNumber::new(0)).unwrap().id;
+    let child = snapshot.view().get(TrialNumber::new(1)).unwrap();
     assert_eq!(child.parent, Some(donor));
     let (checkpoint, step, restart) = inherited.lock().unwrap()[&1].clone();
     assert_eq!((checkpoint.as_deref(), step), (Some("ckpt/0/8"), Some(8)));
@@ -256,11 +249,10 @@ fn the_fidelity_charge_subtracts_each_fork_base() {
         (TrialId::new(3), 8),
         (TrialId::new(4), 8),
     ]);
-    let used =
-        crate::study::handle::fidelity_used(&view, |trial| bases.get(&trial).copied().unwrap_or(0));
+    let used = handle::fidelity_used(&view, |trial| bases.get(&trial).copied().unwrap_or(0));
     assert_eq!(used, 16 + 4 + 2 + 8 + 8);
     // A base past the highest report saturates rather than wrapping.
-    assert_eq!(crate::study::handle::fidelity_used(&view, |_| 100), 0);
+    assert_eq!(handle::fidelity_used(&view, |_| 100), 0);
 }
 
 /// Through the loop: the fork child's inherited eight steps are not charged
@@ -271,7 +263,7 @@ fn the_fidelity_charge_subtracts_each_fork_base() {
 fn the_fidelity_budget_charges_a_fork_prefix_once_across_a_reopen() {
     use crate::storage::JournalStorage;
 
-    let dir = crate::test_support::TempDir::new("lineage");
+    let dir = TempDir::new("lineage");
     let path = dir.join("study.atj");
     let builder = |limit: u64, scheduler: Arc<dyn Scheduler>| {
         Study::builder()
@@ -320,10 +312,10 @@ fn the_fidelity_budget_charges_a_fork_prefix_once_across_a_reopen() {
 #[derive(Debug, Clone, PartialEq)]
 struct Replayed {
     number: u64,
-    evaluation: Option<crate::study::Evaluation>,
+    evaluation: Option<Evaluation>,
     checkpoint: Option<String>,
     step: Option<u64>,
-    recipe: Option<crate::study::Recipe>,
+    recipe: Option<Recipe>,
     x: f64,
 }
 
@@ -357,7 +349,7 @@ fn estimand_config(name: &str) -> StudyConfig {
     StudyConfig::new(name)
         .with_seed(5)
         .with_space(x_space())
-        .with_seed_protocol(crate::seed_protocol::SeedProtocol::new().with_test_seeds(2))
+        .with_seed_protocol(SeedProtocol::new().with_test_seeds(2))
 }
 
 /// A study whose trial 0 forks trial 1 at step 8 (x = 0.9), both trained by
@@ -389,7 +381,7 @@ fn trial_id(study: &Study, number: u64) -> TrialId {
         .snapshot()
         .unwrap()
         .view()
-        .get(crate::id::TrialNumber::new(number))
+        .get(TrialNumber::new(number))
         .unwrap()
         .id
 }
@@ -439,7 +431,7 @@ fn the_checkpoint_estimand_evaluates_the_latest_checkpoint_without_training() {
     };
     let x0 = before
         .view()
-        .get(crate::id::TrialNumber::new(0))
+        .get(TrialNumber::new(0))
         .unwrap()
         .params
         .get("x")
@@ -452,7 +444,7 @@ fn the_checkpoint_estimand_evaluates_the_latest_checkpoint_without_training() {
         entry(1).test_value.is_nan(),
         "a trial without a checkpoint is ineligible"
     );
-    assert_eq!(report.best.map(crate::id::TrialNumber::get), Some(0));
+    assert_eq!(report.best.map(TrialNumber::get), Some(0));
 
     let seen = replays.lock().unwrap().clone();
     assert_eq!(seen.len(), 2, "two test seeds, and none for trial 1");
@@ -556,7 +548,7 @@ fn a_checkpoint_estimate_is_reused_only_for_the_same_checkpoint() {
         .unwrap();
     TrialLifecycleStorage::put_finalized_state(
         mem.as_ref(),
-        crate::storage::FinalizedStateRequest::new(ranked, scope, blob),
+        FinalizedStateRequest::new(ranked, scope, blob),
     )
     .unwrap();
 
@@ -704,7 +696,7 @@ fn estimates_persist_across_a_journal_reopen() {
     use crate::storage::JournalStorage;
     use crate::study::Evaluation;
 
-    let dir = crate::test_support::TempDir::new("estimand");
+    let dir = TempDir::new("estimand");
     let path = dir.join("study.atj");
     let open = || Arc::new(JournalStorage::try_new(&path).unwrap()) as Arc<dyn Storage>;
     let replays = Replays::default();
@@ -759,7 +751,7 @@ fn overlapping_estimands_keep_each_others_records() {
     let replay = replay_objective(&replays);
     let (started, checkpointed) = (Barrier::new(2), Barrier::new(2));
     let (first_checkpoint, first_recipe) = (AtomicBool::new(false), AtomicBool::new(false));
-    std::thread::scope(|scope| {
+    thread::scope(|scope| {
         scope.spawn(|| {
             study
                 .evaluate_checkpoints(
@@ -817,7 +809,7 @@ fn the_resource_ledger_reports_charge_lineage_age_and_evaluations() {
     let snapshot = study.snapshot().unwrap();
     let ledger = study.resource_ledger().unwrap();
     assert_eq!(ledger, snapshot.resource_ledger());
-    assert_eq!(ledger.unit, crate::study::ResourceUnit::Steps);
+    assert_eq!(ledger.unit, ResourceUnit::Steps);
     let rows: Vec<_> = ledger
         .trials
         .iter()
@@ -826,8 +818,8 @@ fn the_resource_ledger_reports_charge_lineage_age_and_evaluations() {
     assert_eq!(rows, [(0, 8, 8, 8), (1, 8, 16, 16)]);
     assert_eq!(
         ledger.total,
-        crate::study::handle::fidelity_used(snapshot.view(), |trial| {
-            crate::study::ledger::charge_base(snapshot.fork_origin(trial))
+        handle::fidelity_used(snapshot.view(), |trial| {
+            ledger::charge_base(snapshot.fork_origin(trial))
         })
     );
     assert_eq!(
@@ -853,7 +845,7 @@ fn the_resource_ledger_reports_charge_lineage_age_and_evaluations() {
         assert_eq!(stages(number), want, "trial {number}");
     }
 
-    let mode = crate::scheduler::RestartMode::try_new_with_shrink_perturb(0.5, 0.1).unwrap();
+    let mode = RestartMode::try_new_with_shrink_perturb(0.5, 0.1).unwrap();
     let restarted = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .scheduler(Arc::new(RestartOnce {
@@ -881,7 +873,7 @@ fn the_resource_ledger_reports_charge_lineage_age_and_evaluations() {
 }
 
 /// The number of the single entry of a one-candidate report.
-fn report_number(report: &crate::study::FinalReport) -> u64 {
+fn report_number(report: &FinalReport) -> u64 {
     assert_eq!(report.entries.len(), 1);
     report.entries[0].number.get()
 }

@@ -7,7 +7,7 @@
     reason = "integration tests use direct assertions for backend failures"
 )]
 
-use atune_core::id::TrialId;
+use atune_core::id::{StudyId, TrialId};
 use atune_core::space::{
     CatChoiceValue, CatChoices, Distribution, ParamSpec, ParamValue, SpaceSchema,
 };
@@ -40,7 +40,7 @@ fn mixed_choices() -> CatChoices {
 struct MatrixFixture {
     config: StudyConfig,
     choices: CatChoices,
-    study: atune_core::id::StudyId,
+    study: StudyId,
     trials: Vec<TrialId>,
 }
 
@@ -124,6 +124,7 @@ fn mixed_categorical_values_round_trip_through_mem_storage() {
 mod temp_support {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::{env, fs, process};
 
     #[derive(Debug)]
     pub(super) struct TempDir {
@@ -134,11 +135,11 @@ mod temp_support {
         pub(super) fn new(tag: &str) -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
+            let path = env::temp_dir().join(format!(
                 "atune-p0-categorical-{tag}-{}-{serial}",
-                std::process::id()
+                process::id()
             ));
-            std::fs::create_dir(&path).expect("create categorical test temp dir");
+            fs::create_dir(&path).expect("create categorical test temp dir");
             Self { path }
         }
 
@@ -149,7 +150,7 @@ mod temp_support {
 
     impl Drop for TempDir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
+            let _ = fs::remove_dir_all(&self.path);
         }
     }
 }

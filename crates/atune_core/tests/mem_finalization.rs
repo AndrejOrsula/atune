@@ -13,12 +13,13 @@ use atune_core::storage::finalization::{
     FinalizationAcquireRequest, FinalizationObservation, FinalizationToken,
 };
 use atune_core::storage::{
-    ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest, FinalizationIntent,
-    MemStorage, OutboxAdvanceRequest, OutboxPhase, ReservationOutcome, ReserveAndCreateRequest,
-    Scope, StateBlob, Storage, TerminalOutcome, TerminalRequest, TrialLifecycleStorage,
-    TrialOwnerToken,
+    ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutation, FencedMutationRequest,
+    FinalizationIntent, MemStorage, OutboxAdvanceRequest, OutboxPhase, RenewRequest,
+    ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage, TerminalOutcome,
+    TerminalRequest, TrialLifecycleStorage, TrialOwnerToken, finalization,
 };
 use atune_core::study::StudyConfig;
+use atune_core::trial::TrialState;
 
 fn study(storage: &MemStorage) -> StudyId {
     storage
@@ -63,7 +64,7 @@ fn observation_is_read_only_and_claim_lifecycle_is_fenced() {
     );
     assert!(
         storage
-            .get_state(atune_core::storage::finalization::finalization_scope(study))
+            .get_state(finalization::finalization_scope(study))
             .expect("claim read")
             .is_none(),
         "observation must not activate the claim"
@@ -117,7 +118,7 @@ fn reserved_claim_and_legacy_canonical_writes_fail_after_activation() {
 
     assert!(matches!(
         storage.put_state(
-            atune_core::storage::finalization::finalization_scope(study),
+            finalization::finalization_scope(study),
             StateBlob::new("forged", 1, serde_json::json!({}))
         ),
         Err(Error::Unsupported(_))
@@ -189,7 +190,7 @@ fn owned_terminal_mutation_and_outbox_advance_reject_stale_and_legacy_paths() {
         .expect("owned terminal");
     assert_eq!(
         storage.get_trial(key.trial_id()).expect("trial").state,
-        atune_core::trial::TrialState::Complete
+        TrialState::Complete
     );
 
     let advance = OutboxAdvanceRequest::new(key, OutboxPhase::Initial);
@@ -282,7 +283,7 @@ fn activated_claim_keeps_lost_stale_failure_before_state_guard() {
         .observe(trial_token.trial_id())
         .expect("observation");
     lifecycle
-        .renew(atune_core::storage::RenewRequest::new(trial_token, 2))
+        .renew(RenewRequest::new(trial_token, 2))
         .expect("race winner");
 
     let owner = lifecycle
@@ -304,8 +305,7 @@ fn activated_claim_keeps_lost_stale_failure_before_state_guard() {
     assert!(
         !lifecycle
             .fail_stale(
-                atune_core::storage::FailStaleRequest::new(observation, 10, 1, "stale")
-                    .with_intent(hostile_intent),
+                FailStaleRequest::new(observation, 10, 1, "stale").with_intent(hostile_intent),
             )
             .expect("race loss")
     );

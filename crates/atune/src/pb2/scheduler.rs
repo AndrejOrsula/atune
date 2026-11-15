@@ -1,7 +1,8 @@
 use super::TvGp;
+use crate::gp::linalg;
+use crate::{gp, sampler_utils};
 use atune_core::error::{Error, Result};
 use atune_core::id::TrialId;
-use atune_core::scheduler as core_scheduler;
 use atune_core::scheduler::shared::{occupies_population, quantile_count, value_at_step};
 use atune_core::scheduler::{
     Decision, FanReportMode, PopulationDecision, PopulationReport, PopulationReportMode,
@@ -11,8 +12,11 @@ use atune_core::seed::Stream;
 use atune_core::space::{Assignment, Distribution, ParamValue};
 use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
+use atune_core::{scheduler as core_scheduler, seed};
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 
 /// The default **exploit** quantile: the worst 20 % of the population exploit
@@ -75,7 +79,7 @@ const FIRE_MARGIN: f64 = 1.0;
 /// with the latest report steps, and among rows at one step those of the
 /// higher trial numbers. The window is [`gp::MAX_TRAIN`](crate::gp::MAX_TRAIN),
 /// the one [`GpEi`](crate::gp::GpEi) and CARBS fit their completed trials to.
-pub const MAX_OBSERVATIONS: usize = crate::gp::MAX_TRAIN;
+pub const MAX_OBSERVATIONS: usize = gp::MAX_TRAIN;
 
 /// How many ranked candidates [`Pb2::with_sibling_diversity`] tries before it
 /// accepts a duplicate configuration.
@@ -93,7 +97,7 @@ fn step_as_f64(step: u64) -> f64 {
 /// A value oriented so **higher is better** for either direction — the frame the
 /// improvement `y` and the acquisition are computed in.
 pub(super) fn oriented(value: f64, direction: Direction) -> f64 {
-    crate::sampler_utils::orient(value, direction)
+    sampler_utils::orient(value, direction)
 }
 
 /// The last `(step, value)` a trial reported for objective `obj`, if any.
@@ -120,7 +124,7 @@ struct Observation {
 thread_local! {
     /// The [`TvGp`] fits this thread's PB2 decisions made, read by the
     /// regression test.
-    static FITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FITS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// A configuration already present at this boundary, or proposed earlier in
@@ -369,7 +373,7 @@ impl Pb2 {
     /// <code>1..=[MAX_CANDIDATES]</code>.
     #[must_use]
     pub const fn with_candidates(mut self, candidates: usize) -> Self {
-        self.candidates = crate::sampler_utils::clamp_candidate_count(candidates, MAX_CANDIDATES);
+        self.candidates = sampler_utils::clamp_candidate_count(candidates, MAX_CANDIDATES);
         self
     }
 
@@ -751,13 +755,9 @@ impl Pb2 {
             if tied == 0 {
                 0
             } else {
-                let decision_seed =
-                    atune_core::seed::seed_for(reporter.sampler_seed, step, Stream::Scheduler);
-                let mut draw = atune_core::seed::rng_from_seed(atune_core::seed::seed_for(
-                    decision_seed,
-                    1,
-                    Stream::Scheduler,
-                ));
+                let decision_seed = seed::seed_for(reporter.sampler_seed, step, Stream::Scheduler);
+                let mut draw =
+                    seed::rng_from_seed(seed::seed_for(decision_seed, 1, Stream::Scheduler));
                 draw.random_range(0..=tied)
             }
         };
@@ -793,7 +793,7 @@ impl Pb2 {
 
         // One seeded stream for the whole decision (parent choice then the
         // acquisition candidate draw) — reproducible, never ambient entropy.
-        let mut rng = atune_core::seed::rng_from_seed(atune_core::seed::seed_for(
+        let mut rng = seed::rng_from_seed(seed::seed_for(
             reporter.sampler_seed,
             step,
             Stream::Scheduler,
@@ -1349,9 +1349,8 @@ fn within_fitness_noise(members: &[(&FrozenTrial, f64)], value: f64, direction: 
     if n < 2 {
         return false;
     }
-    let mean = values.iter().sum::<f64>() / crate::gp::linalg::count_as_f64(n);
-    let var = values.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>()
-        / crate::gp::linalg::count_as_f64(n);
+    let mean = values.iter().sum::<f64>() / linalg::count_as_f64(n);
+    let var = values.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / linalg::count_as_f64(n);
     let std = var.sqrt();
     oriented(mean, direction) - oriented(value, direction) <= FIRE_MARGIN * std
 }
@@ -1360,7 +1359,7 @@ fn within_fitness_noise(members: &[(&FrozenTrial, f64)], value: f64, direction: 
 /// population of `n` observations (`pb2.py` `UCB`), floored so it is always a
 /// small positive number.
 pub(super) fn auto_beta(n: usize) -> f64 {
-    let radicand = UCB_C1 * (UCB_C2 * crate::gp::linalg::count_as_f64(n)).ln();
+    let radicand = UCB_C1 * (UCB_C2 * linalg::count_as_f64(n)).ln();
     radicand.max(BETA_FLOOR).sqrt()
 }
 

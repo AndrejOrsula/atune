@@ -742,14 +742,14 @@ def create_trial(
     ``system_attrs`` may carry only Optuna's ``"constraints"`` list, which
     becomes named constraints ``"0"``, ``"1"``, ...; atune has no other system
     attributes. Only ``COMPLETE``, ``PRUNED`` and ``FAIL`` are supported. A
-    pruned trial's value comes from its last intermediate value.
+    pruned trial keeps explicit values; without them its value comes
+    from its last intermediate value. A failed trial records none.
     """
     constraints = _created_constraints(system_attrs, constraints)
     mapped = _state(state)
     _check_not_nan(value, values)
-    if mapped is not TrialState.COMPLETE:
-        # Optuna lets terminal non-complete trials carry values; atune derives a
-        # pruned value from the last intermediate and records none on failure.
+    if mapped is TrialState.FAIL:
+        # Optuna lets a failed trial carry values; atune records none on failure.
         value = values = None
     native = _atune.create_trial(
         state=_NATIVE_LABEL[mapped],

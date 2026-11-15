@@ -61,8 +61,7 @@ pub use wilcoxon::{
 #[cfg(test)]
 #[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
-    use super::wilcoxon;
-    use super::{Patient, WilcoxonPruner};
+    use super::{Patient, WilcoxonPruner, wilcoxon};
     use crate::direction::Direction;
     use crate::error::{Error, Result};
     use crate::id::{StudyId, TrialId, TrialNumber};

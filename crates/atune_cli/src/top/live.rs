@@ -178,8 +178,9 @@ fn is_quit(key: &KeyEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{TerminalSetupRollback, run_loop_with_events};
+    use crate::summary;
     use crate::summary::StudySummary;
-    use atune::id::{StudyId, TrialId, TrialNumber};
+    use atune::id::{StudyId, TrialId, TrialNumber, WorkerId};
     use atune::space::{Distribution, ParamValue};
     use atune::storage::{
         Cursor, FinalizationIntent, JournalStorage, MemStorage, OutboxEffectKey, OutboxKey,
@@ -187,17 +188,19 @@ mod tests {
         StorageSnapshot, TerminalOutcome,
     };
     use atune::study::{Direction, StudyConfig, StudyReader, StudyView};
-    use atune::trial::{FrozenTrial, TrialRecord, TrialState, TrialTemplate};
+    use atune::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
+    use std::cell::Cell;
     use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+    use std::{fs, thread};
 
     const STUDY: StudyId = StudyId::new(0);
 
@@ -283,11 +286,7 @@ mod tests {
             self.inner.read_snapshot(request)
         }
 
-        fn sync(
-            &self,
-            study: StudyId,
-            cursor: Cursor,
-        ) -> atune::Result<(Vec<atune::trial::TrialDelta>, Cursor)> {
+        fn sync(&self, study: StudyId, cursor: Cursor) -> atune::Result<(Vec<TrialDelta>, Cursor)> {
             self.inner.sync(study, cursor)
         }
 
@@ -511,14 +510,14 @@ mod tests {
         let mut reader =
             StudyReader::try_new(Arc::<CountingStorage>::clone(&storage), study).unwrap();
 
-        let reads_at_last_frame = std::cell::Cell::new(0);
+        let reads_at_last_frame = Cell::new(0);
         let mut keys = 0_u32;
         run_loop_with_events(
             &mut reader,
             Duration::from_millis(20),
             |duration| {
                 // Input arrives before every timeout: a held key.
-                std::thread::sleep(duration.min(Duration::from_millis(2)));
+                thread::sleep(duration.min(Duration::from_millis(2)));
                 Ok(true)
             },
             || {
@@ -556,12 +555,12 @@ mod tests {
 
     #[test]
     fn constrained_best_and_pending_state_reach_the_tui() {
-        let mut summary = crate::summary::constrained_fixture();
+        let mut summary = summary::constrained_fixture();
         assert_eq!(
             summary.best.as_ref().map(|trial| trial.number.get()),
             Some(1)
         );
-        let key = OutboxKey::new(TrialId::new(1), atune::id::WorkerId::new(7), 3);
+        let key = OutboxKey::new(TrialId::new(1), WorkerId::new(7), 3);
         summary.pending_finalizations.push(OutboxRecord {
             key,
             terminal: TerminalOutcome::Complete(vec![10.0]),
@@ -632,7 +631,7 @@ mod tests {
             .join("../atune_core/tests/fixtures/canonical")
             .join(name);
         let copy = temp.path().join(name);
-        std::fs::copy(&source, &copy).unwrap();
+        fs::copy(&source, &copy).unwrap();
         let storage = Arc::new(JournalStorage::try_new_read_only(&copy).unwrap());
         let reader =
             StudyReader::try_new(Arc::clone(&storage) as Arc<dyn Storage>, StudyId::new(0))

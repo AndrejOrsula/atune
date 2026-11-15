@@ -1,11 +1,8 @@
 //! Fitting and querying the Gaussian-process posterior.
 
-use super::ard;
-use super::kernel::ArdMatern52;
-use super::kernel::{self, Matern52 as Kernel};
+use super::kernel::{self, ArdMatern52, Matern52 as Kernel};
 use super::linalg::{self, Cholesky};
-use super::logei as logei_functions;
-use super::mle;
+use super::{ard, logei as logei_functions, mle};
 use atune_core::error::{Error, Result};
 use atune_core::study::Direction;
 

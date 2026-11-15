@@ -44,6 +44,7 @@
 //! [`crossover_bin`](crate::sampler::dehb::de::crossover_bin) documents having
 //! been fixed.
 
+use crate::sampler::genetic;
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
 
@@ -265,5 +266,5 @@ fn crowded_better(a: usize, b: usize, rank: &[usize], crowding: &[f64]) -> bool 
 /// generator, drawing exactly one `f64` per dimension.
 #[must_use]
 pub fn random_unit_vector(rng: &mut ChaCha8Rng, dim: usize) -> Vec<f64> {
-    crate::sampler::genetic::random_unit_vector(rng, dim)
+    genetic::random_unit_vector(rng, dim)
 }

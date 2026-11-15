@@ -51,6 +51,9 @@ mod tests {
         Controller, DEFAULT_BUDGET, MAX_GRID_SIDE, MIN_BUDGET, PauseReason, RunConfig,
         SamplerChoice, SchedulerChoice, Status, TrialOrigin, TrialOutcome,
     };
+    use crate::cartpole::{self, Hyper, Learner};
+    use crate::landscape;
+    use atune::trial::FrozenTrial;
 
     fn controller(config: RunConfig) -> Controller {
         Controller::try_new(config).expect("demo study is valid")
@@ -222,7 +225,7 @@ mod tests {
             assert_eq!(
                 snapshot
                     .best_trial()
-                    .and_then(atune::trial::FrozenTrial::single_objective_value)
+                    .and_then(FrozenTrial::single_objective_value)
                     .map(f64::to_bits),
                 best.map(f64::to_bits),
                 "{key}"
@@ -233,9 +236,9 @@ mod tests {
     fn reference(problem: &Problem, params: &[f64]) -> f64 {
         use core::f64::consts::{E, PI};
         match (problem, params) {
-            (Problem::Cartpole, [x, y]) => crate::cartpole::objective(*x, *y),
+            (Problem::Cartpole, [x, y]) => cartpole::objective(*x, *y),
             (Problem::Custom(landscape), [x, y])
-                if landscape.source() == crate::landscape::DEFAULT_FORMULA =>
+                if landscape.source() == landscape::DEFAULT_FORMULA =>
             {
                 0.1 * (x * x + y * y)
                     - 3.0 * (-((x - 2.0) * (x - 2.0) + (y + 1.0) * (y + 1.0)) / 2.0).exp()
@@ -809,7 +812,7 @@ mod tests {
     fn an_unscheduled_cartpole_trial_is_one_full_training_run() {
         let run = check_run(&cartpole(SamplerChoice::Random, SchedulerChoice::None));
         for record in run.records() {
-            let (learner, value) = crate::cartpole::train(record.params[0], record.params[1]);
+            let (learner, value) = cartpole::train(record.params[0], record.params[1]);
             assert_eq!(record.value.to_bits(), value.to_bits());
             assert_eq!(record.policy, Some(learner.weights));
         }
@@ -903,12 +906,12 @@ mod tests {
             if parent.origin != TrialOrigin::Fresh || record.outcome != TrialOutcome::Complete {
                 continue;
             }
-            let mut learner = crate::cartpole::Learner::new();
-            let before = crate::cartpole::Hyper::new(parent.params[0], parent.params[1]);
+            let mut learner = Learner::new();
+            let before = Hyper::new(parent.params[0], parent.params[1]);
             for _ in 1..first {
                 let _ = learner.train_epoch(before);
             }
-            let after = crate::cartpole::Hyper::new(record.params[0], record.params[1]);
+            let after = Hyper::new(record.params[0], record.params[1]);
             let mut value = f64::NAN;
             for _ in first..=last {
                 value = learner.train_epoch(after);

@@ -55,6 +55,7 @@
 
 use atune::auto_sampler::SamplerChoice;
 use atune::diagnose::{Diagnosis, Rule};
+use atune_bench::harness;
 use atune_bench::problem::Problem;
 use atune_bench::sampler::SamplerKind;
 use atune_core::id::StudyId;
@@ -63,7 +64,8 @@ use atune_core::space::{
 };
 use atune_core::study::{Direction, StudyView};
 use atune_core::trial::TrialState;
-use atune_core::{Error, Result};
+use atune_core::{Error, Result, space};
+use std::env;
 
 const STUDY: StudyId = StudyId::new(0);
 const BUDGET: usize = 150;
@@ -102,7 +104,7 @@ struct Observation {
 fn view_of(schema: &SpaceSchema, history: &[Observation]) -> StudyView {
     let mut view = StudyView::new(STUDY, vec![Direction::Minimize], Some(schema.clone()));
     for obs in history {
-        atune_bench::harness::record(
+        harness::record(
             &mut view,
             &obs.schema,
             obs.number,
@@ -218,16 +220,16 @@ fn run_arm(
             // the view the sampler reads, exactly as the manual arm's paste
             // does.
             replay.advance(&view);
-            let live = atune_core::space::widen_with(&replay, &policy, declared.clone()).unwrap();
+            let live = space::widen_with(&replay, &policy, declared.clone()).unwrap();
             if live != schema {
                 schema = live;
                 view = view_of(&schema, &history);
             }
         }
         let number = n as u64;
-        let params = atune_bench::harness::suggest(&*sampler, &view, seed, number).unwrap();
+        let params = harness::suggest(&*sampler, &view, seed, number).unwrap();
         let value = problem.eval(&params);
-        atune_bench::harness::record(
+        harness::record(
             &mut view,
             &schema,
             number,
@@ -337,7 +339,7 @@ fn compare(problem: &Problem, kind: SamplerKind, choice: SamplerChoice) -> Resul
     let fixed = arm(Strategy::Fixed)?;
     let manual = arm(Strategy::Manual)?;
     let policy = arm(Strategy::Policy)?;
-    if std::env::var_os("ATUNE_BENCH_HITS").is_some() {
+    if env::var_os("ATUNE_BENCH_HITS").is_some() {
         let hits =
             |runs: &[RunOutcome]| -> Vec<Option<u64>> { runs.iter().map(|run| run.hit).collect() };
         eprintln!(

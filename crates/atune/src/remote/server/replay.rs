@@ -7,9 +7,13 @@ use super::{
     DEFAULT_MAX_LIFECYCLE_WAITERS,
 };
 use crate::remote::wire::{self, LifecycleAttempt, LifecycleOperationId, WireError, WireResult};
+use atune_core::telemetry;
 use atune_core::telemetry::{Metric, Outcome};
 use std::collections::{HashMap, VecDeque};
+use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -164,7 +168,7 @@ impl InFlight {
         &self,
         deadline: Option<Instant>,
         shutdown: &AtomicBool,
-        wait_started: &std::sync::mpsc::SyncSender<()>,
+        wait_started: &SyncSender<()>,
     ) -> Result<WireResult, WireError> {
         self.wait_until_inner(deadline, shutdown, Some(wait_started))
     }
@@ -173,7 +177,7 @@ impl InFlight {
         &self,
         deadline: Option<Instant>,
         shutdown: &AtomicBool,
-        #[cfg(test)] wait_started: Option<&std::sync::mpsc::SyncSender<()>>,
+        #[cfg(test)] wait_started: Option<&SyncSender<()>>,
     ) -> Result<WireResult, WireError> {
         let mut result = self
             .result
@@ -310,7 +314,7 @@ impl OwnerPermit {
             &self.state,
             self.operation,
             &self.inflight,
-            std::mem::take(&mut self.request),
+            mem::take(&mut self.request),
             response,
             true,
         );
@@ -330,7 +334,7 @@ impl Drop for OwnerPermit {
             &self.state,
             self.operation,
             &self.inflight,
-            std::mem::take(&mut self.request),
+            mem::take(&mut self.request),
             response,
             false,
         );
@@ -374,7 +378,7 @@ fn complete_owner(
 
 fn emit_evictions(evictions: Vec<(LifecycleOperationId, usize, usize)>) {
     for (evicted, entries, bytes) in evictions {
-        atune_core::telemetry::record(
+        telemetry::record(
             Metric::RemoteReplayEviction,
             Outcome::Ok,
             1,

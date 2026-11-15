@@ -90,7 +90,9 @@ use super::scheduler::{INITIAL_REFINE_STEP, PERTURB_UNIT_STEP};
 use super::{
     DEFAULT_CANDIDATES, DEFAULT_REFINEMENT_ROUNDS, MAX_CANDIDATES, MIN_OBSERVATIONS, TvGp,
 };
+use crate::gp::linalg;
 use atune_core::error::{Error, Result};
+use atune_core::seed;
 use atune_core::seed::Stream;
 use atune_core::space::{Assignment, Distribution, SpaceSchema};
 use atune_core::storage::StateBlob;
@@ -98,6 +100,7 @@ use atune_core::study::Direction;
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
+use std::{mem, result};
 
 /// The default fraction of eligible members replaced (and copied from) per
 /// round.
@@ -377,7 +380,7 @@ impl InRunPopulation {
     /// space (a malformed distribution).
     pub fn decide(&mut self) -> Result<Vec<Exploit>> {
         self.commit_staged();
-        let mut rng = atune_core::seed::rng_from_seed(atune_core::seed::seed_for(
+        let mut rng = seed::rng_from_seed(seed::seed_for(
             self.config.seed,
             self.round,
             Stream::Scheduler,
@@ -519,7 +522,7 @@ impl InRunPopulation {
     /// Checks a decoded snapshot against this controller and its own
     /// invariants, so a restore never installs state the controller could not
     /// have produced.
-    fn validate_snapshot(&self, state: &Snapshot) -> std::result::Result<(), String> {
+    fn validate_snapshot(&self, state: &Snapshot) -> result::Result<(), String> {
         let axes = &self.config.axes;
         if state.axes != *axes {
             return Err("axes or their distributions do not match".into());
@@ -605,7 +608,7 @@ impl InRunPopulation {
     /// order (a stable sort keeps each member's own sequence), then trims the
     /// oldest rows beyond the cap.
     fn commit_staged(&mut self) {
-        let mut staged = std::mem::take(&mut self.staged);
+        let mut staged = mem::take(&mut self.staged);
         staged.sort_by_key(|(member, _)| *member);
         self.observations
             .extend(staged.into_iter().map(|(_, row)| row));
@@ -887,9 +890,9 @@ fn quantile_count(eligible: usize, quantile: f64) -> usize {
     if eligible < 2 {
         return 0;
     }
-    let target = crate::gp::linalg::count_as_f64(eligible) * quantile;
+    let target = linalg::count_as_f64(eligible) * quantile;
     let mut k = 1;
-    while k < eligible / 2 && crate::gp::linalg::count_as_f64(k + 1) <= target {
+    while k < eligible / 2 && linalg::count_as_f64(k + 1) <= target {
         k += 1;
     }
     k.min(eligible / 2)
@@ -1169,11 +1172,7 @@ impl InRunPopulationBuilder {
         let axes = self.validated_axes()?;
         let invalid =
             |detail: String| Err(Error::InvalidSpace(format!("in-run population: {detail}")));
-        let mut rng = atune_core::seed::rng_from_seed(atune_core::seed::seed_for(
-            self.seed,
-            0,
-            Stream::Sampler,
-        ));
+        let mut rng = seed::rng_from_seed(seed::seed_for(self.seed, 0, Stream::Sampler));
         let n = self.members;
         let mut thetas = vec![vec![0.0; axes.len()]; n];
         for axis in 0..axes.len() {
@@ -1182,8 +1181,8 @@ impl InRunPopulationBuilder {
                 strata.swap(i, rng.random_range(0..=i));
             }
             for (theta, stratum) in thetas.iter_mut().zip(strata) {
-                theta[axis] = (crate::gp::linalg::count_as_f64(stratum) + rng.random::<f64>())
-                    / crate::gp::linalg::count_as_f64(n);
+                theta[axis] =
+                    (linalg::count_as_f64(stratum) + rng.random::<f64>()) / linalg::count_as_f64(n);
             }
         }
         let mut members = Vec::with_capacity(n);
@@ -1257,7 +1256,9 @@ impl InRunPopulationBuilder {
 )]
 mod tests {
     use super::{Explore, InRunPopulation};
+    use atune_core::error;
     use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
+    use atune_core::storage::StateBlob;
     use atune_core::study::Direction;
 
     fn space() -> SpaceSchema {
@@ -1603,22 +1604,18 @@ mod tests {
             ("atune.ipbt", super::INRUN_BLOB_VERSION),
             (super::INRUN_BLOB_KIND, super::INRUN_BLOB_VERSION + 1),
         ] {
-            let wrong = atune_core::storage::StateBlob::new(kind, version, blob.data.clone());
+            let wrong = StateBlob::new(kind, version, blob.data.clone());
             assert!(matches!(
                 p.restore(&wrong),
-                Err(atune_core::error::Error::Incompatible { ref param, .. })
+                Err(error::Error::Incompatible { ref param, .. })
                     if param == "in-run population snapshot"
             ));
         }
 
         let mut state: super::Snapshot = blob.decode().unwrap();
         state.members[1].theta[0] = (state.members[1].theta[0] + 0.25) % 1.0;
-        let corrupt = atune_core::storage::StateBlob::encode(
-            super::INRUN_BLOB_KIND,
-            super::INRUN_BLOB_VERSION,
-            &state,
-        )
-        .unwrap();
+        let corrupt =
+            StateBlob::encode(super::INRUN_BLOB_KIND, super::INRUN_BLOB_VERSION, &state).unwrap();
         let mut q = InRunPopulation::builder(space(), 4)
             .seed(9)
             .build()
@@ -1627,12 +1624,8 @@ mod tests {
 
         let mut state: super::Snapshot = blob.decode().unwrap();
         state.observations[0].round = u64::MAX;
-        let future = atune_core::storage::StateBlob::encode(
-            super::INRUN_BLOB_KIND,
-            super::INRUN_BLOB_VERSION,
-            &state,
-        )
-        .unwrap();
+        let future =
+            StateBlob::encode(super::INRUN_BLOB_KIND, super::INRUN_BLOB_VERSION, &state).unwrap();
         let _ = q.restore(&future).unwrap_err();
 
         let mut minimize = InRunPopulation::builder(space(), 4)
@@ -1665,19 +1658,15 @@ mod tests {
             .find_map(|member| member.anchor.map(|anchor| (member, anchor)))
             .expect("a driven member has an anchor");
         member.anchor = Some((progress + 1.0, fitness));
-        let corrupt = atune_core::storage::StateBlob::encode(
-            super::INRUN_BLOB_KIND,
-            super::INRUN_BLOB_VERSION,
-            &state,
-        )
-        .unwrap();
+        let corrupt =
+            StateBlob::encode(super::INRUN_BLOB_KIND, super::INRUN_BLOB_VERSION, &state).unwrap();
         let mut restored = InRunPopulation::builder(space(), 4)
             .seed(9)
             .build()
             .unwrap();
         assert!(matches!(
             restored.restore(&corrupt),
-            Err(atune_core::error::Error::Storage(_))
+            Err(error::Error::Storage(_))
         ));
     }
 

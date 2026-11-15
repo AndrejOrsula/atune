@@ -41,16 +41,19 @@
     reason = "an integration test compares exact constants"
 )]
 
+use atune::gp;
 use atune::gp::{Gp, HyperFit};
 use atune::sampler::{GpEi, Random};
 use atune::study::Direction;
 use atune_bench::Problem;
+use std::f64::consts;
+use std::ops::Range;
 
 /// The seeds every quality claim is checked over — a wide sweep, so the win-rate
 /// is a real distribution and the asserted threshold sits with headroom below the
 /// measured value (see [`gp_ei_beats_random_on_an_off_grid_bowl`] and
 /// [`gp_fit_beats_pure_qmc_on_the_off_grid_bowl`]).
-const SEEDS: std::ops::Range<u64> = 0..64;
+const SEEDS: Range<u64> = 0..64;
 
 fn close(got: f64, want: f64, tol: f64, what: &str) {
     assert!(
@@ -74,15 +77,10 @@ fn erfcx_golden() {
         (100.0, 0.005_641_613_782_989_433),
     ];
     for &(x, want) in cases {
-        close(
-            atune::gp::erfcx(x),
-            want,
-            1e-10,
-            &format!("atune::gp::erfcx({x})"),
-        );
+        close(gp::erfcx(x), want, 1e-10, &format!("atune::gp::erfcx({x})"));
     }
     // Finite where the naive exp(x²)·erfc(x) overflows.
-    assert!((30.0_f64 * 30.0).exp().is_infinite() && atune::gp::erfcx(30.0).is_finite());
+    assert!((30.0_f64 * 30.0).exp().is_infinite() && gp::erfcx(30.0).is_finite());
 }
 
 /// THE logEI GOLDEN: `atune::gp::log_h(u)` across all three branches against a
@@ -98,21 +96,16 @@ fn logei_golden_and_the_underflow_mandate() {
         (-1000.0, -500_014.734_452_091_16), // deep tail, still finite
     ];
     for &(u, want) in cases {
-        close(
-            atune::gp::log_h(u),
-            want,
-            1e-9,
-            &format!("atune::gp::log_h({u})"),
-        );
+        close(gp::log_h(u), want, 1e-9, &format!("atune::gp::log_h({u})"));
     }
 
     // The mandate: at u ≈ -1000 the naive EI kernel φ(u)+u·Φ(u) underflows to
     // exactly 0 in f64, so ln(EI) = -∞, while log_ei is finite.
     let u = -1000.0_f64;
     let phi = (-0.5 * u * u - 0.918_938_533_204_672_7).exp();
-    let cdf = 0.5 * libm_erfc(-u / std::f64::consts::SQRT_2);
+    let cdf = 0.5 * libm_erfc(-u / consts::SQRT_2);
     assert_eq!(phi + u * cdf, 0.0, "naive EI kernel must underflow to 0");
-    let lei = atune::gp::log_ei(1000.0, 1.0, 0.0, Direction::Minimize); // u = (0-1000)/1
+    let lei = gp::log_ei(1000.0, 1.0, 0.0, Direction::Minimize); // u = (0-1000)/1
     assert!(lei.is_finite());
     close(
         lei,
@@ -127,7 +120,7 @@ fn libm_erfc(x: f64) -> f64 {
     // libm is a transitive dependency of the `importance`/`gp` features; reach
     // it through the standard identity erfc(x) = 1 - erf(x) is *not* accurate in
     // the tail, so use the crate's own erfcx to reconstruct erfc(x) = atune::gp::erfcx(x)·e^{-x²}.
-    atune::gp::erfcx(x) * (-x * x).exp()
+    gp::erfcx(x) * (-x * x).exp()
 }
 
 /// THE GP POSTERIOR GOLDEN: a hand-computable 2-point case with fixed
@@ -425,7 +418,7 @@ fn below_warmup_gp_ei_equals_qmc() {
 #[test]
 fn gp_mle_beats_median_heuristic_on_the_anisotropic_bowl() {
     const BUDGET: usize = 22;
-    const SWEEP: std::ops::Range<u64> = 0..32;
+    const SWEEP: Range<u64> = 0..32;
     let problem = Problem::new_with_ill_scaled_ellipsoid(2);
 
     let mut wins = 0_u32;

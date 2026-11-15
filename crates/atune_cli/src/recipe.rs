@@ -10,6 +10,7 @@ use std::path::Path;
 use crate::cli::RecipeArgs;
 use crate::common::{self, CliError, CliResult};
 use crate::summary;
+use atune::output::OutputPlan;
 
 /// Runs `atune recipe`.
 ///
@@ -50,7 +51,7 @@ pub(crate) fn recipe(args: &RecipeArgs) -> CliResult<()> {
     json.push('\n');
 
     if let Some(path) = args.out.as_deref().filter(|path| *path != Path::new("-")) {
-        let plan = atune::output::OutputPlan::try_new(reader.backing_paths(), &[path])?;
+        let plan = OutputPlan::try_new(reader.backing_paths(), &[path])?;
         let mut staged = plan.stage(path)?;
         staged.file_mut().write_all(json.as_bytes())?;
         staged.publish()?;

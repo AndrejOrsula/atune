@@ -6,9 +6,10 @@ use atune_facade::space::{Distribution, ParamValue};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList};
 
-use crate::convert;
-use crate::dto;
-use crate::enums;
+use crate::errors::AtuneError;
+use crate::{convert, dto, enums};
+use atune_facade::trial;
+use atune_facade::trial::TrialState;
 
 /// An immutable snapshot of a finished (or in-flight) trial, as Python sees it.
 ///
@@ -19,13 +20,13 @@ use crate::enums;
 /// the rule [`params`](FrozenTrial::params) documents.
 #[pyclass(name = "FrozenTrial", frozen, module = "atune")]
 pub(crate) struct FrozenTrial {
-    pub(crate) inner: atune_facade::trial::FrozenTrial,
+    pub(crate) inner: trial::FrozenTrial,
     detached: bool,
 }
 
 impl FrozenTrial {
     /// Wraps a core frozen trial.
-    pub(crate) const fn new(inner: atune_facade::trial::FrozenTrial) -> Self {
+    pub(crate) const fn new(inner: trial::FrozenTrial) -> Self {
         Self {
             inner,
             detached: false,
@@ -33,7 +34,7 @@ impl FrozenTrial {
     }
 
     /// An immutable record constructed without any backing storage.
-    pub(crate) const fn new_with_detached_trial(inner: atune_facade::trial::FrozenTrial) -> Self {
+    pub(crate) const fn new_with_detached_trial(inner: trial::FrozenTrial) -> Self {
         Self {
             inner,
             detached: true,
@@ -49,11 +50,11 @@ impl FrozenTrial {
     /// than a start it never had, which is also Optuna's answer for it.
     const fn start_millis(&self) -> Option<u64> {
         match self.inner.state {
-            atune_facade::trial::TrialState::Waiting => None,
+            TrialState::Waiting => None,
             // Lifecycle reservation cleanup records a diagnosable `Failed`
             // trial without ever claiming it. Such a record has neither an
             // owner nor a heartbeat, so its creation timestamp is not a start.
-            atune_facade::trial::TrialState::Failed
+            TrialState::Failed
                 if self.inner.worker.is_none() && self.inner.heartbeat_millis.is_none() =>
             {
                 None
@@ -150,7 +151,7 @@ impl FrozenTrial {
                 continue;
             };
             let Some(Distribution::Cat { choices }) = self.inner.distributions.get(name) else {
-                return Err(crate::errors::AtuneError::new_err(format!(
+                return Err(AtuneError::new_err(format!(
                     "categorical parameter {name:?} has no categorical distribution"
                 )));
             };
@@ -158,7 +159,7 @@ impl FrozenTrial {
                 .ok()
                 .and_then(|index| choices.as_slice().get(index))
                 .ok_or_else(|| {
-                    crate::errors::AtuneError::new_err(format!(
+                    AtuneError::new_err(format!(
                         "categorical parameter {name:?} has an invalid choice index"
                     ))
                 })?;

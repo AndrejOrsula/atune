@@ -22,6 +22,7 @@ use crate::error::{Error, Result};
 use crate::space::{Distribution, ParamValue};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::mem;
 
 /// One piece of a parsed argument template.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,7 +65,7 @@ impl ArgTemplate {
                 }
                 '{' => {
                     if !literal.is_empty() {
-                        segments.push(Segment::Literal(std::mem::take(&mut literal)));
+                        segments.push(Segment::Literal(mem::take(&mut literal)));
                     }
                     let mut name = String::new();
                     let mut closed = false;

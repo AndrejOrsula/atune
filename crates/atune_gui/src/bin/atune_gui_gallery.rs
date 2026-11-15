@@ -4,6 +4,8 @@
 //! for `wasm32-unknown-unknown`; `main` mounts the read-only viewer over the
 //! bundled deterministic studies. The library registers no start hook of its
 //! own.
+#[cfg(not(target_arch = "wasm32"))]
+use std::process;
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
@@ -16,5 +18,5 @@ fn main() {
         "atune_gui_gallery is the browser entry point; build it with `trunk build` in \
          crates/atune_gui, or run the native viewer with `cargo run -p atune_gui`"
     );
-    std::process::exit(2);
+    process::exit(2);
 }

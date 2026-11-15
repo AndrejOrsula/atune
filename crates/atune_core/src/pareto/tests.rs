@@ -18,6 +18,8 @@ use super::{
 };
 use crate::error::Error;
 use crate::study::Direction::{Maximize, Minimize};
+use core::cmp;
+use std::iter::empty;
 
 // =========================================================================
 // Dominance
@@ -255,13 +257,13 @@ fn single_objective_sorting_is_plain_ranking() {
 /// The sign convention and the two aggregate helpers, from their definitions.
 #[test]
 fn feasibility_and_violation_follow_the_documented_convention() {
-    assert!(is_feasible(std::iter::empty::<f64>()));
+    assert!(is_feasible(empty::<f64>()));
     assert!(is_feasible([-1.0, 0.0, -1e-9]));
     assert!(!is_feasible([-1.0, 1e-9]));
     assert!(!is_feasible([f64::NAN]), "unevaluated is not satisfied");
     assert!(is_feasible([f64::NEG_INFINITY]), "deeply satisfied");
 
-    assert_eq!(total_violation(std::iter::empty::<f64>()), 0.0);
+    assert_eq!(total_violation(empty::<f64>()), 0.0);
     assert_eq!(total_violation([-5.0, -1.0]), 0.0, "slack is not rewarded");
     // 2.0 + 0.5, the satisfied -1.0 contributing nothing.
     assert_eq!(total_violation([2.0, -1.0, 0.5]), 2.5);
@@ -295,7 +297,7 @@ fn finite_overflow_violations_keep_their_order_in_pareto_and_quality_ranking() {
             1,
             &directions,
         ),
-        core::cmp::Ordering::Greater,
+        cmp::Ordering::Greater,
     );
 }
 
@@ -346,39 +348,33 @@ fn violation_comparison_is_transitive_exact_on_overflow_and_preserves_normal_tie
     let low = [1.0e308, 1.0e308];
     let middle = [1.05e308, 1.05e308];
     let high = [1.1e308, 1.1e308];
-    assert_eq!(compare_violations(&low, &middle), core::cmp::Ordering::Less);
-    assert_eq!(
-        compare_violations(&middle, &high),
-        core::cmp::Ordering::Less
-    );
-    assert_eq!(compare_violations(&low, &high), core::cmp::Ordering::Less);
+    assert_eq!(compare_violations(&low, &middle), cmp::Ordering::Less);
+    assert_eq!(compare_violations(&middle, &high), cmp::Ordering::Less);
+    assert_eq!(compare_violations(&low, &high), cmp::Ordering::Less);
 
     // Equal exact sums with different decompositions compare equal, including
     // carries across the high words of the fixed-limb accumulator.
     let max = [f64::MAX, f64::MAX];
     let split_max = [f64::MAX, f64::MAX / 2.0, f64::MAX / 2.0];
-    assert_eq!(
-        compare_violations(&max, &split_max),
-        core::cmp::Ordering::Equal
-    );
+    assert_eq!(compare_violations(&max, &split_max), cmp::Ordering::Equal);
 
     // Keep the existing naive-f64 rounding for healthy totals.
     let rounded_tie = [1.0, 2.0f64.powi(-53)];
     assert_eq!(total_violation(rounded_tie), 1.0);
     assert_eq!(
         compare_violations(&[1.0], &rounded_tie),
-        core::cmp::Ordering::Equal
+        cmp::Ordering::Equal
     );
     assert_eq!(
         compare_violations(&[f64::NEG_INFINITY, 2.0], &[2.0]),
-        core::cmp::Ordering::Equal,
+        cmp::Ordering::Equal,
     );
 
     // Every positive subnormal is one exact unit in the accumulator.
     let subnormal = f64::from_bits(1);
     assert_eq!(
         compare_violations(&[subnormal, subnormal], &[subnormal]),
-        core::cmp::Ordering::Greater,
+        cmp::Ordering::Greater,
     );
 }
 
@@ -387,19 +383,19 @@ fn violation_comparison_places_non_finite_sentinels_above_finite_overflow() {
     let finite_overflow = [f64::MAX, f64::MAX];
     assert_eq!(
         compare_violations(&[f64::MAX], &finite_overflow),
-        core::cmp::Ordering::Less,
+        cmp::Ordering::Less,
     );
     assert_eq!(
         compare_violations(&finite_overflow, &[f64::INFINITY]),
-        core::cmp::Ordering::Less,
+        cmp::Ordering::Less,
     );
     assert_eq!(
         compare_violations(&finite_overflow, &[f64::NAN]),
-        core::cmp::Ordering::Less,
+        cmp::Ordering::Less,
     );
     assert_eq!(
         compare_violations(&[f64::NAN], &[f64::INFINITY]),
-        core::cmp::Ordering::Equal,
+        cmp::Ordering::Equal,
     );
 }
 
@@ -1205,6 +1201,7 @@ mod quality_order_property {
     use crate::pareto::{Point, quality_cmp};
     use crate::study::Direction;
     use core::cmp::Ordering;
+    use core::slice;
     use proptest::prelude::*;
 
     /// Objectives with ties, signed zeros, infinities and `NaN`.
@@ -1252,9 +1249,9 @@ mod quality_order_property {
             let cmp = |i: usize, j: usize| {
                 let ((a, a_row, a_trial), (b, b_row, b_trial)) = (&candidates[i], &candidates[j]);
                 quality_cmp(
-                    Point::new(core::slice::from_ref(a), a_row),
+                    Point::new(slice::from_ref(a), a_row),
                     *a_trial,
-                    Point::new(core::slice::from_ref(b), b_row),
+                    Point::new(slice::from_ref(b), b_row),
                     *b_trial,
                     &directions,
                 )

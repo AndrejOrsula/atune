@@ -59,6 +59,7 @@ mod study;
 mod terminal;
 mod types;
 
+use crate::storage::ReplacementRestart;
 pub use builder::StudyBuilder;
 use fidelity::CachedView;
 #[cfg(test)]
@@ -84,7 +85,7 @@ struct PendingReplacement {
     attempt: u32,
     retry_of: Option<TrialId>,
     /// The donor and mode of a restart replacement.
-    restart: Option<crate::storage::ReplacementRestart>,
+    restart: Option<ReplacementRestart>,
 }
 
 /// Internal result of storage-authoritative trial reservation.

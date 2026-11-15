@@ -12,6 +12,7 @@
 
 use super::shared::P;
 use atune_core::study::StudyView;
+use atune_core::trial::FrozenTrial;
 
 /// The screen-independent geometry of the Pareto view.
 #[derive(Debug, Clone, PartialEq)]
@@ -76,7 +77,7 @@ pub(crate) fn pareto_geometry(view: &StudyView) -> ParetoGeometry {
 }
 
 /// The `(objective 0, objective 1)` pair of a trial, if it has exactly two.
-fn pair(trial: &atune_core::trial::FrozenTrial) -> Option<(f64, f64)> {
+fn pair(trial: &FrozenTrial) -> Option<(f64, f64)> {
     match trial.objective_value() {
         Some([a, b]) => Some((*a, *b)),
         _ => None,
@@ -181,7 +182,8 @@ mod tests {
             3,
             "the pruned trial is a backing scatter dot"
         );
-        for p in geo.front.iter().chain(geo.all.iter()) {
+        let front_and_scatter_points = geo.front.iter().chain(geo.all.iter());
+        for p in front_and_scatter_points {
             assert!(
                 (0.0..=1.0).contains(&p.x) && (0.0..=1.0).contains(&p.y),
                 "point ({}, {}) must be inside the plotted [0,1]² box",

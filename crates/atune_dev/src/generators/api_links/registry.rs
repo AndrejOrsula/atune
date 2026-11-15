@@ -1,7 +1,9 @@
 //! Workspace crate classification used by the API link map.
 
 use crate::error::{Error, Result};
+use crate::generated_doc;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 
 /// The workspace's crate directory, one manifest per subdirectory.
 const CRATES_DIR: &str = "crates";
@@ -13,9 +15,9 @@ const CRATES_DIR: &str = "crates";
 /// when this generator was written: it named four `publish = false` crates, and
 /// there were six.
 pub(super) fn workspace_crates() -> Result<BTreeMap<String, bool>> {
-    let directory = crate::generated_doc::repo_root().join(CRATES_DIR);
+    let directory = generated_doc::repo_root().join(CRATES_DIR);
     let mut directories: Vec<String> = Vec::new();
-    for entry in std::fs::read_dir(&directory).map_err(|io| Error::io(CRATES_DIR, io))? {
+    for entry in fs::read_dir(&directory).map_err(|io| Error::io(CRATES_DIR, io))? {
         let entry = entry.map_err(|io| Error::io(CRATES_DIR, io))?;
         if entry
             .file_type()
@@ -32,7 +34,7 @@ pub(super) fn workspace_crates() -> Result<BTreeMap<String, bool>> {
     let mut crates = BTreeMap::new();
     for child in directories {
         let manifest = format!("{CRATES_DIR}/{child}/Cargo.toml");
-        let text = std::fs::read_to_string(crate::generated_doc::repo_root().join(&manifest))
+        let text = fs::read_to_string(generated_doc::repo_root().join(&manifest))
             .map_err(|io| Error::io(&manifest, io))?;
         let document: toml_edit::DocumentMut = text.parse().map_err(|error| {
             super::unclassifiable(format!("{manifest} is not valid TOML: {error}"))
@@ -81,7 +83,7 @@ pub(super) fn crates_with_own_tree(crates: &BTreeMap<String, bool>) -> Result<BT
         let Some(manifest) = manifest_of(name)? else {
             continue;
         };
-        let text = std::fs::read_to_string(crate::generated_doc::repo_root().join(&manifest))
+        let text = fs::read_to_string(generated_doc::repo_root().join(&manifest))
             .map_err(|io| Error::io(&manifest, io))?;
         let document: toml_edit::DocumentMut = text.parse().map_err(|error| {
             super::unclassifiable(format!("{manifest} is not valid TOML: {error}"))
@@ -101,13 +103,12 @@ pub(super) fn crates_with_own_tree(crates: &BTreeMap<String, bool>) -> Result<BT
 
 /// The manifest that declares a package of this name.
 fn manifest_of(package: &str) -> Result<Option<String>> {
-    let directory = crate::generated_doc::repo_root().join(CRATES_DIR);
-    for entry in std::fs::read_dir(&directory).map_err(|io| Error::io(CRATES_DIR, io))? {
+    let directory = generated_doc::repo_root().join(CRATES_DIR);
+    for entry in fs::read_dir(&directory).map_err(|io| Error::io(CRATES_DIR, io))? {
         let entry = entry.map_err(|io| Error::io(CRATES_DIR, io))?;
         let child = entry.file_name().to_string_lossy().into_owned();
         let manifest = format!("{CRATES_DIR}/{child}/Cargo.toml");
-        let Ok(text) = std::fs::read_to_string(crate::generated_doc::repo_root().join(&manifest))
-        else {
+        let Ok(text) = fs::read_to_string(generated_doc::repo_root().join(&manifest)) else {
             continue;
         };
         let Ok(document) = text.parse::<toml_edit::DocumentMut>() else {

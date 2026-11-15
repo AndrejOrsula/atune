@@ -45,6 +45,7 @@
 //! Rust golden names the platform it was blessed on.
 
 use atune::{Budget, Error, FrozenTrial, ParamValue, Result, Scale, Study, StudyConfig};
+use std::f64::consts;
 
 /// The study's name, which is also the parity block's `study` field.
 const STUDY: &str = "rastrigin";
@@ -66,7 +67,7 @@ const SEED: u64 = 42;
 const SAMPLER: &str = "Random";
 
 /// 2π — the same `f64` the Python arm gets from `math.tau`.
-const TAU: f64 = std::f64::consts::TAU;
+const TAU: f64 = consts::TAU;
 
 // --8<-- [start:objective]
 /// The Rastrigin function, `f(x) = 10n + Σ xᵢ² − 10·cos(2π·xᵢ)`.

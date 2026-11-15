@@ -11,6 +11,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::{env, fs, io, process};
 
 /// A directory for one test's files, removed on drop.
 #[derive(Debug)]
@@ -37,14 +38,14 @@ impl TempDir {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         loop {
             let serial = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
+            let path = env::temp_dir().join(format!(
                 "atune-{}-{tag}-{}-{serial}",
                 env!("CARGO_CRATE_NAME"),
-                std::process::id()
+                process::id()
             ));
-            match std::fs::create_dir(&path) {
+            match fs::create_dir(&path) {
                 Ok(()) => return Self { path },
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => panic!("create temporary directory {}: {error}", path.display()),
             }
         }
@@ -63,6 +64,6 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        let _ = fs::remove_dir_all(&self.path);
     }
 }

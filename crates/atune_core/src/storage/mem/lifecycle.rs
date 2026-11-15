@@ -14,7 +14,6 @@ use crate::storage::lifecycle::{
     self, LifecycleEffectTarget, LifecycleFacts, LifecyclePlan, LifecycleRequest,
     LifecycleTrialFacts,
 };
-use crate::storage::outbox;
 use crate::storage::{
     AbandonRequest, ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutation,
     FencedMutationRequest, FinalizationIntent, FinalizedStateRequest, LeaseObservation,
@@ -22,8 +21,9 @@ use crate::storage::{
     OutboxEffectKey, OutboxKey, OutboxPage, OutboxPageRequest, OutboxPhase, OutboxRecord,
     ParamWrite, RenewRequest, ReplacementOutcome, ReservationOutcome, ReserveAndCreateRequest,
     Scope, StateBlob, TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
-    TrialReservation,
+    TrialReservation, outbox, outbox_page,
 };
+use crate::telemetry::OperationId;
 use crate::trial::{FrozenTrial, TrialState, TrialTemplate};
 use std::collections::BTreeMap;
 
@@ -431,7 +431,10 @@ fn apply_fenced_mutation_with_owner(
         &mut constraint_arity,
         request.mutation,
     );
-    debug_assert_eq!(pause, applied_pause);
+    debug_assert_eq!(
+        pause, applied_pause,
+        "the lifecycle planner and this backend's mutation must agree on whether the commit pauses the trial"
+    );
     if applied_pause {
         inner
             .lifecycle
@@ -964,7 +967,7 @@ impl TrialLifecycleStorage for MemStorage {
         &self,
         owner: FinalizationToken,
         request: OutboxAdvanceRequest,
-        _operation: crate::telemetry::OperationId,
+        _operation: OperationId,
     ) -> Result<OutboxPhase> {
         advance_outbox_with_owner(self, request, Some(owner))
     }
@@ -1072,7 +1075,7 @@ impl TrialLifecycleStorage for MemStorage {
         });
         let candidates = candidates.take(request.max_records().saturating_add(1));
 
-        crate::storage::outbox_page::collect_bounded(&request, horizon, candidates)
+        outbox_page::collect_bounded(&request, horizon, candidates)
     }
 
     fn complete_outbox_effect(&self, request: OutboxEffectCompletion) -> Result<()> {
@@ -1189,7 +1192,11 @@ impl TrialLifecycleStorage for MemStorage {
         let ReservationOutcome::Created(reservation) = outcome else {
             return Ok(ReplacementOutcome::Exhausted);
         };
-        debug_assert_eq!(reservation.trial_id(), next_trial);
+        debug_assert_eq!(
+            reservation.trial_id(),
+            next_trial,
+            "the reservation must create the trial the replacement was planned for"
+        );
         inner.states.insert(next_scope, metadata);
         inner.replacement_effects.insert(effect_key, reservation);
         let record = inner
@@ -1214,7 +1221,10 @@ impl TrialLifecycleStorage for MemStorage {
             let facts = inner.lifecycle_facts(request.trial, &states, None, &[])?;
             lifecycle::plan_lifecycle(&facts, LifecycleRequest::FinalizedState(&request))?
         };
-        debug_assert!(matches!(plan, LifecyclePlan::FinalizedState));
+        debug_assert!(
+            matches!(plan, LifecyclePlan::FinalizedState),
+            "the lifecycle planner answers a finalized-state request only with `FinalizedState`"
+        );
         inner.states.insert(request.scope, request.blob);
         Ok(())
     }

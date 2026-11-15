@@ -1,6 +1,7 @@
 use proc_macro2::{Delimiter, TokenStream as TokenStream2, TokenTree};
 use quote::quote;
 use syn::ext::IdentExt;
+use syn::meta::ParseNestedMeta;
 use syn::punctuated::Punctuated;
 use syn::token::Comma;
 use syn::{
@@ -272,7 +273,7 @@ impl RawSpace {
     }
 
     /// Absorbs one `key` / `key = value` inside `#[space(...)]`.
-    fn absorb(&mut self, meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<()> {
+    fn absorb(&mut self, meta: &ParseNestedMeta<'_>) -> syn::Result<()> {
         if meta.path.is_ident("log") {
             reject_duplicate(meta, self.log, "log")?;
             self.log = true;
@@ -347,11 +348,7 @@ impl RawSpace {
 }
 
 /// Refuses repeated keys before their later value can overwrite the first.
-fn reject_duplicate(
-    meta: &syn::meta::ParseNestedMeta<'_>,
-    already_seen: bool,
-    key: &str,
-) -> syn::Result<()> {
+fn reject_duplicate(meta: &ParseNestedMeta<'_>, already_seen: bool, key: &str) -> syn::Result<()> {
     if already_seen {
         Err(meta.error(format!("`{key}` specified more than once")))
     } else {
@@ -554,7 +551,7 @@ fn resolve_kind(ident: &syn::Ident, ty: &Type, raw: RawSpace) -> syn::Result<Pla
                 "`choices` needs at least one value",
             ));
         }
-        let labels = choices.iter().map(label_of).collect();
+        let labels: Vec<String> = choices.iter().map(label_of).collect();
         return Ok(PlanKind::Cat {
             labels,
             values: choices,

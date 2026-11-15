@@ -18,6 +18,7 @@ use atune_core::storage::{
     RenewRequest, ReplacementOutcome, ReservationOutcome, ReserveAndCreateRequest, StudyCatalog,
     TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
 };
+use atune_core::telemetry;
 use atune_core::telemetry::{Metric, OperationId, Outcome};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -87,58 +88,43 @@ impl RemoteStorage {
         let queued = Instant::now();
         let operation = lifecycle_metric_operation(request);
         let Ok(mut control) = self.control.lock() else {
-            atune_core::telemetry::record(
+            telemetry::record(
                 Metric::RemoteQueueTime,
                 Outcome::Failed,
                 super::micros(queued.elapsed()),
                 operation,
             );
-            atune_core::telemetry::record(
-                Metric::RemoteRequestLatency,
-                Outcome::Failed,
-                0,
-                operation,
-            );
+            telemetry::record(Metric::RemoteRequestLatency, Outcome::Failed, 0, operation);
             return Err(super::poisoned_lock("lifecycle control"));
         };
         if control.is_none() {
             match Self::dial_socket(self.addr, self.role) {
                 Ok(connection) => *control = Some(connection),
                 Err(error) => {
-                    atune_core::telemetry::record(
+                    telemetry::record(
                         Metric::RemoteQueueTime,
                         Outcome::Failed,
                         super::micros(queued.elapsed()),
                         operation,
                     );
-                    atune_core::telemetry::record(
-                        Metric::RemoteRequestLatency,
-                        Outcome::Failed,
-                        0,
-                        operation,
-                    );
+                    telemetry::record(Metric::RemoteRequestLatency, Outcome::Failed, 0, operation);
                     return Err(error);
                 }
             }
         }
         let Some(conn) = control.as_mut() else {
-            atune_core::telemetry::record(
+            telemetry::record(
                 Metric::RemoteQueueTime,
                 Outcome::Failed,
                 super::micros(queued.elapsed()),
                 operation,
             );
-            atune_core::telemetry::record(
-                Metric::RemoteRequestLatency,
-                Outcome::Failed,
-                0,
-                operation,
-            );
+            telemetry::record(Metric::RemoteRequestLatency, Outcome::Failed, 0, operation);
             return Err(Error::Storage(
                 "remote: lifecycle control connection was not installed".to_owned(),
             ));
         };
-        atune_core::telemetry::record(
+        telemetry::record(
             Metric::RemoteQueueTime,
             Outcome::Ok,
             super::micros(queued.elapsed()),
@@ -147,7 +133,7 @@ impl RemoteStorage {
         let started = Instant::now();
         match conn.call_tracked(request) {
             Ok(payload) => {
-                atune_core::telemetry::record(
+                telemetry::record(
                     Metric::RemoteRequestLatency,
                     Outcome::Ok,
                     super::micros(started.elapsed()),
@@ -156,7 +142,7 @@ impl RemoteStorage {
                 return Ok(payload);
             }
             Err(failure) if !failure.outcome_uncertain => {
-                atune_core::telemetry::record(
+                telemetry::record(
                     Metric::RemoteRequestLatency,
                     Outcome::Failed,
                     super::micros(started.elapsed()),
@@ -172,7 +158,7 @@ impl RemoteStorage {
         let mut replacement = match Self::dial_socket(address, self.role) {
             Ok(connection) => connection,
             Err(error) => {
-                atune_core::telemetry::record(
+                telemetry::record(
                     Metric::RemoteRequestLatency,
                     Outcome::Failed,
                     super::micros(started.elapsed()),
@@ -188,7 +174,7 @@ impl RemoteStorage {
         };
         if replacement.server_incarnation != incarnation {
             *control = Some(replacement);
-            atune_core::telemetry::record(
+            telemetry::record(
                 Metric::RemoteRequestLatency,
                 Outcome::Failed,
                 super::micros(started.elapsed()),
@@ -209,7 +195,7 @@ impl RemoteStorage {
         }
         if !replacement.lifecycle_v1 {
             *conn = replacement;
-            atune_core::telemetry::record(
+            telemetry::record(
                 Metric::RemoteRequestLatency,
                 Outcome::Failed,
                 super::micros(started.elapsed()),
@@ -227,7 +213,7 @@ impl RemoteStorage {
             Ok(request) => request,
             Err(error) => {
                 *conn = replacement;
-                atune_core::telemetry::record(
+                telemetry::record(
                     Metric::RemoteRequestLatency,
                     Outcome::Failed,
                     super::micros(started.elapsed()),
@@ -264,7 +250,7 @@ impl RemoteStorage {
                 (Err(error), Outcome::Failed)
             }
         };
-        atune_core::telemetry::record(
+        telemetry::record(
             Metric::RemoteRequestLatency,
             outcome,
             super::micros(started.elapsed()),

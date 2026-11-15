@@ -10,9 +10,9 @@ use super::{
     TrialEntry, TrialId, TrialNumber, TrialOwnerToken, TrialReservation, TrialState,
     TrialTemplateRepr, UserAttrs, WorkerId,
 };
-use crate::attrs;
 use crate::storage::journal::record;
-use crate::storage::lifecycle;
+use crate::storage::{FinalizedStateRequest, lifecycle};
+use crate::{attrs, storage};
 
 impl JournalState {
     /// Applies a `create-study` op, checking the identity replay derives.
@@ -499,7 +499,11 @@ impl JournalState {
                 false
             }
             FencedMutationOp::PutConstraints { state, arity } => {
-                debug_assert_eq!(constraint_arity, Some(*arity));
+                debug_assert_eq!(
+                    constraint_arity,
+                    Some(*arity),
+                    "the mutation must write the constraint arity the lifecycle planner validated"
+                );
                 state_write = Some(state.clone());
                 false
             }
@@ -536,7 +540,10 @@ impl JournalState {
                 self.states.insert(Scope::Scheduler(study_id), state);
             }
         }
-        debug_assert_eq!(pause, applied_pause);
+        debug_assert_eq!(
+            pause, applied_pause,
+            "the lifecycle planner and this backend's mutation must agree on whether the commit pauses the trial"
+        );
         if applied_pause {
             self.lifecycle
                 .get_mut(&trial)
@@ -693,8 +700,7 @@ impl JournalState {
             .trials
             .get(&effect_key.outbox().trial_id())
             .ok_or_else(|| super::no_trial(effect_key.outbox().trial_id()))?;
-        let next_scope =
-            crate::storage::replacement_scope(source.study, TrialId::new(self.next_trial));
+        let next_scope = storage::replacement_scope(source.study, TrialId::new(self.next_trial));
         let states = self.lifecycle_states([next_scope]);
         let targets = self.lifecycle_effect_targets(&record.intent.effects);
         let plan = {
@@ -724,13 +730,13 @@ impl JournalState {
                 "replacement source study or lineage is inconsistent",
             ));
         }
-        let scope = crate::storage::replacement_scope(study, trial);
+        let scope = storage::replacement_scope(study, trial);
         if trial != planned_trial
             || number != TrialNumber::new(planned_number)
             || planned_metadata
                 != StateBlob::new(
-                    crate::storage::REPLACEMENT_BLOB_KIND,
-                    crate::storage::REPLACEMENT_BLOB_VERSION,
+                    storage::REPLACEMENT_BLOB_KIND,
+                    storage::REPLACEMENT_BLOB_VERSION,
                     serde_json::json!({"attempt": attempt, "retry_of": retry_of}),
                 )
         {
@@ -764,11 +770,13 @@ impl JournalState {
         blob: &StateBlob,
     ) -> Result<()> {
         let states = self.lifecycle_states([scope.clone()]);
-        let request =
-            crate::storage::FinalizedStateRequest::new(trial, scope.clone(), blob.clone());
+        let request = FinalizedStateRequest::new(trial, scope.clone(), blob.clone());
         let facts = self.lifecycle_facts(trial, &states, None, &[])?;
         let plan = lifecycle::plan_lifecycle(&facts, LifecycleRequest::FinalizedState(&request))?;
-        debug_assert!(matches!(plan, LifecyclePlan::FinalizedState));
+        debug_assert!(
+            matches!(plan, LifecyclePlan::FinalizedState),
+            "the lifecycle planner answers a finalized-state request only with `FinalizedState`"
+        );
         self.states.insert(scope.clone(), blob.clone());
         Ok(())
     }

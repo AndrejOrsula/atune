@@ -13,6 +13,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use super::niching;
 use super::state::Nsga3State;
+use crate::seed;
 
 /// The default number of divisions per objective axis of the Das–Dennis
 /// reference lattice — Optuna's `dividing_parameter=3`.
@@ -412,15 +413,10 @@ impl Sampler for Nsga3 {
                 return Ok(assignment);
             }
             if state.survival_seed.is_none() {
-                state.survival_seed = Some(crate::seed::seed_for_name(
-                    trial.sampler_seed,
-                    "nsga3/survival",
-                ));
+                state.survival_seed =
+                    Some(seed::seed_for_name(trial.sampler_seed, "nsga3/survival"));
             }
-            let mut rng = crate::seed::rng_from_seed(crate::seed::seed_for_name(
-                trial.sampler_seed,
-                STATE_KIND,
-            ));
+            let mut rng = seed::rng_from_seed(seed::seed_for_name(trial.sampler_seed, STATE_KIND));
             let genes = state.breed(
                 &self.params,
                 space,

@@ -12,14 +12,17 @@
 )]
 
 use atune::diagnose::Diagnosis;
-use atune::{Study, StudyReader};
+use atune::{Study, StudyReader, importance};
 use atune_core::clock::ManualClock;
 use atune_core::id::{StudyId, TrialId, TrialNumber, WorkerId};
+use atune_core::objective::TrialCtx;
+use atune_core::pareto::constraint;
 use atune_core::pareto::constraint::CONSTRAINT_BLOB_KIND;
 use atune_core::storage::{JournalStorage, SnapshotRequest, Storage};
 use atune_core::trial::TrialState;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::{env, fs, process};
 
 const FIXTURE_DIR: &str = "../atune_core/tests/fixtures/canonical";
 const MANIFEST_BYTES: &[u8] = include_bytes!(concat!(
@@ -50,7 +53,7 @@ fn fixture_path(name: &str) -> PathBuf {
 
 fn manifest() -> serde_json::Value {
     let path = fixture_path("manifest.json");
-    let source = std::fs::read(&path).expect("read canonical fixture manifest");
+    let source = fs::read(&path).expect("read canonical fixture manifest");
     assert_eq!(
         source, MANIFEST_BYTES,
         "checked-in canonical manifest differs from embedded bytes"
@@ -71,7 +74,7 @@ fn verified_fixture_path(manifest: &serde_json::Value, key: &str) -> PathBuf {
     );
 
     let path = fixture_path(manifest_name);
-    let source = std::fs::read(&path).expect("read canonical fixture");
+    let source = fs::read(&path).expect("read canonical fixture");
     assert_eq!(
         source,
         fixture_bytes(manifest_name),
@@ -97,11 +100,9 @@ impl TempDir {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let serial = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "atune-facade-canonical-{}-{serial}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).expect("create facade fixture temp directory");
+        let path =
+            env::temp_dir().join(format!("atune-facade-canonical-{}-{serial}", process::id()));
+        fs::create_dir_all(&path).expect("create facade fixture temp directory");
         Self { path }
     }
 
@@ -112,7 +113,7 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -120,9 +121,9 @@ fn read_only_fixture(name: &str) -> (TempDir, Arc<JournalStorage>, StudyReader) 
     let _source = verified_fixture(name);
     let temp = TempDir::new();
     let copied = temp.join(name);
-    std::fs::write(&copied, fixture_bytes(name)).expect("copy embedded facade fixture");
+    fs::write(&copied, fixture_bytes(name)).expect("copy embedded facade fixture");
     assert_eq!(
-        std::fs::read(&copied).expect("read copied canonical facade fixture"),
+        fs::read(&copied).expect("read copied canonical facade fixture"),
         fixture_bytes(name),
         "copied canonical fixture must retain identical bytes"
     );
@@ -193,7 +194,7 @@ fn importance_and_diagnosis_use_the_same_hydrated_fixture_population() {
     );
     assert!(
         constraints
-            .state(&atune_core::pareto::constraint::constraint_scope(
+            .state(&constraint::constraint_scope(
                 StudyId::new(0),
                 TrialId::new(42),
             ))
@@ -201,7 +202,7 @@ fn importance_and_diagnosis_use_the_same_hydrated_fixture_population() {
     );
     assert!(
         constraints
-            .state(&atune_core::pareto::constraint::constraint_scope(
+            .state(&constraint::constraint_scope(
                 StudyId::new(0),
                 TrialId::new(43),
             ))
@@ -223,10 +224,8 @@ fn importance_and_diagnosis_use_the_same_hydrated_fixture_population() {
             .all(|trial| trial.number != TrialNumber::new(44))
     );
 
-    let first_importance =
-        atune::importance::param_importances_snapshot(first.snapshot(), 0).unwrap();
-    let second_importance =
-        atune::importance::param_importances_snapshot(second.snapshot(), 0).unwrap();
+    let first_importance = importance::param_importances_snapshot(first.snapshot(), 0).unwrap();
+    let second_importance = importance::param_importances_snapshot(second.snapshot(), 0).unwrap();
     assert_eq!(first_importance, second_importance);
     let mut importance_names: Vec<_> = first_importance
         .iter()
@@ -256,8 +255,8 @@ fn reevaluation_writes_only_to_a_copy_and_preserves_canonical_tune_ranking() {
     let temp = TempDir::new();
     let source = verified_fixture("single.atj");
     let copied = temp.join("single.atj");
-    std::fs::copy(&source, &copied).expect("copy canonical fixture before writable load");
-    let source_before = std::fs::read(&source).expect("read canonical source before reevaluation");
+    fs::copy(&source, &copied).expect("copy canonical fixture before writable load");
+    let source_before = fs::read(&source).expect("read canonical source before reevaluation");
 
     let storage = Arc::new(JournalStorage::try_new(&copied).expect("open fixture copy writable"));
     let study = Study::builder()
@@ -268,7 +267,7 @@ fn reevaluation_writes_only_to_a_copy_and_preserves_canonical_tune_ranking() {
         .expect("load copied canonical study");
     let report = study
         .reevaluate(
-            |ctx: &mut atune_core::objective::TrialCtx<'_>| {
+            |ctx: &mut TrialCtx<'_>| {
                 let replicate = f64::from(ctx.replicate_index().unwrap_or(0));
                 Ok((5.0 + replicate).into())
             },
@@ -312,7 +311,7 @@ fn reevaluation_writes_only_to_a_copy_and_preserves_canonical_tune_ranking() {
         Some((TrialState::Complete, vec![-1.0]))
     );
     assert_eq!(
-        std::fs::read(source).expect("read canonical source after reevaluation"),
+        fs::read(source).expect("read canonical source after reevaluation"),
         source_before,
         "writable facade consumers must copy the static fixture first"
     );

@@ -28,6 +28,7 @@ use atune_core::space::{Distribution, ParamValue};
 // `s_erf.c` that C's `erf`/`erfc`, and so Optuna, reduce to: sub-ULP, which is
 // what lets the numeric goldens match Optuna to floating-point precision.
 use atune_core::special::norm_cdf as phi;
+use core::f64::consts;
 
 /// The numeric grid resolution, `n_steps` in the paper. Overridden downwards
 /// for a stepped or small-log-integer range (see [`numeric_grid`]).
@@ -142,7 +143,7 @@ fn numeric_grid(dist: &Distribution) -> NumGrid {
             let n = if *log {
                 // `min(ceil(log2(high - low + 1)) + 1, N_STEPS)`.
                 let domain = high - low + 1.0;
-                let log2 = (domain.ln() / core::f64::consts::LN_2).ceil();
+                let log2 = (domain.ln() / consts::LN_2).ceil();
                 (f64_to_usize(log2) + 1).min(N_STEPS)
             } else {
                 cap_steps(((high - low) / int_to_f64(*step)).round())

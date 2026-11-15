@@ -6,6 +6,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::imp;
+use std::mem;
 
 /// How often a timed wait polls the child for exit.
 const POLL_INTERVAL_MS: u64 = 5;
@@ -426,7 +427,7 @@ impl TailBuffer {
 
     /// Moves the retained bytes out, oldest first, leaving the buffer empty.
     fn take(&mut self) -> Vec<u8> {
-        Vec::from(std::mem::take(&mut self.bytes))
+        Vec::from(mem::take(&mut self.bytes))
     }
 }
 

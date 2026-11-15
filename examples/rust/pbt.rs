@@ -62,6 +62,7 @@ use atune::scheduler::Pbt;
 use atune::{
     Budget, Error, FrozenTrial, Outcome, ParamValue, Result, Scale, Study, StudyConfig, TrialCtx,
 };
+use std::collections::BTreeMap;
 
 /// The study's name, which is also the parity block's `study` field.
 const STUDY: &str = "pbt";
@@ -212,8 +213,7 @@ fn main() -> Result<()> {
     // `LineageEntry::parent` is a storage-global id; a reader thinks in per-study
     // numbers, so resolve one to the other through the view.
     let view = study.view()?;
-    let number_of: std::collections::BTreeMap<_, _> =
-        view.all().map(|trial| (trial.id, trial.number)).collect();
+    let number_of: BTreeMap<_, _> = view.all().map(|trial| (trial.id, trial.number)).collect();
 
     let forks = lineage.iter().filter(|node| node.is_fork()).count();
     let best = study

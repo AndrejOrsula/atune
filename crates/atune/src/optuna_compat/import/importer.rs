@@ -16,13 +16,12 @@ use super::super::mapping::{
     STATE_COMPLETE, STATE_FAIL, STATE_PRUNED, STATE_RUNNING, STATE_WAITING, is_boolean_choices,
     typed_choice,
 };
-use super::constraints;
-use super::input;
-use super::model;
 use super::model::{ModelAdmission, PendingModel, PendingParam, PendingStudy, PendingTrial};
+use super::{constraints, input, model};
 
 #[cfg(test)]
 pub(super) use super::super::mapping::python_float_str;
+use std::result;
 
 /// The default maximum number of source bytes admitted by an Optuna import.
 pub const DEFAULT_IMPORT_MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
@@ -718,7 +717,7 @@ fn resource_unit(label: &str) -> ResourceUnit {
 /// `aggregate` that is not one of its labels (a non-string included), or a seed
 /// count that is not an integer in `u32` range (never clamped). An absent field
 /// keeps its default.
-fn parse_seed_protocol(value: &Value) -> std::result::Result<SeedProtocol, &'static str> {
+fn parse_seed_protocol(value: &Value) -> result::Result<SeedProtocol, &'static str> {
     const UNSUPPORTED: &str = "value is not a supported seed protocol";
     let object = value.as_object().ok_or(UNSUPPORTED)?;
     let mut protocol = SeedProtocol::new();
@@ -919,7 +918,7 @@ pub(super) fn map_distribution(
                 let typed = choices
                     .iter()
                     .map(typed_choice)
-                    .collect::<core::result::Result<Vec<_>, String>>()
+                    .collect::<result::Result<Vec<_>, String>>()
                     .map_err(|reason| incompatible(param_name, reason))?;
                 let dist = CatChoices::try_new_with_typed_choices(typed)
                     .map(Distribution::new_with_categorical_choices)

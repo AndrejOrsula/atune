@@ -288,6 +288,15 @@ impl JournalState {
         Ok((deltas, Cursor::new(entry.seq.max(cursor.get()))))
     }
 
+    /// The cursor a full [`sync`](Self::sync) returns, read from the study head.
+    pub(crate) fn sync_head(&self, study: StudyId) -> Result<Cursor> {
+        let entry = self
+            .studies
+            .get(&study)
+            .ok_or_else(|| super::no_study(study))?;
+        Ok(Cursor::new(entry.seq))
+    }
+
     /// [`sync`](Self::sync), bounded to at most `max_trials` deltas.
     ///
     /// Walks the post-cursor change positions in sequence order and stops

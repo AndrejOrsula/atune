@@ -1,4 +1,7 @@
 //! CartPole-v1 environment dynamics and deterministic policy evaluation.
+use crate::training;
+use core::array;
+use core::f64::consts;
 
 /// Gravitational acceleration, m/s².
 pub const GRAVITY: f64 = 9.8;
@@ -15,7 +18,7 @@ pub const TAU: f64 = 0.02;
 /// The cart position beyond which an episode terminates, m.
 pub const X_LIMIT: f64 = 2.4;
 /// The pole angle beyond which an episode terminates: 12°, in radians.
-pub const THETA_LIMIT: f64 = 12.0 * 2.0 * core::f64::consts::PI / 360.0;
+pub const THETA_LIMIT: f64 = 12.0 * 2.0 * consts::PI / 360.0;
 /// The step at which an episode is truncated, and the best return.
 pub const MAX_STEPS: u32 = 500;
 
@@ -112,7 +115,7 @@ pub fn pow10(x: f64) -> f64 {
     }
     let whole = x.floor();
     let frac = x - whole;
-    let t = frac * core::f64::consts::LN_10 / 16.0;
+    let t = frac * consts::LN_10 / 16.0;
     let mut e = 1.0 / 39_916_800.0;
     for divisor in [
         3_628_800.0,
@@ -213,7 +216,7 @@ pub fn replay(weights: &[f64; WEIGHTS]) -> Vec<State> {
 #[must_use]
 pub fn eval_start(index: u32) -> State {
     let base = 4 * u64::from(index);
-    core::array::from_fn(|k| START_SPREAD * crate::training::unit_noise(EVAL_SEED, base + k as u64))
+    array::from_fn(|k| START_SPREAD * training::unit_noise(EVAL_SEED, base + k as u64))
 }
 
 /// The shortfall of `weights`: 500 minus the mean length of the

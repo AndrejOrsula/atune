@@ -352,12 +352,17 @@ impl super::Sampler for Random {
 #[cfg(test)]
 mod tests {
     use super::Random;
+    use crate::error;
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::sampler::Sampler;
     use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
+    use crate::study::Direction;
     use crate::trial::{FrozenTrial, TrialMeta, TrialState};
     use crate::view::StudyView;
     use std::collections::BTreeMap;
+    use std::sync::Arc;
+    #[cfg(feature = "system")]
+    use std::thread;
 
     const STUDY: StudyId = StudyId::new(1);
 
@@ -435,7 +440,7 @@ mod tests {
     }
 
     fn view(space: Option<SpaceSchema>) -> StudyView {
-        StudyView::new(STUDY, vec![crate::study::Direction::Minimize], space)
+        StudyView::new(STUDY, vec![Direction::Minimize], space)
     }
 
     fn meta(study_seed: u64, number: u64) -> TrialMeta {
@@ -717,7 +722,7 @@ mod tests {
         };
         assert!(matches!(
             Random::new().draw(0, "x", &bad),
-            Err(crate::error::Error::InvalidSpace(_))
+            Err(error::Error::InvalidSpace(_))
         ));
     }
 
@@ -765,7 +770,7 @@ mod tests {
 
         let sampler = Random::new();
         let view = view(Some(space.clone()));
-        let collected: BTreeMap<u64, Assignment> = std::thread::scope(|scope| {
+        let collected: BTreeMap<u64, Assignment> = thread::scope(|scope| {
             #[expect(
                 clippy::needless_collect,
                 reason = "the collect starts every worker thread before the first join; iterating lazily would run them one at a time"
@@ -1030,7 +1035,7 @@ mod tests {
 
     #[test]
     fn the_sampler_is_usable_behind_a_trait_object() {
-        let sampler: std::sync::Arc<dyn Sampler> = std::sync::Arc::new(Random::new());
+        let sampler: Arc<dyn Sampler> = Arc::new(Random::new());
         let dist = Distribution::new_with_boolean();
         let value = sampler
             .sample_independent(&view(None), &meta(0, 0), "flag", &dist)

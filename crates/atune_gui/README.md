@@ -38,7 +38,7 @@ renders the embedded demo studies only. The published docs serve it at
 `demo/gallery/`; the live optimization demo at `demo/` is
 [`atune_showcase`](../atune_showcase/README.md), which reuses this crate's
 history and Pareto charts: it observes its run through the renderer-neutral
-`StudyObservation` and paints it through the `EguiCharts` extension trait.
+`StudyObservation` and paints it through the `EguiChartsExt` extension trait.
 
 ## Deterministic visual evidence
 

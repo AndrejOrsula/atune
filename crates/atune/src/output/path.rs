@@ -7,6 +7,7 @@ use same_file::Handle;
 use crate::error::{Error, Result};
 
 use super::types::FileIdentity;
+use std::path;
 
 pub(super) fn identity_from_path(path: &Path) -> Result<FileIdentity> {
     match Handle::from_path(path) {
@@ -66,7 +67,7 @@ pub(super) fn optional_metadata(path: &Path) -> Result<Option<Metadata>> {
 }
 
 pub(super) fn normalize_path(path: &Path) -> Result<PathBuf> {
-    let absolute = std::path::absolute(path).map_err(|error| {
+    let absolute = path::absolute(path).map_err(|error| {
         Error::Storage(format!(
             "resolving output path `{}`: {error}",
             path.display()

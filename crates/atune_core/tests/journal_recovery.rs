@@ -47,8 +47,9 @@ mod support;
 
 use atune_core::clock::{Clock, ManualClock};
 use atune_core::error::Error;
-use atune_core::id::{StudyId, WorkerId};
+use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::space::{Distribution, ParamValue};
+use atune_core::storage::lifecycle::TrialLifecycleStorage;
 use atune_core::storage::{
     ClaimRequest, ClaimTarget, Cursor, Durability, FencedMutation, FencedMutationRequest,
     FinalizationIntent, JournalOptions, JournalStorage, OutboxEffectIntent, ReplacementSpec,
@@ -56,10 +57,12 @@ use atune_core::storage::{
     TerminalRequest,
 };
 use atune_core::study::{Direction, StudyConfig};
-use atune_core::trial::TrialState;
-use atune_core::trial::TrialTemplate;
+use atune_core::trial::{TrialState, TrialTemplate};
 use serde_json::Value;
 use std::collections::BTreeSet;
+use std::f64::consts;
+#[cfg(unix)]
+use std::io;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Command, Stdio};
@@ -67,6 +70,7 @@ use std::sync::Arc;
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
+use std::{env, fs, thread};
 use support::TempDir;
 
 fn options(clock: &Arc<ManualClock>) -> JournalOptions {
@@ -108,9 +112,9 @@ fn rewrite_log(path: &Path, edit: impl FnOnce(&mut [Value])) {
 
 /// Rewrites the parsed state of a syntactically valid snapshot.
 fn rewrite_snapshot(path: &Path, edit: impl FnOnce(&mut Value)) {
-    let mut snapshot: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let mut snapshot: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     edit(&mut snapshot);
-    std::fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
 }
 
 fn assert_replay_corruption(error: Error, detail: &str) {
@@ -205,7 +209,7 @@ fn surviving_ops(points: &[Point], t: u64) -> usize {
 fn truncating_at_every_offset_recovers_the_exact_prefix() {
     let dir = TempDir::new("sweep");
     let (reference, header_len, points) = build_reference(&dir);
-    let full = std::fs::read(&reference).unwrap();
+    let full = fs::read(&reference).unwrap();
     let total = full.len() as u64;
     let n = points.len();
     assert!(n >= 20, "need a reasonably long journal; got {n} ops");
@@ -229,7 +233,7 @@ fn truncating_at_every_offset_recovers_the_exact_prefix() {
     for &t in &offsets {
         let k = surviving_ops(&points, t);
         let path = work.join(&format!("s{t}.jsonl"));
-        std::fs::write(&path, &full[..usize::try_from(t).unwrap()]).unwrap();
+        fs::write(&path, &full[..usize::try_from(t).unwrap()]).unwrap();
 
         // (a) opening the truncated file must succeed.
         let clock = Arc::new(ManualClock::new(5_000));
@@ -270,8 +274,8 @@ fn truncating_at_every_offset_recovers_the_exact_prefix() {
         );
         drop(reopened);
         // Reclaim space so the sweep does not accumulate hundreds of files.
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(work.join(&format!("s{t}.jsonl.lock")));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(work.join(&format!("s{t}.jsonl.lock")));
         checked += 1;
     }
     assert!(
@@ -288,7 +292,7 @@ fn truncating_at_every_offset_recovers_the_exact_prefix() {
 fn an_empty_file_becomes_a_fresh_journal() {
     let dir = TempDir::new("empty");
     let path = dir.join("study.jsonl");
-    std::fs::write(&path, b"").unwrap();
+    fs::write(&path, b"").unwrap();
 
     // A zero-byte file is exactly what a worker that died between `create(2)`
     // and its first `write(2)` leaves. Opening initialises it as a new journal.
@@ -307,7 +311,7 @@ fn a_header_only_file_opens_to_an_empty_journal() {
     // Opening then dropping a fresh journal leaves exactly a header line.
     drop(JournalStorage::try_new(&path).unwrap());
     assert_eq!(
-        std::fs::read_to_string(&path).unwrap().lines().count(),
+        fs::read_to_string(&path).unwrap().lines().count(),
         2,
         "a fresh v6 journal is a header and bounded empty head"
     );
@@ -326,7 +330,7 @@ fn a_partial_header_is_a_clean_error() {
     let path = dir.join("study.jsonl");
     // A header line cut off before its newline — a crash during the very first
     // write. This is what truncating below the header length looks like.
-    std::fs::write(&path, br#"{"record":"header","format":1,"atune":"0.1"#).unwrap();
+    fs::write(&path, br#"{"record":"header","format":1,"atune":"0.1"#).unwrap();
     let err = JournalStorage::try_new(&path).unwrap_err();
     let msg = err.to_string();
     assert!(
@@ -339,7 +343,7 @@ fn a_partial_header_is_a_clean_error() {
 fn a_newer_format_version_is_a_clean_error_not_a_panic() {
     let dir = TempDir::new("newer");
     let path = dir.join("study.jsonl");
-    std::fs::write(
+    fs::write(
         &path,
         b"{\"record\":\"header\",\"format\":999,\"atune\":\"99.0.0\",\"created_at_millis\":0,\"created_by\":0}\n",
     )
@@ -357,7 +361,7 @@ fn garbage_bytes_in_the_middle_are_a_clean_error_not_a_panic() {
     let dir = TempDir::new("garbage-mid");
     let ref_dir = TempDir::new("garbage-ref");
     let (reference, _header_len, points) = build_reference(&ref_dir);
-    let full = std::fs::read(&reference).unwrap();
+    let full = fs::read(&reference).unwrap();
 
     // Splice a complete-but-invalid line into the middle of the file, right at
     // a record boundary a few ops in. A newline-terminated non-record is *not*
@@ -370,7 +374,7 @@ fn garbage_bytes_in_the_middle_are_a_clean_error_not_a_panic() {
     corrupted.extend_from_slice(&full[cut..]);
 
     let path = dir.join("study.jsonl");
-    std::fs::write(&path, &corrupted).unwrap();
+    fs::write(&path, &corrupted).unwrap();
 
     let err = JournalStorage::try_new(&path).unwrap_err();
     let msg = err.to_string();
@@ -400,7 +404,7 @@ fn a_sequence_gap_deep_in_the_file_is_a_clean_error() {
     bytes.extend_from_slice(
         b"{\"record\":\"op\",\"seq\":99,\"worker\":0,\"at_millis\":0,\"op\":{\"kind\":\"heartbeat\",\"trial\":0,\"at_millis\":0}}\n",
     );
-    std::fs::write(&path, &bytes).unwrap();
+    fs::write(&path, &bytes).unwrap();
 
     let err = JournalStorage::try_new(&path).unwrap_err();
     assert!(err.to_string().contains("gap or a repeat"), "{err}");
@@ -531,7 +535,7 @@ fn replay_rejects_put_state_with_a_missing_owner_for_each_scope_kind() {
             "named",
             Scope::Named(StudyId::new(99), "arbitrary".to_owned()),
         ),
-        ("trial", Scope::Trial(atune_core::id::TrialId::new(99))),
+        ("trial", Scope::Trial(TrialId::new(99))),
     ];
 
     for (tag, forged_scope) in cases {
@@ -720,14 +724,13 @@ fn snapshot_reconstruction_preserves_unmanaged_running_and_ownerless_managed_sta
     );
 
     let lifecycle = storage.trial_lifecycle().unwrap();
-    let reserve =
-        |lifecycle: &dyn atune_core::storage::lifecycle::TrialLifecycleStorage| match lifecycle
-            .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
-            .unwrap()
-        {
-            ReservationOutcome::Created(reservation) => reservation,
-            ReservationOutcome::Exhausted => panic!("unbounded reservation must fit"),
-        };
+    let reserve = |lifecycle: &dyn TrialLifecycleStorage| match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("unbounded reservation must fit"),
+    };
     let waiting = reserve(lifecycle);
     let paused = reserve(lifecycle);
     let paused_token = lifecycle
@@ -805,7 +808,7 @@ fn legacy_snapshot_without_lifecycle_field_preserves_running_trial() {
                 .is_some()
         );
     });
-    let snapshot: Value = serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
+    let snapshot: Value = serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
     assert_eq!(snapshot["format"], 3);
     assert!(snapshot["state"].get("lifecycle").is_none());
 
@@ -837,11 +840,7 @@ fn journal_persists_study_and_trial_user_attrs_through_snapshot_replay() {
     storage
         .set_trial_user_attr(trial.id, "metrics", serde_json::json!([2, false]))
         .unwrap();
-    assert!(
-        std::fs::read_to_string(&path)
-            .unwrap()
-            .contains("\"format\":7")
-    );
+    assert!(fs::read_to_string(&path).unwrap().contains("\"format\":7"));
     drop(storage);
 
     let reopened = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
@@ -939,11 +938,11 @@ fn lifecycle_fenced_user_attrs_replay_through_the_journal() {
 /// normal test in the suite — it returns immediately and does nothing.
 #[test]
 fn kill9_worker_child() {
-    let Ok(path) = std::env::var("ATUNE_JOURNAL_KILL9_PATH") else {
+    let Ok(path) = env::var("ATUNE_JOURNAL_KILL9_PATH") else {
         return;
     };
-    let marker = std::env::var("ATUNE_JOURNAL_KILL9_MARKER").unwrap();
-    let grace: u64 = std::env::var("ATUNE_JOURNAL_KILL9_GRACE")
+    let marker = env::var("ATUNE_JOURNAL_KILL9_MARKER").unwrap();
+    let grace: u64 = env::var("ATUNE_JOURNAL_KILL9_GRACE")
         .unwrap()
         .parse()
         .unwrap();
@@ -990,11 +989,11 @@ fn write_until_killed(path: &str, marker: &str, grace: u64) -> ! {
         if written == 1 {
             // Tell the parent we are alive and have produced at least one
             // recoverable trial.
-            std::fs::write(marker, b"alive").expect("marker");
+            fs::write(marker, b"alive").expect("marker");
         }
         // A short pause keeps the file from ballooning and widens the window in
         // which the kill can land between records as well as during one.
-        std::thread::sleep(Duration::from_millis(2));
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -1022,7 +1021,7 @@ fn a_real_sigkill_child_leaves_a_recoverable_journal() {
             .unwrap();
     }
 
-    let exe = std::env::current_exe().expect("current exe");
+    let exe = env::current_exe().expect("current exe");
     let mut child = Command::new(&exe)
         .args(["--exact", "kill9_worker_child", "--quiet"])
         .env("ATUNE_JOURNAL_KILL9_PATH", &path)
@@ -1039,10 +1038,10 @@ fn a_real_sigkill_child_leaves_a_recoverable_journal() {
             let _ = child.kill();
             panic!("the child never produced a trial");
         }
-        std::thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(5));
     }
     // …then let a handful more accumulate, and kill it dead mid-run.
-    std::thread::sleep(Duration::from_millis(150));
+    thread::sleep(Duration::from_millis(150));
     child.kill().expect("SIGKILL the child");
     let deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {
@@ -1053,7 +1052,7 @@ fn a_real_sigkill_child_leaves_a_recoverable_journal() {
             let _ = child.kill();
             panic!("diagnostic timeout: SIGKILLed child did not exit");
         }
-        std::thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(5));
     };
     assert!(
         !status.success(),
@@ -1062,7 +1061,7 @@ fn a_real_sigkill_child_leaves_a_recoverable_journal() {
 
     // Wait past the lock grace period, so that if the child died holding the
     // append lease, the parent can complete its local unchanged-epoch proof.
-    std::thread::sleep(Duration::from_millis(GRACE_MILLIS + 300));
+    thread::sleep(Duration::from_millis(GRACE_MILLIS + 300));
 
     // The parent reopens with a matching (short) grace and recovers.
     let recovered = JournalStorage::try_new_with_options(
@@ -1124,7 +1123,7 @@ fn a_real_sigkill_child_leaves_a_recoverable_journal() {
 /// Run as a normal test, without the variable, it does nothing.
 #[test]
 fn relative_open_child() {
-    let Ok(name) = std::env::var("ATUNE_JOURNAL_RELATIVE_NAME") else {
+    let Ok(name) = env::var("ATUNE_JOURNAL_RELATIVE_NAME") else {
         return;
     };
     assert_eq!(
@@ -1147,12 +1146,12 @@ fn opening_a_bare_relative_name_sweeps_what_dead_generations_left() {
     drop(JournalStorage::try_new(&path).unwrap());
     // A heartbeat sidecar of a generation with no ticket or candidate.
     let orphan_sidecar = dir.join(&format!("study.jsonl.lock.lease-{}", u64::MAX - 17));
-    std::fs::write(&orphan_sidecar, b"orphan").unwrap();
+    fs::write(&orphan_sidecar, b"orphan").unwrap();
     let orphan_shadow = dir.join("study.jsonl.import-7");
-    std::fs::create_dir(&orphan_shadow).unwrap();
-    std::fs::write(orphan_shadow.join("journal.jsonl"), b"").unwrap();
+    fs::create_dir(&orphan_shadow).unwrap();
+    fs::write(orphan_shadow.join("journal.jsonl"), b"").unwrap();
 
-    let output = Command::new(std::env::current_exe().unwrap())
+    let output = Command::new(env::current_exe().unwrap())
         .args(["--exact", "relative_open_child", "--quiet"])
         .current_dir(dir.path())
         .env("ATUNE_JOURNAL_RELATIVE_NAME", "study.jsonl")
@@ -1170,8 +1169,8 @@ fn opening_a_bare_relative_name_sweeps_what_dead_generations_left() {
         (&orphan_shadow, "import shadow"),
     ] {
         assert!(
-            std::fs::symlink_metadata(orphan)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            fs::symlink_metadata(orphan)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
             "opening by a bare relative name left the orphan {what}"
         );
     }
@@ -1201,7 +1200,7 @@ fn reopened_floats_are_bit_for_bit_identical() {
     let values: [f64; 8] = [
         -3.319_202_491_268_382_6,
         1.0 / 3.0,
-        std::f64::consts::PI,
+        consts::PI,
         2.220_446_049_250_313e-6,
         -987_654.321_012_345_6,
         9.876_543_210_123_456e-5,

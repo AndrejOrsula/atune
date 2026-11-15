@@ -29,7 +29,7 @@
 //!
 //! # Learning: this adapter is a driver, not a seam oracle
 //!
-//! [`crate::harness`] drives the [`Sampler`](atune_core::sampler::Sampler) seam
+//! [`crate::harness`] drives the [`Sampler`] seam
 //! and *deliberately* stops at `suggest`/`record`, because a seam oracle should
 //! measure the seam. This module is not that: it is a **driver**, standing where
 //! [`Study`](atune_core::study::Study) stands in a real run, so it owes the
@@ -211,10 +211,12 @@
 
 use crate::harness;
 use crate::sampler::{OptIn, SamplerConfig, SamplerKind};
-use atune_core::sampler::Random;
+use atune_core::id::{StudyId, TrialNumber};
+use atune_core::sampler::{Random, Sampler};
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use atune_core::study::{Budget, Direction, StudyView};
 use atune_core::trial::TrialState;
+use core::fmt;
 use serde::de::Deserializer;
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
@@ -222,7 +224,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The synthetic study id every session's view uses.
-const STUDY: atune_core::id::StudyId = atune_core::id::StudyId::new(0);
+const STUDY: StudyId = StudyId::new(0);
 
 /// The objectives every session declares.
 ///
@@ -833,7 +835,7 @@ enum Encoding {
 /// growing history and the kurobako-id map.
 struct Session {
     /// The sampler this session runs.
-    sampler: Arc<dyn atune_core::sampler::Sampler>,
+    sampler: Arc<dyn Sampler>,
     /// The translated search space, in domain order.
     schema: SpaceSchema,
     /// How to encode each variable's value, parallel to the domain order.
@@ -859,8 +861,8 @@ struct Session {
     substituted: bool,
 }
 
-impl core::fmt::Debug for Session {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
             .field("schema", &self.schema)
             .field("seed", &self.seed)
@@ -990,7 +992,7 @@ impl Session {
             eprintln!("atune-solver: tell for unknown trial id {}", trial.id);
             return Ok(());
         };
-        let key = atune_core::id::TrialNumber::new(number);
+        let key = TrialNumber::new(number);
         let Some(existing) = self.view.get(key) else {
             return Ok(());
         };
@@ -1132,8 +1134,10 @@ mod tests {
         Variable, translate,
     };
     use crate::sampler::{OptIn, SamplerConfig, SamplerKind};
+    use atune::auto_sampler;
     use atune::auto_sampler::DEFAULT_GP_COST_BUDGET;
-    use atune_core::sampler::QmcSequence;
+    use atune_core::sampler::{QmcSequence, Tpe};
+    use atune_core::space::Distribution;
     use atune_core::study::Budget;
 
     fn var(name: &str, range: Range, dist: KurobakoDistribution) -> Variable {
@@ -1276,7 +1280,7 @@ mod tests {
         // The half-open discrete range [0, 8) maps to the inclusive int(0, 7).
         assert_eq!(
             schema.distribution("disc"),
-            Some(&atune_core::space::Distribution::try_new_with_int(0, 7).unwrap())
+            Some(&Distribution::try_new_with_int(0, 7).unwrap())
         );
         // Order is preserved for the positional encoding.
         assert_eq!(
@@ -1771,7 +1775,7 @@ mod tests {
         // TPE's six settings are on by default; `--opt-in` of one changes
         // nothing and `--opt-out` turns exactly that one off.
         let plain = config(&[]).tpe();
-        assert_eq!(plain, atune_core::sampler::Tpe::new());
+        assert_eq!(plain, Tpe::new());
         assert!(
             plain.log_scoring()
                 && plain.multivariate()
@@ -1782,7 +1786,7 @@ mod tests {
                 && !plain.hssp()
         );
         assert_eq!(config(&["--opt-in", "multivariate"]).tpe(), plain);
-        let flags = |tpe: &atune_core::sampler::Tpe| {
+        let flags = |tpe: &Tpe| {
             [
                 tpe.log_scoring(),
                 tpe.multivariate(),
@@ -2101,7 +2105,7 @@ mod tests {
             solve(adapter, &continuous3, 3, 20)
         };
         let default = auto(&["--sampler", "auto"]);
-        let cap = atune::auto_sampler::gp_ask_cost(8, 3).to_string();
+        let cap = auto_sampler::gp_ask_cost(8, 3).to_string();
         let routed = auto(&["--sampler", "auto", "--gp-cost-budget", &cap]);
         assert_eq!(routed[..9], default[..9], "GP-EI serves trials 0..=8");
         assert_ne!(routed, default, "TPE must serve the tail");

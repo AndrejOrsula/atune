@@ -1,7 +1,8 @@
 use super::proposal::ProposalModel;
 use crate::gp::linalg::Cholesky;
-use crate::gp::{HALF_LN_2PI, matern52};
+use crate::gp::{self, HALF_LN_2PI, linalg};
 use atune_core::error::{Error, Result};
+use atune_core::seed;
 use atune_core::seed::Stream;
 use atune_core::space::{Assignment, Distribution, SpaceSchema};
 use atune_core::storage::StateBlob;
@@ -9,6 +10,7 @@ use atune_core::study::Direction;
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
+use std::{cmp, fmt, result};
 
 /// Active fixed slots and their next training interval.
 #[non_exhaustive]
@@ -186,7 +188,7 @@ struct Snapshot {
     state: State,
 }
 
-fn invalid(detail: impl std::fmt::Display) -> Error {
+fn invalid(detail: impl fmt::Display) -> Error {
     Error::InvalidSpace(format!("ipbt: {detail}"))
 }
 
@@ -343,10 +345,10 @@ impl Ipbt {
         let mut indices = self.active();
         indices.sort_by(|&a, &b| {
             match (self.state.members[a].fitness, self.state.members[b].fitness) {
-                (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
-                (None, Some(_)) => std::cmp::Ordering::Less,
-                (Some(_), None) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
+                (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(cmp::Ordering::Equal),
+                (None, Some(_)) => cmp::Ordering::Less,
+                (Some(_), None) => cmp::Ordering::Greater,
+                (None, None) => cmp::Ordering::Equal,
             }
             .then(a.cmp(&b))
         });
@@ -415,7 +417,7 @@ impl Ipbt {
         let oversampled = self.state.evaluate_start;
         let cost = self.state.step
             * if oversampled {
-                crate::gp::linalg::count_as_f64(self.config.oversample)
+                linalg::count_as_f64(self.config.oversample)
             } else {
                 1.0
             };
@@ -485,7 +487,7 @@ impl Ipbt {
             .round
             .checked_add(1)
             .ok_or_else(|| invalid("round counter exhausted"))?;
-        let mut rng = atune_core::seed::rng_from_seed(atune_core::seed::seed_for(
+        let mut rng = seed::rng_from_seed(seed::seed_for(
             self.config.seed,
             self.state.round,
             Stream::Scheduler,
@@ -535,7 +537,7 @@ impl Ipbt {
             };
         }
         let multiplier = if self.state.evaluate_start {
-            crate::gp::linalg::count_as_f64(self.config.oversample)
+            linalg::count_as_f64(self.config.oversample)
         } else {
             1.0
         };
@@ -944,7 +946,7 @@ impl Ipbt {
         Ok(())
     }
 
-    fn validate_state(&self, state: &State) -> std::result::Result<(), String> {
+    fn validate_state(&self, state: &State) -> result::Result<(), String> {
         let fail = || "malformed snapshot state".to_owned();
         let theta_ok = |theta: &[f64]| {
             theta.len() == self.config.axes.len() && theta.iter().all(|u| (0.0..=1.0).contains(u))
@@ -1210,11 +1212,8 @@ impl IpbtBuilder {
         if controller.state.step <= 0.0 {
             return Err(invalid("oversampled step is unrepresentable"));
         }
-        let mut rng = atune_core::seed::rng_from_seed(atune_core::seed::seed_for(
-            controller.config.seed,
-            0,
-            Stream::Scheduler,
-        ));
+        let mut rng =
+            seed::rng_from_seed(seed::seed_for(controller.config.seed, 0, Stream::Scheduler));
         for _ in 0..count {
             let (params, theta, _) = controller.uniform(&mut rng)?;
             controller.state.members.push(Member {
@@ -1234,9 +1233,9 @@ impl IpbtBuilder {
 
 fn rounded_count(fraction: f64, n: usize) -> usize {
     // n <= 1024, fraction in [0,1]; conversion is bounded and non-negative.
-    let count = (fraction * crate::gp::linalg::count_as_f64(n)).round_ties_even();
+    let count = (fraction * linalg::count_as_f64(n)).round_ties_even();
     (0..=n)
-        .find(|&i| crate::gp::linalg::count_as_f64(i).total_cmp(&count).is_eq())
+        .find(|&i| linalg::count_as_f64(i).total_cmp(&count).is_eq())
         .unwrap_or(n)
 }
 
@@ -1317,9 +1316,9 @@ fn sample_standardize(values: &[f64]) -> Vec<f64> {
         .fold(0.0, f64::max)
         .max(f64::MIN_POSITIVE);
     let scaled: Vec<f64> = values.iter().map(|v| v / magnitude).collect();
-    let mean = scaled.iter().sum::<f64>() / crate::gp::linalg::count_as_f64(values.len());
+    let mean = scaled.iter().sum::<f64>() / linalg::count_as_f64(values.len());
     let std = (scaled.iter().map(|v| (v - mean).powi(2)).sum::<f64>()
-        / crate::gp::linalg::count_as_f64(values.len() - 1))
+        / linalg::count_as_f64(values.len() - 1))
     .sqrt();
     if std == 0.0 {
         return vec![0.0; values.len()];
@@ -1336,7 +1335,7 @@ fn improvement_means(values: &[f64]) -> Option<(f64, f64)> {
     }
     let n = values.len();
     let x: Vec<f64> = (0..n)
-        .map(|i| crate::gp::linalg::count_as_f64(i) / crate::gp::linalg::count_as_f64(n - 1))
+        .map(|i| linalg::count_as_f64(i) / linalg::count_as_f64(n - 1))
         .collect();
     let mut best = None;
     let mut best_lml = f64::NEG_INFINITY;
@@ -1348,7 +1347,7 @@ fn improvement_means(values: &[f64]) -> Option<(f64, f64)> {
                     .enumerate()
                     .flat_map(|(i, a)| {
                         x.iter().enumerate().map(move |(j, b)| {
-                            matern52((a - b).abs(), length, signal)
+                            gp::matern52((a - b).abs(), length, signal)
                                 + if i == j { noise } else { 0.0 }
                         })
                     })
@@ -1362,16 +1361,15 @@ fn improvement_means(values: &[f64]) -> Option<(f64, f64)> {
                 let residual: Vec<f64> = values.iter().map(|v| v - mean).collect();
                 let alpha = chol.solve(&residual);
                 let quad = residual.iter().zip(&alpha).map(|(a, b)| a * b).sum::<f64>();
-                let lml = -0.5 * quad
-                    - 0.5 * chol.log_det()
-                    - crate::gp::linalg::count_as_f64(n) * HALF_LN_2PI;
+                let lml =
+                    -0.5 * quad - 0.5 * chol.log_det() - linalg::count_as_f64(n) * HALF_LN_2PI;
                 if lml > best_lml {
                     best_lml = lml;
                     let predict = |query: f64| {
                         mean + x
                             .iter()
                             .zip(&alpha)
-                            .map(|(xi, ai)| matern52((query - xi).abs(), length, signal) * ai)
+                            .map(|(xi, ai)| gp::matern52((query - xi).abs(), length, signal) * ai)
                             .sum::<f64>()
                     };
                     best = Some((predict(x[n - 2]), predict(x[n - 1])));

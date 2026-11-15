@@ -19,6 +19,8 @@ use atune::gp::{Gp, MAX_TRAIN};
 use atune::{Direction, ParamValue};
 
 use crate::controller::{Controller, SamplerChoice, SchedulerChoice, SearchDistribution};
+use atune::gp;
+use core::f64::consts;
 
 /// The fewest completed trials the page fits a model to.
 pub const MIN_POINTS: usize = 3;
@@ -26,7 +28,7 @@ pub const MIN_POINTS: usize = 3;
 /// GP-EI's warmup: below this many completed trials it draws space-filling
 /// points instead of consulting its model (the earlier search's floor for two
 /// parameters, which the page builds GP-EI with).
-pub const GP_WARMUP: usize = atune::gp::MIN_WARMUP;
+pub const GP_WARMUP: usize = gp::MIN_WARMUP;
 
 /// TPE's uniform startup trials before its model takes over
 /// (`Tpe::new`'s default).
@@ -38,6 +40,24 @@ pub const TPE_SPLIT_DIVISOR: usize = 10;
 
 /// The cap on TPE's linear split.
 pub const TPE_SPLIT_CAP: usize = 25;
+
+/// Posterior prediction at one point in the unit square.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Prediction {
+    /// Predicted objective value, in the function's units.
+    pub mean: f64,
+    /// Posterior standard deviation, in the function's units.
+    pub deviation: f64,
+}
+
+/// GP-EI's collected training points and their corresponding objective values.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TrainingData {
+    /// Unit-square inputs, in trial order.
+    pub inputs: Vec<Vec<f64>>,
+    /// Objective values paired with `inputs` in the same order.
+    pub targets: Vec<f64>,
+}
 
 /// What the model map shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -115,8 +135,8 @@ impl Belief {
     /// objective.
     #[must_use]
     pub fn new(controller: &Controller) -> Option<Self> {
-        let (inputs, targets) = training_data(controller);
-        Self::new_with_training_data(&inputs, &targets)
+        let data = training_data(controller);
+        Self::new_with_training_data(&data.inputs, &data.targets)
     }
 
     /// Fits GP-EI's collected training pairs without accessing a controller.
@@ -154,9 +174,12 @@ impl Belief {
     /// The posterior mean and standard deviation at a unit-square point, in
     /// the function's units.
     #[must_use]
-    pub fn predict(&self, unit: [f64; 2]) -> (f64, f64) {
+    pub fn predict(&self, unit: [f64; 2]) -> Prediction {
         let (mean, variance) = self.gp.posterior(&unit);
-        (mean, variance.max(0.0).sqrt())
+        Prediction {
+            mean,
+            deviation: variance.max(0.0).sqrt(),
+        }
     }
 
     /// The natural log of the expected improvement over the lowest fitted
@@ -171,8 +194,8 @@ impl Belief {
     pub fn sample(&self, map: ModelMap, unit: [f64; 2]) -> f64 {
         match map {
             ModelMap::Off => f64::NAN,
-            ModelMap::Mean => self.predict(unit).0,
-            ModelMap::Deviation => self.predict(unit).1,
+            ModelMap::Mean => self.predict(unit).mean,
+            ModelMap::Deviation => self.predict(unit).deviation,
             ModelMap::Improvement => self.log_ei(unit),
         }
     }
@@ -180,11 +203,10 @@ impl Belief {
 
 /// GP-EI's training pairs for the controller's study (see [`Belief::new`]).
 #[must_use]
-pub fn training_data(controller: &Controller) -> (Vec<Vec<f64>>, Vec<f64>) {
-    let mut inputs = Vec::new();
-    let mut targets = Vec::new();
+pub fn training_data(controller: &Controller) -> TrainingData {
+    let mut data = TrainingData::default();
     let Some(snapshot) = controller.snapshot() else {
-        return (inputs, targets);
+        return data;
     };
     for trial in snapshot.view().completed() {
         let Some(&value) = trial.objective_value().and_then(<[f64]>::first) else {
@@ -202,16 +224,16 @@ pub fn training_data(controller: &Controller) -> (Vec<Vec<f64>>, Vec<f64>) {
             })
             .collect();
         if let Some(point) = point {
-            inputs.push(point);
-            targets.push(value);
+            data.inputs.push(point);
+            data.targets.push(value);
         }
     }
-    if inputs.len() > MAX_TRAIN {
-        let drop = inputs.len() - MAX_TRAIN;
-        inputs.drain(0..drop);
-        targets.drain(0..drop);
+    if data.inputs.len() > MAX_TRAIN {
+        let drop = data.inputs.len() - MAX_TRAIN;
+        data.inputs.drain(0..drop);
+        data.targets.drain(0..drop);
     }
-    (inputs, targets)
+    data
 }
 
 /// The trial numbers in TPE's "good" set for its next proposal, lowest value
@@ -261,7 +283,7 @@ pub fn ellipse(distribution: &SearchDistribution, sigmas: f64, segments: usize) 
     let [cx, cy] = distribution.mean;
     (0..=segments)
         .map(|index| {
-            let turn = core::f64::consts::TAU * f64::from(u32::try_from(index).unwrap_or(0))
+            let turn = consts::TAU * f64::from(u32::try_from(index).unwrap_or(0))
                 / f64::from(u32::try_from(segments.max(1)).unwrap_or(1));
             let (px, py) = (rx * turn.cos(), ry * turn.sin());
             [cx + px * cos - py * sin, cy + px * sin + py * cos]
@@ -273,8 +295,9 @@ pub fn ellipse(distribution: &SearchDistribution, sigmas: f64, segments: usize) 
 mod tests {
     use super::{Belief, ModelMap, ellipse, tpe_good};
     use crate::controller::{
-        Controller, RunConfig, SamplerChoice, SchedulerChoice, SearchDistribution,
+        Controller, RunConfig, SamplerChoice, SchedulerChoice, SearchDistribution, TrialOutcome,
     };
+    use crate::heatmap;
     use crate::problem::Problem;
 
     fn run(sampler: SamplerChoice, scheduler: SchedulerChoice, trials: usize) -> Controller {
@@ -314,8 +337,10 @@ mod tests {
         let spread =
             values.clone().fold(f64::NEG_INFINITY, f64::max) - values.fold(f64::INFINITY, f64::min);
         for record in controller.records() {
-            let unit = crate::heatmap::unit_point(problem, &record.params).unwrap();
-            let (mean, sd) = belief.predict(unit);
+            let unit = heatmap::unit_point(problem, &record.params).unwrap();
+            let prediction = belief.predict(unit);
+            let mean = prediction.mean;
+            let sd = prediction.deviation;
             // A tiny noise term: the mean passes (nearly) through every
             // observation, where the model is (nearly) certain.
             assert!(
@@ -344,7 +369,7 @@ mod tests {
         let complete = controller
             .records()
             .iter()
-            .filter(|record| record.outcome == crate::controller::TrialOutcome::Complete)
+            .filter(|record| record.outcome == TrialOutcome::Complete)
             .count();
         assert!(complete < 40, "ASHA pruned nothing");
         assert_eq!(Belief::new(&controller).unwrap().points(), complete);

@@ -4,15 +4,14 @@
 
 #[cfg(test)]
 use super::SqliteStorage;
-use super::read;
-use super::{encode, outbox};
+use super::{encode, outbox, read};
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::storage::{
     Cursor, OutboxKey, OutboxRecord, Scope, SnapshotConsistency, SnapshotRequest, StateBlob,
     StorageSnapshot,
 };
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, types};
 use std::collections::BTreeMap;
 use std::ops::Deref;
 
@@ -89,9 +88,9 @@ pub(super) fn snapshot_states<C: Deref<Target = Connection>>(
             .iter()
             .flat_map(|(_, kind, owner, name)| {
                 [
-                    rusqlite::types::Value::Text((*kind).to_owned()),
-                    rusqlite::types::Value::Integer(*owner),
-                    rusqlite::types::Value::Text(name.clone()),
+                    types::Value::Text((*kind).to_owned()),
+                    types::Value::Integer(*owner),
+                    types::Value::Text(name.clone()),
                 ]
             })
             .collect::<Vec<_>>();

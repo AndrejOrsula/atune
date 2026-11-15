@@ -7,7 +7,8 @@
 //! distribution/state mapping, the non-finite-token handling and the honest
 //! lossiness accounting — lives in [`atune::optuna_compat`]; this module is the
 //! CLI shell around it.
-use std::fmt::Write as _;
+// Optuna serialization and mapping live in `atune::optuna_compat`.
+
 use std::fs::File;
 use std::io::BufReader;
 
@@ -30,6 +31,7 @@ use crate::common::{self, CliError, CliResult};
 /// if the storage spec is unrecognized or the destination backend faults;
 /// [`CliError::Io`] if the journal cannot be read.
 pub(crate) fn import(args: &ImportArgs) -> CliResult<()> {
+    use std::fmt::Write as _;
     if !args.input.exists() {
         return Err(CliError::usage(format!(
             "no Optuna journal at `{}` to import",

@@ -6,6 +6,20 @@ use std::path::Path;
 use tempfile::NamedTempFile;
 
 use crate::error::{Error, Result};
+#[cfg(target_os = "linux")]
+use rustix::buffer;
+#[cfg(unix)]
+use rustix::fs;
+#[cfg(unix)]
+use rustix::fs::Gid;
+#[cfg(unix)]
+use rustix::fs::Mode;
+#[cfg(unix)]
+use rustix::fs::Uid;
+#[cfg(all(unix, target_os = "linux"))]
+use rustix::fs::XattrFlags;
+#[cfg(target_os = "linux")]
+use rustix::io::Errno;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PlatformAccess {
@@ -31,8 +45,8 @@ pub(super) fn capture(path: &Path) -> Result<PlatformAccess> {
     // for that case so permission preservation does not require read access.
     let file = File::open(path).ok();
     let stat = match file.as_ref() {
-        Some(file) => rustix::fs::fstat(file),
-        None => rustix::fs::lstat(path),
+        Some(file) => fs::fstat(file),
+        None => fs::lstat(path),
     }
     .map_err(|error| {
         Error::Storage(format!(
@@ -111,7 +125,7 @@ fn establish_private_access(temp: &NamedTempFile) -> Result<()> {
         Error::Storage(format!("removing inherited staged access ACL: {error}"))
     })?;
 
-    rustix::fs::fchmod(temp.as_file(), rustix::fs::Mode::from_raw_mode(0o600))
+    fs::fchmod(temp.as_file(), Mode::from_raw_mode(0o600))
         .map_err(|error| Error::Storage(format!("setting private staged mode: {error}")))?;
     verify_private_unix_access(temp)
 }
@@ -122,7 +136,7 @@ fn establish_private_access(temp: &NamedTempFile) -> Result<()> {
     reason = "rustix exposes platform-specific stat integer aliases"
 )]
 fn verify_private_unix_access(temp: &NamedTempFile) -> Result<()> {
-    let stat = rustix::fs::fstat(temp.as_file())
+    let stat = fs::fstat(temp.as_file())
         .map_err(|error| Error::Storage(format!("reading private staged metadata: {error}")))?;
     #[cfg(target_os = "linux")]
     let mode = stat.st_mode & 0o7777;
@@ -163,10 +177,10 @@ fn verify_private_unix_access(temp: &NamedTempFile) -> Result<()> {
 
 #[cfg(unix)]
 fn apply_unix_access(temp: &NamedTempFile, access: &PlatformAccess) -> Result<()> {
-    rustix::fs::fchown(
+    fs::fchown(
         temp.as_file(),
-        Some(rustix::fs::Uid::from_raw(access.uid)),
-        Some(rustix::fs::Gid::from_raw(access.gid)),
+        Some(Uid::from_raw(access.uid)),
+        Some(Gid::from_raw(access.gid)),
     )
     .map_err(|error| Error::Storage(format!("setting staged owner/group: {error}")))?;
 
@@ -175,21 +189,21 @@ fn apply_unix_access(temp: &NamedTempFile, access: &PlatformAccess) -> Result<()
     // the captured ACL last keeps the final discretionary ACL byte-for-byte
     // (or entry-for-entry on macOS) equal to the source.
     #[cfg(target_os = "linux")]
-    let mode = rustix::fs::Mode::from_raw_mode(access.mode);
+    let mode = Mode::from_raw_mode(access.mode);
     #[cfg(not(target_os = "linux"))]
     let mode = rustix::fs::Mode::from_raw_mode(access.mode.try_into().map_err(|_| {
         Error::Storage("staged mode is not representable on this Unix target".to_owned())
     })?);
-    rustix::fs::fchmod(temp.as_file(), mode)
+    fs::fchmod(temp.as_file(), mode)
         .map_err(|error| Error::Storage(format!("setting staged mode: {error}")))?;
 
     #[cfg(target_os = "linux")]
     match &access.access_acl {
-        Some(acl) => rustix::fs::fsetxattr(
+        Some(acl) => fs::fsetxattr(
             temp.as_file(),
             "system.posix_acl_access",
             acl,
-            rustix::fs::XattrFlags::empty(),
+            XattrFlags::empty(),
         )
         .map_err(|error| Error::Storage(format!("setting staged Linux access ACL: {error}")))?,
         None => remove_linux_acl(temp.as_file()).map_err(|error| {
@@ -210,7 +224,7 @@ fn apply_unix_access(temp: &NamedTempFile, access: &PlatformAccess) -> Result<()
     reason = "rustix exposes platform-specific stat integer aliases"
 )]
 fn verify_unix_access(temp: &NamedTempFile, expected: &PlatformAccess) -> Result<()> {
-    let stat = rustix::fs::fstat(temp.as_file())
+    let stat = fs::fstat(temp.as_file())
         .map_err(|error| Error::Storage(format!("reading staged access metadata: {error}")))?;
     let uid = u32::try_from(stat.st_uid)
         .map_err(|_| Error::Storage("staged owner id is out of range".to_owned()))?;
@@ -270,10 +284,10 @@ pub(super) fn capture_linux_acl(path: &Path) -> io::Result<Option<Vec<u8>>> {
 #[cfg(target_os = "linux")]
 fn capture_linux_acl_fd(file: &File) -> io::Result<Option<Vec<u8>>> {
     let mut value = Vec::with_capacity(64 * 1024);
-    match rustix::fs::fgetxattr(
+    match fs::fgetxattr(
         file,
         LINUX_ACCESS_ACL_XATTR,
-        rustix::buffer::spare_capacity(&mut value),
+        buffer::spare_capacity(&mut value),
     ) {
         Ok(_) => Ok(Some(value)),
         Err(error) if linux_xattr_absent(error) => Ok(None),
@@ -287,10 +301,10 @@ fn capture_linux_acl_path(path: &Path) -> io::Result<Option<Vec<u8>>> {
     // This fallback is only for a file that cannot be opened (for example a
     // mode-000 destination). Keep the final component no-following so a path
     // race cannot make the metadata read follow a newly installed symlink.
-    match rustix::fs::lgetxattr(
+    match fs::lgetxattr(
         path,
         LINUX_ACCESS_ACL_XATTR,
-        rustix::buffer::spare_capacity(&mut value),
+        buffer::spare_capacity(&mut value),
     ) {
         Ok(_) => Ok(Some(value)),
         Err(error) if linux_xattr_absent(error) => Ok(None),
@@ -300,7 +314,7 @@ fn capture_linux_acl_path(path: &Path) -> io::Result<Option<Vec<u8>>> {
 
 #[cfg(target_os = "linux")]
 fn remove_linux_acl(file: &File) -> io::Result<()> {
-    match rustix::fs::fremovexattr(file, LINUX_ACCESS_ACL_XATTR) {
+    match fs::fremovexattr(file, LINUX_ACCESS_ACL_XATTR) {
         Ok(()) => Ok(()),
         Err(error) if linux_xattr_absent(error) => Ok(()),
         Err(error) => Err(error.into()),
@@ -308,8 +322,8 @@ fn remove_linux_acl(file: &File) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_xattr_absent(error: rustix::io::Errno) -> bool {
-    error == rustix::io::Errno::NODATA || error == rustix::io::Errno::NOENT
+fn linux_xattr_absent(error: Errno) -> bool {
+    error == Errno::NODATA || error == Errno::NOENT
 }
 
 pub(super) fn establish_private(temp: &mut NamedTempFile) -> Result<()> {

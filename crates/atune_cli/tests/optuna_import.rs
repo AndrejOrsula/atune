@@ -39,8 +39,9 @@ use atune::optuna_compat;
 use atune::seed_protocol::{Aggregate, SeedProtocol};
 use atune::space::{CatChoiceValue, CatChoices, Distribution, ParamValue, Scale};
 use atune::storage::{MemStorage, Storage};
-use atune::study::{Direction, ResourceUnit, Study, StudyConfig};
+use atune::study::{Direction, ResourceUnit, Study, StudyConfig, StudyReader};
 use atune::trial::{FrozenTrial, TrialState};
+use std::fs;
 
 const STUDY: StudyId = StudyId::new(0);
 
@@ -53,7 +54,7 @@ fn fixture(name: &str) -> PathBuf {
 
 /// Imports a fixture journal into a fresh `MemStorage`.
 fn import_fixture(name: &str) -> (Arc<dyn Storage>, optuna_compat::ImportReport) {
-    let text = std::fs::read_to_string(fixture(name)).unwrap();
+    let text = fs::read_to_string(fixture(name)).unwrap();
     let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
     let report = optuna_compat::import_journal(Cursor::new(text.into_bytes()), storage.as_ref())
         .expect("fixture imports cleanly");
@@ -286,7 +287,8 @@ fn single_objective_self_round_trips() {
         match (imported.objective_value(), original.objective_value()) {
             (Some(got), Some(want)) => {
                 assert_eq!(got.len(), want.len());
-                for (g, w) in got.iter().zip(want) {
+                let objective_values = got.iter().zip(want);
+                for (g, w) in objective_values {
                     assert!(
                         same(*g, *w),
                         "value of #{}: {g} vs {w}",
@@ -359,7 +361,8 @@ fn multi_objective_self_round_trips() {
             original.objective_value().unwrap(),
         );
         assert_eq!(got.len(), 2);
-        for (g, w) in got.iter().zip(want) {
+        let objective_values = got.iter().zip(want);
+        for (g, w) in objective_values {
             assert!(same(*g, *w), "value of #{}", original.number.get());
         }
     }
@@ -553,7 +556,7 @@ study.optimize(objective, n_trials=6)
         .expect("run python3");
     assert!(status.success(), "python failed to write the journal");
 
-    let text = std::fs::read_to_string(&journal).unwrap();
+    let text = fs::read_to_string(&journal).unwrap();
     let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
     let report =
         optuna_compat::import_journal(Cursor::new(text.into_bytes()), storage.as_ref()).unwrap();
@@ -667,7 +670,7 @@ fn optuna_5_0_rejected_operations_import_as_optuna_replays_them() {
     );
     let optuna_view: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
 
-    let text = std::fs::read_to_string(&journal).unwrap();
+    let text = fs::read_to_string(&journal).unwrap();
     let storage = MemStorage::new();
     optuna_compat::import_journal(Cursor::new(text.into_bytes()), &storage).unwrap();
     let atune_view = imported_view(&storage);
@@ -724,7 +727,7 @@ fn imported_view(storage: &MemStorage) -> Vec<serde_json::Value> {
 /// Pins source bytes before importing them.
 fn assert_fixture_sha256(name: &str, expected: &str) {
     use sha2::{Digest, Sha256};
-    let bytes = std::fs::read(fixture(name)).expect("read fixture");
+    let bytes = fs::read(fixture(name)).expect("read fixture");
     let digest = Sha256::digest(&bytes)
         .iter()
         .fold(String::new(), |mut hex, byte| {
@@ -770,9 +773,11 @@ fn assert_constrained_fixture(
         storage.study_user_attrs(STUDY).unwrap(),
         serde_json::from_value(serde_json::json!({"origin": origin})).unwrap()
     );
-    let reader = atune::study::StudyReader::try_new(storage, STUDY).unwrap();
+    let reader = StudyReader::try_new(storage, STUDY).unwrap();
     let snapshot = reader.snapshot();
-    for (i, trial) in snapshot.view().all().enumerate() {
+    let view = snapshot.view();
+    let numbered_trials = view.all().enumerate();
+    for (i, trial) in numbered_trials {
         assert_eq!(trial.number.get(), u64::try_from(i).unwrap());
         assert_eq!(trial.state, TrialState::Complete);
         assert_eq!(*trial.params.get("x").unwrap(), ParamValue::F64(xs[i]));

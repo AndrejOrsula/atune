@@ -19,28 +19,30 @@
 mod journal_support;
 mod support;
 
-use atune_core::OperationId;
 use atune_core::clock::{Clock, ManualClock};
 use atune_core::id::{StudyId, TrialId, WorkerId};
+use atune_core::pareto::constraint;
 use atune_core::pareto::constraint::{
     CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, TrialConstraints,
 };
 use atune_core::seed_protocol::{
     FAN_BLOB_KIND, FAN_BLOB_VERSION, ReplicateFan, ReplicateResult, SeedProtocol,
 };
-use atune_core::space::{Distribution, ParamValue, SpaceSchema};
+use atune_core::space::{Distribution, ParamSpec, ParamValue, SpaceSchema};
 use atune_core::storage::finalization::FinalizationAcquireRequest;
 use atune_core::storage::{
     ClaimRequest, ClaimTarget, Durability, FencedMutation, FencedMutationRequest,
     FinalizationIntent, JournalOptions, JournalStorage, OutboxAdvanceRequest, OutboxPhase,
-    ParamWrite, ReservationOutcome, ReserveAndCreateRequest, SnapshotRequest, StateBlob, Storage,
-    TerminalOutcome, TerminalRequest,
+    ParamWrite, ReservationOutcome, ReserveAndCreateRequest, SnapshotConsistency, SnapshotRequest,
+    StateBlob, Storage, TerminalOutcome, TerminalRequest,
 };
 use atune_core::study::{Direction, Study, StudyConfig, StudyReader};
 use atune_core::trial::TrialState;
+use atune_core::{OperationId, seed_protocol};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::{env, fs};
 use support::TempDir;
 
 const VERSION_PLACEHOLDER: &str = "0.0.0-CANONICAL";
@@ -56,10 +58,8 @@ fn fixture_path(name: &str) -> PathBuf {
 
 fn canonical_space() -> SpaceSchema {
     SpaceSchema::try_new([
-        atune_core::space::ParamSpec::try_new("x", Distribution::try_new_with_int(0, 9).unwrap())
-            .unwrap(),
-        atune_core::space::ParamSpec::try_new("y", Distribution::try_new_with_int(0, 9).unwrap())
-            .unwrap(),
+        ParamSpec::try_new("x", Distribution::try_new_with_int(0, 9).unwrap()).unwrap(),
+        ParamSpec::try_new("y", Distribution::try_new_with_int(0, 9).unwrap()).unwrap(),
     ])
     .unwrap()
 }
@@ -135,7 +135,7 @@ fn raw_complete(
     if let Some(values) = constraints {
         storage
             .put_state(
-                atune_core::pareto::constraint::constraint_scope(study, record.id),
+                constraint::constraint_scope(study, record.id),
                 constraint_blob(values),
             )
             .expect("write raw fixture constraints");
@@ -187,7 +187,7 @@ fn build_single(path: &Path) {
     let y_dist = space.distribution("y").unwrap().clone();
     let protocol = SeedProtocol::new().with_tune_seeds(2).with_test_seeds(2);
     let config = StudyConfig::new("canonical-single")
-        .with_seed(0xCAFE_0001)
+        .with_seed(0xcafe_0001)
         .with_seed_protocol(protocol)
         .with_space(space);
 
@@ -242,10 +242,7 @@ fn build_single(path: &Path) {
             .fenced_mutate(FencedMutationRequest::new(
                 token,
                 FencedMutation::PutConstraints {
-                    scope: atune_core::pareto::constraint::constraint_scope(
-                        study,
-                        token.trial_id(),
-                    ),
+                    scope: constraint::constraint_scope(study, token.trial_id()),
                     blob: constraint_blob(constraints.clone()),
                     arity: 1,
                 },
@@ -257,7 +254,7 @@ fn build_single(path: &Path) {
                 .map(|replicate| {
                     let mut result = ReplicateResult::new(
                         replicate,
-                        protocol.tune_seed(0xCAFE_0001, number, replicate),
+                        protocol.tune_seed(0xcafe_0001, number, replicate),
                         vec![base + f64::from(replicate)],
                     );
                     result.constraints.clone_from(&constraints);
@@ -269,7 +266,7 @@ fn build_single(path: &Path) {
             .fenced_mutate(FencedMutationRequest::new(
                 token,
                 FencedMutation::PutState {
-                    scope: atune_core::seed_protocol::fan_scope(study, token.trial_id()),
+                    scope: seed_protocol::fan_scope(study, token.trial_id()),
                     blob: StateBlob::encode(FAN_BLOB_KIND, FAN_BLOB_VERSION, &fan).unwrap(),
                 },
             ))
@@ -378,7 +375,7 @@ fn build_multi(path: &Path) {
     let x_dist = space.distribution("x").unwrap().clone();
     let y_dist = space.distribution("y").unwrap().clone();
     let config = StudyConfig::new("canonical-multi")
-        .with_seed(0xCAFE_0002)
+        .with_seed(0xcafe_0002)
         .with_directions([Direction::Minimize, Direction::Maximize])
         .unwrap()
         .with_metric_names(["loss", "reward"])
@@ -470,7 +467,7 @@ struct FanExpectation {
 
 fn manifest() -> Manifest {
     serde_json::from_slice(
-        &std::fs::read(fixture_path("manifest.json")).expect("read canonical fixture manifest"),
+        &fs::read(fixture_path("manifest.json")).expect("read canonical fixture manifest"),
     )
     .expect("decode canonical fixture manifest")
 }
@@ -479,7 +476,7 @@ fn assert_fixture_matches_manifest(expectation: &StudyExpectation) {
     let source = fixture_path(&expectation.file);
     let temp = TempDir::new("reader");
     let copied = temp.join(&expectation.file);
-    std::fs::copy(&source, &copied).expect("copy canonical fixture before reading");
+    fs::copy(&source, &copied).expect("copy canonical fixture before reading");
     let storage = Arc::new(
         JournalStorage::try_new_read_only(&copied).expect("open canonical fixture read-only"),
     );
@@ -490,10 +487,7 @@ fn assert_fixture_matches_manifest(expectation: &StudyExpectation) {
     .expect("hydrate canonical fixture");
 
     assert_eq!(reader.config().name(), expectation.name);
-    assert_eq!(
-        reader.snapshot().consistency(),
-        atune_core::storage::SnapshotConsistency::Atomic
-    );
+    assert_eq!(reader.snapshot().consistency(), SnapshotConsistency::Atomic);
     assert_eq!(reader.view().len(), expectation.trial_count);
     assert_eq!(
         reader.view().completed().count(),
@@ -545,7 +539,7 @@ fn assert_fixture_matches_manifest(expectation: &StudyExpectation) {
         let trial = reader.view().get((*number).into()).unwrap();
         assert_eq!(trial.constraints, [] as [f64; 0]);
         assert!(
-            raw.state(&atune_core::pareto::constraint::constraint_scope(
+            raw.state(&constraint::constraint_scope(
                 StudyId::new(expectation.study_id),
                 TrialId::new(*number)
             ))
@@ -556,7 +550,7 @@ fn assert_fixture_matches_manifest(expectation: &StudyExpectation) {
         let trial = reader.view().get((*number).into()).unwrap();
         assert_eq!(trial.constraints, [] as [f64; 0]);
         assert!(
-            raw.state(&atune_core::pareto::constraint::constraint_scope(
+            raw.state(&constraint::constraint_scope(
                 StudyId::new(expectation.study_id),
                 TrialId::new(*number)
             ))
@@ -623,22 +617,21 @@ fn canonical_fixture_bytes_reproduce_from_public_writers() {
     assert_same_bytes(&multi, &multi_again, "multi fixture is not deterministic");
 
     if bless_requested() {
-        std::fs::create_dir_all(fixture_dir()).expect("create canonical fixture directory");
-        std::fs::write(fixture_path("single.atj"), &single)
-            .expect("write canonical single fixture");
-        std::fs::write(fixture_path("multi.atj"), &multi).expect("write canonical multi fixture");
+        fs::create_dir_all(fixture_dir()).expect("create canonical fixture directory");
+        fs::write(fixture_path("single.atj"), &single).expect("write canonical single fixture");
+        fs::write(fixture_path("multi.atj"), &multi).expect("write canonical multi fixture");
         return;
     }
 
     assert_same_bytes(
         &single,
-        &std::fs::read(fixture_path("single.atj"))
+        &fs::read(fixture_path("single.atj"))
             .expect("single fixture missing; regenerate with ATUNE_BLESS_CANONICAL_FIXTURES=1"),
         "single fixture bytes changed",
     );
     assert_same_bytes(
         &multi,
-        &std::fs::read(fixture_path("multi.atj"))
+        &fs::read(fixture_path("multi.atj"))
             .expect("multi fixture missing; regenerate with ATUNE_BLESS_CANONICAL_FIXTURES=1"),
         "multi fixture bytes changed",
     );
@@ -657,10 +650,10 @@ fn canonical_fixture_sources_are_not_mutated_by_reading() {
     let manifest = manifest();
     for expectation in [&manifest.single, &manifest.multi] {
         let source = fixture_path(&expectation.file);
-        let before = std::fs::read(&source).expect("read fixture before observer");
+        let before = fs::read(&source).expect("read fixture before observer");
         assert_fixture_matches_manifest(expectation);
         assert_eq!(
-            std::fs::read(&source).expect("read fixture after observer"),
+            fs::read(&source).expect("read fixture after observer"),
             before,
             "read-only hydration must not mutate the checked-in source"
         );
@@ -676,7 +669,7 @@ const BLESS_CANONICAL_FIXTURES: &str = "ATUNE_BLESS_CANONICAL_FIXTURES";
 /// mistyped variable must not turn a golden gate into a pass that compares
 /// nothing.
 fn bless_requested() -> bool {
-    let Some(value) = std::env::var_os(BLESS_CANONICAL_FIXTURES) else {
+    let Some(value) = env::var_os(BLESS_CANONICAL_FIXTURES) else {
         return false;
     };
     assert!(
@@ -685,7 +678,7 @@ fn bless_requested() -> bool {
         value.display()
     );
     assert!(
-        std::env::var_os("CI").is_none(),
+        env::var_os("CI").is_none(),
         "{BLESS_CANONICAL_FIXTURES}=1 rewrites a committed golden; CI compares and never blesses"
     );
     true

@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension};
 use std::ops::Deref;
 
 use super::{encode, lifecycle};
+use atune_core::attrs;
 
 /// A study's mutable bookkeeping, read under the write lock.
 pub(super) struct StudyRow {
@@ -217,7 +218,7 @@ pub(super) fn set_study_user_attr_tx<C: Deref<Target = Connection>>(
     key: &str,
     value: serde_json::Value,
 ) -> Result<()> {
-    atune_core::attrs::validate_user_attr_key(key)?;
+    attrs::validate_user_attr_key(key)?;
     let raw: String = tx
         .query_row(
             "SELECT user_attrs FROM study WHERE id = ?1",

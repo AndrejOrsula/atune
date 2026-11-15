@@ -25,10 +25,11 @@
 use crate::attrs::UserAttrs;
 use crate::error::Result;
 use crate::id::{StudyId, TrialId, TrialNumber, WorkerId};
-use crate::seed;
 use crate::seed::Stream;
 use crate::seed_protocol::ReplicateResult;
 use crate::space::{Assignment, Distribution};
+use crate::{error, seed};
+use core::fmt;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -119,8 +120,8 @@ impl TrialState {
 }
 
 /// Writes [`as_str`](TrialState::as_str).
-impl core::fmt::Display for TrialState {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Display for TrialState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.pad(self.as_str())
     }
 }
@@ -561,7 +562,7 @@ impl TrialDelta {
 /// objective value.
 pub fn require_objective_value(trial: &FrozenTrial) -> Result<&[f64]> {
     trial.objective_value().ok_or_else(|| {
-        crate::error::Error::NotFound(format!(
+        error::Error::NotFound(format!(
             "trial {} ({:?}) has no objective value",
             trial.id, trial.state
         ))
@@ -572,7 +573,9 @@ pub fn require_objective_value(trial: &FrozenTrial) -> Result<&[f64]> {
 mod tests {
     use super::{FrozenTrial, TrialDelta, TrialMeta, TrialState, TrialTemplate};
     use crate::id::{StudyId, TrialId, TrialNumber};
+    use crate::seed;
     use crate::seed::Stream;
+    use crate::seed_protocol::ReplicateResult;
     use crate::space::{Assignment, ParamValue};
 
     fn trial() -> FrozenTrial {
@@ -699,10 +702,7 @@ mod tests {
             a.sampler_seed, b.sampler_seed,
             "id must not affect the seed"
         );
-        assert_eq!(
-            a.sampler_seed,
-            crate::seed::seed_for(77, 5, Stream::Sampler)
-        );
+        assert_eq!(a.sampler_seed, seed::seed_for(77, 5, Stream::Sampler));
 
         let other = TrialMeta::new_with_study_seed(TrialId::new(1), TrialNumber::new(6), 77);
         assert_ne!(a.sampler_seed, other.sampler_seed);
@@ -711,7 +711,7 @@ mod tests {
         assert_eq!(manual.sampler_seed, 12);
         assert_eq!(
             trial().meta(77).sampler_seed,
-            crate::seed::seed_for(77, 3, Stream::Sampler)
+            seed::seed_for(77, 3, Stream::Sampler)
         );
     }
 
@@ -739,11 +739,7 @@ mod tests {
         trial.intermediates.push((1, vec![0.2]));
         trial.error = Some("nothing broke, but the field must survive".into());
         trial.parent = Some(TrialId::new(2));
-        trial.replicates = vec![crate::seed_protocol::ReplicateResult::new(
-            0,
-            777,
-            vec![0.375],
-        )];
+        trial.replicates = vec![ReplicateResult::new(0, 777, vec![0.375])];
 
         let delta = TrialDelta::new(9, trial.clone());
         let json = serde_json::to_string(&delta).unwrap();

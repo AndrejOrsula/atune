@@ -5,10 +5,9 @@
 use super::{capability, encode, lifecycle};
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, WorkerId};
-use atune_core::storage::lifecycle as core_lifecycle;
 use atune_core::storage::{
     OutboxCursor, OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPage, OutboxPageItem,
-    OutboxPageRequest, OutboxPhase, OutboxRecord, TerminalOutcome,
+    OutboxPageRequest, OutboxPhase, OutboxRecord, TerminalOutcome, lifecycle as core_lifecycle,
 };
 use atune_core::trial::TrialState;
 use rusqlite::{Connection, OptionalExtension};

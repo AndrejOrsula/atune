@@ -46,6 +46,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use std::{env, fs, io, thread};
 use support::TempDir;
 
 /// Concurrent trials, as the `parallelism` the handle runs with.
@@ -125,7 +126,7 @@ fn objective(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
     let slice = Duration::from_secs_f64(seconds) / STEPS;
     let mut loss = seconds;
     for step in 1..=STEPS {
-        std::thread::sleep(slice);
+        thread::sleep(slice);
         loss *= 0.5 + fate / 2.0;
         ctx.report(u64::from(step), &[loss])?;
         if step == 2 && fate < PRUNE_SHARE {
@@ -133,7 +134,7 @@ fn objective(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
         }
     }
     if fate > 1.0 - FAIL_SHARE {
-        return Err(Error::objective(std::io::Error::other(
+        return Err(Error::objective(io::Error::other(
             "soak: injected objective failure",
         )));
     }
@@ -142,9 +143,9 @@ fn objective(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
 
 /// Bytes under the study directory: the canonical journal, its data files
 /// and sidecars.
-fn dir_bytes(path: &Path) -> std::io::Result<u64> {
+fn dir_bytes(path: &Path) -> io::Result<u64> {
     let mut total = 0;
-    for entry in std::fs::read_dir(path)? {
+    for entry in fs::read_dir(path)? {
         let entry = entry?;
         let meta = entry.metadata()?;
         total += if meta.is_dir() {
@@ -158,9 +159,7 @@ fn dir_bytes(path: &Path) -> std::io::Result<u64> {
 
 /// This process's live threads, where the OS exposes them.
 fn live_threads() -> Option<usize> {
-    std::fs::read_dir("/proc/self/task")
-        .ok()
-        .map(Iterator::count)
+    fs::read_dir("/proc/self/task").ok().map(Iterator::count)
 }
 
 /// The monitor's incremental view of the study, folded from
@@ -277,7 +276,7 @@ fn monitor(
                 watch.line("progress", started, dir_bytes(dir).unwrap_or(0))
             );
         }
-        std::thread::sleep(POLL_EVERY);
+        thread::sleep(POLL_EVERY);
     }
 }
 
@@ -293,7 +292,7 @@ fn replayed(path: &Path, study: StudyId) -> Result<Watch> {
 #[test]
 #[ignore = "soak: runs ATUNE_SOAK_SECS (default 86400 s) of 64 concurrent trials"]
 fn a_day_of_64_concurrent_trials_never_stalls() {
-    let secs = std::env::var("ATUNE_SOAK_SECS").map_or(DEFAULT_SOAK_SECS, |raw| {
+    let secs = env::var("ATUNE_SOAK_SECS").map_or(DEFAULT_SOAK_SECS, |raw| {
         raw.parse()
             .expect("ATUNE_SOAK_SECS is a whole number of seconds")
     });
@@ -320,7 +319,7 @@ fn a_day_of_64_concurrent_trials_never_stalls() {
     );
 
     let done = AtomicBool::new(false);
-    let (outcome, watch) = std::thread::scope(|scope| {
+    let (outcome, watch) = thread::scope(|scope| {
         let watcher = scope.spawn(|| monitor(&*storage, study_id, &done, started, dir.path()));
         let outcome = study.optimize(objective);
         done.store(true, Ordering::SeqCst);

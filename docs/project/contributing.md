@@ -27,6 +27,9 @@ Everything here is runnable locally. There is no gate that only exists in CI.
    with an `#[ignore]`, not with a wildcard that hides a difference. A gate that
    cannot go red is a gate nobody reads.
 
+Rust code follows the [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html);
+the gates below enforce the parts a tool can check.
+
 ## Dependency changes
 
 Every direct dependency needs either a compiled source use or a written reason
@@ -69,7 +72,7 @@ order that fails fastest.
 
 | # | What it checks | Command |
 |---|---|---|
-| 1 | Formatting | `cargo fmt --all --check` |
+| 1 | Formatting, then the style guide's nightly-only import, hex-literal and macro-matcher rules | `cargo fmt --all --check`, then `cargo +nightly-2026-07-26 fmt --all --check -- --config imports_granularity=Module,hex_literal_case=Lower,format_macro_matchers=true` |
 | 2 | Lints, warnings as errors | `cargo clippy --workspace --all-targets --all-features -- -D warnings` |
 | 3 | Tests, excluding doctests | `cargo test --workspace --all-targets` |
 | 4 | Doctests | `cargo test --workspace --doc` |
@@ -88,7 +91,8 @@ order that fails fastest.
 
 The Rust workflow also runs these checks, which are not numbered local gates:
 
-- the `rust_1_98` job: `cargo fmt`, Clippy and `cargo doc` on Rust 1.98.0
+- the `rust_1_98` job: `cargo fmt`, Clippy and `cargo doc` on Rust 1.98.0,
+  plus gate 1's nightly style-guide check
 - `git diff --check` against the empty tree, and `cargo package --list` for the
   published crates
 - the `secret_scan` job: a checksum-pinned gitleaks over the full history

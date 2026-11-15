@@ -1,7 +1,9 @@
 //! Statistical summaries and paired comparison calculations for the suite.
 
+use atune::gp;
 use atune_bench::nsga2_bench::MoSearcher;
 use serde_json::{Value, json};
+use std::f64::consts;
 
 /// The largest non-zero-difference count the exact null distribution is used
 /// for.
@@ -53,8 +55,8 @@ fn real(n: usize) -> f64 {
 
 /// The standard normal upper tail `P(Z > z)` for `z ≥ 0`, via `erfc`.
 fn normal_sf(z: f64) -> f64 {
-    let x = z / std::f64::consts::SQRT_2;
-    0.5 * atune::gp::erfcx(x) * (-x * x).exp()
+    let x = z / consts::SQRT_2;
+    0.5 * gp::erfcx(x) * (-x * x).exp()
 }
 
 /// The two-sided exact p-value of `W⁺ = w_plus` for `n` untied non-zero

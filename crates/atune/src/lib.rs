@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+// Google Rust Style Guide: library assertions carry a context string that
+// names the broken contract. Clippy exempts test code from this lint.
+#![warn(clippy::missing_assert_message)]
 //! `atune` — Rust-native hyperparameter optimization, built for reinforcement
 //! learning.
 //!
@@ -181,9 +184,9 @@ pub use atune_core::online::{Mabc, OnlineTuner, PbtLite};
 pub use atune_core::sampler::{Dehb, Grid, Nsga2, Nsga3, Qmc, Random, Sampler, Tpe};
 pub use atune_core::scheduler::{
     AshaPruner, Decision, FanReportMode, FreezeThaw, HyperbandPruner, MedianPruner, NopScheduler,
-    Patient, Pbt, Scheduler, WilcoxonPruner,
+    Patient, Pbt, PopulationDecision, PopulationReport, PopulationReportMode, Scheduler,
+    WilcoxonPruner,
 };
-pub use atune_core::scheduler::{PopulationDecision, PopulationReport, PopulationReportMode};
 pub use atune_core::seed::Stream;
 pub use atune_core::seed_protocol::{Aggregate, Pairing, SeedProtocol};
 pub use atune_core::space::{Distribution, ParamSpec, ParamValue, Scale, Space, SpaceSchema};
@@ -404,11 +407,11 @@ pub mod scheduler {
         DEFAULT_PERTURB_UP, DEFAULT_REDUCTION_FACTOR, DEFAULT_TOP_FRACTION, Decision, Dispersion,
         FREEZE_THAW_BLOB_KIND, FREEZE_THAW_BLOB_VERSION, FanReportMode, FreezeThaw,
         HyperbandPruner, MIN_ALPHA, MIN_REDUCTION_FACTOR, MedianPruner, NopScheduler, Patient, Pbt,
-        Perturb, Pow3Fit, REMAINING_FACTOR, RestartMode, RungLadder, RungOccupancy, RungTable,
-        Scheduler, SchedulerState, TieBreak, WilcoxonPruner, WilcoxonReport, bracket_of,
-        crc32_ieee, fit_pow3, is_promotable, wilcoxon_signed_rank, wilcoxon_worse,
+        Perturb, PopulationDecision, PopulationReport, PopulationReportMode, Pow3Fit,
+        REMAINING_FACTOR, RestartMode, RungLadder, RungOccupancy, RungTable, Scheduler,
+        SchedulerState, TieBreak, WilcoxonPruner, WilcoxonReport, bracket_of, crc32_ieee, fit_pow3,
+        is_promotable, wilcoxon_signed_rank, wilcoxon_worse,
     };
-    pub use atune_core::scheduler::{PopulationDecision, PopulationReport, PopulationReportMode};
 }
 
 /// Seed derivation and the pinned RNG.
@@ -458,10 +461,9 @@ pub mod space {
 /// ([`worst_constraints`](pareto::worst_constraints)), so "feasible" means
 /// feasible on every seed.
 pub mod pareto {
-    pub use atune_core::pareto::constraint;
     pub use atune_core::pareto::{
         CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, MAX_EXACT_HYPERVOLUME_DIM, Point,
-        TrialConstraints, compare_violations, constrained_dominates, constraint_scope,
+        TrialConstraints, compare_violations, constrained_dominates, constraint, constraint_scope,
         crowding_distance, dominates, fast_non_dominated_sort, hssp, hypervolume, hypervolume_wfg,
         is_feasible, nadir_point, non_domination_ranks, pareto_front_indices, total_violation,
         worst_constraints,
@@ -490,7 +492,6 @@ pub mod storage {
     /// third-party backend is written against.
     #[cfg(feature = "conformance")]
     pub use atune_core::storage::conformance;
-    pub use atune_core::storage::finalization;
     pub use atune_core::storage::{
         AbandonRequest, AtomicImportStorage, ClaimRequest, ClaimTarget, Cursor,
         DEFAULT_OUTBOX_PAGE_MAX_BYTES, DEFAULT_OUTBOX_PAGE_MAX_RECORDS, FailStaleRequest,
@@ -505,7 +506,7 @@ pub mod storage {
         ReserveAndCreateRequest, ReserveOutcome, Scope, SnapshotConsistency, SnapshotRequest,
         StateBlob, Storage, StorageSnapshot, StudyCatalog, StudyCreateOutcome, StudyLoadOutcome,
         StudySummary, TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
-        TrialReservation, append_terminal_trial, apply_import_batch, fail_over_stale,
+        TrialReservation, append_terminal_trial, apply_import_batch, fail_over_stale, finalization,
     };
     /// The flagship single-file, resume-by-replay backend (needs `system`).
     #[cfg(feature = "system")]

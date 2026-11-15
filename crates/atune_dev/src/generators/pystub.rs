@@ -55,9 +55,8 @@ use introspection::{Member, ModuleSurface};
 pub(super) use introspection::{MemberKind, introspect};
 #[cfg(test)]
 mod tests {
-    use super::introspection;
-    use super::render;
     use super::table::TypeTable;
+    use super::{introspection, render};
 
     #[test]
     fn population_stub_types_live_constructors_and_methods() {

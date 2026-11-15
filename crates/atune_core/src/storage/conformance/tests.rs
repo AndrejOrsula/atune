@@ -11,7 +11,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // headline invariant is re-checked against a backend that deliberately
 // violates exactly that one invariant, and the check must panic.
 
+#[cfg(test)]
+use crate::attrs::UserAttrs;
+#[cfg(test)]
+use crate::storage::SyncPage;
 use crate::storage::conformance;
+#[cfg(test)]
+use crate::trial::FrozenTrial;
+#[cfg(test)]
+use crate::trial::TrialDelta;
+#[cfg(test)]
+use crate::trial::TrialRecord;
+#[cfg(test)]
+use core::slice;
+use std::any::Any;
+use std::thread;
 
 /// Asserts that `check` rejects a backend carrying `defect`, and returns the
 /// panic payload the joined thread captured.
@@ -22,9 +36,9 @@ fn must_reject(
     defect: Defect,
     check: fn(&dyn Fn() -> Box<dyn Storage>),
     check_name: &str,
-) -> Box<dyn std::any::Any + Send> {
+) -> Box<dyn Any + Send> {
     let factory = move || Box::new(BrokenStorage::new(defect)) as Box<dyn Storage>;
-    let outcome = std::thread::spawn(move || check(&factory)).join();
+    let outcome = thread::spawn(move || check(&factory)).join();
     let Err(payload) = outcome else {
         panic!("{check_name} passed against a backend that {defect:?} — the check does not bite");
     };
@@ -46,7 +60,7 @@ fn must_reject_naming(
 
 /// Asserts that a check's panic `payload` names both `check_name` and
 /// `invariant`.
-fn expect_report_names(payload: &(dyn std::any::Any + Send), check_name: &str, invariant: &str) {
+fn expect_report_names(payload: &(dyn Any + Send), check_name: &str, invariant: &str) {
     let report = payload
         .downcast_ref::<String>()
         .cloned()
@@ -129,6 +143,11 @@ fn every_headline_invariant_is_actually_enforced() {
         conformance::check_sync_limited_pages_fold_to_one_full_sync,
         "check_sync_limited_pages_fold_to_one_full_sync",
     );
+    must_reject(
+        Defect::MisreportsTheSyncHead,
+        conformance::check_sync_head_is_the_full_sync_cursor,
+        "check_sync_head_is_the_full_sync_cursor",
+    );
     must_reject_naming(
         Defect::ReEmitsARefusedTransition,
         conformance::check_refused_writes_leave_sync_at_the_head,
@@ -178,7 +197,7 @@ fn must_reject_location(
     check_name: &str,
     invariant: &str,
 ) {
-    let outcome = std::thread::spawn(move || check(&location)).join();
+    let outcome = thread::spawn(move || check(&location)).join();
     let Err(payload) = outcome else {
         panic!("{check_name} passed against a defective location — the check does not bite");
     };
@@ -287,6 +306,9 @@ enum Defect {
     /// lost or refused, so a reader at the head is handed the untouched trial
     /// again.
     ReEmitsARefusedTransition,
+    /// Reports a sync head behind the feed, as a backend that forgot to
+    /// override `sync_head` with its own study head might.
+    MisreportsTheSyncHead,
 }
 
 /// A [`MemStorage`](crate::storage::MemStorage) with exactly one invariant
@@ -334,7 +356,7 @@ impl Storage for BrokenStorage {
         self.inner.study_config(study)
     }
 
-    fn study_user_attrs(&self, study: StudyId) -> Result<crate::attrs::UserAttrs> {
+    fn study_user_attrs(&self, study: StudyId) -> Result<UserAttrs> {
         self.inner.study_user_attrs(study)
     }
 
@@ -356,11 +378,7 @@ impl Storage for BrokenStorage {
         self.inner.set_trial_user_attr(trial, key, value)
     }
 
-    fn create_trial(
-        &self,
-        study: StudyId,
-        template: Option<TrialTemplate>,
-    ) -> Result<crate::trial::TrialRecord> {
+    fn create_trial(&self, study: StudyId, template: Option<TrialTemplate>) -> Result<TrialRecord> {
         if self.defect == Defect::SkipsATrialNumber {
             let nth = self.creations.fetch_add(1, Ordering::SeqCst);
             if nth == 3 {
@@ -398,8 +416,7 @@ impl Storage for BrokenStorage {
         match self.defect {
             Defect::WritesParamsOneByOne => {
                 for entry in batch {
-                    self.inner
-                        .write_params(trial, core::slice::from_ref(entry))?;
+                    self.inner.write_params(trial, slice::from_ref(entry))?;
                 }
                 Ok(())
             }
@@ -465,11 +482,7 @@ impl Storage for BrokenStorage {
         self.inner.get_state(scope)
     }
 
-    fn sync(
-        &self,
-        study: StudyId,
-        cursor: Cursor,
-    ) -> Result<(Vec<crate::trial::TrialDelta>, Cursor)> {
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
         match self.defect {
             Defect::IgnoresTheSyncCursor => self.inner.sync(study, Cursor::BEGIN),
             Defect::MovesTheCursorBackwards => {
@@ -480,12 +493,15 @@ impl Storage for BrokenStorage {
         }
     }
 
-    fn sync_limited(
-        &self,
-        study: StudyId,
-        cursor: Cursor,
-        max_trials: usize,
-    ) -> Result<crate::storage::SyncPage> {
+    fn sync_head(&self, study: StudyId) -> Result<Cursor> {
+        if self.defect == Defect::MisreportsTheSyncHead {
+            self.inner.sync_head(study)?;
+            return Ok(Cursor::BEGIN);
+        }
+        self.inner.sync_head(study)
+    }
+
+    fn sync_limited(&self, study: StudyId, cursor: Cursor, max_trials: usize) -> Result<SyncPage> {
         if self.defect == Defect::LosesDeltasWhenPaging {
             let (mut deltas, next) = self.inner.sync(study, cursor)?;
             let more = max_trials != 0 && deltas.len() > max_trials;
@@ -493,7 +509,7 @@ impl Storage for BrokenStorage {
                 deltas.truncate(max_trials);
             }
             // The defect: the cursor covers changes this page never handed out.
-            return Ok(crate::storage::SyncPage {
+            return Ok(SyncPage {
                 deltas,
                 cursor: next,
                 more,
@@ -514,7 +530,7 @@ impl Storage for BrokenStorage {
         Ok(page)
     }
 
-    fn get_trial(&self, trial: TrialId) -> Result<crate::trial::FrozenTrial> {
+    fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
         self.inner.get_trial(trial)
     }
 }

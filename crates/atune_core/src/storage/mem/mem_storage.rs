@@ -9,12 +9,13 @@ use crate::storage::finalization::{self, FinalizationToken, FinalizationWriteKin
 use crate::storage::{
     AtomicImportStorage, Cursor, ImportBatch, ImportBatchResult, Scope, SnapshotConsistency,
     SnapshotRequest, StateBlob, Storage, StorageSnapshot, StudyCatalog, StudyCreateOutcome,
-    StudyLoadOutcome, StudySummary, SyncPage, TrialLifecycleStorage, import_batch,
+    StudyLoadOutcome, StudySummary, SyncPage, TrialLifecycleStorage, import_batch, lifecycle,
 };
 use crate::study_data::StudyConfig;
 use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
 use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Unbounded};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The reference in-memory [`crate::storage::Storage`] backend:
@@ -171,7 +172,7 @@ pub(super) fn managed_trial_for_scope(inner: &Inner, scope: &Scope) -> Option<Tr
     match scope {
         Scope::Trial(trial) if inner.lifecycle.contains_key(trial) => Some(*trial),
         Scope::Named(study, name) => {
-            let trial = crate::storage::lifecycle::named_trial_scope_id(name)?;
+            let trial = lifecycle::named_trial_scope_id(name)?;
             let entry = inner.trials.get(&trial)?;
             (entry.study == *study && inner.lifecycle.contains_key(&trial)).then_some(trial)
         }
@@ -246,7 +247,7 @@ pub(super) fn insert_study(inner: &mut Inner, cfg: StudyConfig) -> Result<StudyI
 }
 
 impl Storage for MemStorage {
-    fn backing_paths(&self) -> Option<Vec<std::path::PathBuf>> {
+    fn backing_paths(&self) -> Option<Vec<PathBuf>> {
         Some(Vec::new())
     }
 
@@ -649,6 +650,12 @@ impl Storage for MemStorage {
         // Monotone by contract, and equal to the input exactly when nothing is
         // new — including when the caller hands in a cursor from the future.
         Ok((deltas, Cursor::new(entry.seq.max(cursor.get()))))
+    }
+
+    fn sync_head(&self, study: StudyId) -> Result<Cursor> {
+        let guard = self.read()?;
+        let entry = guard.studies.get(&study).ok_or_else(|| no_study(study))?;
+        Ok(Cursor::new(entry.seq))
     }
 
     fn sync_limited(&self, study: StudyId, cursor: Cursor, max_trials: usize) -> Result<SyncPage> {

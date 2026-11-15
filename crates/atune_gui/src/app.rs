@@ -14,9 +14,12 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke};
 
 use crate::data::StudyData;
 use crate::derived::{Derived, History};
+use crate::geometry;
 use crate::geometry::{P, bands, importance};
 use crate::selection::{Selection, ViewKind};
+use atune_core::id::TrialNumber;
 use atune_core::storage::{OutboxRecord, SnapshotConsistency};
+use atune_core::trial::FrozenTrial;
 
 /// Resolved theme colours, pulled from the viewer's egui visuals each frame so
 /// the charts follow light/dark mode.
@@ -248,7 +251,7 @@ impl GuiApp {
         if let Some(best) = data
             .view
             .best()
-            .and_then(atune_core::trial::FrozenTrial::single_objective_value)
+            .and_then(FrozenTrial::single_objective_value)
         {
             ui.label(format!("best: {best:.4}"));
         }
@@ -278,10 +281,7 @@ impl GuiApp {
     }
 
     fn draw_bands(&self, painter: &egui::Painter, plot: Rect, palette: &Palette, data: &StudyData) {
-        let Some(trial) = data
-            .view
-            .get(atune_core::id::TrialNumber::new(self.band_trial))
-        else {
+        let Some(trial) = data.view.get(TrialNumber::new(self.band_trial)) else {
             note(painter, plot, palette, "select a multi-seed trial");
             return;
         };
@@ -847,7 +847,7 @@ fn note(painter: &egui::Painter, plot: Rect, palette: &Palette, text: &str) {
 /// Keep a small inset at both edges so the categorical axis labels (especially
 /// the trailing `objective` axis) remain fully visible at the plot boundary.
 fn axis_x(i: usize, n: usize) -> f64 {
-    0.03 + 0.94 * crate::geometry::index_fraction(i, n)
+    0.03 + 0.94 * geometry::index_fraction(i, n)
 }
 
 /// The vertical centre of importance-bar row `i` of `rows`.
@@ -869,7 +869,7 @@ fn points_len_minus_one(n: usize) -> f64 {
 
 /// `objective`'s position in `(lo, hi)`, clamped to `[0, 1]`.
 fn frac_in(value: f64, range: (f64, f64)) -> f64 {
-    crate::geometry::norm(value, range.0, range.1).clamp(0.0, 1.0)
+    geometry::norm(value, range.0, range.1).clamp(0.0, 1.0)
 }
 
 /// A blue→red heat colour for a fraction in `[0, 1]`.
@@ -955,7 +955,8 @@ mod tests {
     };
     use crate::data::StudyData;
     use crate::demo;
-    use atune_core::id::{TrialId, WorkerId};
+    use atune_core::id::{StudyId, TrialId, WorkerId};
+    use atune_core::space::SpacePolicy;
     use atune_core::storage::{
         FinalizationIntent, OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPhase,
         OutboxRecord, SnapshotConsistency, TerminalOutcome,
@@ -1143,12 +1144,8 @@ mod tests {
             source: "fixture".to_owned(),
             consistency: SnapshotConsistency::Atomic,
             pending_finalizations: Vec::new(),
-            view: StudyView::new(
-                atune_core::id::StudyId::new(8),
-                vec![Direction::Minimize],
-                None,
-            ),
-            policies: atune_core::space::SpacePolicy::new(),
+            view: StudyView::new(StudyId::new(8), vec![Direction::Minimize], None),
+            policies: SpacePolicy::new(),
             importances: Vec::new(),
             findings: Vec::new(),
         };

@@ -25,13 +25,32 @@ pub use types::{OutputPlan, StagedOutput};
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     #[cfg(target_os = "linux")]
     use std::fs::OpenOptions;
     use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix;
     use std::path::Path;
 
     use super::OutputPlan;
     use crate::Error;
+    use crate::study::StudyConfig;
+    #[cfg(target_os = "linux")]
+    use rustix::fs as rustix_fs;
+    #[cfg(target_os = "linux")]
+    use rustix::fs::XattrFlags;
+    #[cfg(target_os = "linux")]
+    use rustix::io::Errno;
+    #[cfg(target_os = "linux")]
+    use rustix::process;
+    #[cfg(target_os = "linux")]
+    use rustix::process::Gid;
+    #[cfg(target_os = "linux")]
+    use std::fs::File;
+    #[cfg(unix)]
+    use std::fs::Permissions;
+    use std::path::PathBuf;
 
     #[cfg(target_os = "linux")]
     fn linux_acl_bytes(entries: &[(u16, u16, u32)]) -> Vec<u8> {
@@ -47,19 +66,14 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn set_linux_xattr(path: &Path, name: &str, value: &[u8]) -> bool {
-        match rustix::fs::setxattr(path, name, value, rustix::fs::XattrFlags::empty()) {
+        match rustix_fs::setxattr(path, name, value, XattrFlags::empty()) {
             Ok(()) => true,
-            Err(
-                rustix::io::Errno::ACCESS
-                | rustix::io::Errno::NOSYS
-                | rustix::io::Errno::OPNOTSUPP
-                | rustix::io::Errno::PERM,
-            ) => false,
+            Err(Errno::ACCESS | Errno::NOSYS | Errno::OPNOTSUPP | Errno::PERM) => false,
             Err(error) => panic!("setting Linux ACL xattr failed: {error}"),
         }
     }
 
-    fn publish(protected: Option<Vec<std::path::PathBuf>>, path: &Path, bytes: &[u8]) {
+    fn publish(protected: Option<Vec<PathBuf>>, path: &Path, bytes: &[u8]) {
         let plan = OutputPlan::try_new(protected, &[path]).unwrap();
         let mut staged = plan.stage(path).unwrap();
         staged.file_mut().write_all(bytes).unwrap();
@@ -72,17 +86,17 @@ mod tests {
         let path = dir.path().join("result");
         publish(Some(Vec::new()), &path, b"first");
         publish(Some(Vec::new()), &path, b"second");
-        assert_eq!(std::fs::read(path).unwrap(), b"second");
+        assert_eq!(fs::read(path).unwrap(), b"second");
     }
 
     #[test]
     fn unknown_provenance_refuses_existing_output() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("result");
-        std::fs::write(&path, b"keep").unwrap();
+        fs::write(&path, b"keep").unwrap();
         let error = OutputPlan::try_new(None, &[path.as_path()]).unwrap_err();
         assert!(matches!(error, Error::Conflict(_)));
-        assert_eq!(std::fs::read(path).unwrap(), b"keep");
+        assert_eq!(fs::read(path).unwrap(), b"keep");
     }
 
     #[test]
@@ -90,8 +104,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
         let alias = dir.path().join("alias");
-        std::fs::write(&source, b"source").unwrap();
-        std::fs::hard_link(&source, &alias).unwrap();
+        fs::write(&source, b"source").unwrap();
+        fs::hard_link(&source, &alias).unwrap();
         assert!(matches!(
             OutputPlan::try_new(Some(vec![source]), &[alias.as_path()]),
             Err(Error::Conflict(_))
@@ -110,21 +124,14 @@ mod tests {
             OutputPlan::try_new(storage.backing_paths(), &[nested.as_path()]),
             Err(Error::Conflict(_))
         ));
-        storage
-            .create_study(crate::study::StudyConfig::new("protected"))
-            .unwrap();
-        let extent = std::fs::read_dir(&data)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
+        storage.create_study(StudyConfig::new("protected")).unwrap();
+        let extent = fs::read_dir(&data).unwrap().next().unwrap().unwrap().path();
         assert!(matches!(
             OutputPlan::try_new(storage.backing_paths(), &[extent.as_path()]),
             Err(Error::Conflict(_))
         ));
         let hard_link = dir.path().join("extent-hard-link");
-        std::fs::hard_link(&extent, &hard_link).unwrap();
+        fs::hard_link(&extent, &hard_link).unwrap();
         assert!(matches!(
             OutputPlan::try_new(storage.backing_paths(), &[hard_link.as_path()]),
             Err(Error::Conflict(_))
@@ -132,7 +139,7 @@ mod tests {
         #[cfg(unix)]
         {
             let alias = dir.path().join("data-alias");
-            std::os::unix::fs::symlink(&data, &alias).unwrap();
+            unix::fs::symlink(&data, &alias).unwrap();
             let alias_child = alias.join(extent.file_name().unwrap());
             assert!(matches!(
                 OutputPlan::try_new(storage.backing_paths(), &[alias_child.as_path()]),
@@ -147,15 +154,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
         let output = dir.path().join("output");
-        std::fs::write(&source, b"source").unwrap();
-        std::fs::write(&output, b"keep").unwrap();
-        std::os::unix::fs::symlink(&source, dir.path().join("link")).unwrap();
+        fs::write(&source, b"source").unwrap();
+        fs::write(&output, b"keep").unwrap();
+        unix::fs::symlink(&source, dir.path().join("link")).unwrap();
         let link = dir.path().join("link");
         assert!(matches!(
             OutputPlan::try_new(Some(vec![source]), &[link.as_path()]),
             Err(Error::Conflict(_))
         ));
-        assert_eq!(std::fs::read(output).unwrap(), b"keep");
+        assert_eq!(fs::read(output).unwrap(), b"keep");
     }
 
     #[test]
@@ -178,9 +185,9 @@ mod tests {
         let plan = OutputPlan::try_new(Some(Vec::new()), &[path.as_path()]).unwrap();
         let mut staged = plan.stage(&path).unwrap();
         staged.file_mut().write_all(b"new").unwrap();
-        std::fs::write(&path, b"racer").unwrap();
+        fs::write(&path, b"racer").unwrap();
         assert!(matches!(staged.publish(), Err(Error::Conflict(_))));
-        assert_eq!(std::fs::read(path).unwrap(), b"racer");
+        assert_eq!(fs::read(path).unwrap(), b"racer");
     }
 
     #[test]
@@ -188,16 +195,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
         let path = dir.path().join("result");
-        std::fs::write(&source, b"source").unwrap();
+        fs::write(&source, b"source").unwrap();
         let plan = OutputPlan::try_new(Some(vec![source.clone()]), &[path.as_path()]).unwrap();
         let mut staged = plan.stage(&path).unwrap();
         staged.file_mut().write_all(b"new").unwrap();
         let replacement = dir.path().join("replacement");
-        std::fs::write(&replacement, b"replacement").unwrap();
-        std::fs::rename(replacement, &source).unwrap();
+        fs::write(&replacement, b"replacement").unwrap();
+        fs::rename(replacement, &source).unwrap();
 
         assert!(matches!(staged.publish(), Err(Error::Conflict(_))));
-        let entries = std::fs::read_dir(dir.path()).unwrap().count();
+        let entries = fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(entries, 1, "failed publication must remove its temporary");
     }
 
@@ -208,10 +215,10 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("result");
-        std::fs::write(&path, b"old").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o640)).unwrap();
         publish(Some(Vec::new()), &path, b"new");
-        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o640);
     }
 
@@ -222,10 +229,10 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("result");
-        std::fs::write(&path, b"old").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o000)).unwrap();
         publish(Some(Vec::new()), &path, b"new");
-        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o000);
     }
 
@@ -236,17 +243,17 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("result");
-        std::fs::write(&path, b"old").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o640)).unwrap();
 
         let plan = OutputPlan::try_new(Some(Vec::new()), &[path.as_path()]).unwrap();
         let mut staged = plan.stage(&path).unwrap();
         staged.file_mut().write_all(b"new").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
 
         assert!(matches!(staged.publish(), Err(Error::Conflict(_))));
-        assert_eq!(std::fs::read(&path).unwrap(), b"old");
-        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
 
@@ -255,7 +262,7 @@ mod tests {
     fn destination_acl_change_aborts_without_mutating_existing_output() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("result");
-        std::fs::write(&path, b"old").unwrap();
+        fs::write(&path, b"old").unwrap();
         let original = linux_acl_bytes(&[
             (0x0001, 0o6, 0xffff_ffff),
             (0x0002, 0o4, 65_534),
@@ -284,7 +291,7 @@ mod tests {
         ));
 
         assert!(matches!(staged.publish(), Err(Error::Conflict(_))));
-        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(fs::read(&path).unwrap(), b"old");
         assert_eq!(
             super::access::capture_linux_acl(&path).unwrap(),
             Some(changed)
@@ -298,13 +305,13 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("result");
-        std::fs::write(&path, b"old").unwrap();
+        fs::write(&path, b"old").unwrap();
 
-        let current_gid = rustix::process::getgid().as_raw();
-        let Some(destination_gid) = rustix::process::getgroups()
+        let current_gid = process::getgid().as_raw();
+        let Some(destination_gid) = process::getgroups()
             .unwrap()
             .into_iter()
-            .map(rustix::process::Gid::as_raw)
+            .map(Gid::as_raw)
             .find(|gid| *gid != current_gid)
         else {
             eprintln!("skipping changed-group ACL probe: no supplementary group");
@@ -315,12 +322,7 @@ mod tests {
             .write(true)
             .open(&path)
             .unwrap();
-        rustix::fs::fchown(
-            &file,
-            None,
-            Some(rustix::fs::Gid::from_raw(destination_gid)),
-        )
-        .unwrap();
+        rustix_fs::fchown(&file, None, Some(Gid::from_raw(destination_gid))).unwrap();
         drop(file);
 
         let acl = linux_acl_bytes(&[
@@ -334,7 +336,7 @@ mod tests {
             eprintln!("skipping changed-group ACL probe: access ACL xattr unsupported");
             return;
         }
-        let expected_gid = std::fs::metadata(&path).unwrap().gid();
+        let expected_gid = fs::metadata(&path).unwrap().gid();
         assert_eq!(expected_gid, destination_gid);
         assert_eq!(
             super::access::capture_linux_acl(&path).unwrap(),
@@ -343,7 +345,7 @@ mod tests {
 
         publish(Some(Vec::new()), &path, b"new");
 
-        let metadata = std::fs::metadata(&path).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
         assert_eq!(metadata.gid(), expected_gid);
         assert_eq!(super::access::capture_linux_acl(&path).unwrap(), Some(acl));
     }
@@ -367,23 +369,19 @@ mod tests {
         }
 
         let inherited = dir.path().join("inherited");
-        std::fs::File::create(&inherited).unwrap();
+        File::create(&inherited).unwrap();
         assert!(
             super::access::capture_linux_acl(&inherited)
                 .unwrap()
                 .is_some()
         );
-        std::fs::remove_file(inherited).unwrap();
+        fs::remove_file(inherited).unwrap();
 
         let path = dir.path().join("result");
         let plan = OutputPlan::try_new(Some(Vec::new()), &[path.as_path()]).unwrap();
         let mut staged = plan.stage(&path).unwrap();
         assert_eq!(
-            std::fs::metadata(staged.path())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o7777,
+            fs::metadata(staged.path()).unwrap().permissions().mode() & 0o7777,
             0o600
         );
         assert_eq!(
@@ -400,7 +398,7 @@ mod tests {
     fn macos_extended_acl_is_retained() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("result");
-        std::fs::write(&path, b"old").unwrap();
+        fs::write(&path, b"old").unwrap();
         let acl = vec![exacl::AclEntry::allow_user("root", exacl::Perm::READ, None)];
         exacl::setfacl(&[path.as_path()], &acl, None).unwrap();
 
@@ -430,7 +428,7 @@ mod tests {
             exacl::getfacl(&inherited, None).unwrap(),
             [] as [exacl::AclEntry; 0]
         );
-        std::fs::remove_file(inherited).unwrap();
+        fs::remove_file(inherited).unwrap();
 
         let path = dir.path().join("result");
         let plan = OutputPlan::try_new(Some(Vec::new()), &[path.as_path()]).unwrap();
@@ -460,7 +458,7 @@ mod tests {
     fn windows_existing_access_descriptor_is_retained() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("result");
-        std::fs::write(&path, b"old").unwrap();
+        fs::write(&path, b"old").unwrap();
         let source = std::fs::File::open(&path).unwrap();
         let expected = super::access::windows_file_access_descriptor(&source).unwrap();
         drop(source);

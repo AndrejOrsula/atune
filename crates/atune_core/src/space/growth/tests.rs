@@ -2,9 +2,10 @@ use super::{GrowthReplay, widen};
 use crate::id::{StudyId, TrialId, TrialNumber};
 use crate::space::growth::proposal::{Proposal, clamp_to_limit, propose};
 use crate::space::growth::{GrowthReason, Open, Side, SpacePolicy};
-use crate::space::{Distribution, ParamValue};
+use crate::space::{Distribution, ParamSpec, ParamValue, SpaceSchema};
 use crate::study::{Direction, StudyView};
 use crate::trial::{FrozenTrial, TrialState};
+use std::cell::Cell;
 
 pub(in crate::space::growth) const STUDY: StudyId = StudyId::new(1);
 
@@ -82,7 +83,7 @@ fn a_pressed_bound_grows_by_the_factor_and_widen_reports_it() {
 
     // widen() carries the live range into a declared schema, in
     // declaration order, and injects nothing that is already there.
-    let schema = crate::space::SpaceSchema::try_new([crate::space::ParamSpec::try_new(
+    let schema = SpaceSchema::try_new([ParamSpec::try_new(
         "x",
         Distribution::try_new_with_float(0.0, 100.0).unwrap(),
     )
@@ -185,7 +186,7 @@ fn a_ragged_width_front_ranks_the_wider_declaration_first() {
         view.upsert(trial);
     }
 
-    let widened = widen(&policy, &view, crate::space::SpaceSchema::new()).unwrap();
+    let widened = widen(&policy, &view, SpaceSchema::new()).unwrap();
     assert_eq!(
         widened.distribution("x"),
         Some(&Distribution::Float {
@@ -376,7 +377,7 @@ fn the_no_growth_case_returns_the_input_schema_untouched() {
         #[expect(clippy::cast_precision_loss, reason = "tiny test numbers")]
         view.upsert(done(number, number as f64, "x", ParamValue::F64(50.0)));
     }
-    let schema = crate::space::SpaceSchema::try_new([crate::space::ParamSpec::try_new(
+    let schema = SpaceSchema::try_new([ParamSpec::try_new(
         "x",
         Distribution::try_new_with_float(0.0, 100.0).unwrap(),
     )
@@ -389,7 +390,7 @@ fn the_no_growth_case_returns_the_input_schema_untouched() {
 #[test]
 fn a_define_by_run_policy_is_injected_into_an_empty_space() {
     let (policy, view) = pressed_view();
-    let widened = widen(&policy, &view, crate::space::SpaceSchema::new()).unwrap();
+    let widened = widen(&policy, &view, SpaceSchema::new()).unwrap();
     assert_eq!(
         widened.distribution("x"),
         Some(&Distribution::Float {
@@ -442,7 +443,8 @@ fn an_all_failed_band_rolls_back_and_freezes() {
     let (_, mut incremental) = pressed_view();
     let mut warm = GrowthReplay::new(&policy, incremental.directions());
     warm.advance(&incremental);
-    for trial in grown.all().filter(|trial| trial.number.get() >= 16) {
+    let post_warmup_trials = grown.all().filter(|trial| trial.number.get() >= 16);
+    for trial in post_warmup_trials {
         incremental.upsert(trial.clone());
         warm.advance(&incremental);
     }
@@ -936,8 +938,8 @@ mod expansion_property {
 thread_local! {
     /// The top sets this thread's growth replays build, read by the
     /// regression test.
-    pub(in crate::space::growth) static TOP_SETS: std::cell::Cell<usize> =
-        const { std::cell::Cell::new(0) };
+    pub(in crate::space::growth) static TOP_SETS: Cell<usize> =
+        const { Cell::new(0) };
 }
 
 /// Once no side can decide (here the only open side froze at its limit), a
@@ -968,7 +970,7 @@ fn a_replay_with_every_side_frozen_builds_no_top_set() {
     TOP_SETS.with(|built| built.set(0));
     replay.advance(&view);
 
-    assert_eq!(TOP_SETS.with(std::cell::Cell::get), 0);
+    assert_eq!(TOP_SETS.with(Cell::get), 0);
     assert_eq!(replay.decisions(), decided.as_slice());
 }
 
@@ -976,8 +978,8 @@ fn a_replay_with_every_side_frozen_builds_no_top_set() {
 thread_local! {
     /// The candidate comparisons this thread's growth replays made, read by
     /// the bounded-work regression test.
-    pub(in crate::space::growth) static QUALITY_CMPS: std::cell::Cell<usize> =
-        const { std::cell::Cell::new(0) };
+    pub(in crate::space::growth) static QUALITY_CMPS: Cell<usize> =
+        const { Cell::new(0) };
 }
 
 /// A cold replay of a long study whose open side can decide after every
@@ -1020,11 +1022,11 @@ fn a_cold_replay_ranks_each_candidate_in_bounded_work() {
         assert!(replay.decisions().is_empty(), "{:?}", replay.decisions());
         let trials = usize::try_from(TRIALS).unwrap();
         assert_eq!(
-            TOP_SETS.with(std::cell::Cell::get),
+            TOP_SETS.with(Cell::get),
             trials - 15,
             "a top set at every decision point after the 16-trial warmup"
         );
-        let compared = QUALITY_CMPS.with(std::cell::Cell::get);
+        let compared = QUALITY_CMPS.with(Cell::get);
         // At least one comparison per member joining a non-empty head.
         assert!(
             (trials / 2..=7 * trials).contains(&compared),
@@ -1048,6 +1050,8 @@ mod top_set_property {
     use crate::space::growth::{Open, SpacePolicy};
     use crate::study::{Direction, StudyView};
     use crate::trial::TrialState;
+    use core::ops::Range;
+    use core::slice;
     use proptest::prelude::*;
 
     /// Constraint values reaching every branch of the constraint layer.
@@ -1104,9 +1108,9 @@ mod top_set_property {
         order.sort_by(|&a, &b| {
             let (a, b) = (&candidates[a], &candidates[b]);
             quality_cmp(
-                Point::new(core::slice::from_ref(&a.value), &a.constraints),
+                Point::new(slice::from_ref(&a.value), &a.constraints),
                 a.number,
-                Point::new(core::slice::from_ref(&b.value), &b.constraints),
+                Point::new(slice::from_ref(&b.value), &b.constraints),
                 b.number,
                 &[direction],
             )
@@ -1127,7 +1131,7 @@ mod top_set_property {
     /// A study's trials, in number order, and the order they finish in:
     /// number order, or shuffled so most finishes fill a gap and reset.
     fn studies(
-        trials: core::ops::Range<usize>,
+        trials: Range<usize>,
         constraints: &[f64],
     ) -> impl Strategy<Value = (Vec<Trial>, Vec<usize>)> {
         let state = prop::sample::select(vec![

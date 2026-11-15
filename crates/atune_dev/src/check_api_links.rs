@@ -47,11 +47,14 @@
 //! exists to prevent one level up.
 
 use crate::error::{Error, Result};
+use crate::generated_doc;
 use crate::generators::api_links;
+use core::result;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Command, Output};
+use std::{env, fs, io};
 
 /// This command's name, for fail-closed error messages.
 const CHECKER: &str = "check-api-links";
@@ -112,13 +115,13 @@ struct CargoMetadata {
 pub fn check(
     doc_dir: Option<PathBuf>,
     site_dir: Option<PathBuf>,
-) -> core::result::Result<(), Vec<Error>> {
+) -> result::Result<(), Vec<Error>> {
     let map = api_links::map().map_err(|error| vec![error])?;
     let doc = match doc_dir.map_or_else(rustdoc_tree, Ok) {
         Ok(doc) => doc,
         Err(error) => return Err(vec![error]),
     };
-    let site = site_dir.unwrap_or_else(|| crate::generated_doc::repo_root().join(SITE_DIR));
+    let site = site_dir.unwrap_or_else(|| generated_doc::repo_root().join(SITE_DIR));
 
     let mut failures = Vec::new();
     if let Err(error) = require_dir(&doc, "the rustdoc tree", DOC_COMMAND) {
@@ -148,9 +151,9 @@ pub fn check(
 /// into, where `cp -r $CARGO_TARGET_DIR/doc` read `cp -r /doc` because the
 /// variable was never exported.
 fn rustdoc_tree() -> Result<PathBuf> {
-    let output = std::process::Command::new(cargo())
+    let output = Command::new(cargo())
         .args(["metadata", "--format-version", "1", "--no-deps"])
-        .current_dir(crate::generated_doc::repo_root())
+        .current_dir(generated_doc::repo_root())
         .output()
         .map_err(|io| Error::io("cargo metadata", io))?;
     if !output.status.success() {
@@ -226,7 +229,7 @@ fn cargo_metadata_failed(output: &Output) -> Error {
 
 /// The cargo that invoked this tool, so a non-default toolchain stays consistent.
 fn cargo() -> String {
-    std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned())
+    env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned())
 }
 
 /// Fails when an input this command reads has not been built.
@@ -318,20 +321,20 @@ impl PageTree for FsPageTree {
     type Entries = Box<dyn Iterator<Item = io::Result<PathBuf>>>;
 
     fn read_dir(&self, path: &Path) -> io::Result<Self::Entries> {
-        std::fs::read_dir(path).map(|entries| {
+        fs::read_dir(path).map(|entries| {
             Box::new(entries.map(|entry| entry.map(|entry| entry.path()))) as Self::Entries
         })
     }
 
     fn is_dir(&self, path: &Path) -> io::Result<bool> {
-        std::fs::metadata(path).map(|metadata| metadata.is_dir())
+        fs::metadata(path).map(|metadata| metadata.is_dir())
     }
 
     fn has_index(&self, path: &Path) -> io::Result<bool> {
         let index = path.join("index.html");
-        match std::fs::symlink_metadata(&index) {
+        match fs::symlink_metadata(&index) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                let metadata = std::fs::metadata(&index)?;
+                let metadata = fs::metadata(&index)?;
                 index_is_file(&index, &metadata)
             }
             Ok(metadata) => index_is_file(&index, &metadata),
@@ -341,7 +344,7 @@ impl PageTree for FsPageTree {
     }
 }
 
-fn index_is_file(path: &Path, metadata: &std::fs::Metadata) -> io::Result<bool> {
+fn index_is_file(path: &Path, metadata: &Metadata) -> io::Result<bool> {
     if metadata.is_file() {
         Ok(true)
     } else {
@@ -658,7 +661,7 @@ fn check_anchors(map: &api_links::ApiMap, site: &Path) -> Vec<Error> {
 /// `<name>/index.html`, which is the mapping this reverses.
 fn read_identifiers(site: &Path, page: &str) -> Result<BTreeSet<String>> {
     let built = site.join(page.trim_end_matches(".md")).join("index.html");
-    let text = std::fs::read_to_string(&built).map_err(|io| {
+    let text = fs::read_to_string(&built).map_err(|io| {
         Error::io(
             format!(
                 "{} (built from docs/{page}; run `{SITE_COMMAND}`)",
@@ -694,12 +697,13 @@ mod tests {
     const PROBE_PREFIX: &str = "ATUNE_DEV_CHECK_API_LINKS_PROBE:";
 
     use crate::test_support::TempDir;
+    use std::{env, fs, iter, vec};
 
     fn write_file(path: &Path, contents: &[u8]) {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).unwrap();
+            fs::create_dir_all(parent).unwrap();
         }
-        std::fs::write(path, contents).unwrap();
+        fs::write(path, contents).unwrap();
     }
 
     #[derive(Clone, Copy)]
@@ -716,7 +720,7 @@ mod tests {
     }
 
     impl PageTree for FailingPageTree {
-        type Entries = std::vec::IntoIter<io::Result<PathBuf>>;
+        type Entries = vec::IntoIter<io::Result<PathBuf>>;
 
         fn read_dir(&self, path: &Path) -> io::Result<Self::Entries> {
             let entries = if matches!(self.failure, WalkFailure::ReadDirectory) {
@@ -1062,10 +1066,10 @@ mod tests {
             let index = module.join("index.html");
             if use_symlink {
                 let target = module.join("index-target");
-                std::fs::create_dir(&target).unwrap();
+                fs::create_dir(&target).unwrap();
                 symlink(target, &index).unwrap();
             } else {
-                std::fs::create_dir(&index).unwrap();
+                fs::create_dir(&index).unwrap();
             }
             let map = api_links::ApiMap {
                 crates: BTreeMap::new(),
@@ -1119,8 +1123,8 @@ mod tests {
 
         let partial_doc = fixture.path().join("partial-doc");
         let partial_site = fixture.path().join("partial-site");
-        std::fs::create_dir_all(partial_doc.join("atune")).unwrap();
-        std::fs::create_dir_all(&partial_site).unwrap();
+        fs::create_dir_all(partial_doc.join("atune")).unwrap();
+        fs::create_dir_all(&partial_site).unwrap();
         let failures = super::check(Some(partial_doc), Some(partial_site))
             .expect_err("partial rendered artifacts must be an integration failure");
         let report = failures
@@ -1134,7 +1138,7 @@ mod tests {
 
     #[test]
     fn metadata_environment_cases_run_in_child() {
-        if let Ok(mode) = std::env::var(CHILD_MODE) {
+        if let Ok(mode) = env::var(CHILD_MODE) {
             match mode.as_str() {
                 "target" => {
                     let tree = rustdoc_tree().unwrap();
@@ -1151,7 +1155,7 @@ mod tests {
 
         let fixture = TempDir::new("metadata-child");
         // Windows forbids quotes in file names, so only Unix covers them.
-        let targets: Vec<PathBuf> = std::iter::once(fixture.path().join("target with spaces-Δ"))
+        let targets: Vec<PathBuf> = iter::once(fixture.path().join("target with spaces-Δ"))
             .chain(cfg!(unix).then(|| fixture.path().join(r#"target "quoted" \backslash-Δ"#)))
             .collect();
         for target in &targets {
@@ -1190,7 +1194,7 @@ mod tests {
     }
 
     fn run_child(mode: &str, target: &Path, cargo_path: Option<&Path>) -> Output {
-        let mut command = Command::new(std::env::current_exe().unwrap());
+        let mut command = Command::new(env::current_exe().unwrap());
         command
             .args([
                 "check_api_links::tests::metadata_environment_cases_run_in_child",
@@ -1241,9 +1245,9 @@ mod tests {
             &path,
             b"#!/bin/sh\nprintf '%s\\n' 'synthetic cargo metadata failure' >&2\nexit 23\n",
         );
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
         permissions.set_mode(0o755);
-        std::fs::set_permissions(&path, permissions).unwrap();
+        fs::set_permissions(&path, permissions).unwrap();
         path
     }
 }

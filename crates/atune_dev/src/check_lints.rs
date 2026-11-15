@@ -98,11 +98,12 @@ pub(crate) use mirror::run;
 mod tests {
     use super::mirror::TABLES;
     use std::collections::BTreeMap;
+    use std::path::Path;
     use toml_edit::DocumentMut;
 
     fn table(toml: &str, path: &[&str]) -> BTreeMap<String, String> {
         let document: DocumentMut = toml.parse().unwrap();
-        super::mirror::lints(&document, path, std::path::Path::new("test")).unwrap()
+        super::mirror::lints(&document, path, Path::new("test")).unwrap()
     }
 
     #[test]

@@ -9,12 +9,13 @@ use atune::storage::JournalStorage;
 use atune::study::{Study, StudyConfig};
 use atune::trial::TrialState;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::common::{CliError, CliResult, ENV_SAMPLER};
 
 use super::session::{self, ScriptSession};
+use std::env;
+use std::env::VarError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SessionSource {
@@ -85,7 +86,7 @@ fn now_millis() -> u64 {
 /// invocations (Random, TPE, QMC, GP-EI): refuse a stateful one (CMA-ES)
 /// until its state can be atomically coupled to each cross-process parameter
 /// write instead of silently losing it.
-pub(super) fn reject_stateful_script_sampler(sampler: &Arc<dyn Sampler>) -> CliResult<()> {
+pub(super) fn reject_stateful_script_sampler(sampler: &dyn Sampler) -> CliResult<()> {
     if sampler.state()?.is_some() {
         return Err(stateful_sampler_error());
     }
@@ -97,7 +98,7 @@ pub(super) fn reject_stateful_script_sampler(sampler: &Arc<dyn Sampler>) -> CliR
 /// outside its relative space from the seeded `Random` stream, which touches
 /// none of its state; a draw that changes state is refused before the write.
 pub(super) fn reject_state_change(
-    sampler: &Arc<dyn Sampler>,
+    sampler: &dyn Sampler,
     before: Option<&SamplerState>,
 ) -> CliResult<()> {
     if sampler.state()?.as_ref() != before {
@@ -176,10 +177,10 @@ pub(super) fn resolve_session_identity(path: &Path) -> CliResult<Option<PendingS
 }
 
 fn read_env(name: &str) -> CliResult<Option<String>> {
-    match std::env::var(name) {
+    match env::var(name) {
         Ok(value) => Ok(Some(value)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => {
+        Err(VarError::NotPresent) => Ok(None),
+        Err(VarError::NotUnicode(_)) => {
             Err(CliError::usage(format!("`{name}` is not valid Unicode")))
         }
     }

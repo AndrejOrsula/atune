@@ -15,6 +15,12 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::outcome::Outcome;
+use crate::attrs;
+#[cfg(feature = "system")]
+use crate::id::StudyId;
+use crate::storage::{FinalizationToken, TrialOwnerToken};
+use crate::study::{Evaluation, Recipe, Restart};
+use core::{fmt, mem};
 
 /// The user's code under evaluation.
 ///
@@ -107,13 +113,13 @@ pub struct TrialCtx<'runtime> {
     pub(super) run: TrialRuntime<'runtime>,
 }
 
-impl core::fmt::Debug for TrialCtx<'_> {
+impl fmt::Debug for TrialCtx<'_> {
     /// Shows the trial's identity and what it has resolved so far.
     ///
     /// The storage, sampler and scheduler handles are omitted: none of the
     /// three seams requires `Debug`, and a context is not the place to demand
     /// it.
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TrialCtx")
             .field("meta", &self.meta)
             .field("budget", &self.budget)
@@ -155,18 +161,18 @@ impl<'runtime> TrialCtx<'runtime> {
 
     /// The study that owns this operation.
     #[cfg(feature = "system")]
-    pub(crate) const fn study_id(&self) -> crate::id::StudyId {
+    pub(crate) const fn study_id(&self) -> StudyId {
         self.run.study
     }
 
     /// The ownership fence carried by a live context.
-    pub(crate) fn owner_token(&self) -> Result<crate::storage::TrialOwnerToken> {
+    pub(crate) fn owner_token(&self) -> Result<TrialOwnerToken> {
         self.run.owner_token()
     }
 
     /// Returns live mutation authority, omitting it for held-out replay.
     #[cfg(feature = "system")]
-    pub(crate) fn owner_token_if_live(&self) -> Result<Option<crate::storage::TrialOwnerToken>> {
+    pub(crate) fn owner_token_if_live(&self) -> Result<Option<TrialOwnerToken>> {
         self.run.owner_token_if_live()
     }
 
@@ -175,7 +181,7 @@ impl<'runtime> TrialCtx<'runtime> {
     /// This is adapter plumbing, not an authorization bypass: every backend
     /// validates the token again on each lifecycle operation.
     #[doc(hidden)]
-    pub fn handoff_token(&self) -> Result<crate::storage::TrialOwnerToken> {
+    pub fn handoff_token(&self) -> Result<TrialOwnerToken> {
         self.owner_token()
     }
 
@@ -189,7 +195,7 @@ impl<'runtime> TrialCtx<'runtime> {
     /// the finalization fence in one transaction.
     pub(crate) fn fenced_mutate_owned(
         &self,
-        finalization: crate::storage::FinalizationToken,
+        finalization: FinalizationToken,
         mutation: FencedMutation,
     ) -> Result<()> {
         self.run.fenced_mutate_owned(finalization, mutation)
@@ -210,7 +216,7 @@ impl<'runtime> TrialCtx<'runtime> {
     /// The owner token for a fenced pause or terminal commit: unlike
     /// [`owner_token`](Self::owner_token), a lease lost only to an expired
     /// renewal grace window still yields it, and the commit's fence decides.
-    pub(crate) fn commit_owner_token(&mut self) -> Result<crate::storage::TrialOwnerToken> {
+    pub(crate) fn commit_owner_token(&mut self) -> Result<TrialOwnerToken> {
         self.run.commit_owner_token()
     }
 
@@ -221,7 +227,7 @@ impl<'runtime> TrialCtx<'runtime> {
 
     /// The owner token of a lease stopped for a pause or terminal commit and
     /// not lost.
-    pub(crate) fn stopped_lease(&self) -> Option<crate::storage::TrialOwnerToken> {
+    pub(crate) fn stopped_lease(&self) -> Option<TrialOwnerToken> {
         self.run.stopped_lease()
     }
 
@@ -513,7 +519,7 @@ impl<'runtime> TrialCtx<'runtime> {
     /// checkpoint), and a re-evaluation replay. A [`Subprocess`](crate::exec::Subprocess)
     /// child reads the same values from the `ATUNE_RESTART_*` variables.
     #[must_use]
-    pub const fn restart(&self) -> Option<crate::study::Restart> {
+    pub const fn restart(&self) -> Option<Restart> {
         self.run.restart
     }
 
@@ -532,7 +538,7 @@ impl<'runtime> TrialCtx<'runtime> {
     /// fixed configuration afresh. A [`Subprocess`](crate::exec::Subprocess)
     /// child reads the name from `ATUNE_EVALUATE`.
     #[must_use]
-    pub const fn evaluation(&self) -> Option<crate::study::Evaluation> {
+    pub const fn evaluation(&self) -> Option<Evaluation> {
         self.run.evaluation
     }
 
@@ -545,7 +551,7 @@ impl<'runtime> TrialCtx<'runtime> {
     /// [`Subprocess`](crate::exec::Subprocess) child reads the same recipe as
     /// compact JSON from `ATUNE_RECIPE`.
     #[must_use]
-    pub const fn recipe(&self) -> Option<&crate::study::Recipe> {
+    pub const fn recipe(&self) -> Option<&Recipe> {
         self.run.recipe.as_ref()
     }
 
@@ -566,7 +572,7 @@ impl<'runtime> TrialCtx<'runtime> {
         value: impl Into<serde_json::Value>,
     ) -> Result<()> {
         let key = key.into();
-        crate::attrs::validate_user_attr_key(&key)?;
+        attrs::validate_user_attr_key(&key)?;
         if self.run.trial_is_immutable() {
             return Ok(());
         }
@@ -820,7 +826,7 @@ impl<'runtime> TrialCtx<'runtime> {
         self.run
             .fan
             .as_mut()
-            .map(|fan| core::mem::take(&mut fan.captured))
+            .map(|fan| mem::take(&mut fan.captured))
             .unwrap_or_default()
     }
 
@@ -835,7 +841,7 @@ impl<'runtime> TrialCtx<'runtime> {
     /// checkpoint it recorded. Study-loop internal.
     pub(crate) fn take_replicate_progress(&mut self) -> (bool, Option<(u64, String)>) {
         self.run.fan.as_mut().map_or((false, None), |fan| {
-            (core::mem::take(&mut fan.yielded), fan.checkpoint.take())
+            (mem::take(&mut fan.yielded), fan.checkpoint.take())
         })
     }
 

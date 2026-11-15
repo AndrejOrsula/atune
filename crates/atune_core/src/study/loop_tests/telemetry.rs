@@ -2,6 +2,11 @@
 
 use crate::objective::TrialCtx;
 use crate::study::{Budget, Study, StudyConfig};
+use crate::telemetry::tests;
+use std::fmt;
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Record};
+use tracing::{span, subscriber};
 
 /// A whole optimize run emits the lifecycle measurements, with honest outcomes.
 ///
@@ -24,10 +29,10 @@ fn an_optimize_run_records_its_claim_and_outbox_measurements() {
         outcome: String,
     }
 
-    impl tracing::field::Visit for Row {
-        fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+    impl Visit for Row {
+        fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
 
-        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        fn record_str(&mut self, field: &Field, value: &str) {
             match field.name() {
                 "metric" => self.metric = value.to_owned(),
                 "outcome" => self.outcome = value.to_owned(),
@@ -41,13 +46,13 @@ fn an_optimize_run_records_its_claim_and_outbox_measurements() {
             metadata.target() == METRICS_TARGET
         }
 
-        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
+        fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
         }
 
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record(&self, _span: &span::Id, _values: &Record<'_>) {}
 
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
 
         fn event(&self, event: &tracing::Event<'_>) {
             let mut row = Row::default();
@@ -58,15 +63,15 @@ fn an_optimize_run_records_its_claim_and_outbox_measurements() {
                 .push((row.metric, row.outcome));
         }
 
-        fn enter(&self, _span: &tracing::span::Id) {}
+        fn enter(&self, _span: &span::Id) {}
 
-        fn exit(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &span::Id) {}
     }
 
-    crate::telemetry::tests::open_global_gates();
+    tests::open_global_gates();
     let seen = Seen::default();
     let rows = StdArc::clone(&seen.metrics);
-    tracing::subscriber::with_default(seen, || {
+    subscriber::with_default(seen, || {
         let study = Study::builder()
             .budget(Budget::new_with_trials(3))
             .create(StudyConfig::new("measured"))

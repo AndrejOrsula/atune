@@ -42,6 +42,7 @@
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
 use super::{PedAnova, normalized, param_importances};
+use atune_core::error;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::sampler::Grid;
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
@@ -49,6 +50,7 @@ use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyView};
 use atune_core::trial::{FrozenTrial, TrialState};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::{env, iter};
 
 const STUDY: StudyId = StudyId::new(1);
 
@@ -1041,7 +1043,7 @@ fn objective_out_of_range_errors() {
     let trial = complete(0, params, BTreeMap::from([("x".to_owned(), dist)]), 1.0);
     let err = param_importances(&view_of(vec![trial]), 3).unwrap_err();
     assert!(
-        matches!(err, atune_core::error::Error::OutOfRange { .. }),
+        matches!(err, error::Error::OutOfRange { .. }),
         "got {err:?}"
     );
 }
@@ -1104,10 +1106,10 @@ impl SplitMix64 {
     }
 
     fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
 
@@ -1249,8 +1251,8 @@ fn cross_check_against_live_optuna() {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
 
-    let python = std::env::var_os("ATUNE_OPTUNA_PYTHON").unwrap_or_else(|| "python3".into());
-    let (trials, opts) = mixed_study(64, 0xA71E_5EED);
+    let python = env::var_os("ATUNE_OPTUNA_PYTHON").unwrap_or_else(|| "python3".into());
+    let (trials, opts) = mixed_study(64, 0xa71e_5eed);
 
     // Build the exchange document: parameter specs plus every trial, with the
     // categorical value rendered as its label (Optuna keys categoricals by
@@ -1426,7 +1428,7 @@ fn ped_anova_defaults_match_free_function() {
     assert!(!PedAnova::new().conditional());
     assert!(PedAnova::new().with_conditional(true).conditional());
 
-    let (trials, _) = mixed_study(48, 0x5EED_0001);
+    let (trials, _) = mixed_study(48, 0x5eed_0001);
     let view = view_of(trials);
     assert_eq!(
         PedAnova::new().param_importances(&view, 0).unwrap(),
@@ -1440,7 +1442,7 @@ fn ped_anova_defaults_match_free_function() {
 /// densities.
 #[test]
 fn conditional_matches_default_on_fixed_space() {
-    for (n, seed) in [(64, 0xA71E_5EED), (40, 7), (9, 11)] {
+    for (n, seed) in [(64, 0xa71e_5eed), (40, 7), (9, 11)] {
         let (trials, _) = mixed_study(n, seed);
         let view = view_of(trials);
         for local in [true, false] {
@@ -1522,7 +1524,7 @@ fn conditional_regime_edge_cases() {
         .with_conditional(true)
         .param_importances(&view, 1)
         .unwrap_err();
-    assert!(matches!(err, atune_core::error::Error::OutOfRange { .. }));
+    assert!(matches!(err, error::Error::OutOfRange { .. }));
 }
 
 /// A branch-only parameter whose presence carries the signal: every top trial
@@ -1578,7 +1580,7 @@ fn conditional_branch_presence_hand_derived_score() {
                 rows.push((None, 0.5));
             }
         }
-        rows.extend(std::iter::repeat_n((None, 0.5), n_absent.saturating_sub(6)));
+        rows.extend(iter::repeat_n((None, 0.5), n_absent.saturating_sub(6)));
         let trials = rows
             .iter()
             .enumerate()
@@ -1684,7 +1686,7 @@ fn conditional_study(n: u64, seed: u64) -> (Vec<FrozenTrial>, [&'static str; 3])
 /// parameter, branch-only ones included, is assessed.
 #[test]
 fn conditional_is_deterministic() {
-    let (trials, _) = conditional_study(80, 0xC0DE_D00D);
+    let (trials, _) = conditional_study(80, 0xc0de_d00d);
     let evaluator = PedAnova::new().with_conditional(true);
     let first = evaluator
         .param_importances(&view_of(trials.clone()), 0)
@@ -1711,7 +1713,7 @@ fn conditional_is_deterministic() {
 /// observed. `lr` scores `0.0` because no `mlp` trial reaches the top set.
 #[test]
 fn conditional_optuna_golden() {
-    let (trials, _) = conditional_study(80, 0xC0DE_D00D);
+    let (trials, _) = conditional_study(80, 0xc0de_d00d);
     let raw = PedAnova::new()
         .with_conditional(true)
         .param_importances(&view_of(trials), 0)

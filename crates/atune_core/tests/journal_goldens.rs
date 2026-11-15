@@ -70,14 +70,15 @@ mod support;
 use atune_core::clock::{Clock, ManualClock};
 use atune_core::id::{StudyId, WorkerId};
 use atune_core::seed_protocol::SeedProtocol;
-use atune_core::space::{Assignment, Distribution, ParamValue};
+use atune_core::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use atune_core::storage::{
-    Durability, JournalOptions, JournalStorage, ParamWrite, Scope, StateBlob, Storage,
+    Cursor, Durability, JournalOptions, JournalStorage, ParamWrite, Scope, StateBlob, Storage,
 };
-use atune_core::study::{Direction, StudyConfig};
-use atune_core::trial::{TrialState, TrialTemplate};
+use atune_core::study::{Direction, StudyConfig, StudyLoadOutcome};
+use atune_core::trial::{TrialDelta, TrialState, TrialTemplate};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::{env, fs};
 use support::TempDir;
 
 /// The placeholder the volatile `atune` version string is normalised to.
@@ -132,7 +133,7 @@ fn build_full_study(path: &Path, clock: &Arc<ManualClock>) {
     let storage = JournalStorage::try_new_with_options(path, options).unwrap();
 
     let cfg = StudyConfig::new("golden")
-        .with_seed(0x00A7)
+        .with_seed(0x00a7)
         .with_directions([Direction::Minimize, Direction::Maximize])
         .unwrap()
         .with_metric_names(["loss", "reward"])
@@ -283,12 +284,11 @@ fn normalised_layout(path: &Path) -> (String, Vec<u8>) {
         .to_owned();
     assert_eq!(name.len(), GOLDEN_DATA_NAME.len());
     assert_eq!(env!("CARGO_PKG_VERSION").len(), VERSION_PLACEHOLDER.len());
-    let canonical = normalise(&std::fs::read(path).unwrap()).replace(&name, GOLDEN_DATA_NAME);
-    let data =
-        String::from_utf8(std::fs::read(journal_support::data_dir(path).join(&name)).unwrap())
-            .unwrap()
-            .replace(&name, GOLDEN_DATA_NAME)
-            .into_bytes();
+    let canonical = normalise(&fs::read(path).unwrap()).replace(&name, GOLDEN_DATA_NAME);
+    let data = String::from_utf8(fs::read(journal_support::data_dir(path).join(&name)).unwrap())
+        .unwrap()
+        .replace(&name, GOLDEN_DATA_NAME)
+        .into_bytes();
     (canonical, data)
 }
 
@@ -302,10 +302,10 @@ fn a_full_study_produces_the_byte_golden() {
     let (produced, produced_data) = normalised_layout(&path);
 
     if bless_requested() {
-        std::fs::create_dir_all(golden_path().parent().unwrap()).unwrap();
-        std::fs::write(golden_path(), produced.as_bytes()).unwrap();
-        std::fs::create_dir_all(journal_support::data_dir(&golden_path())).unwrap();
-        std::fs::write(
+        fs::create_dir_all(golden_path().parent().unwrap()).unwrap();
+        fs::write(golden_path(), produced.as_bytes()).unwrap();
+        fs::create_dir_all(journal_support::data_dir(&golden_path())).unwrap();
+        fs::write(
             journal_support::data_dir(&golden_path()).join(GOLDEN_DATA_NAME),
             &produced_data,
         )
@@ -315,14 +315,14 @@ fn a_full_study_produces_the_byte_golden() {
     }
 
     let golden = String::from_utf8(
-        std::fs::read(golden_path())
+        fs::read(golden_path())
             .expect("the golden must exist; regenerate it with ATUNE_BLESS_JOURNAL_GOLDEN=1"),
     )
     .expect("the golden is UTF-8");
 
     assert_eq!(
         produced_data,
-        std::fs::read(journal_support::data_dir(&golden_path()).join(GOLDEN_DATA_NAME)).unwrap(),
+        fs::read(journal_support::data_dir(&golden_path()).join(GOLDEN_DATA_NAME)).unwrap(),
         "immutable extent byte golden"
     );
     if produced != golden {
@@ -364,7 +364,7 @@ fn the_golden_is_a_replayable_journal() {
     let study = StudyId::new(0);
     let cfg = resumed.study_config(study).unwrap();
     assert_eq!(cfg.name(), "golden");
-    assert_eq!(cfg.seed(), 0x00A7);
+    assert_eq!(cfg.seed(), 0x00a7);
     assert_eq!(cfg.directions().len(), 2);
     // The golden study is fan-free, so its config carries (and its bytes omit)
     // the single-seed default protocol.
@@ -374,9 +374,7 @@ fn the_golden_is_a_replayable_journal() {
         Some(&serde_json::json!("control"))
     );
 
-    let (deltas, _) = resumed
-        .sync(study, atune_core::storage::Cursor::BEGIN)
-        .unwrap();
+    let (deltas, _) = resumed.sync(study, Cursor::BEGIN).unwrap();
     // Five trials: 0 complete, 1 pruned, 2 failed, 3 enqueued (waiting), 4
     // complete with non-finite values.
     assert_eq!(deltas.len(), 5);
@@ -439,10 +437,10 @@ fn the_build_is_reproducible_byte_for_byte() {
 fn a_v6_journal_keeps_its_header_until_it_compacts() {
     let dir = TempDir::new("v6-compat");
     let path = dir.join("v6.jsonl");
-    std::fs::copy(v6_golden_path(), &path).expect("copy the v6 fixture");
+    fs::copy(v6_golden_path(), &path).expect("copy the v6 fixture");
     journal_support::copy_data(&v6_golden_path(), &path);
     let header = |path: &Path| -> serde_json::Value {
-        let canonical = std::fs::read_to_string(path).unwrap();
+        let canonical = fs::read_to_string(path).unwrap();
         serde_json::from_str(canonical.lines().next().unwrap()).unwrap()
     };
     assert_eq!(
@@ -450,18 +448,12 @@ fn a_v6_journal_keeps_its_header_until_it_compacts() {
         6,
         "the fixture must be a v6 journal"
     );
-    let before = std::fs::read(&path).unwrap();
+    let before = fs::read(&path).unwrap();
 
     let writer = JournalStorage::try_new(&path).expect("a v6 journal opens writable");
-    assert_eq!(
-        std::fs::read(&path).unwrap(),
-        before,
-        "opening rewrites nothing"
-    );
+    assert_eq!(fs::read(&path).unwrap(), before, "opening rewrites nothing");
     let study = StudyId::new(0);
-    let (deltas, _) = writer
-        .sync(study, atune_core::storage::Cursor::BEGIN)
-        .unwrap();
+    let (deltas, _) = writer.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(deltas.len(), 5, "the five trials replay");
     writer
         .set_study_user_attr(study, "after", serde_json::json!(6))
@@ -480,12 +472,10 @@ fn a_v6_journal_keeps_its_header_until_it_compacts() {
 
     let resumed = JournalStorage::try_new_read_only(&path).expect("the compacted journal opens");
     assert_eq!(resumed.ops().unwrap(), 1, "only the base is live");
-    let (after, _) = resumed
-        .sync(study, atune_core::storage::Cursor::BEGIN)
-        .unwrap();
+    let (after, _) = resumed.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(after.len(), 5);
     // Debug text, because trial 4's `NaN` is unequal to itself.
-    let trials = |deltas: &[atune_core::trial::TrialDelta]| {
+    let trials = |deltas: &[TrialDelta]| {
         deltas
             .iter()
             .map(|delta| format!("{delta:?}"))
@@ -516,13 +506,11 @@ fn a_v1_journal_opens_under_the_v5_reader() {
     // tree is touched, and replay it read-only.
     let dir = TempDir::new("v1-compat");
     let path = dir.join("v1.jsonl");
-    std::fs::copy(v1_golden_path(), &path).expect("copy the v1 fixture");
+    fs::copy(v1_golden_path(), &path).expect("copy the v1 fixture");
     // The header still says format:1; the v5 reader accepts anything it
     // understands (<= FORMAT_VERSION), so opening must succeed.
     assert!(
-        std::fs::read_to_string(&path)
-            .unwrap()
-            .contains("\"format\":1"),
+        fs::read_to_string(&path).unwrap().contains("\"format\":1"),
         "the fixture must be a v1 journal"
     );
 
@@ -531,7 +519,7 @@ fn a_v1_journal_opens_under_the_v5_reader() {
     let study = StudyId::new(0);
     let cfg = resumed.study_config(study).unwrap();
     assert_eq!(cfg.name(), "golden");
-    assert_eq!(cfg.seed(), 0x00A7);
+    assert_eq!(cfg.seed(), 0x00a7);
     // A v1 config has no `seed_protocol` field at all; `#[serde(default)]` fills
     // it with the single-seed default — exactly the fan-free behaviour.
     assert_eq!(
@@ -541,9 +529,7 @@ fn a_v1_journal_opens_under_the_v5_reader() {
     );
     assert!(resumed.study_user_attrs(study).unwrap().is_empty());
 
-    let (deltas, _) = resumed
-        .sync(study, atune_core::storage::Cursor::BEGIN)
-        .unwrap();
+    let (deltas, _) = resumed.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(deltas.len(), 5, "the five trials replay");
     for delta in &deltas {
         assert!(
@@ -561,7 +547,7 @@ fn a_v1_journal_opens_under_the_v5_reader() {
 fn a_v2_journal_opens_under_the_v5_reader() {
     let dir = TempDir::new("v2-compat");
     let path = dir.join("v2.jsonl");
-    std::fs::copy(goldens_dir().join("journal_full_study_v2.jsonl"), &path)
+    fs::copy(goldens_dir().join("journal_full_study_v2.jsonl"), &path)
         .expect("copy the v2 fixture");
     let resumed =
         JournalStorage::try_new_read_only(&path).expect("a v2 journal must open under v5");
@@ -581,7 +567,7 @@ fn a_v2_journal_opens_under_the_v5_reader() {
 fn a_v3_journal_opens_under_the_v5_reader() {
     let dir = TempDir::new("v3-compat");
     let path = dir.join("v3.jsonl");
-    std::fs::copy(v3_golden_path(), &path).expect("copy the v3 fixture");
+    fs::copy(v3_golden_path(), &path).expect("copy the v3 fixture");
     let resumed =
         JournalStorage::try_new_read_only(&path).expect("a v3 journal must open under v5");
     assert_eq!(
@@ -600,14 +586,12 @@ fn a_v3_journal_opens_under_the_v5_reader() {
 fn a_v4_journal_opens_under_the_v5_reader_with_empty_attrs() {
     let dir = TempDir::new("v4-compat");
     let path = dir.join("v4.jsonl");
-    std::fs::copy(v4_golden_path(), &path).expect("copy the v4 fixture");
+    fs::copy(v4_golden_path(), &path).expect("copy the v4 fixture");
     let resumed =
         JournalStorage::try_new_read_only(&path).expect("a v4 journal must open under v5");
     let study = StudyId::new(0);
     assert!(resumed.study_user_attrs(study).unwrap().is_empty());
-    let (deltas, _) = resumed
-        .sync(study, atune_core::storage::Cursor::BEGIN)
-        .unwrap();
+    let (deltas, _) = resumed.sync(study, Cursor::BEGIN).unwrap();
     assert!(deltas.iter().all(|delta| delta.trial.user_attrs.is_empty()));
 }
 
@@ -643,7 +627,7 @@ fn build_policy_study(path: &Path, clock: &Arc<ManualClock>) {
     let storage: Arc<dyn Storage> =
         Arc::new(JournalStorage::try_new_with_options(path, options).expect("journal opens"));
 
-    let schema = atune_core::space::SpaceSchema::try_new([
+    let schema = SpaceSchema::try_new([
         ParamSpec::try_new(
             "lr",
             Distribution::try_new_with_log_float(1e-5, 1e-2).unwrap(),
@@ -760,9 +744,9 @@ fn a_policy_bearing_study_produces_its_own_byte_golden() {
     );
 
     if bless_requested() {
-        std::fs::write(policy_golden_path(), produced.as_bytes()).unwrap();
-        std::fs::create_dir_all(journal_support::data_dir(&policy_golden_path())).unwrap();
-        std::fs::write(
+        fs::write(policy_golden_path(), produced.as_bytes()).unwrap();
+        fs::create_dir_all(journal_support::data_dir(&policy_golden_path())).unwrap();
+        fs::write(
             journal_support::data_dir(&policy_golden_path()).join(GOLDEN_DATA_NAME),
             &produced_data,
         )
@@ -773,12 +757,11 @@ fn a_policy_bearing_study_produces_its_own_byte_golden() {
 
     assert_eq!(
         produced_data,
-        std::fs::read(journal_support::data_dir(&policy_golden_path()).join(GOLDEN_DATA_NAME))
-            .unwrap(),
+        fs::read(journal_support::data_dir(&policy_golden_path()).join(GOLDEN_DATA_NAME)).unwrap(),
         "policy immutable extent bytes"
     );
     let golden = String::from_utf8(
-        std::fs::read(policy_golden_path())
+        fs::read(policy_golden_path())
             .expect("the policy golden must exist; regenerate with ATUNE_BLESS_JOURNAL_GOLDEN=1"),
     )
     .expect("the golden is UTF-8");
@@ -802,7 +785,7 @@ fn the_policy_golden_journal_replays_its_policy() {
     build_policy_study(&path, &clock);
 
     let storage: Arc<dyn Storage> = Arc::new(JournalStorage::try_new(&path).unwrap());
-    let atune_core::study::StudyLoadOutcome::Loaded(id) = StudyLocator::new(&*storage)
+    let StudyLoadOutcome::Loaded(id) = StudyLocator::new(&*storage)
         .find_only()
         .expect("locator reads")
     else {
@@ -829,11 +812,7 @@ fn committed_v6_and_v7_fixtures_replay_without_migration() {
             "golden"
         );
         assert_eq!(
-            reader
-                .sync(StudyId::new(0), atune_core::storage::Cursor::BEGIN)
-                .unwrap()
-                .0
-                .len(),
+            reader.sync(StudyId::new(0), Cursor::BEGIN).unwrap().0.len(),
             5
         );
     }
@@ -842,13 +821,13 @@ fn committed_v6_and_v7_fixtures_replay_without_migration() {
 #[test]
 fn a_v5_journal_opens_read_only_without_migration() {
     let path = goldens_dir().join("journal_full_study_v5.jsonl");
-    let before = std::fs::read(&path).unwrap();
+    let before = fs::read(&path).unwrap();
     let reader = JournalStorage::try_new_read_only(&path).unwrap();
     assert_eq!(
         reader.study_config(StudyId::new(0)).unwrap().name(),
         "golden"
     );
-    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert_eq!(fs::read(path).unwrap(), before);
 }
 
 /// The switch that rewrites this file's golden: set it to `1`.
@@ -860,7 +839,7 @@ const BLESS_JOURNAL_GOLDEN: &str = "ATUNE_BLESS_JOURNAL_GOLDEN";
 /// mistyped variable must not turn a golden gate into a pass that compares
 /// nothing.
 fn bless_requested() -> bool {
-    let Some(value) = std::env::var_os(BLESS_JOURNAL_GOLDEN) else {
+    let Some(value) = env::var_os(BLESS_JOURNAL_GOLDEN) else {
         return false;
     };
     assert!(
@@ -869,7 +848,7 @@ fn bless_requested() -> bool {
         value.display()
     );
     assert!(
-        std::env::var_os("CI").is_none(),
+        env::var_os("CI").is_none(),
         "{BLESS_JOURNAL_GOLDEN}=1 rewrites a committed golden; CI compares and never blesses"
     );
     true

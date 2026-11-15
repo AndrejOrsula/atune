@@ -82,6 +82,7 @@ mod tests {
     use crate::scheduler::{Decision, Scheduler};
     use crate::trial::{FrozenTrial, TrialMeta};
     use crate::view::StudyView;
+    use std::sync::Arc;
 
     fn view() -> StudyView {
         StudyView::new(StudyId::new(0), vec![], None)
@@ -112,7 +113,7 @@ mod tests {
 
     #[test]
     fn it_issues_no_commands_and_persists_no_state() {
-        let scheduler: std::sync::Arc<dyn Scheduler> = std::sync::Arc::new(NopScheduler::new());
+        let scheduler: Arc<dyn Scheduler> = Arc::new(NopScheduler::new());
         let trial = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), StudyId::new(0), 0);
         assert!(
             scheduler.on_trial_end(&view(), &trial).unwrap().is_empty(),

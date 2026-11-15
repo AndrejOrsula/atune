@@ -3,6 +3,11 @@
 use pyo3::prelude::*;
 
 use super::support;
+use crate::study_factory;
+use atune_facade::atune_core::scheduler::ScriptedSchedulerCapability;
+use atune_facade::atune_core::study::{StudyCreateOutcome, StudyLoadOutcome};
+use atune_facade::storage::{JournalStorage, Storage};
+use std::thread;
 
 /// 25. A second `create_study` on a storage that already holds one
 ///     **raises**, rather than silently starting a second study whose trials
@@ -273,18 +278,18 @@ unnamed = atune.load_study(path) is not None
         // binding itself must persist the scheduler marker that another
         // process (notably CLI ask/tell) uses to reject ambiguous composition.
         let path: String = module.getattr("path").unwrap().extract().unwrap();
-        let storage = atune_facade::storage::JournalStorage::try_new(path).unwrap();
+        let storage = JournalStorage::try_new(path).unwrap();
         let id = match atune_facade::atune_core::study::StudyLocator::new(&storage)
             .load_only()
             .unwrap()
         {
-            atune_facade::atune_core::study::StudyLoadOutcome::Loaded(id) => id,
+            StudyLoadOutcome::Loaded(id) => id,
             outcome => panic!("Python-created study must be uniquely locatable: {outcome:?}"),
         };
-        let config = atune_facade::storage::Storage::study_config(&storage, id).unwrap();
+        let config = Storage::study_config(&storage, id).unwrap();
         assert_eq!(
             config.scheduler_capability(),
-            Some(atune_facade::atune_core::scheduler::ScriptedSchedulerCapability::Nop)
+            Some(ScriptedSchedulerCapability::Nop)
         );
     });
 }
@@ -462,12 +467,12 @@ fn binding_catalog_create_is_atomic_across_threads() {
 
     let storage = Arc::new(atune_facade::MemStorage::new());
     let barrier = Arc::new(Barrier::new(2));
-    let results = std::thread::scope(|scope| {
+    let results = thread::scope(|scope| {
         let first_storage = Arc::clone(&storage);
         let first_barrier = Arc::clone(&barrier);
         let first = scope.spawn(move || {
             first_barrier.wait();
-            crate::study_factory::create_if_empty(
+            study_factory::create_if_empty(
                 first_storage.as_ref(),
                 atune_facade::StudyConfig::new("race"),
             )
@@ -476,7 +481,7 @@ fn binding_catalog_create_is_atomic_across_threads() {
         let second_barrier = Arc::clone(&barrier);
         let second = scope.spawn(move || {
             second_barrier.wait();
-            crate::study_factory::create_if_empty(
+            study_factory::create_if_empty(
                 second_storage.as_ref(),
                 atune_facade::StudyConfig::new("race"),
             )
@@ -485,21 +490,11 @@ fn binding_catalog_create_is_atomic_across_threads() {
     });
     let created = results
         .iter()
-        .filter(|result| {
-            matches!(
-                result,
-                Ok(atune_facade::atune_core::study::StudyCreateOutcome::Created(_))
-            )
-        })
+        .filter(|result| matches!(result, Ok(StudyCreateOutcome::Created(_))))
         .count();
     let occupied = results
         .iter()
-        .filter(|result| {
-            matches!(
-                result,
-                Ok(atune_facade::atune_core::study::StudyCreateOutcome::Occupied)
-            )
-        })
+        .filter(|result| matches!(result, Ok(StudyCreateOutcome::Occupied)))
         .count();
     assert_eq!(
         created, 1,

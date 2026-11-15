@@ -7,12 +7,15 @@
 //! cloud/network ACLs, or put an mTLS-authenticated proxy in front when those
 //! protections are required. On `wasm32` the browser entry is the library's
 //! `start`, so this binary's `main` is an empty stub there.
+#[cfg(not(target_arch = "wasm32"))]
+use std::io;
+use std::{env, error};
 
 #[cfg(not(target_arch = "wasm32"))]
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn error::Error>> {
     init_tracing();
     // The first positional argument, if any, is the study spec to load.
-    let spec = std::env::args().nth(1);
+    let spec = env::args().nth(1);
     atune_gui::run_native(spec.as_deref())
 }
 
@@ -26,7 +29,7 @@ fn init_tracing() {
     drop(
         tracing_subscriber::fmt()
             .with_env_filter(filter)
-            .with_writer(std::io::stderr)
+            .with_writer(io::stderr)
             .try_init(),
     );
 }

@@ -27,6 +27,8 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
+use atune_core::storage::{ClaimRequest, ClaimTarget};
+use std::ffi::OsString;
 use support::TempDir;
 
 fn writer(path: &Path) -> JournalStorage {
@@ -72,8 +74,8 @@ fn terminal_with_intent(
         ReservationOutcome::Exhausted => panic!("unbounded budget cannot be exhausted"),
     };
     let token = lifecycle
-        .claim(atune_core::storage::ClaimRequest::new(
-            atune_core::storage::ClaimTarget::Reservation(reservation),
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
             WorkerId::new(1),
             1,
         ))
@@ -87,7 +89,7 @@ fn terminal_with_intent(
     (storage, study, token, key)
 }
 
-fn directory_entries(path: &Path) -> Vec<std::ffi::OsString> {
+fn directory_entries(path: &Path) -> Vec<OsString> {
     let mut entries: Vec<_> = fs::read_dir(path.parent().expect("journal parent"))
         .expect("read journal directory")
         .map(|entry| entry.expect("directory entry").file_name())

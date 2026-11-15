@@ -39,6 +39,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 mod support;
+use atune::id::WorkerId;
+use atune::storage;
+use atune::storage::FailedOver;
+use atune_core::storage::StudyLoadOutcome;
+// The suite is renamed because this file's own `conformance` module runs it.
+use atune_core::storage::conformance as conformance_suite;
+use rusqlite::types;
+use std::f64::consts;
+#[cfg(unix)]
+use std::fs::Permissions;
+use std::sync::Barrier;
+use std::time::SystemTime;
+use std::{env, fs, process, thread, time};
 use support::TempDir;
 
 // =========================================================================
@@ -64,9 +77,8 @@ fn conformance_root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
         sweep_stale_temp_dirs();
-        let path =
-            std::env::temp_dir().join(format!("{TEMP_PREFIX}conformance-{}", std::process::id()));
-        std::fs::create_dir_all(&path).expect("create the conformance root");
+        let path = env::temp_dir().join(format!("{TEMP_PREFIX}conformance-{}", process::id()));
+        fs::create_dir_all(&path).expect("create the conformance root");
         path
     })
 }
@@ -80,12 +92,12 @@ fn conformance_root() -> &'static Path {
 /// a tidy-up must never be able to fail a test.
 fn sweep_stale_temp_dirs() {
     /// Older than this and no run can still be using it.
-    const STALE: std::time::Duration = std::time::Duration::from_mins(10);
+    const STALE: time::Duration = time::Duration::from_mins(10);
 
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+    let Ok(entries) = fs::read_dir(env::temp_dir()) else {
         return;
     };
-    let now = std::time::SystemTime::now();
+    let now = SystemTime::now();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
@@ -99,7 +111,7 @@ fn sweep_stale_temp_dirs() {
             .and_then(|when| now.duration_since(when).ok())
             .is_some_and(|age| age > STALE);
         if stale {
-            let _ = std::fs::remove_dir_all(entry.path());
+            let _ = fs::remove_dir_all(entry.path());
         }
     }
 }
@@ -193,7 +205,7 @@ fn the_aggregate_conformance_runner_is_green() {
         Box::new(SqliteStorage::try_new(conformance_root().join(format!("agg-{n}.db"))).unwrap())
             as Box<dyn Storage>
     };
-    atune_core::storage::conformance::run_all(&factory);
+    conformance_suite::run_all(&factory);
 }
 
 /// The suite must leave **one** temporary directory behind, not one per
@@ -206,8 +218,8 @@ fn the_suite_leaves_at_most_one_directory_behind() {
     let root = conformance_root();
     assert!(root.is_dir(), "{}", root.display());
 
-    let mine = format!("{TEMP_PREFIX}conformance-{}", std::process::id());
-    let ours: Vec<String> = std::fs::read_dir(std::env::temp_dir())
+    let mine = format!("{TEMP_PREFIX}conformance-{}", process::id());
+    let ours: Vec<String> = fs::read_dir(env::temp_dir())
         .unwrap()
         .flatten()
         .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
@@ -226,7 +238,7 @@ fn the_suite_leaves_at_most_one_directory_behind() {
 #[test]
 fn the_gated_build_really_runs_the_concurrent_checks() {
     assert!(
-        atune_core::storage::conformance::runs_concurrent_checks(),
+        conformance_suite::runs_concurrent_checks(),
         "this build must exercise the racy invariants, not skip them"
     );
 }
@@ -248,17 +260,17 @@ fn generic_lifecycle_failover_requeues_through_the_durable_outbox() {
     let token = lifecycle
         .claim(ClaimRequest::new(
             ClaimTarget::Reservation(reservation),
-            atune::id::WorkerId::new(1),
+            WorkerId::new(1),
             10,
         ))
         .unwrap();
 
-    let policy = FailoverPolicy::new(1, atune::id::WorkerId::new(7)).with_requeue(true);
+    let policy = FailoverPolicy::new(1, WorkerId::new(7)).with_requeue(true);
     assert_eq!(
-        atune::storage::fail_over_stale(&storage, study, 100, &policy).unwrap(),
-        [] as [atune::storage::FailedOver; 0]
+        storage::fail_over_stale(&storage, study, 100, &policy).unwrap(),
+        [] as [FailedOver; 0]
     );
-    let failed = atune::storage::fail_over_stale(&storage, study, 101, &policy).unwrap();
+    let failed = storage::fail_over_stale(&storage, study, 101, &policy).unwrap();
     assert_eq!(failed.len(), 1);
     let replacement = failed[0].replacement.expect("replacement is durable");
     assert_eq!(
@@ -274,14 +286,14 @@ fn generic_lifecycle_failover_requeues_through_the_durable_outbox() {
 
     // The next sweep replays the effect key but creates no second trial.
     assert_eq!(
-        atune::storage::fail_over_stale(
+        storage::fail_over_stale(
             &storage,
             study,
             100,
-            &FailoverPolicy::new(1, atune::id::WorkerId::new(7)).with_requeue(true),
+            &FailoverPolicy::new(1, WorkerId::new(7)).with_requeue(true),
         )
         .unwrap(),
-        [] as [atune::storage::FailedOver; 0]
+        [] as [FailedOver; 0]
     );
 }
 
@@ -293,21 +305,21 @@ const CATALOG_RACE_WORKERS: usize = 8;
 
 #[test]
 fn sqlite_catalog_worker_child() {
-    let Ok(path) = std::env::var("ATUNE_SQLITE_CATALOG_PATH") else {
+    let Ok(path) = env::var("ATUNE_SQLITE_CATALOG_PATH") else {
         return;
     };
-    let ready = PathBuf::from(std::env::var("ATUNE_SQLITE_CATALOG_READY").unwrap());
-    let start = PathBuf::from(std::env::var("ATUNE_SQLITE_CATALOG_START").unwrap());
-    let result = PathBuf::from(std::env::var("ATUNE_SQLITE_CATALOG_RESULT").unwrap());
+    let ready = PathBuf::from(env::var("ATUNE_SQLITE_CATALOG_READY").unwrap());
+    let start = PathBuf::from(env::var("ATUNE_SQLITE_CATALOG_START").unwrap());
+    let result = PathBuf::from(env::var("ATUNE_SQLITE_CATALOG_RESULT").unwrap());
 
-    std::fs::write(&ready, b"ready").unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    fs::write(&ready, b"ready").unwrap();
+    let deadline = time::Instant::now() + time::Duration::from_secs(30);
     while !start.exists() {
         assert!(
-            std::time::Instant::now() < deadline,
+            time::Instant::now() < deadline,
             "parent did not release the catalog race"
         );
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        thread::sleep(time::Duration::from_millis(1));
     }
 
     let storage =
@@ -320,7 +332,7 @@ fn sqlite_catalog_worker_child() {
         StudyCreateOutcome::Created(id) => format!("created:{}", id.get()),
         StudyCreateOutcome::Occupied => "occupied".to_owned(),
     };
-    std::fs::write(result, marker).unwrap();
+    fs::write(result, marker).unwrap();
 }
 
 #[test]
@@ -328,7 +340,7 @@ fn independent_processes_create_exactly_one_catalog_study() {
     let dir = TempDir::new("process-catalog");
     let path = dir.join("study.db");
     let start = dir.join("start");
-    let executable = std::env::current_exe().unwrap();
+    let executable = env::current_exe().unwrap();
     let mut ready_paths = Vec::with_capacity(CATALOG_RACE_WORKERS);
     let mut result_paths = Vec::with_capacity(CATALOG_RACE_WORKERS);
     let mut children = Vec::with_capacity(CATALOG_RACE_WORKERS);
@@ -351,15 +363,15 @@ fn independent_processes_create_exactly_one_catalog_study() {
         );
     }
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = time::Instant::now() + time::Duration::from_secs(30);
     while !ready_paths.iter().all(|path| path.exists()) {
         assert!(
-            std::time::Instant::now() < deadline,
+            time::Instant::now() < deadline,
             "not all catalog workers reached the barrier"
         );
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        thread::sleep(time::Duration::from_millis(1));
     }
-    std::fs::write(&start, b"go").unwrap();
+    fs::write(&start, b"go").unwrap();
 
     for child in &mut children {
         assert!(child.wait().unwrap().success());
@@ -367,7 +379,7 @@ fn independent_processes_create_exactly_one_catalog_study() {
 
     let outcomes = result_paths
         .iter()
-        .map(|path| std::fs::read_to_string(path).unwrap())
+        .map(|path| fs::read_to_string(path).unwrap())
         .collect::<Vec<_>>();
     let created = outcomes
         .iter()
@@ -396,7 +408,7 @@ fn independent_processes_create_exactly_one_catalog_study() {
     assert_eq!(listed[0].name(), "process-catalog");
     assert_eq!(
         catalog.find_by_name("process-catalog").unwrap(),
-        atune_core::storage::StudyLoadOutcome::Loaded(StudyId::new(1))
+        StudyLoadOutcome::Loaded(StudyId::new(1))
     );
     drop(storage);
 
@@ -419,17 +431,17 @@ const PROCESS_BUDGET_ATTEMPTS: usize = 11;
 
 #[test]
 fn sqlite_budget_worker_child() {
-    let Ok(path) = std::env::var("ATUNE_SQLITE_BUDGET_PATH") else {
+    let Ok(path) = env::var("ATUNE_SQLITE_BUDGET_PATH") else {
         return;
     };
-    let worker = std::env::var("ATUNE_SQLITE_BUDGET_WORKER")
+    let worker = env::var("ATUNE_SQLITE_BUDGET_WORKER")
         .unwrap()
         .parse::<u64>()
         .unwrap();
     let storage = SqliteStorage::try_new_with_options(
         path,
         SqliteOptions::new()
-            .worker(atune::id::WorkerId::new(worker))
+            .worker(WorkerId::new(worker))
             .busy_timeout_millis(30_000),
     )
     .unwrap();
@@ -458,7 +470,7 @@ fn independent_processes_cannot_overshoot_the_sqlite_trial_budget() {
     assert_eq!(study, StudyId::new(1));
     drop(storage);
 
-    let executable = std::env::current_exe().unwrap();
+    let executable = env::current_exe().unwrap();
     let mut children = (0..PROCESS_BUDGET_WORKERS)
         .map(|worker| {
             Command::new(&executable)
@@ -514,18 +526,18 @@ fn separate_handles_on_one_file_number_trials_contiguously() {
             .unwrap()
     };
 
-    let barrier = Arc::new(std::sync::Barrier::new(HANDLES));
+    let barrier = Arc::new(Barrier::new(HANDLES));
     let mut handles = Vec::new();
     for worker in 0..HANDLES as u64 {
         let path = path.clone();
         let barrier = Arc::clone(&barrier);
-        handles.push(std::thread::spawn(move || {
+        handles.push(thread::spawn(move || {
             // A separate handle means a separate connection: the coordination
             // below happens in SQLite, not in a shared `Mutex`.
             let storage = SqliteStorage::try_new_with_options(
                 &path,
                 SqliteOptions::new()
-                    .worker(atune::id::WorkerId::new(worker))
+                    .worker(WorkerId::new(worker))
                     .busy_timeout_millis(30_000),
             )
             .unwrap();
@@ -607,12 +619,12 @@ fn many_handles_may_open_one_fresh_file_at_once() {
         // A FRESH path every round: the races are in *creating* the database,
         // so an already-built file would test nothing.
         let path = dir.join(&format!("fresh-{round}.db"));
-        let barrier = Arc::new(std::sync::Barrier::new(HANDLES));
+        let barrier = Arc::new(Barrier::new(HANDLES));
         let mut handles = Vec::new();
         for _ in 0..HANDLES {
             let path = path.clone();
             let barrier = Arc::clone(&barrier);
-            handles.push(std::thread::spawn(move || {
+            handles.push(thread::spawn(move || {
                 barrier.wait();
                 SqliteStorage::try_new(&path).map(|storage| storage.journal_mode())
             }));
@@ -655,12 +667,12 @@ fn exactly_one_handle_wins_a_transition() {
 
     for round in 0..ROUNDS {
         let trial = owner.create_trial(study, None).unwrap().id;
-        let barrier = Arc::new(std::sync::Barrier::new(HANDLES));
+        let barrier = Arc::new(Barrier::new(HANDLES));
         let mut handles = Vec::new();
         for _ in 0..HANDLES {
             let path = path.clone();
             let barrier = Arc::clone(&barrier);
-            handles.push(std::thread::spawn(move || {
+            handles.push(thread::spawn(move || {
                 let storage = SqliteStorage::try_new_with_options(
                     &path,
                     SqliteOptions::new().busy_timeout_millis(30_000),
@@ -837,11 +849,9 @@ fn failing_a_trial_over_does_not_steal_its_ownership() {
     let dir = TempDir::new("ownership");
     let path = dir.join("study.db");
 
-    let owner = SqliteStorage::try_new_with_options(
-        &path,
-        SqliteOptions::new().worker(atune::id::WorkerId::new(1)),
-    )
-    .unwrap();
+    let owner =
+        SqliteStorage::try_new_with_options(&path, SqliteOptions::new().worker(WorkerId::new(1)))
+            .unwrap();
     let study = owner.create_study(StudyConfig::new("failover")).unwrap();
     let trial = owner.create_trial(study, None).unwrap().id;
     owner
@@ -849,15 +859,13 @@ fn failing_a_trial_over_does_not_steal_its_ownership() {
         .unwrap();
     assert_eq!(
         owner.get_trial(trial).unwrap().worker,
-        Some(atune::id::WorkerId::new(1))
+        Some(WorkerId::new(1))
     );
 
     // A second worker notices the silence and fails the trial over.
-    let rescuer = SqliteStorage::try_new_with_options(
-        &path,
-        SqliteOptions::new().worker(atune::id::WorkerId::new(2)),
-    )
-    .unwrap();
+    let rescuer =
+        SqliteStorage::try_new_with_options(&path, SqliteOptions::new().worker(WorkerId::new(2)))
+            .unwrap();
     rescuer.set_error(trial, "no heartbeat").unwrap();
     assert!(
         rescuer
@@ -870,7 +878,7 @@ fn failing_a_trial_over_does_not_steal_its_ownership() {
     assert_eq!(failed.error.as_deref(), Some("no heartbeat"));
     assert_eq!(
         failed.worker,
-        Some(atune::id::WorkerId::new(1)),
+        Some(WorkerId::new(1)),
         "the failed-over trial still names the worker that owned it"
     );
 }
@@ -901,7 +909,7 @@ fn floats_round_trip_bit_for_bit_through_the_file() {
         5e-324,
         f64::MAX,
         f64::MIN,
-        std::f64::consts::PI,
+        consts::PI,
         1e308,
         -1.234_567_890_123_456_7e-17,
         f64::INFINITY,
@@ -982,13 +990,13 @@ fn a_newer_schema_version_is_a_clean_error_not_a_misparse() {
     }
     assert_eq!(
         SqliteStorage::schema_version(&path).unwrap(),
-        Some(atune::storage::SCHEMA_VERSION)
+        Some(storage::SCHEMA_VERSION)
     );
     // Reopening at the current version is fine, and does not re-create anything.
     SqliteStorage::try_new(&path).unwrap();
 
     // Pretend a newer atune wrote the file.
-    let future = atune::storage::SCHEMA_VERSION + 7;
+    let future = storage::SCHEMA_VERSION + 7;
     bump_user_version(&path, future);
     assert_eq!(SqliteStorage::schema_version(&path).unwrap(), Some(future));
 
@@ -1000,7 +1008,7 @@ fn a_newer_schema_version_is_a_clean_error_not_a_misparse() {
     );
     assert!(
         message.contains(&future.to_string())
-            && message.contains(&atune::storage::SCHEMA_VERSION.to_string()),
+            && message.contains(&storage::SCHEMA_VERSION.to_string()),
         "the refusal must name both versions: {message}"
     );
 }
@@ -1034,7 +1042,7 @@ fn a_v3_database_migrates_to_the_outbox_schema_without_losing_records() {
     let reopened = SqliteStorage::try_new(&path).unwrap();
     assert_eq!(
         SqliteStorage::schema_version(&path).unwrap(),
-        Some(atune::storage::SCHEMA_VERSION)
+        Some(storage::SCHEMA_VERSION)
     );
     assert_eq!(
         reopened.study_config(study).unwrap().name(),
@@ -1063,7 +1071,7 @@ fn foreign_file_fingerprint(path: &Path) -> (Vec<String>, i64, String, Vec<u8>) 
         .unwrap();
     drop(statement);
     drop(conn);
-    (tables, version, mode, std::fs::read(path).unwrap())
+    (tables, version, mode, fs::read(path).unwrap())
 }
 
 /// a `user_version` 0 file that already holds tables is some other
@@ -1127,7 +1135,7 @@ fn a_foreign_database_at_user_version_zero_is_refused_untouched() {
 fn an_existing_empty_database_file_still_initializes() {
     let dir = TempDir::new("empty-existing");
     let zero_bytes = dir.join("zero.db");
-    std::fs::write(&zero_bytes, b"").unwrap();
+    fs::write(&zero_bytes, b"").unwrap();
     let blank = dir.join("blank.db");
     rusqlite::Connection::open(&blank)
         .unwrap()
@@ -1138,7 +1146,7 @@ fn an_existing_empty_database_file_still_initializes() {
         storage.create_study(StudyConfig::new("fresh")).unwrap();
         assert_eq!(
             SqliteStorage::schema_version(&path).unwrap(),
-            Some(atune::storage::SCHEMA_VERSION)
+            Some(storage::SCHEMA_VERSION)
         );
     }
 }
@@ -1374,7 +1382,7 @@ fn every_documented_example_query_is_correct() {
             Ok((
                 row.get(0)?,
                 row.get(1)?,
-                row.get::<_, rusqlite::types::Value>(2)
+                row.get::<_, types::Value>(2)
                     .map(|value| format!("{value:?}"))?,
                 row.get(3)?,
             ))
@@ -1418,7 +1426,7 @@ fn every_documented_example_query_is_correct() {
         .query_map([subject], |row| {
             Ok((
                 row.get(0)?,
-                row.get::<_, rusqlite::types::Value>(1)
+                row.get::<_, types::Value>(1)
                     .map(|value| format!("{value:?}"))?,
             ))
         })
@@ -1443,8 +1451,8 @@ fn every_documented_example_query_is_correct() {
 #[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) -> u32 {
     use std::os::unix::fs::PermissionsExt as _;
-    let previous = std::fs::metadata(path).unwrap().permissions().mode();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    let previous = fs::metadata(path).unwrap().permissions().mode();
+    fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
     previous
 }
 
@@ -1502,7 +1510,7 @@ fn a_read_only_study_file_can_still_be_read() {
     // 3. asking the file its version needs no write access either.
     assert_eq!(
         SqliteStorage::schema_version(&path).unwrap(),
-        Some(atune::storage::SCHEMA_VERSION)
+        Some(storage::SCHEMA_VERSION)
     );
 
     // 4. and the ordinary door opens it too, because an up-to-date database is
@@ -1575,14 +1583,14 @@ fn a_read_only_handle_refuses_a_file_it_would_have_to_migrate() {
     // …and a file from the future is refused by both doors, naming both versions.
     let newer = dir.join("newer.db");
     SqliteStorage::try_new(&newer).unwrap();
-    let future = atune::storage::SCHEMA_VERSION + 3;
+    let future = storage::SCHEMA_VERSION + 3;
     bump_user_version(&newer, future);
     let err = SqliteStorage::try_new_read_only(&newer).unwrap_err();
     assert!(
         err.to_string().contains(&future.to_string())
             && err
                 .to_string()
-                .contains(&atune::storage::SCHEMA_VERSION.to_string()),
+                .contains(&storage::SCHEMA_VERSION.to_string()),
         "{err:?}"
     );
 
@@ -1625,7 +1633,7 @@ fn an_unconvertible_read_only_file_fails_at_once_and_says_why() {
     }
     let previous = set_mode(&path, 0o444);
 
-    let start = std::time::Instant::now();
+    let start = time::Instant::now();
     let outcome = SqliteStorage::try_new_with_options(
         &path,
         // A budget long enough that spinning it out would be unmistakable.
@@ -1643,7 +1651,7 @@ fn an_unconvertible_read_only_file_fails_at_once_and_says_why() {
         "the failure must point at the door that works: {err}"
     );
     assert!(
-        elapsed < std::time::Duration::from_secs(5),
+        elapsed < time::Duration::from_secs(5),
         "a read-only fault must be terminal, not retried for the whole budget ({elapsed:?})"
     );
 }

@@ -20,6 +20,7 @@ use super::api::{Decision, FanReportMode, Scheduler, SchedulerState};
 use super::rung::{self, RungLadder, RungTable};
 use crate::direction::Direction;
 use crate::error::Result;
+use crate::id::TrialNumber;
 use crate::trial::TrialMeta;
 use crate::view::StudyView;
 
@@ -150,13 +151,7 @@ impl AshaPruner {
     ///
     /// Split out of [`on_report`](Scheduler::on_report) so it is testable without
     /// the loop.
-    fn decide(
-        &self,
-        view: &StudyView,
-        reporter: crate::id::TrialNumber,
-        step: u64,
-        value: f64,
-    ) -> Decision {
+    fn decide(&self, view: &StudyView, reporter: TrialNumber, step: u64, value: f64) -> Decision {
         let [direction] = view.directions() else {
             return Decision::Continue; // multi-objective: nothing to rank by
         };
@@ -178,10 +173,10 @@ impl AshaPruner {
         &self,
         view: &StudyView,
         resource: u64,
-        reporter: crate::id::TrialNumber,
+        reporter: TrialNumber,
         value: f64,
         direction: Direction,
-        in_bracket: impl Fn(crate::id::TrialNumber) -> bool,
+        in_bracket: impl Fn(TrialNumber) -> bool,
     ) -> Decision {
         // A resumed reporter can already sit in the ask-time view with an
         // earlier value at this rung; it never competes against itself.
@@ -399,8 +394,9 @@ mod tests {
     // ---- end to end through the real study loop ---------------------------
 
     use crate::clock::ManualClock;
+    use crate::error;
     use crate::objective::{Outcome, TrialCtx};
-    use crate::space::Scale;
+    use crate::space::{ParamValue, Scale};
     use crate::study::{Budget, Study, StudyConfig};
     use std::sync::Arc;
 
@@ -415,7 +411,7 @@ mod tests {
             .unwrap();
 
         study
-            .optimize(|ctx: &mut TrialCtx<'_>| -> crate::error::Result<Outcome> {
+            .optimize(|ctx: &mut TrialCtx<'_>| -> error::Result<Outcome> {
                 let x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
                 // A flat curve at the sampled value, reported at the rung steps.
                 // `?` propagates the prune so the loop records it authoritatively.
@@ -444,7 +440,7 @@ mod tests {
             .create(StudyConfig::new("asha-adopt").with_seed(7))
             .unwrap();
         study
-            .optimize(|ctx: &mut TrialCtx<'_>| -> crate::error::Result<Outcome> {
+            .optimize(|ctx: &mut TrialCtx<'_>| -> error::Result<Outcome> {
                 let x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
                 for step in [1_u64, 3, 9] {
                     ctx.report(step, &[x])?;
@@ -469,7 +465,7 @@ mod tests {
             let x = trial
                 .params
                 .get("x")
-                .and_then(crate::space::ParamValue::as_f64)
+                .and_then(ParamValue::as_f64)
                 .expect("the trial sampled an f64 x");
             assert_eq!(
                 trial.single_objective_value(),

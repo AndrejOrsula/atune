@@ -22,6 +22,7 @@ use serde_json::Value;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
+use std::{fs, time};
 use support::TempDir;
 
 fn options() -> JournalOptions {
@@ -38,7 +39,7 @@ fn resource_limit(error: &Error) -> bool {
 }
 
 fn file_len(path: &Path) -> u64 {
-    std::fs::metadata(path).expect("journal metadata").len()
+    fs::metadata(path).expect("journal metadata").len()
 }
 
 #[test]
@@ -146,13 +147,13 @@ fn snapshot_rejection_preserves_cache_and_same_options_reopen() {
 
     let snapshot = path.with_file_name("study.jsonl.snapshot");
     let old_snapshot = b"old snapshot cache";
-    std::fs::write(&snapshot, old_snapshot).expect("seed old snapshot");
+    fs::write(&snapshot, old_snapshot).expect("seed old snapshot");
     let error = storage
         .snapshot()
         .expect_err("snapshot collection above cap must be typed");
     assert!(resource_limit(&error), "snapshot refusal must be typed");
     assert_eq!(
-        std::fs::read(&snapshot).expect("read unchanged snapshot"),
+        fs::read(&snapshot).expect("read unchanged snapshot"),
         old_snapshot,
         "rejected snapshot must not replace the previous cache"
     );
@@ -290,11 +291,11 @@ fn oversized_snapshot_is_typed_instead_of_cache_fallback() {
     drop(storage);
 
     let snapshot = path.with_file_name("study.jsonl.snapshot");
-    let original = std::fs::read(&snapshot).expect("read snapshot");
+    let original = fs::read(&snapshot).expect("read snapshot");
     let cap = original.len();
     let mut oversized = original;
     oversized.push(b' ');
-    std::fs::write(&snapshot, oversized).expect("forge oversized snapshot");
+    fs::write(&snapshot, oversized).expect("forge oversized snapshot");
 
     let error =
         JournalStorage::try_new_read_only_with_options(&path, options().max_snapshot_bytes(cap))
@@ -319,9 +320,9 @@ fn forged_snapshot_operation_count_is_typed() {
 
     let snapshot = path.with_file_name("study.jsonl.snapshot");
     let mut value: Value =
-        serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).expect("parse snapshot");
+        serde_json::from_slice(&fs::read(&snapshot).unwrap()).expect("parse snapshot");
     value["ops"] = Value::from(u64::MAX);
-    std::fs::write(&snapshot, serde_json::to_vec(&value).unwrap()).expect("forge count");
+    fs::write(&snapshot, serde_json::to_vec(&value).unwrap()).expect("forge count");
 
     let error = JournalStorage::try_new_read_only_with_options(&path, options()).unwrap_err();
     assert!(
@@ -393,7 +394,7 @@ fn truncated_record_below_cap_keeps_committed_prefix_recovery() {
 const RENEWAL_CAP: usize = 64;
 
 fn data_files(path: &Path) -> usize {
-    std::fs::read_dir(journal_support::data_dir(path))
+    fs::read_dir(journal_support::data_dir(path))
         .expect("read the data directory")
         .filter(|entry| {
             entry
@@ -407,7 +408,7 @@ fn data_files(path: &Path) -> usize {
 }
 
 fn header(path: &Path) -> Value {
-    let canonical = std::fs::read_to_string(path).expect("read the canonical journal");
+    let canonical = fs::read_to_string(path).expect("read the canonical journal");
     serde_json::from_str(canonical.lines().next().expect("header line")).expect("header JSON")
 }
 
@@ -600,7 +601,7 @@ fn renewal_soak(name: &str, tick: impl Fn(&dyn TrialLifecycleStorage, &[TrialOwn
         .collect();
     let lifecycle = storage.trial_lifecycle().expect("journal lifecycle");
 
-    let started = std::time::Instant::now();
+    let started = time::Instant::now();
     for second in 1..=RENEWALS_PER_TRIAL {
         tick(lifecycle, &tokens, 1_000 * (1 + second));
     }

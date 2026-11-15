@@ -3,10 +3,9 @@
 //! outbox-advance and abandon transactions that apply its plans.
 
 use super::{
-    TrialLock, bump_seq, put_param, put_values, recorded_distribution, study_row, touch,
-    unsupported,
+    TrialLock, bump_seq, encode, outbox, put_param, put_values, recorded_distribution, study_row,
+    touch, unsupported,
 };
-use super::{encode, outbox};
 use atune_core::attrs::UserAttrs;
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, WorkerId};
@@ -19,9 +18,9 @@ use atune_core::storage::{
     AbandonRequest, ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest,
     FinalizationIntent, FinalizationToken, OutboxAdvanceRequest, OutboxEffect, OutboxEffectIntent,
     OutboxKey, OutboxPhase, OutboxRecord, ParamWrite, ReservationOutcome, Scope, StateBlob,
-    TerminalOutcome, TerminalRequest, TrialOwnerToken, TrialReservation,
+    TerminalOutcome, TerminalRequest, TrialOwnerToken, TrialReservation, finalization,
+    lifecycle as core_lifecycle,
 };
-use atune_core::storage::{finalization, lifecycle as core_lifecycle};
 use atune_core::trial::{TrialState, TrialTemplate};
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::BTreeMap;
@@ -741,7 +740,11 @@ pub(super) fn fenced_mutate_tx<C: Deref<Target = Connection>>(
             false
         }
         FencedMutation::PutConstraints { scope, blob, arity } => {
-            debug_assert_eq!(planned_constraint_arity, Some(arity));
+            debug_assert_eq!(
+                planned_constraint_arity,
+                Some(arity),
+                "the mutation must write the constraint arity the lifecycle planner validated"
+            );
             put_constraints(tx, current.study, &scope, &blob, arity)?;
             false
         }
@@ -832,7 +835,10 @@ pub(super) fn fenced_mutate_tx<C: Deref<Target = Connection>>(
             ));
         }
     };
-    debug_assert_eq!(planned_pause, applied_pause);
+    debug_assert_eq!(
+        planned_pause, applied_pause,
+        "the lifecycle planner and this backend's mutation must agree on whether the commit pauses the trial"
+    );
 
     let lock = TrialLock {
         study: current.study,

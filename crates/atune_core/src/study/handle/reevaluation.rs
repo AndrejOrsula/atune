@@ -3,13 +3,16 @@ use super::{
     Outcome, ReevalEntry, ReplicateResult, Result, SpaceSchema, Study, StudySnapshot, StudyView,
     TrialCtx, TrialId, TrialRuntime, WriteScope,
 };
-use crate::pareto::Point;
+use crate::id::TrialNumber;
+use crate::pareto::{Point, constraint};
 use crate::space::Distribution;
-use crate::study::Recipe;
 use crate::study::estimate::{
     ESTIMATE_STATE, EstimateRecord, EstimateSource, Evaluation, TrialEstimates,
 };
+use crate::study::{Direction, Recipe};
 use crate::telemetry::OperationId;
+use crate::{pareto, seed_protocol};
+use core::{cmp, slice};
 
 /// Largest test-seed replicate count preallocated by one call.
 const TEST_SEED_PREALLOC_CAP: usize = 1024;
@@ -265,7 +268,7 @@ impl Study {
                 f64::NAN
             };
 
-            test_constraints.push(crate::pareto::constraint::worst_constraints(
+            test_constraints.push(constraint::worst_constraints(
                 &replicates
                     .iter()
                     .map(|replicate| replicate.constraints.as_slice())
@@ -282,7 +285,7 @@ impl Study {
                 number: trial.number,
                 tune_value,
                 test_value,
-                overfit_gap: crate::seed_protocol::overfit_gap(direction, tune_value, test_value),
+                overfit_gap: seed_protocol::overfit_gap(direction, tune_value, test_value),
             });
         }
 
@@ -395,11 +398,8 @@ impl Study {
                 // Training starts with the first segment's configuration,
                 // under the distributions that trial recorded it with.
                 let first = recipe.segments.first();
-                let start = first.and_then(|segment| {
-                    snapshot
-                        .view()
-                        .get(crate::id::TrialNumber::new(segment.trial))
-                });
+                let start =
+                    first.and_then(|segment| snapshot.view().get(TrialNumber::new(segment.trial)));
                 Ok(Some(ReplayPlan {
                     fixed: first
                         .map_or_else(|| trial.params.clone(), |segment| segment.params.clone()),
@@ -611,8 +611,8 @@ fn stored_set<'s>(
 fn test_best(
     entries: &[ReevalEntry],
     test_constraints: &[Vec<f64>],
-    direction: crate::study::Direction,
-) -> Option<crate::id::TrialNumber> {
+    direction: Direction,
+) -> Option<TrialNumber> {
     let directions = [direction];
     entries
         .iter()
@@ -621,10 +621,10 @@ fn test_best(
         .filter(|(_, (entry, _))| !entry.test_value.is_nan())
         .min_by(
             |(a_rank, (a, a_constraints)), (b_rank, (b, b_constraints))| {
-                crate::pareto::quality_cmp(
-                    Point::new(core::slice::from_ref(&a.test_value), a_constraints),
+                pareto::quality_cmp(
+                    Point::new(slice::from_ref(&a.test_value), a_constraints),
                     *a_rank as u64,
-                    Point::new(core::slice::from_ref(&b.test_value), b_constraints),
+                    Point::new(slice::from_ref(&b.test_value), b_constraints),
                     *b_rank as u64,
                     &directions,
                 )
@@ -641,11 +641,7 @@ fn test_best(
 /// study ranking helpers. The inputs have already passed the finite,
 /// single-objective eligibility filter; the trial number is the deterministic
 /// final tie-break when neither point strictly dominates the other.
-fn canonical_order(
-    a: &FrozenTrial,
-    b: &FrozenTrial,
-    direction: crate::study::Direction,
-) -> core::cmp::Ordering {
+fn canonical_order(a: &FrozenTrial, b: &FrozenTrial, direction: Direction) -> cmp::Ordering {
     let directions = [direction];
     let a_point = Point::new(
         a.objective_value().unwrap_or(&[]),
@@ -655,7 +651,7 @@ fn canonical_order(
         b.objective_value().unwrap_or(&[]),
         b.declared_constraints().unwrap_or(&[]),
     );
-    crate::pareto::quality_cmp(
+    pareto::quality_cmp(
         a_point,
         a.number.get(),
         b_point,

@@ -109,10 +109,13 @@ mod tests {
         WilcoxonPruner,
     };
     use crate::error::{Error, Result};
-    use crate::id::{StudyId, TrialId};
+    use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::space::Assignment;
+    use crate::storage::StateBlob;
+    use crate::study::Direction;
     use crate::trial::{FrozenTrial, TrialMeta};
     use crate::view::StudyView;
+    use std::sync::Arc;
 
     /// Proves the seam is implementable with only `on_report`.
     #[derive(Debug)]
@@ -135,7 +138,7 @@ mod tests {
         use crate::id::TrialNumber;
         use crate::trial::TrialState;
         let study = StudyId::new(0);
-        let mut view = StudyView::new(study, vec![crate::study::Direction::Minimize], None);
+        let mut view = StudyView::new(study, vec![Direction::Minimize], None);
         for n in 0..3_u64 {
             let mut trial = FrozenTrial::new(TrialId::new(10 + n), TrialNumber::new(n), study, 0);
             trial.state = TrialState::Running;
@@ -168,14 +171,14 @@ mod tests {
 
     #[test]
     fn the_seam_is_object_safe_and_defaults_are_inert() {
-        let scheduler: std::sync::Arc<dyn Scheduler> = std::sync::Arc::new(AlwaysContinue);
+        let scheduler: Arc<dyn Scheduler> = Arc::new(AlwaysContinue);
         assert_eq!(scheduler.fan_report_mode(), FanReportMode::Unsupported);
         assert_eq!(
             scheduler.population_report_mode(),
             PopulationReportMode::Unsupported
         );
         let view = StudyView::new(StudyId::new(0), vec![], None);
-        let meta = TrialMeta::new(TrialId::new(1), crate::id::TrialNumber::new(0), 0);
+        let meta = TrialMeta::new(TrialId::new(1), TrialNumber::new(0), 0);
         assert_eq!(
             scheduler.on_report(&view, &meta, 1, &[0.5, 0.25]).unwrap(),
             Decision::Continue
@@ -189,12 +192,7 @@ mod tests {
             scheduler
                 .on_trial_end(
                     &view,
-                    &FrozenTrial::new(
-                        TrialId::new(1),
-                        crate::id::TrialNumber::new(0),
-                        StudyId::new(0),
-                        0
-                    )
+                    &FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), StudyId::new(0), 0)
                 )
                 .unwrap(),
             [] as [Command; 0]
@@ -210,7 +208,7 @@ mod tests {
         // A stateless scheduler must not silently accept state from another
         // algorithm, which would make a scheduler switch look like a resume.
         assert!(matches!(
-            scheduler.restore_state(&crate::storage::StateBlob::new(
+            scheduler.restore_state(&StateBlob::new(
                 "another-scheduler",
                 1,
                 serde_json::json!({}),
@@ -224,7 +222,7 @@ mod tests {
         let scheduler = NopScheduler::new();
         assert!(scheduler.state().unwrap().is_none());
         assert!(matches!(
-            scheduler.restore_state(&crate::storage::StateBlob::new(
+            scheduler.restore_state(&StateBlob::new(
                 "stateful-scheduler",
                 1,
                 serde_json::json!({ "generation": 3 }),
@@ -243,7 +241,7 @@ mod tests {
             Box::new(WilcoxonPruner::new()),
             Box::new(Pbt::try_new(1).unwrap()),
             Box::new(FreezeThaw::try_new(1).unwrap()),
-            Box::new(Patient::new(1, std::sync::Arc::new(NopScheduler::new()))),
+            Box::new(Patient::new(1, Arc::new(NopScheduler::new()))),
         ];
         for scheduler in schedulers {
             assert_eq!(scheduler.fan_report_mode(), FanReportMode::AlignedAggregate);

@@ -4,11 +4,11 @@
 use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::id::TrialId;
-use crate::scheduler::rung;
-use crate::scheduler::{Command, Decision, Scheduler, SchedulerState};
+use crate::scheduler::{Command, Decision, Scheduler, SchedulerState, rung};
 use crate::special::norm_cdf;
 use crate::trial::{FrozenTrial, TrialMeta};
 use crate::view::StudyView;
+use core::{cmp, fmt};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -113,7 +113,7 @@ pub fn wilcoxon_signed_rank(differences: &[f64]) -> WilcoxonReport {
     while i < n {
         // A run of equal magnitudes shares an average rank.
         let mut j = i + 1;
-        while j < n && mags[j].0.total_cmp(&mags[i].0) == core::cmp::Ordering::Equal {
+        while j < n && mags[j].0.total_cmp(&mags[i].0) == cmp::Ordering::Equal {
             j += 1;
         }
         // 1-based ranks i+1 .. j inclusive; their average is ((i+1)+j)/2.
@@ -274,8 +274,8 @@ pub struct WilcoxonPruner {
     tracked: Mutex<BTreeMap<TrialId, Vec<(u64, f64)>>>,
 }
 
-impl core::fmt::Debug for WilcoxonPruner {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Debug for WilcoxonPruner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WilcoxonPruner")
             .field("alpha", &self.alpha)
             .field("min_pairs", &self.min_pairs)
@@ -435,6 +435,7 @@ fn best_completed(view: &StudyView, direction: Direction, obj: usize) -> Option<
 mod tests {
     use super::*;
     use crate::id::{StudyId, TrialNumber};
+    use std::thread;
 
     #[test]
     fn poisoned_history_refuses_reports_without_changing_no_op_paths() {
@@ -447,7 +448,7 @@ mod tests {
         );
         let trial = TrialMeta::new(TrialId::new(2), TrialNumber::new(0), 0);
 
-        std::thread::scope(|scope| {
+        thread::scope(|scope| {
             let poisoner = scope.spawn(|| {
                 let _guard = pruner.tracked.lock().unwrap();
                 panic!("poison Wilcoxon history");

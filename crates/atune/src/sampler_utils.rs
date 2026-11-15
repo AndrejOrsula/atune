@@ -1,6 +1,6 @@
 use atune_core::error::Result;
 use atune_core::sampler::{Qmc, Random, Sampler};
-use atune_core::space::{Assignment, Distribution, ParamValue};
+use atune_core::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 #[cfg(any(feature = "carbs", feature = "pb2"))]
 use atune_core::study::Direction;
 use atune_core::study::StudyView;
@@ -25,7 +25,7 @@ pub(crate) const fn clamp_candidate_count(candidates: usize, max: usize) -> usiz
 pub(crate) fn warmup_draw(
     study: &StudyView,
     trial: &TrialMeta,
-    space: &atune_core::space::SpaceSchema,
+    space: &SpaceSchema,
 ) -> Result<Assignment> {
     Qmc::new()
         .with_schema_order(false)

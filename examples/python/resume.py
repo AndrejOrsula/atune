@@ -54,6 +54,7 @@ after it, so a crashed run cannot poison the next one.
 """
 
 import os
+import shutil
 import tempfile
 
 import atune
@@ -220,6 +221,18 @@ def journal_path() -> str:
     )
 
 
+def remove_journal(path: str) -> None:
+    """Deletes a journal after its last handle closed: the head, then its
+    ``.d/`` extent directory and its optional ``.snapshot`` cache. A part that
+    is not there is the normal case."""
+    for part in (path, path + ".snapshot"):
+        try:
+            os.remove(part)
+        except FileNotFoundError:
+            pass
+    shutil.rmtree(path + ".d", ignore_errors=True)
+
+
 def print_parity_block(best: atune.FrozenTrial, value: float) -> None:
     """Prints the ``atune-parity/1`` block.
 
@@ -251,10 +264,7 @@ def main() -> None:
     path = journal_path()
     # Before, not only after: a crashed earlier run must not be resumed by this
     # one. `missing_ok` because "it was not there" is the normal case.
-    try:
-        os.remove(path)
-    except FileNotFoundError:
-        pass
+    remove_journal(path)
 
     try:
         resumed = run_in_two_halves(path)
@@ -262,10 +272,7 @@ def main() -> None:
     finally:
         # Removed whether or not the run succeeded, so a failure does not leave a
         # study file behind for the next run to resume.
-        try:
-            os.remove(path)
-        except FileNotFoundError:
-            pass
+        remove_journal(path)
 
     control = run_uninterrupted()
     require_identical(resumed, control)

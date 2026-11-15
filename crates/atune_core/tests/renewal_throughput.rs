@@ -26,7 +26,11 @@ use atune_core::telemetry::METRICS_TARGET;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{env, fmt, thread};
 use support::TempDir;
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Record};
+use tracing::{span, subscriber};
 
 /// Live trials one handle holds, the soak's concurrency.
 const LIVE: usize = 64;
@@ -49,8 +53,8 @@ struct Fields {
     ok: bool,
 }
 
-impl tracing::field::Visit for Fields {
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+impl Visit for Fields {
+    fn record_str(&mut self, field: &Field, value: &str) {
         match field.name() {
             "metric" => self.staged = value == "journal_bytes_staged",
             "outcome" => self.ok = value == "ok",
@@ -58,7 +62,7 @@ impl tracing::field::Visit for Fields {
         }
     }
 
-    fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+    fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
 }
 
 impl tracing::Subscriber for PublicationCounter {
@@ -66,13 +70,13 @@ impl tracing::Subscriber for PublicationCounter {
         metadata.target() == METRICS_TARGET
     }
 
-    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
+    fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
     }
 
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record(&self, _span: &span::Id, _values: &Record<'_>) {}
 
-    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
 
     fn event(&self, event: &tracing::Event<'_>) {
         let mut fields = Fields::default();
@@ -82,9 +86,9 @@ impl tracing::Subscriber for PublicationCounter {
         }
     }
 
-    fn enter(&self, _span: &tracing::span::Id) {}
+    fn enter(&self, _span: &span::Id) {}
 
-    fn exit(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &span::Id) {}
 }
 
 fn unix_millis() -> u128 {
@@ -101,9 +105,9 @@ fn as_f64(count: u64) -> f64 {
 #[test]
 #[ignore = "acceptance measurement: run once per change with --ignored --nocapture"]
 fn sixty_four_live_trials_renew_through_one_handle() {
-    tracing::subscriber::set_global_default(PublicationCounter)
+    subscriber::set_global_default(PublicationCounter)
         .expect("this test target installs the only global subscriber");
-    let secs: u64 = std::env::var("ATUNE_RENEWAL_SECS").map_or(DEFAULT_SECS, |value| {
+    let secs: u64 = env::var("ATUNE_RENEWAL_SECS").map_or(DEFAULT_SECS, |value| {
         value
             .parse()
             .expect("ATUNE_RENEWAL_SECS is a whole number of seconds")
@@ -127,11 +131,11 @@ fn sixty_four_live_trials_renew_through_one_handle() {
             .map(|id| lifecycle.observe(*id).expect("observe").heartbeat_seq())
             .sum()
     };
-    std::thread::sleep(WARM_UP);
+    thread::sleep(WARM_UP);
 
     let (seq_before, published_before) = (renewed(), PUBLISHED.load(Ordering::SeqCst));
     let (started, started_unix) = (Instant::now(), unix_millis());
-    std::thread::sleep(Duration::from_secs(secs));
+    thread::sleep(Duration::from_secs(secs));
     let (seq_after, published_after) = (renewed(), PUBLISHED.load(Ordering::SeqCst));
     let (elapsed, ended_unix) = (started.elapsed().as_secs_f64(), unix_millis());
 

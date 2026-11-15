@@ -8,6 +8,8 @@ use super::block::{self, Block, Side};
 use super::manifest::Pair;
 use super::runner;
 use crate::error::{Error, Result};
+use std::env::consts;
+use std::fs;
 
 /// Where the committed Rust-arm goldens live, relative to the repository root.
 const GOLDEN_DIR: &str = "crates/atune_dev/goldens/parity";
@@ -48,15 +50,15 @@ pub(super) fn check_against_golden(root: &Path, pair: &Pair, blessing: bool) -> 
 
     if blessing {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| Error::io(GOLDEN_DIR, source))?;
+            fs::create_dir_all(parent).map_err(|source| Error::io(GOLDEN_DIR, source))?;
         }
-        std::fs::write(&path, golden_text(pair, &rendered))
+        fs::write(&path, golden_text(pair, &rendered))
             .map_err(|source| Error::io(relative.clone(), source))?;
         println!("blessed {relative}");
         return Ok(());
     }
 
-    let committed = std::fs::read_to_string(&path).map_err(|source| {
+    let committed = fs::read_to_string(&path).map_err(|source| {
         Error::arm(
             runner::rust_origin(pair),
             format!(
@@ -107,8 +109,8 @@ fn golden_text(pair: &Pair, rendered: &str) -> String {
          # Regenerate deliberately: {BLESS}=1 cargo dev check-parity --rust-golden\n\
          {rendered}",
         name = pair.name,
-        os = std::env::consts::OS,
-        arch = std::env::consts::ARCH,
+        os = consts::OS,
+        arch = consts::ARCH,
         libm = libm_identity(),
     )
 }

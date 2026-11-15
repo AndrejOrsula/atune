@@ -39,6 +39,7 @@ worse than no example.
 
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -683,15 +684,24 @@ def journal_path() -> str:
     )
 
 
+def remove_journal(path: str) -> None:
+    """Deletes a journal after its last handle closed: the head, then its
+    ``.d/`` extent directory and its optional ``.snapshot`` cache. A part that
+    is not there is the normal case."""
+    for part in (path, path + ".snapshot"):
+        try:
+            os.remove(part)
+        except FileNotFoundError:
+            pass
+    shutil.rmtree(path + ".d", ignore_errors=True)
+
+
 def main() -> None:
     """Runs every check and prints one line each."""
     path = journal_path()
     # Before, not only after: a crashed earlier run must not be reopened by this
     # one, which would make the one-study check assert against the wrong trials.
-    try:
-        os.remove(path)
-    except FileNotFoundError:
-        pass
+    remove_journal(path)
 
     try:
         checks = [
@@ -708,10 +718,7 @@ def main() -> None:
             ("storage specs", run_storage_specs()),
         ]
     finally:
-        try:
-            os.remove(path)
-        except FileNotFoundError:
-            pass
+        remove_journal(path)
 
     print(f"atune {atune.__version__}: every documented mapping checked")
     for label, result in checks:

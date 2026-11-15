@@ -3,7 +3,8 @@ use crate::id::{StudyId, TrialId};
 use crate::space::{Distribution, ParamValue};
 use crate::storage::{Cursor, MemStorage, Scope, StateBlob, Storage};
 use crate::study::StudyConfig;
-use crate::trial::TrialState;
+use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use std::thread;
 
 #[test]
 fn the_memory_oracle_passes_the_lifecycle_suite() {
@@ -28,7 +29,7 @@ fn the_location_lifecycle_checks_reject_a_location_that_keeps_nothing() {
             super::check_one_owner_across_handles,
         ),
     ] {
-        let outcome = std::thread::spawn(move || check(&amnesiac)).join();
+        let outcome = thread::spawn(move || check(&amnesiac)).join();
         assert!(
             outcome.is_err(),
             "{name} passed against a location that keeps nothing — the check does not bite"
@@ -41,32 +42,36 @@ mod journal_durability {
     use super::super::support;
     use crate::error::{Error, Result};
     use crate::id::{StudyId, TrialId, WorkerId};
+    use crate::storage::journal::test_support;
     use crate::storage::lifecycle::{
         ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutation, FencedMutationRequest,
         FinalizedStateRequest, ReservationOutcome, ReserveAndCreateRequest, TerminalOutcome,
         TerminalRequest,
     };
+    use crate::storage::lifecycle_conformance::state_compatibility;
     use crate::storage::lifecycle_conformance::state_compatibility::{
         STATE_MISMATCHES, StateMismatch, StateSlot,
     };
+    use crate::storage::outbox::OutboxEffectKey;
     use crate::storage::{
         FinalizationIntent, JournalStorage, OutboxAdvanceRequest, OutboxEffectIntent, OutboxKey,
-        OutboxPhase, ReplacementSpec, TrialReservation,
+        OutboxPhase, ReplacementSpec, Scope, StateBlob, Storage, TrialOwnerToken, TrialReservation,
     };
-    use crate::storage::{Scope, StateBlob, Storage};
     use crate::study::Direction;
     use crate::trial::TrialTemplate;
+    use crate::{checkpoint, storage};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::{env, fs, process};
 
     fn journal(tag: &str) -> (JournalStorage, PathBuf, PathBuf) {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
+        let root = env::temp_dir().join(format!(
             "atune-lifecycle-journal-{tag}-{}-{n}",
-            std::process::id()
+            process::id()
         ));
-        std::fs::create_dir_all(&root).expect("create journal test directory");
+        fs::create_dir_all(&root).expect("create journal test directory");
         let path = root.join("study.jsonl");
         let storage = JournalStorage::try_new(&path).expect("open journal");
         (storage, root, path)
@@ -74,7 +79,7 @@ mod journal_durability {
 
     fn directory_snapshot(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
         fn visit(root: &Path, directory: &Path, entries: &mut Vec<(PathBuf, Option<Vec<u8>>)>) {
-            for entry in std::fs::read_dir(directory).expect("read journal test directory") {
+            for entry in fs::read_dir(directory).expect("read journal test directory") {
                 let entry = entry.expect("read journal directory entry");
                 let path = entry.path();
                 let relative = path
@@ -85,7 +90,7 @@ mod journal_durability {
                     entries.push((relative.clone(), None));
                     visit(root, &path, entries);
                 } else {
-                    entries.push((relative, Some(std::fs::read(path).expect("read journal"))));
+                    entries.push((relative, Some(fs::read(path).expect("read journal"))));
                 }
             }
         }
@@ -130,10 +135,7 @@ mod journal_durability {
         }
     }
 
-    fn claim(
-        storage: &JournalStorage,
-        reservation: TrialReservation,
-    ) -> crate::storage::TrialOwnerToken {
+    fn claim(storage: &JournalStorage, reservation: TrialReservation) -> TrialOwnerToken {
         storage
             .trial_lifecycle()
             .expect("journal lifecycle")
@@ -172,7 +174,7 @@ mod journal_durability {
                 support::make_study(&storage, "journal-claim-durable", &[Direction::Minimize]);
             let seed = storage.create_trial(study, None).expect("seed trial");
             let predicted = TrialId::new(seed.id.get() + 1);
-            let scope = crate::checkpoint::checkpoint_scope(study, predicted);
+            let scope = checkpoint::checkpoint_scope(study, predicted);
             storage
                 .put_state(
                     scope.clone(),
@@ -191,7 +193,7 @@ mod journal_durability {
                 )
             });
             drop(storage);
-            std::fs::remove_dir_all(root).expect("remove claim journal directory");
+            fs::remove_dir_all(root).expect("remove claim journal directory");
         }
 
         {
@@ -221,7 +223,7 @@ mod journal_durability {
                     ))
             });
             drop(storage);
-            std::fs::remove_dir_all(root).expect("remove fenced journal directory");
+            fs::remove_dir_all(root).expect("remove fenced journal directory");
         }
 
         {
@@ -244,7 +246,7 @@ mod journal_durability {
                     )
             });
             drop(storage);
-            std::fs::remove_dir_all(root).expect("remove terminal journal directory");
+            fs::remove_dir_all(root).expect("remove terminal journal directory");
         }
 
         {
@@ -274,7 +276,7 @@ mod journal_durability {
                     )
             });
             drop(storage);
-            std::fs::remove_dir_all(root).expect("remove stale journal directory");
+            fs::remove_dir_all(root).expect("remove stale journal directory");
         }
 
         {
@@ -312,7 +314,7 @@ mod journal_durability {
                     )
             });
             drop(storage);
-            std::fs::remove_dir_all(root).expect("remove advance journal directory");
+            fs::remove_dir_all(root).expect("remove advance journal directory");
         }
 
         {
@@ -337,7 +339,7 @@ mod journal_durability {
                     FinalizationIntent::new().with_effect(effect.clone()),
                 )
                 .expect("replacement intent");
-            let scope = crate::storage::replacement_scope(study, TrialId::new(trial.get() + 1));
+            let scope = storage::replacement_scope(study, TrialId::new(trial.get() + 1));
             storage
                 .put_state(
                     scope,
@@ -351,7 +353,7 @@ mod journal_durability {
                     .create_replacement(effect.key(key))
             });
             drop(storage);
-            std::fs::remove_dir_all(root).expect("remove replacement journal directory");
+            fs::remove_dir_all(root).expect("remove replacement journal directory");
         }
 
         {
@@ -393,7 +395,7 @@ mod journal_durability {
                     ))
             });
             drop(storage);
-            std::fs::remove_dir_all(root).expect("remove finalized journal directory");
+            fs::remove_dir_all(root).expect("remove finalized journal directory");
         }
     }
 
@@ -403,9 +405,7 @@ mod journal_durability {
         seed_seams(&storage, study);
         let reservation = reservation(&storage, study, 1);
         let token = claim(&storage, reservation);
-        let hostile = crate::storage::lifecycle_conformance::state_compatibility::hostile_state(
-            slot, mismatch,
-        );
+        let hostile = state_compatibility::hostile_state(slot, mismatch);
         let request = match slot {
             StateSlot::Sampler => FencedMutationRequest::new(
                 token,
@@ -429,7 +429,7 @@ mod journal_durability {
                 .fenced_mutate(request)
         });
         drop(storage);
-        std::fs::remove_dir_all(root).expect("remove matrix pause journal directory");
+        fs::remove_dir_all(root).expect("remove matrix pause journal directory");
     }
 
     fn journal_advance_to_phase(
@@ -493,9 +493,7 @@ mod journal_durability {
             )
             .expect("journal terminal intent");
         journal_advance_to_phase(&storage, key, phase, &sampler, &scheduler);
-        let hostile = crate::storage::lifecycle_conformance::state_compatibility::hostile_state(
-            slot, mismatch,
-        );
+        let hostile = state_compatibility::hostile_state(slot, mismatch);
         let request = match (phase, slot) {
             (OutboxPhase::Initial, StateSlot::Sampler) => OutboxAdvanceRequest::new(key, phase)
                 .with_sampler_state(hostile)
@@ -518,7 +516,7 @@ mod journal_durability {
                 .advance_outbox(request)
         });
         drop(storage);
-        std::fs::remove_dir_all(root).expect("remove matrix outbox journal directory");
+        fs::remove_dir_all(root).expect("remove matrix outbox journal directory");
     }
 
     #[test]
@@ -628,9 +626,8 @@ mod journal_durability {
         storage.snapshot().expect("write journal snapshot");
         drop(storage);
 
-        let corrupted =
-            corrupt_complete_payload(&crate::storage::journal::test_support::virtual_bytes(&path));
-        crate::storage::journal::test_support::write_v6(&path, &corrupted);
+        let corrupted = corrupt_complete_payload(&test_support::virtual_bytes(&path));
+        test_support::write_v6(&path, &corrupted);
         let before = directory_snapshot(&root);
         let result = JournalStorage::try_new(&path);
         match result {
@@ -643,7 +640,7 @@ mod journal_durability {
             before,
             "malformed outbox payload changed journal bytes or sidecars"
         );
-        std::fs::remove_dir_all(root).expect("remove malformed journal directory");
+        fs::remove_dir_all(root).expect("remove malformed journal directory");
     }
 
     #[test]
@@ -667,10 +664,8 @@ mod journal_durability {
             .expect("terminal intent");
         drop(storage);
 
-        let forged = forge_terminal_sampler_schema(
-            &crate::storage::journal::test_support::virtual_bytes(&path),
-        );
-        crate::storage::journal::test_support::write_v6(&path, &forged);
+        let forged = forge_terminal_sampler_schema(&test_support::virtual_bytes(&path));
+        test_support::write_v6(&path, &forged);
         let before = directory_snapshot(&root);
         let result = JournalStorage::try_new(&path);
         assert!(
@@ -682,7 +677,7 @@ mod journal_durability {
             before,
             "rejected replay changed journal bytes or snapshot sidecar"
         );
-        std::fs::remove_dir_all(root).expect("remove forged journal directory");
+        fs::remove_dir_all(root).expect("remove forged journal directory");
     }
 
     #[test]
@@ -738,12 +733,9 @@ mod journal_durability {
             .expect("journal outbox");
         assert_eq!(record.phase, OutboxPhase::Effects);
         assert_eq!(record.intent.effects, vec![effect]);
-        assert_eq!(
-            record.completed_effects,
-            [] as [crate::storage::outbox::OutboxEffectKey; 0]
-        );
+        assert_eq!(record.completed_effects, [] as [OutboxEffectKey; 0]);
         drop(storage);
-        std::fs::remove_dir_all(root).expect("remove new-effect journal directory");
+        fs::remove_dir_all(root).expect("remove new-effect journal directory");
     }
 }
 
@@ -762,8 +754,8 @@ impl Storage for DefaultOnlyStorage {
     fn create_trial(
         &self,
         _study: StudyId,
-        _template: Option<crate::trial::TrialTemplate>,
-    ) -> Result<crate::trial::TrialRecord> {
+        _template: Option<TrialTemplate>,
+    ) -> Result<TrialRecord> {
         Err(Error::Unsupported("test storage".into()))
     }
 
@@ -803,15 +795,11 @@ impl Storage for DefaultOnlyStorage {
         Ok(None)
     }
 
-    fn sync(
-        &self,
-        _study: StudyId,
-        _cursor: Cursor,
-    ) -> Result<(Vec<crate::trial::TrialDelta>, Cursor)> {
+    fn sync(&self, _study: StudyId, _cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
         Ok((Vec::new(), Cursor::BEGIN))
     }
 
-    fn get_trial(&self, _trial: TrialId) -> Result<crate::trial::FrozenTrial> {
+    fn get_trial(&self, _trial: TrialId) -> Result<FrozenTrial> {
         Err(Error::Unsupported("test storage".into()))
     }
 }

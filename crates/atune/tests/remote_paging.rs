@@ -25,21 +25,26 @@
     reason = "fixture sizes and report payloads are small, exact integers"
 )]
 
+use atune::remote;
 use atune::remote::ServeConfig;
 use atune::storage::RemoteStorage;
 use atune_core::error::{Error, Result};
-use atune_core::id::{StudyId, TrialId};
+use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::space::{Distribution, ParamValue};
 use atune_core::storage::{
-    Cursor, MemStorage, Scope, SnapshotRequest, StateBlob, Storage, StorageSnapshot, SyncPage,
+    ClaimRequest, ClaimTarget, Cursor, MemStorage, RenewRequest, ReservationOutcome,
+    ReserveAndCreateRequest, Scope, SnapshotConsistency, SnapshotRequest, StateBlob, Storage,
+    StorageSnapshot, SyncPage, TrialLifecycleStorage,
 };
 use atune_core::study::StudyConfig;
 use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
 use std::collections::BTreeMap;
+use std::io;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -73,12 +78,12 @@ struct CountingWriter {
 }
 
 impl Write for CountingWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.bytes += buf.len();
         Ok(buf.len())
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
@@ -107,10 +112,10 @@ fn encoded_len(trial: &FrozenTrial) -> usize {
 /// byte count, and the test would spend its time in the float formatter rather
 /// than in the protocol.
 fn next_f64(state: &mut u64) -> f64 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^= z >> 31;
     // 53 bits is exactly the `f64` mantissa width, so this cast is lossless.
     (z >> 11) as f64 / 9_007_199_254_740_992.0
@@ -163,7 +168,7 @@ fn shared(backend: &Arc<MemStorage>) -> Arc<dyn Storage> {
 fn serve_backend(backend: Arc<dyn Storage>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    thread::spawn(move || atune::remote::serve(backend, listener));
+    thread::spawn(move || remote::serve(backend, listener));
     addr
 }
 
@@ -175,8 +180,8 @@ fn trial_page_proxy(
 ) -> (SocketAddr, Receiver<()>, Sender<()>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (seen_tx, seen_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
     let handle = thread::spawn(move || {
         let (client, _) = listener.accept().unwrap();
         let backend = TcpStream::connect(backend_addr).unwrap();
@@ -226,8 +231,8 @@ fn snapshot_page_proxy(
 ) -> (SocketAddr, Receiver<()>, Sender<()>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (seen_tx, seen_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
     let handle = thread::spawn(move || {
         let (client, _) = listener.accept().unwrap();
         let backend = TcpStream::connect(backend_addr).unwrap();
@@ -272,7 +277,7 @@ fn snapshot_page_proxy(
 fn serve_backend_with_config(backend: Arc<dyn Storage>, config: ServeConfig) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    thread::spawn(move || atune::remote::serve_with(backend, listener, config));
+    thread::spawn(move || remote::serve_with(backend, listener, config));
     addr
 }
 
@@ -329,7 +334,7 @@ fn a_trial_larger_than_the_frame_cap_is_reconstructed_exactly_by_a_fresh_client(
         .create_study(StudyConfig::new("over-cap-trial"))
         .unwrap();
     let built = Instant::now();
-    let trial = dense_trial(&backend, study, 3_600, 1_024, 0x0BAD_C0FF_EE00_1234);
+    let trial = dense_trial(&backend, study, 3_600, 1_024, 0x0bad_c0ff_ee00_1234);
     let expected = backend.get_trial(trial).unwrap();
     let fixture_bytes = encoded_len(&expected);
     assert!(
@@ -398,10 +403,10 @@ fn a_sync_page_carrying_an_over_budget_trial_reconstructs_it_completely() {
         .unwrap();
     // ~12 MiB: three times the 4-MiB page budget, so the delta cannot be carried
     // whole, yet small enough to stay a fast test.
-    let big = dense_trial(&backend, study, 600, 1_024, 0x00C0_FFEE_0042_0001);
+    let big = dense_trial(&backend, study, 600, 1_024, 0x00c0_ffee_0042_0001);
     // A second, small trial so the page really is a page and the big trial is
     // not the only thing the server has to size.
-    let small = dense_trial(&backend, study, 4, 8, 0x00C0_FFEE_0042_0002);
+    let small = dense_trial(&backend, study, 4, 8, 0x00c0_ffee_0042_0002);
 
     let expected_big = backend.get_trial(big).unwrap();
     let expected_small = backend.get_trial(small).unwrap();
@@ -465,9 +470,8 @@ fn pagination_under_concurrent_writes_keeps_one_pinned_revision() {
         .map(|index| dense_trial(&backend, study, 2, 4, 0x1000 + index as u64))
         .collect();
 
-    let (order, wait): (Sender<Option<TrialId>>, Receiver<Option<TrialId>>) =
-        std::sync::mpsc::channel();
-    let (done, acked): (Sender<()>, Receiver<()>) = std::sync::mpsc::channel();
+    let (order, wait): (Sender<Option<TrialId>>, Receiver<Option<TrialId>>) = mpsc::channel();
+    let (done, acked): (Sender<()>, Receiver<()>) = mpsc::channel();
     let writer_backend = Arc::clone(&backend);
     let writer: JoinHandle<()> = thread::spawn(move || {
         let mut step = 100_u64;
@@ -559,9 +563,10 @@ fn pagination_under_concurrent_writes_keeps_one_pinned_revision() {
     assert!(tail_cursor > cursor);
 }
 
-/// A trial overwritten after the backend produces the first snapshot is
-/// returned exactly once, from that immutable revision. It is not mixed with
-/// the newer state written before the first page reaches the client.
+/// A trial overwritten after the server's first bounded backend read is
+/// returned exactly once, at the state that read served. The overwrite moves
+/// it past the walk's read epoch, so the walk never serves it again at
+/// the newer state; the next `sync` does.
 ///
 /// `Storage::sync` hides paging from the caller, so the duplicate a concurrent
 /// write creates has to be resolved inside `RemoteStorage`. Reaching that
@@ -587,8 +592,8 @@ fn a_trial_mutated_after_snapshot_is_not_mixed_into_later_pages() {
     let victim = trials[0];
     let expected = inner.get_trial(victim).unwrap();
 
-    let (page_served, on_page): (Sender<()>, Receiver<()>) = std::sync::mpsc::channel();
-    let (resume, resumed): (Sender<()>, Receiver<()>) = std::sync::mpsc::channel();
+    let (page_served, on_page): (Sender<()>, Receiver<()>) = mpsc::channel();
+    let (resume, resumed): (Sender<()>, Receiver<()>) = mpsc::channel();
     let writer_backend = Arc::clone(&inner);
     let writer: JoinHandle<()> = thread::spawn(move || {
         // Exactly one step overwrite, immediately after exactly the first
@@ -719,10 +724,7 @@ fn read_snapshot_restarts_after_page_session_eviction() {
         .expect("the snapshot must restart within its bounded budget");
     proxy_thread.join().unwrap();
     assert_eq!(snapshot.deltas().len(), 513);
-    assert_eq!(
-        snapshot.consistency(),
-        atune_core::storage::SnapshotConsistency::Atomic
-    );
+    assert_eq!(snapshot.consistency(), SnapshotConsistency::Atomic);
     assert_eq!(snapshot.outboxes(), []);
 }
 
@@ -813,27 +815,37 @@ impl Storage for HookedBackend {
         }
         Ok(snapshot)
     }
-    fn trial_lifecycle(&self) -> Option<&dyn atune_core::storage::TrialLifecycleStorage> {
+    fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
         self.inner.trial_lifecycle()
     }
     fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+        self.inner.sync(study, cursor)
+    }
+    fn sync_head(&self, study: StudyId) -> Result<Cursor> {
+        self.inner.sync_head(study)
+    }
+    /// The server's bounded page read, where the hooks land: the
+    /// barrier holds the first one open, and the writer runs right after it.
+    fn sync_limited(&self, study: StudyId, cursor: Cursor, max_trials: usize) -> Result<SyncPage> {
         if let Some(block) = &self.block_sync {
             let sender = block
                 .entered
                 .lock()
                 .map_err(|_| Error::Storage("sync entered mutex poisoned".to_owned()))?
                 .take();
+            // Only the first read is held; later reads, such as a tail sync
+            // after the release, pass straight through.
             if let Some(sender) = sender {
                 sender.send(()).unwrap();
+                block
+                    .release
+                    .lock()
+                    .map_err(|_| Error::Storage("sync release mutex poisoned".to_owned()))?
+                    .recv()
+                    .unwrap();
             }
-            block
-                .release
-                .lock()
-                .map_err(|_| Error::Storage("sync release mutex poisoned".to_owned()))?
-                .recv()
-                .unwrap();
         }
-        let page = self.inner.sync(study, cursor)?;
+        let page = self.inner.sync_limited(study, cursor, max_trials)?;
         let hook = self
             .after_snapshot
             .lock()
@@ -844,9 +856,6 @@ impl Storage for HookedBackend {
             resumed.recv().unwrap();
         }
         Ok(page)
-    }
-    fn sync_limited(&self, study: StudyId, cursor: Cursor, max_trials: usize) -> Result<SyncPage> {
-        self.inner.sync_limited(study, cursor, max_trials)
     }
     fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
         self.inner.get_trial(trial)
@@ -894,8 +903,8 @@ fn a_pinned_snapshot_keeps_pending_outbox_before_a_between_page_refresh() {
         )
         .unwrap();
 
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
     let hooked = Arc::new(HookedBackend {
         inner: Arc::clone(&inner),
         after_snapshot: Mutex::new(None),
@@ -952,27 +961,24 @@ fn a_blocked_data_page_does_not_block_lifecycle_control_traffic() {
         .unwrap();
     let lifecycle = inner.trial_lifecycle().unwrap();
     let reservation = match lifecycle
-        .reserve_and_create_if_budget(atune_core::storage::ReserveAndCreateRequest::new(
-            study,
-            Some(1),
-        ))
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(1)))
         .unwrap()
     {
-        atune_core::storage::ReservationOutcome::Created(reservation) => reservation,
-        atune_core::storage::ReservationOutcome::Exhausted => {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => {
             panic!("fresh budget must have capacity")
         }
     };
     let token = lifecycle
-        .claim(atune_core::storage::ClaimRequest::new(
-            atune_core::storage::ClaimTarget::Reservation(reservation),
-            atune_core::id::WorkerId::new(1),
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(1),
             10,
         ))
         .unwrap();
     let trial = reservation.trial_id();
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
     let hooked = Arc::new(HookedBackend {
         inner: Arc::clone(&inner),
         after_snapshot: Mutex::new(None),
@@ -991,12 +997,12 @@ fn a_blocked_data_page_does_not_block_lifecycle_control_traffic() {
         .expect("the data request must reach the blocked backend");
 
     let control_remote = Arc::clone(&remote);
-    let (control_tx, control_rx) = std::sync::mpsc::channel();
+    let (control_tx, control_rx) = mpsc::channel();
     thread::spawn(move || {
         let result = control_remote
             .trial_lifecycle()
             .expect("the MemStorage lifecycle capability is advertised")
-            .renew(atune_core::storage::RenewRequest::new(token, 20));
+            .renew(RenewRequest::new(token, 20));
         control_tx.send(result).unwrap();
     });
     let observation = control_rx
@@ -1006,8 +1012,12 @@ fn a_blocked_data_page_does_not_block_lifecycle_control_traffic() {
     assert_eq!(observation.trial_id(), trial);
 
     release_tx.send(()).unwrap();
-    let (deltas, _) = data.join().expect("data request thread joined").unwrap();
-    assert_eq!(deltas.len(), 1);
+    let (deltas, cursor) = data.join().expect("data request thread joined").unwrap();
+    // The renewal landed after the walk pinned its read epoch, so the
+    // trial arrives in the next sync rather than this one.
+    let (tail, _) = remote.sync(study, cursor).unwrap();
+    assert_eq!(deltas.len() + tail.len(), 1);
+    assert_eq!(tail.len(), 1, "the renewed trial is past the walk's epoch");
 }
 
 /// The public cursor-only continuation API cannot identify two equal walks by
@@ -1023,8 +1033,8 @@ fn same_cursor_sync_walks_do_not_alias_a_page_session() {
         inner.create_trial(study, None).unwrap();
     }
 
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
     let hooked = Arc::new(HookedBackend {
         inner: Arc::clone(&inner),
         after_snapshot: Mutex::new(None),
@@ -1071,7 +1081,7 @@ fn an_evicted_sync_limited_session_requires_a_whole_walk_restart() {
     let addr = listener.local_addr().unwrap();
     let config = ServeConfig::new().with_max_page_session_entries(1);
     let server_backend: Arc<dyn Storage> = Arc::<MemStorage>::clone(&backend);
-    thread::spawn(move || atune::remote::serve_with(server_backend, listener, config));
+    thread::spawn(move || remote::serve_with(server_backend, listener, config));
 
     let first = RemoteStorage::try_new(addr).unwrap();
     let first_page = first.sync_limited(study, Cursor::BEGIN, 1).unwrap();
@@ -1288,7 +1298,7 @@ fn the_server_refuses_a_peer_announcing_an_older_wire_version_and_closes() {
             rest.is_empty(),
             "the server must close on a refused handshake, not answer: {rest:?}"
         ),
-        Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+        Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
         Err(err) => panic!("the stream must end, by EOF or by reset, not by {err}"),
     }
 }
@@ -1309,4 +1319,214 @@ fn handshake_only_server(response: &'static [u8]) -> (SocketAddr, JoinHandle<()>
         writer.flush().unwrap();
     });
     (addr, handle)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Bounded backend reads
+// ---------------------------------------------------------------------------
+
+/// Delegates to a `MemStorage` and records how the server reads the sync feed:
+/// how many unbounded `sync` calls it made, and the most deltas any one backend
+/// read returned. After the first bounded read it runs `after_first_page`
+/// once, which is where a concurrent writer lands between page one and two.
+struct BoundedReads {
+    inner: Arc<MemStorage>,
+    unbounded_syncs: AtomicUsize,
+    largest_read: AtomicUsize,
+    after_first_page: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl BoundedReads {
+    fn new(inner: &Arc<MemStorage>) -> Self {
+        Self {
+            inner: Arc::clone(inner),
+            unbounded_syncs: AtomicUsize::new(0),
+            largest_read: AtomicUsize::new(0),
+            after_first_page: Mutex::new(None),
+        }
+    }
+
+    fn record(&self, deltas: usize) {
+        self.largest_read
+            .fetch_max(deltas, atomic::Ordering::SeqCst);
+    }
+}
+
+impl Storage for BoundedReads {
+    fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
+        self.inner.create_study(cfg)
+    }
+    fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
+        self.inner.study_config(study)
+    }
+    fn create_trial(&self, study: StudyId, template: Option<TrialTemplate>) -> Result<TrialRecord> {
+        self.inner.create_trial(study, template)
+    }
+    fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
+        self.inner.try_transition(trial, from, to)
+    }
+    fn write_params(
+        &self,
+        trial: TrialId,
+        batch: &[(String, Distribution, ParamValue)],
+    ) -> Result<()> {
+        self.inner.write_params(trial, batch)
+    }
+    fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
+        self.inner.report(trial, step, values)
+    }
+    fn set_values(&self, trial: TrialId, values: &[f64]) -> Result<()> {
+        self.inner.set_values(trial, values)
+    }
+    fn set_error(&self, trial: TrialId, message: &str) -> Result<()> {
+        self.inner.set_error(trial, message)
+    }
+    fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()> {
+        self.inner.heartbeat(trial, now_millis)
+    }
+    fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
+        self.inner.put_state(scope, blob)
+    }
+    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+        self.inner.get_state(scope)
+    }
+    fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
+        self.inner.trial_lifecycle()
+    }
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+        self.unbounded_syncs.fetch_add(1, atomic::Ordering::SeqCst);
+        let feed = self.inner.sync(study, cursor)?;
+        self.record(feed.0.len());
+        Ok(feed)
+    }
+    fn sync_head(&self, study: StudyId) -> Result<Cursor> {
+        self.inner.sync_head(study)
+    }
+    fn sync_limited(&self, study: StudyId, cursor: Cursor, max_trials: usize) -> Result<SyncPage> {
+        if max_trials == 0 {
+            self.unbounded_syncs.fetch_add(1, atomic::Ordering::SeqCst);
+        }
+        let page = self.inner.sync_limited(study, cursor, max_trials)?;
+        self.record(page.deltas.len());
+        let hook = self.after_first_page.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(page)
+    }
+    fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
+        self.inner.get_trial(trial)
+    }
+}
+
+/// Walks `remote` with `sync_limited` pages of `page` trials until the server
+/// says it is done, and returns the deltas and the final cursor.
+fn walk(remote: &RemoteStorage, study: StudyId, page: usize) -> (Vec<TrialDelta>, Cursor) {
+    let mut cursor = Cursor::BEGIN;
+    let mut deltas = Vec::new();
+    loop {
+        let next = remote.sync_limited(study, cursor, page).unwrap();
+        assert_page_has_distinct_trials(&next);
+        assert!(next.deltas.len() <= page);
+        cursor = next.cursor;
+        deltas.extend(next.deltas);
+        if !next.more {
+            return (deltas, cursor);
+        }
+    }
+}
+
+/// a multi-page `sync` walk never asks the backend for the whole feed.
+/// Each page is one bounded backend read, so the server's work and memory per
+/// page follow the page bound rather than the size of the study.
+#[test]
+fn a_paged_sync_walk_reads_the_backend_one_bounded_page_at_a_time() {
+    const TRIALS: usize = 40;
+    const PAGE: usize = 4;
+
+    let inner = Arc::new(MemStorage::new());
+    let study = inner
+        .create_study(StudyConfig::new("bounded-reads"))
+        .unwrap();
+    for index in 0..TRIALS {
+        dense_trial(&inner, study, 2, 2, 0x7000 + index as u64);
+    }
+    let (full, head) = inner.sync(study, Cursor::BEGIN).unwrap();
+    let backend = Arc::new(BoundedReads::new(&inner));
+    let remote = RemoteStorage::try_new_embedded(Arc::clone(&backend) as Arc<dyn Storage>).unwrap();
+
+    let (paged, cursor) = walk(&remote, study, PAGE);
+    assert_eq!(cursor, head);
+    assert_eq!(paged, full, "the paged walk folds to one full sync");
+    // The client's own `sync` walks the default page shape through the same
+    // server path.
+    assert_eq!(remote.sync(study, Cursor::BEGIN).unwrap(), (full, head));
+
+    assert_eq!(
+        backend.unbounded_syncs.load(atomic::Ordering::SeqCst),
+        0,
+        "the server must not materialize the whole feed for a paged walk"
+    );
+    assert!(backend.largest_read.load(atomic::Ordering::SeqCst) <= TRIALS.min(512),);
+    // One `sync_limited` walk reads at most a page per backend call.
+    let narrow = Arc::new(BoundedReads::new(&inner));
+    let remote = RemoteStorage::try_new_embedded(Arc::clone(&narrow) as Arc<dyn Storage>).unwrap();
+    let _ = walk(&remote, study, PAGE);
+    assert!(
+        narrow.largest_read.load(atomic::Ordering::SeqCst) <= PAGE,
+        "a backend read returned {} deltas for a {PAGE}-trial page",
+        narrow.largest_read.load(atomic::Ordering::SeqCst)
+    );
+}
+
+/// a walk serves trials whose latest change is at or before its read
+/// epoch. A trial the walk had not reached when it was rewritten after page
+/// one is left to the next `sync`, at its new state; one it had already served
+/// keeps the state it was served at. Walk plus tail folds to a full re-read.
+#[test]
+fn a_trial_rewritten_after_page_one_moves_to_the_next_sync() {
+    const TRIALS: usize = 12;
+    const PAGE: usize = 3;
+
+    let inner = Arc::new(MemStorage::new());
+    let study = inner.create_study(StudyConfig::new("read-epoch")).unwrap();
+    let trials: Vec<TrialId> = (0..TRIALS)
+        .map(|index| dense_trial(&inner, study, 1, 1, 0x7100 + index as u64))
+        .collect();
+    let (_, epoch) = inner.sync(study, Cursor::BEGIN).unwrap();
+    let served = trials[0];
+    let unreached = trials[TRIALS - 1];
+    let backend = Arc::new(BoundedReads::new(&inner));
+    let writer = Arc::clone(&inner);
+    *backend.after_first_page.lock().unwrap() = Some(Box::new(move || {
+        writer.report(served, 9, &[-1.0]).unwrap();
+        writer.report(unreached, 9, &[-2.0]).unwrap();
+    }));
+    let remote = RemoteStorage::try_new_embedded(Arc::clone(&backend) as Arc<dyn Storage>).unwrap();
+
+    let (walked, cursor) = walk(&remote, study, PAGE);
+    assert_eq!(cursor, epoch, "the walk ends at its read epoch");
+    let ids: Vec<TrialId> = walked.iter().map(|delta| delta.trial.id).collect();
+    assert_eq!(
+        ids,
+        trials[..TRIALS - 1],
+        "the unreached rewritten trial is left out"
+    );
+    assert_eq!(
+        walked[0].trial.intermediates.len(),
+        1,
+        "page one's state is kept"
+    );
+
+    let (tail, tail_cursor) = remote.sync(study, cursor).unwrap();
+    let tail_ids: Vec<TrialId> = tail.iter().map(|delta| delta.trial.id).collect();
+    assert_eq!(tail_ids, vec![served, unreached]);
+    let mut folded = BTreeMap::new();
+    fold(&mut folded, walked);
+    fold(&mut folded, tail);
+    let mut whole = BTreeMap::new();
+    let (full, full_cursor) = inner.sync(study, Cursor::BEGIN).unwrap();
+    fold(&mut whole, full);
+    assert_eq!(tail_cursor, full_cursor);
+    assert_eq!(folded, whole, "walk plus tail folds to a full re-read");
 }

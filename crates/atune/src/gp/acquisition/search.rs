@@ -2,14 +2,13 @@
 //! bounded L-BFGS local search with discrete moves.
 
 use super::extended_path::{Axes, AxisKind, MAX_EXHAUSTIVE};
-use crate::gp::linalg;
-use crate::gp::{OPTUNA_CANDIDATES, OPTUNA_LOCAL_STARTS, Result};
+use crate::gp::{OPTUNA_CANDIDATES, OPTUNA_LOCAL_STARTS, Result, linalg};
 use atune_core::id::{TrialId, TrialNumber};
 use atune_core::sampler::{Qmc, Sampler};
-use atune_core::seed;
 use atune_core::space::{Distribution, ParamSpec, SpaceSchema};
 use atune_core::study::StudyView;
 use atune_core::trial::TrialMeta;
+use atune_core::{error, seed};
 use rand::RngExt;
 
 /// L-BFGS history size for acquisition maximization.
@@ -626,9 +625,7 @@ pub(crate) fn optuna_candidates(
             let mut point = Vec::with_capacity(dim);
             for spec in &unit_space {
                 let value = sampled.get(spec.name()).ok_or_else(|| {
-                    atune_core::error::Error::Sampler(
-                        "gp Sobol candidate is missing a parameter".into(),
-                    )
+                    error::Error::Sampler("gp Sobol candidate is missing a parameter".into())
                 })?;
                 point.push(spec.distribution().to_unit(value)?);
             }

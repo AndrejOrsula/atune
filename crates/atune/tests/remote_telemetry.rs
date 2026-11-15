@@ -7,15 +7,22 @@
 //! file checks, over a real socket.
 #![cfg(feature = "remote")]
 
-use atune::remote::RemoteStorage;
-use atune::remote::ServeConfig;
-use atune_core::storage::{MemStorage, Storage};
-use atune_core::study::StudyConfig;
+use atune::remote;
+use atune::remote::{RemoteStorage, ServeConfig};
+use atune_core::error;
+use atune_core::pareto::constraint;
+use atune_core::storage::{Cursor, MemStorage, ReserveAndCreateRequest, Storage};
+use atune_core::study::{StudyConfig, StudyReader};
 use atune_core::telemetry::{METRICS_TARGET, Metric};
+use core::fmt;
 use std::collections::BTreeMap;
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
+use std::thread;
 use std::time::Duration;
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Record};
+use tracing::{span, subscriber};
 
 /// One captured metric event, as an exporter would see it: two label strings,
 /// a value, and the operation it belongs to.
@@ -30,18 +37,18 @@ impl Event {
     }
 }
 
-impl tracing::field::Visit for Event {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn core::fmt::Debug) {
+impl Visit for Event {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         self.fields
             .insert(field.name().to_owned(), format!("{value:?}"));
     }
 
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+    fn record_str(&mut self, field: &Field, value: &str) {
         self.fields
             .insert(field.name().to_owned(), value.to_owned());
     }
 
-    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+    fn record_u64(&mut self, field: &Field, value: u64) {
         self.fields
             .insert(field.name().to_owned(), value.to_string());
     }
@@ -67,13 +74,13 @@ impl tracing::Subscriber for Capture {
         metadata.target() == METRICS_TARGET || metadata.target() == "atune::remote"
     }
 
-    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
+    fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
     }
 
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record(&self, _span: &span::Id, _values: &Record<'_>) {}
 
-    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
 
     fn event(&self, event: &tracing::Event<'_>) {
         let mut captured = Event::default();
@@ -85,9 +92,9 @@ impl tracing::Subscriber for Capture {
         }
     }
 
-    fn enter(&self, _span: &tracing::span::Id) {}
+    fn enter(&self, _span: &span::Id) {}
 
-    fn exit(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &span::Id) {}
 }
 
 /// Raises the process-global `tracing` state once, so a *scoped* subscriber can
@@ -122,20 +129,20 @@ fn open_the_global_gates() {
         fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
             true
         }
-        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
+        fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
         }
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn record(&self, _span: &span::Id, _values: &Record<'_>) {}
+        fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
         fn event(&self, _event: &tracing::Event<'_>) {}
-        fn enter(&self, _span: &tracing::span::Id) {}
-        fn exit(&self, _span: &tracing::span::Id) {}
+        fn enter(&self, _span: &span::Id) {}
+        fn exit(&self, _span: &span::Id) {}
     }
-    static ONCE: std::sync::Once = std::sync::Once::new();
+    static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         // Err means the other test won the race and set one first, which is
         // just as good: what matters is that *a* global default exists.
-        let _ = tracing::subscriber::set_global_default(Permissive);
+        let _ = subscriber::set_global_default(Permissive);
     });
 }
 
@@ -148,7 +155,7 @@ fn a_remote_call_emits_a_joinable_queue_time_and_latency() -> Result<(), &'stati
     let capture = Capture::default();
     let seen = capture.clone();
 
-    tracing::subscriber::with_default(capture, || {
+    subscriber::with_default(capture, || {
         let remote = RemoteStorage::try_new_embedded(Arc::new(MemStorage::new()))
             .expect("the embedded server must start");
         let study = remote
@@ -218,7 +225,7 @@ fn a_lifecycle_control_call_emits_joinable_remote_metrics() -> Result<(), &'stat
     let capture = Capture::default();
     let seen = capture.clone();
 
-    tracing::subscriber::with_default(capture, || -> Result<(), &'static str> {
+    subscriber::with_default(capture, || -> Result<(), &'static str> {
         let remote = RemoteStorage::try_new_embedded(Arc::new(MemStorage::new())).unwrap();
         let study = remote
             .create_study(StudyConfig::new("lifecycle-telemetry"))
@@ -227,10 +234,7 @@ fn a_lifecycle_control_call_emits_joinable_remote_metrics() -> Result<(), &'stat
         remote
             .trial_lifecycle()
             .unwrap()
-            .reserve_and_create_if_budget(atune_core::storage::ReserveAndCreateRequest::new(
-                study,
-                Some(1),
-            ))
+            .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(1)))
             .unwrap();
         let events = seen.events()?;
         let lifecycle_events = &events[before..];
@@ -276,7 +280,7 @@ fn a_remote_snapshot_keeps_structural_metric_parity() -> Result<(), &'static str
     let capture = Capture::default();
     let seen = capture.clone();
 
-    tracing::subscriber::with_default(capture, || {
+    subscriber::with_default(capture, || {
         let backend = Arc::new(MemStorage::new());
         let study = backend
             .create_study(StudyConfig::new("remote-snapshot-telemetry"))
@@ -284,7 +288,7 @@ fn a_remote_snapshot_keeps_structural_metric_parity() -> Result<(), &'static str
         backend.create_trial(study, None).unwrap();
         backend.create_trial(study, None).unwrap();
         let remote = Arc::new(RemoteStorage::try_new_embedded(backend).unwrap());
-        atune_core::study::StudyReader::try_new(remote, study).unwrap();
+        StudyReader::try_new(remote, study).unwrap();
     });
 
     let events = seen.events()?;
@@ -321,7 +325,7 @@ fn a_remote_multi_page_snapshot_counts_trials_state_and_pending_outbox_exactly()
     let capture = Capture::default();
     let seen = capture.clone();
 
-    tracing::subscriber::with_default(capture, || {
+    subscriber::with_default(capture, || {
         use atune_core::id::WorkerId;
         use atune_core::pareto::constraint::{CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION};
         use atune_core::storage::{
@@ -340,7 +344,7 @@ fn a_remote_multi_page_snapshot_counts_trials_state_and_pending_outbox_exactly()
         }
         backend
             .put_state(
-                atune_core::pareto::constraint::constraint_scope(study, first.id),
+                constraint::constraint_scope(study, first.id),
                 StateBlob::new(
                     CONSTRAINT_BLOB_KIND,
                     CONSTRAINT_BLOB_VERSION,
@@ -410,7 +414,7 @@ fn an_expired_page_emits_a_distinct_restart_event() -> Result<(), &'static str> 
     let capture = Capture::default();
     let seen = capture.clone();
 
-    tracing::subscriber::with_default(capture, || {
+    subscriber::with_default(capture, || {
         let backend = Arc::new(MemStorage::new());
         let study = backend
             .create_study(StudyConfig::new("page-restart-telemetry"))
@@ -420,19 +424,16 @@ fn an_expired_page_emits_a_distinct_restart_event() -> Result<(), &'static str> 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let config = ServeConfig::new().with_page_session_ttl(Duration::ZERO);
-        let _server =
-            std::thread::spawn(move || atune::remote::serve_with(backend, listener, config));
+        let _server = thread::spawn(move || remote::serve_with(backend, listener, config));
         let remote = RemoteStorage::try_new(addr).unwrap();
-        let first = remote
-            .sync_limited(study, atune_core::storage::Cursor::BEGIN, 1)
-            .unwrap();
+        let first = remote.sync_limited(study, Cursor::BEGIN, 1).unwrap();
         assert!(
             first.more,
             "the first page must retain an expiring continuation"
         );
         let result = remote.sync_limited(study, first.cursor, 1);
         assert!(
-            matches!(result, Err(atune_core::error::Error::Storage(message)) if message.contains("page session"))
+            matches!(result, Err(error::Error::Storage(message)) if message.contains("page session"))
         );
     });
 
@@ -478,7 +479,7 @@ fn the_same_calls_behave_identically_with_no_subscriber_installed() -> Result<()
     let observed = {
         let capture = Capture::default();
         let seen = capture.clone();
-        let trials = tracing::subscriber::with_default(capture, || -> Result<_, &'static str> {
+        let trials = subscriber::with_default(capture, || -> Result<_, &'static str> {
             let remote = RemoteStorage::try_new_embedded(Arc::new(MemStorage::new())).unwrap();
             let study = remote
                 .create_study(StudyConfig::new("equivalence"))

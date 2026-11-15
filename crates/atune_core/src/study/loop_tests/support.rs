@@ -5,20 +5,37 @@ use crate::objective::{Outcome, TrialCtx};
 use crate::sampler::{Random, Sampler};
 use crate::scheduler::{Command, Decision, Scheduler};
 use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
+#[cfg(feature = "system")]
+use crate::storage::FinalizationToken;
+#[cfg(feature = "system")]
+use crate::storage::SnapshotRequest;
+#[cfg(feature = "system")]
+use crate::storage::StorageSnapshot;
 use crate::storage::{
     AbandonRequest, ClaimRequest, Cursor, FailStaleRequest, FencedMutationRequest,
     LeaseObservation, MemStorage, RenewRequest, ReservationOutcome, ReserveAndCreateRequest, Scope,
     StateBlob, Storage, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
 };
+#[cfg(feature = "system")]
+use crate::study::lineage;
 use crate::study::{Study, StudyConfig, StudyView};
 use crate::trial::{FrozenTrial, TrialDelta, TrialMeta, TrialRecord, TrialState, TrialTemplate};
+#[cfg(feature = "system")]
+use core::cell::Cell;
+use core::f64::consts;
+#[cfg(feature = "system")]
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 #[cfg(feature = "system")]
 use std::collections::VecDeque;
 use std::sync::Arc;
 #[cfg(feature = "system")]
+use std::sync::Condvar;
+#[cfg(feature = "system")]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+#[cfg(feature = "system")]
+use std::time;
 
 // ---------------------------------------------------------------- fixtures
 
@@ -36,10 +53,7 @@ pub(super) fn rastrigin(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
     let mut total = 0.0;
     for name in ["x0", "x1"] {
         let x = ctx.suggest_f64(name, -5.12..=5.12, Scale::Linear)?;
-        total += 10.0f64.mul_add(
-            1.0,
-            x.mul_add(x, -(10.0 * (2.0 * core::f64::consts::PI * x).cos())),
-        );
+        total += 10.0f64.mul_add(1.0, x.mul_add(x, -(10.0 * (2.0 * consts::PI * x).cos())));
     }
     Ok(total.into())
 }
@@ -373,9 +387,13 @@ pub(super) const FAULT_SAMPLE_RELATIVE: u8 = 5;
 /// fenced-mutation and both terminal-commit hooks.
 macro_rules! lifecycle_proxy {
     (
-        $ty:ty,
-        reserve |$reserve_self:ident, $reserve_request:ident| $reserve_body:block,
-        claim |$claim_self:ident, $claim_request:ident| $claim_body:block $(,)?
+        $ty:ty,reserve |
+        $reserve_self:ident,
+        $reserve_request:ident |
+        $reserve_body:block,claim |
+        $claim_self:ident,
+        $claim_request:ident |
+        $claim_body:block $(,)?
     ) => {
         lifecycle_proxy!(
             $ty,
@@ -415,18 +433,44 @@ macro_rules! lifecycle_proxy {
         );
     };
     (
-        $ty:ty,
-        reserve |$reserve_self:ident, $reserve_request:ident| $reserve_body:block,
-        claim |$claim_self:ident, $claim_request:ident| $claim_body:block,
-        observe |$observe_self:ident, $observe_trial:ident| $observe_body:block,
-        renew |$renew_self:ident, $renew_request:ident| $renew_body:block,
-        renew_batch |$batch_self:ident, $batch_requests:ident| $batch_body:block,
-        terminal_owned |$terminal_self:ident, $terminal_owner:ident, $terminal_request:ident, $terminal_intent:ident| $terminal_body:block,
-        acquire |$acquire_self:ident, $acquire_request:ident| $acquire_body:block,
-        release |$release_self:ident, $release_token:ident| $release_body:block,
-        fenced |$fenced_self:ident, $fenced_request:ident| $fenced_body:block,
-        fenced_owned |$owned_self:ident, $owned_owner:ident, $owned_request:ident| $owned_body:block,
-        terminal |$free_self:ident, $free_request:ident, $free_intent:ident| $free_body:block $(,)?
+        $ty:ty,reserve |
+        $reserve_self:ident,
+        $reserve_request:ident |
+        $reserve_body:block,claim |
+        $claim_self:ident,
+        $claim_request:ident |
+        $claim_body:block,observe |
+        $observe_self:ident,
+        $observe_trial:ident |
+        $observe_body:block,renew |
+        $renew_self:ident,
+        $renew_request:ident |
+        $renew_body:block,renew_batch |
+        $batch_self:ident,
+        $batch_requests:ident |
+        $batch_body:block,terminal_owned |
+        $terminal_self:ident,
+        $terminal_owner:ident,
+        $terminal_request:ident,
+        $terminal_intent:ident |
+        $terminal_body:block,acquire |
+        $acquire_self:ident,
+        $acquire_request:ident |
+        $acquire_body:block,release |
+        $release_self:ident,
+        $release_token:ident |
+        $release_body:block,fenced |
+        $fenced_self:ident,
+        $fenced_request:ident |
+        $fenced_body:block,fenced_owned |
+        $owned_self:ident,
+        $owned_owner:ident,
+        $owned_request:ident |
+        $owned_body:block,terminal |
+        $free_self:ident,
+        $free_request:ident,
+        $free_intent:ident |
+        $free_body:block $(,)?
     ) => {
         impl TrialLifecycleStorage for $ty {
             fn reserve_and_create_if_budget(
@@ -1061,7 +1105,7 @@ pub(super) struct LeaseHooks {
     /// Renewal progress, guarded for [`LeaseHooks::wait_until`].
     pub(super) progress: Mutex<LeaseProgress>,
     /// Signalled on every change of `progress`.
-    changed: std::sync::Condvar,
+    changed: Condvar,
 }
 
 /// What the renewer did, as seen by [`HookedStorage`].
@@ -1088,12 +1132,12 @@ pub(super) struct LeaseProgress {
 thread_local! {
     /// Installed on a renewer thread by its first `renew`; dropped (and so
     /// reporting the exit) when that thread ends, before its join returns.
-    static RENEWER_EXIT: std::cell::RefCell<Option<RenewerExit>> =
-        const { std::cell::RefCell::new(None) };
+    static RENEWER_EXIT: RefCell<Option<RenewerExit>> =
+        const { RefCell::new(None) };
     /// Set on a thread while its `renew_batch` renews request by request.
-    static IN_RENEW_BATCH: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static IN_RENEW_BATCH: Cell<bool> = const { Cell::new(false) };
     /// Armed on the claiming thread by `hide_lifecycle_after_claim`.
-    static HIDE_LIFECYCLE_ONCE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static HIDE_LIFECYCLE_ONCE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Consumes one pending injection from `counter`; `true` when one was left.
@@ -1136,7 +1180,7 @@ impl Drop for RenewerExit {
 #[cfg(feature = "system")]
 impl LeaseHooks {
     /// Diagnostic bound for a hung test, never a pass condition.
-    const DIAGNOSTIC: std::time::Duration = std::time::Duration::from_mins(2);
+    const DIAGNOSTIC: time::Duration = time::Duration::from_mins(2);
 
     pub(super) fn update(&self, change: impl FnOnce(&mut LeaseProgress)) {
         let mut progress = self.progress.lock().expect("lease progress mutex poisoned");
@@ -1250,7 +1294,7 @@ impl Storage for HookedStorage {
     fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
         if let Scope::Named(_, name) = &scope
             && name
-                .strip_prefix(crate::study::lineage::LINEAGE_BLOB_KIND)
+                .strip_prefix(lineage::LINEAGE_BLOB_KIND)
                 .is_some_and(|rest| rest.starts_with('.'))
             && take_one(&self.hooks.lineage_read_failures)
         {
@@ -1259,10 +1303,7 @@ impl Storage for HookedStorage {
         self.inner.get_state(scope)
     }
 
-    fn read_snapshot(
-        &self,
-        request: &crate::storage::SnapshotRequest,
-    ) -> Result<crate::storage::StorageSnapshot> {
+    fn read_snapshot(&self, request: &SnapshotRequest) -> Result<StorageSnapshot> {
         self.hooks.snapshots.fetch_add(1, Ordering::SeqCst);
         if take_one(&self.hooks.snapshot_failures) {
             return Err(Error::Storage("injected snapshot failure".into()));
@@ -1356,7 +1397,7 @@ lifecycle_proxy!(
             ));
         }
         let owner = if take_one(&this.hooks.stale_finalization_owners) {
-            crate::storage::FinalizationToken::new(owner.study(), owner.fence().wrapping_add(1))
+            FinalizationToken::new(owner.study(), owner.fence().wrapping_add(1))
         } else {
             owner
         };

@@ -7,10 +7,11 @@ use atune_bench::nsga2_bench::MoProblem;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Instant;
+use std::{env, fs};
 
 /// Parses, runs, prints, and writes the report.
 pub(super) fn run() -> Result<(), String> {
-    let Some(config) = cli::parse(std::env::args().skip(1))? else {
+    let Some(config) = cli::parse(env::args().skip(1))? else {
         println!("{USAGE}");
         return Ok(());
     };
@@ -67,7 +68,7 @@ pub(super) fn run() -> Result<(), String> {
             "cells": cells.iter().map(|cell| cell.to_json(&config)).collect::<Vec<_>>(),
         });
         let text = serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?;
-        std::fs::write(path, text + "\n").map_err(|err| format!("writing {path}: {err}"))?;
+        fs::write(path, text + "\n").map_err(|err| format!("writing {path}: {err}"))?;
         println!("wrote {path}");
     }
     Ok(())

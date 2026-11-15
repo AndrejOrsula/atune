@@ -3,9 +3,10 @@
 
 use super::TrialCtx;
 use crate::error::{Error, Result};
+use crate::sampler::Sampler;
 use crate::space::{Distribution, Open, ParamValue, Scale};
 use crate::storage::{FencedMutation, ParamWrite};
-use crate::study::space_policy;
+use crate::study::{runtime, space_policy};
 use core::ops::RangeInclusive;
 
 /// Who supplied the range a suggest resolves under — the closed-suggest
@@ -470,7 +471,7 @@ impl TrialCtx<'_> {
 
         // 3. A single-valued support is assigned, never sampled.
         if dist.is_single_valued() {
-            let value = crate::study::runtime::sole_value(dist)?;
+            let value = runtime::sole_value(dist)?;
             let persisted = self.run.space.distribution(name) == Some(dist)
                 && self.run.relative.get(name) == Some(&value);
             return Ok((value, persisted));
@@ -515,13 +516,7 @@ impl TrialCtx<'_> {
         // 5. Anything the relative space did not cover.
         let sampler = self.run.sampler;
         let value = self.run.seam_call(|| {
-            crate::sampler::Sampler::sample_independent(
-                sampler,
-                &self.run.view,
-                &self.meta,
-                name,
-                dist,
-            )
+            Sampler::sample_independent(sampler, &self.run.view, &self.meta, name, dist)
         })?;
         if !dist.contains(&value) {
             return Err(Error::Sampler(format!(
@@ -552,6 +547,7 @@ mod tests {
     use crate::sampler::Random;
     use crate::space::Distribution;
     use crate::study::{Budget, Study, StudyConfig};
+    use std::iter::empty;
     use std::sync::Arc;
 
     fn study() -> Study {
@@ -605,7 +601,7 @@ mod tests {
         let study = study();
         let mut ctx = study.ask().unwrap().unwrap();
         assert!(matches!(
-            ctx.suggest_cat("empty", std::iter::empty::<&str>()),
+            ctx.suggest_cat("empty", empty::<&str>()),
             Err(Error::InvalidSpace(_))
         ));
         assert!(matches!(

@@ -4,11 +4,13 @@ use super::{CachedView, Study};
 use crate::checkpoint::{CHECKPOINT_STATE, TrialCheckpoints};
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId};
+use crate::pareto;
 use crate::pareto::constraint::{CONSTRAINT_STATE, TrialConstraints};
 use crate::storage::Storage;
-use crate::study::{StudySnapshot, StudyView};
+use crate::study::{LineageEntry, Recipe, ResourceLedger, StopHandle, StudySnapshot, StudyView};
 use crate::trial::{FrozenTrial, TrialDelta, TrialState};
 use std::collections::BTreeMap;
+use std::sync::MutexGuard;
 
 impl Study {
     /// A fresh snapshot of the study.
@@ -85,7 +87,7 @@ impl Study {
     /// monitoring thread can stop the search while
     /// [`optimize`](Study::optimize) runs.
     #[must_use]
-    pub fn stop_handle(&self) -> crate::study::StopHandle {
+    pub fn stop_handle(&self) -> StopHandle {
         self.stop.clone()
     }
 
@@ -100,8 +102,7 @@ impl Study {
         };
         let snapshot = self.snapshot()?;
         Ok(snapshot.best_trial().is_some_and(|best| {
-            best.declared_constraints()
-                .is_none_or(crate::pareto::is_feasible)
+            best.declared_constraints().is_none_or(pareto::is_feasible)
                 && best
                     .single_objective_value()
                     .is_some_and(|value| !value.is_nan() && !direction.is_better(target, value))
@@ -308,7 +309,7 @@ impl Study {
     /// # Errors
     ///
     /// As [`snapshot`](Study::snapshot).
-    pub fn lineage(&self) -> Result<Vec<crate::study::LineageEntry>> {
+    pub fn lineage(&self) -> Result<Vec<LineageEntry>> {
         Ok(self.snapshot()?.lineage())
     }
 
@@ -330,7 +331,7 @@ impl Study {
     /// `atune.lineage` record (written before the record existed) or names a
     /// donor the study does not contain — nothing is inferred from reports;
     /// otherwise as [`snapshot`](Study::snapshot).
-    pub fn recipe(&self, leaf: TrialId) -> Result<crate::study::Recipe> {
+    pub fn recipe(&self, leaf: TrialId) -> Result<Recipe> {
         self.snapshot()?.recipe(leaf)
     }
 
@@ -343,12 +344,12 @@ impl Study {
     /// # Errors
     ///
     /// As [`snapshot`](Study::snapshot).
-    pub fn resource_ledger(&self) -> Result<crate::study::ResourceLedger> {
+    pub fn resource_ledger(&self) -> Result<ResourceLedger> {
         Ok(self.snapshot()?.resource_ledger())
     }
 
     /// Locks the view, reporting poisoning as a storage fault.
-    pub(super) fn lock_view(&self) -> Result<std::sync::MutexGuard<'_, CachedView>> {
+    pub(super) fn lock_view(&self) -> Result<MutexGuard<'_, CachedView>> {
         self.view
             .lock()
             .map_err(|_| Error::Storage("the study view lock is poisoned".into()))

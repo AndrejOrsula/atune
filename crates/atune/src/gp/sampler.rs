@@ -1,6 +1,7 @@
 //! GP-EI's scalar sampling path and training-data collection.
 
 use super::{DEPTH_CONSTRAINTS, Gp, GpEi, HyperFit, MAX_TRAIN, Result};
+use crate::sampler_utils;
 use atune_core::sampler::{Sampler, SamplerState};
 use atune_core::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use atune_core::study::StudyView;
@@ -87,14 +88,14 @@ impl Sampler for GpEi {
         // Expected Improvement is a scalar acquisition: a multi-objective study
         // is not modeled, and falls back to the space-filling draw.
         let [direction] = study.directions() else {
-            return crate::sampler_utils::warmup_draw(study, trial, space);
+            return sampler_utils::warmup_draw(study, trial, space);
         };
         let direction = *direction;
         let dim = space.len();
 
         let (inputs, targets) = training_data(study, space);
         if inputs.len() < self.warmup(dim).max(2) {
-            return crate::sampler_utils::warmup_draw(study, trial, space);
+            return sampler_utils::warmup_draw(study, trial, space);
         }
 
         let fit = match self.config.hyper_fit {
@@ -105,7 +106,7 @@ impl Sampler for GpEi {
         };
         let Ok(gp) = fit else {
             // A pathological covariance: fall back rather than fail the trial.
-            return crate::sampler_utils::warmup_draw(study, trial, space);
+            return sampler_utils::warmup_draw(study, trial, space);
         };
 
         let winner = self.maximize_acquisition(&gp, dim, direction, trial.sampler_seed);
@@ -131,7 +132,7 @@ impl Sampler for GpEi {
         name: &str,
         dist: &Distribution,
     ) -> Result<ParamValue> {
-        crate::sampler_utils::sample_independent(trial, name, dist)
+        sampler_utils::sample_independent(trial, name, dist)
     }
 
     /// A no-op: GP-EI recomputes the whole model from the [`StudyView`] each

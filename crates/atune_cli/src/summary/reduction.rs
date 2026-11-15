@@ -11,6 +11,13 @@ use crate::common::CliResult;
 
 use super::growth;
 use super::study_summary::{StateCounts, StudySummary};
+#[cfg(test)]
+use atune::id::StudyId;
+#[cfg(test)]
+use atune::id::TrialId;
+#[cfg(test)]
+use atune::id::TrialNumber;
+use atune::pareto;
 
 impl StateCounts {
     /// Tallies the states of every trial in the view.
@@ -87,7 +94,7 @@ impl StudySummary {
         trials.sort_by_key(|trial| trial.number.get());
 
         let counts = StateCounts::tally(trials.iter());
-        let history = view
+        let history: Vec<(u64, f64)> = view
             .incumbent_curve()
             .into_iter()
             .map(|point| (point.number.get(), point.best))
@@ -130,7 +137,7 @@ impl StudySummary {
             && !self.pareto_front.iter().any(|trial| {
                 trial
                     .declared_constraints()
-                    .is_some_and(atune::pareto::is_feasible)
+                    .is_some_and(pareto::is_feasible)
             })
     }
 
@@ -193,7 +200,7 @@ pub(crate) fn constrained_fixture() -> StudySummary {
         .with_seed(17)
         .with_directions([Direction::Minimize])
         .expect("one direction is valid");
-    let study = atune::id::StudyId::new(0);
+    let study = StudyId::new(0);
     let mut view = StudyView::new(study, vec![Direction::Minimize], None);
     for (number, value, constraints) in [
         (0, 0.0, vec![5.0]),
@@ -201,12 +208,8 @@ pub(crate) fn constrained_fixture() -> StudySummary {
         (2, -100.0, Vec::new()),
         (3, -50.0, vec![1.0]),
     ] {
-        let mut trial = FrozenTrial::new(
-            atune::id::TrialId::new(number + 1),
-            atune::id::TrialNumber::new(number),
-            study,
-            0,
-        );
+        let mut trial =
+            FrozenTrial::new(TrialId::new(number + 1), TrialNumber::new(number), study, 0);
         trial.state = TrialState::Complete;
         trial.values = Some(vec![value]);
         trial.constraints = constraints;

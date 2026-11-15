@@ -30,7 +30,7 @@
 //! either side is not a number, because a categorical parameter's value is a
 //! label.
 
-use crate::error::{Error, Result};
+use crate::error::{Error, ParityMismatch, Result};
 
 /// The header every block opens with, version included.
 pub const HEADER: &str = "atune-parity/1";
@@ -416,7 +416,7 @@ fn mismatch(
     right_value: String,
     hint: &str,
 ) -> Error {
-    Error::Parity(Box::new(crate::error::ParityMismatch {
+    Error::Parity(Box::new(ParityMismatch {
         pair: pair.to_owned(),
         key: key.to_owned(),
         left_label: left.label.clone(),

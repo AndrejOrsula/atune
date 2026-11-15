@@ -1,6 +1,7 @@
 use super::super::{Command, Decision, Scheduler, SchedulerState};
 use super::pow3;
 use crate::direction::Direction;
+use crate::error;
 use crate::error::Result;
 use crate::id::TrialId;
 use crate::scheduler::rung;
@@ -8,8 +9,12 @@ use crate::storage::StateBlob;
 use crate::trial::{FrozenTrial, TrialMeta, TrialState};
 use crate::view::StudyView;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
+#[cfg(test)]
+use std::thread;
 
 /// The default minimum number of curve points before a trial can be modelled.
 ///
@@ -58,12 +63,12 @@ impl CurveStore {
     fn validate_restored_state(&self) -> Result<()> {
         for (&trial, curve) in &self.curves {
             if curve.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
-                return Err(crate::error::Error::Storage(format!(
+                return Err(error::Error::Storage(format!(
                     "FreezeThaw state: trial {trial} curve steps are not strictly increasing"
                 )));
             }
             if curve.iter().any(|(_, value)| !value.is_finite()) {
-                return Err(crate::error::Error::Storage(format!(
+                return Err(error::Error::Storage(format!(
                     "FreezeThaw state: trial {trial} curve contains a non-finite value"
                 )));
             }
@@ -117,8 +122,8 @@ type FitCache = BTreeMap<u64, FitEntry>;
 #[cfg(test)]
 std::thread_local! {
     /// This thread's competitor-fit lookups as `(reused, refitted)`.
-    static COMPETITOR_FITS: std::cell::Cell<(usize, usize)> =
-        const { std::cell::Cell::new((0, 0)) };
+    static COMPETITOR_FITS: Cell<(usize, usize)> =
+        const { Cell::new((0, 0)) };
 }
 
 /// This thread's competitor-fit lookups since the last call, as
@@ -140,7 +145,7 @@ impl FreezeThaw {
     /// exactly as a [`Pbt`](super::super::Pbt) interval of zero does.
     pub fn try_new(interval: u64) -> Result<Self> {
         if interval == 0 {
-            return Err(crate::error::Error::InvalidSpace(
+            return Err(error::Error::InvalidSpace(
                 "a FreezeThaw interval must be >= 1: an interval of 0 would decide before a trial \
                  has trained"
                     .into(),
@@ -218,16 +223,16 @@ impl FreezeThaw {
 
     /// Locks the curve store.
     pub(super) fn lock(&self) -> Result<MutexGuard<'_, CurveStore>> {
-        self.store.lock().map_err(|_| {
-            crate::error::Error::Scheduler("FreezeThaw curve store mutex is poisoned".into())
-        })
+        self.store
+            .lock()
+            .map_err(|_| error::Error::Scheduler("FreezeThaw curve store mutex is poisoned".into()))
     }
 
     /// Locks the competitor fit cache.
     fn lock_fit_cache(&self) -> Result<MutexGuard<'_, FitCache>> {
-        self.fit_cache.lock().map_err(|_| {
-            crate::error::Error::Scheduler("FreezeThaw fit cache mutex is poisoned".into())
-        })
+        self.fit_cache
+            .lock()
+            .map_err(|_| error::Error::Scheduler("FreezeThaw fit cache mutex is poisoned".into()))
     }
 
     /// The cached fit for competitor `trial`, if one is cached.
@@ -238,7 +243,7 @@ impl FreezeThaw {
 
     #[cfg(test)]
     pub(super) fn poison_store_for_test(&self) {
-        std::thread::scope(|scope| {
+        thread::scope(|scope| {
             let handle = scope.spawn(|| {
                 let _guard = self.store.lock().unwrap();
                 panic!("poison FreezeThaw curve store for regression coverage");
@@ -417,10 +422,10 @@ impl FreezeThaw {
         // reporter is not in it). The reporter is added in explicitly, exactly as
         // ASHA adds its own value to the rung's occupants.
         let mut asymptotes: Vec<f64> = Vec::new();
-        for trial in view
+        let competing_trials = view
             .all()
-            .filter(|trial| trial.id != reporter && rung::occupies_population(trial.state))
-        {
+            .filter(|trial| trial.id != reporter && rung::occupies_population(trial.state));
+        for trial in competing_trials {
             if let Some((asymptote, _)) = self.cached_asymptote(trial, direction)? {
                 asymptotes.push(asymptote);
             }
@@ -454,7 +459,8 @@ impl FreezeThaw {
         // ties by the lower trial id so the choice never depends on iteration
         // quirks.
         let mut best: Option<(f64, TrialId)> = None;
-        for trial in view.all().filter(|trial| trial.state == TrialState::Paused) {
+        let paused_trials = view.all().filter(|trial| trial.state == TrialState::Paused);
+        for trial in paused_trials {
             let curve = curve_from_intermediates(trial, self.obj);
             if let Some((asymptote, sigma)) = self.rising_asymptote(&curve, direction) {
                 let score = asymptote + self.kappa * sigma;
@@ -531,7 +537,7 @@ impl Scheduler for FreezeThaw {
         values: &[f64],
     ) -> Result<Decision> {
         if self.obj >= study.directions().len() {
-            return Err(crate::error::Error::InvalidSpace(format!(
+            return Err(error::Error::InvalidSpace(format!(
                 "FreezeThaw objective index {} is outside the study's {} objective(s)",
                 self.obj,
                 study.directions().len()

@@ -15,11 +15,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::study::StudyEvent;
+use crate::telemetry::tests;
+use std::cell::RefCell;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{OnceLock, Weak};
+use std::{fmt, thread, time};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Record};
+use tracing::subscriber::Interest;
+use tracing::{span, subscriber};
 
 /// Diagnostic bound for a hung gate, never a pass condition.
-const DIAGNOSTIC: std::time::Duration = std::time::Duration::from_mins(2);
+const DIAGNOSTIC: time::Duration = time::Duration::from_mins(2);
 
 /// The scheduler side of a two-way rendezvous: a held call announces itself,
 /// then waits for the test to release it.
@@ -187,7 +194,7 @@ fn a_pause_commits_state_free_while_another_worker_holds_a_seam() {
     let mut holder = study.ask().unwrap().unwrap();
     assert_eq!(holder.meta().number.get(), 1);
 
-    std::thread::scope(|scope| {
+    thread::scope(|scope| {
         let held = scope.spawn(move || {
             holder.report(0, &[1.0])?;
             study.tell(holder, 1.0.into())
@@ -231,7 +238,7 @@ fn an_owned_finalize_commits_state_free_while_another_worker_holds_a_seam() {
     drop(handed);
     let mut holder = study.ask().unwrap().unwrap();
 
-    std::thread::scope(|scope| {
+    thread::scope(|scope| {
         let held = scope.spawn(move || {
             holder.report(0, &[1.0])?;
             study.tell(holder, 1.0.into())
@@ -395,10 +402,10 @@ struct StudyEvents {
 #[derive(Debug, Default)]
 struct EventName(String);
 
-impl tracing::field::Visit for EventName {
-    fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+impl Visit for EventName {
+    fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
 
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+    fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "event" {
             value.clone_into(&mut self.0);
         }
@@ -406,14 +413,11 @@ impl tracing::field::Visit for EventName {
 }
 
 impl tracing::Subscriber for StudyEvents {
-    fn register_callsite(
-        &self,
-        metadata: &'static tracing::Metadata<'static>,
-    ) -> tracing::subscriber::Interest {
+    fn register_callsite(&self, metadata: &'static tracing::Metadata<'static>) -> Interest {
         if self.enabled(metadata) {
-            tracing::subscriber::Interest::sometimes()
+            Interest::sometimes()
         } else {
-            tracing::subscriber::Interest::never()
+            Interest::never()
         }
     }
 
@@ -421,13 +425,13 @@ impl tracing::Subscriber for StudyEvents {
         metadata.target() == "atune_core::study"
     }
 
-    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
+    fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
     }
 
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record(&self, _span: &span::Id, _values: &Record<'_>) {}
 
-    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
 
     fn event(&self, event: &tracing::Event<'_>) {
         let mut name = EventName::default();
@@ -438,9 +442,9 @@ impl tracing::Subscriber for StudyEvents {
             .push(name.0);
     }
 
-    fn enter(&self, _span: &tracing::span::Id) {}
+    fn enter(&self, _span: &span::Id) {}
 
-    fn exit(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &span::Id) {}
 }
 
 /// a report from another thread while the finalizer is held inside a
@@ -458,21 +462,21 @@ fn a_report_overlapping_a_callback_waits_and_keeps_its_decision() {
     let study = &study;
     let finishing = study.ask().unwrap().unwrap();
     let mut reporting = study.ask().unwrap().unwrap();
-    crate::telemetry::tests::open_global_gates();
+    tests::open_global_gates();
     let capture = StudyEvents::default();
     let seen = Arc::clone(&capture.seen);
 
-    std::thread::scope(|scope| {
+    thread::scope(|scope| {
         let finisher = scope.spawn(move || study.tell(finishing, 0.0.into()));
         // The finalizer is now inside `on_trial_end`, a user callback.
         handle.wait_entered();
         // Held past the 100 ms test bound removed, so the report below
         // overlaps the callback; the delay is never a pass condition.
         let releaser = scope.spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            thread::sleep(time::Duration::from_millis(300));
             handle.release();
         });
-        let reported = tracing::subscriber::with_default(capture, || reporting.report(0, &[1.0]));
+        let reported = subscriber::with_default(capture, || reporting.report(0, &[1.0]));
         releaser.join().unwrap();
         finisher.join().unwrap().unwrap();
         let error = reported.expect_err("the waiting report gets its prune");
@@ -497,8 +501,8 @@ fn a_report_overlapping_a_callback_waits_and_keeps_its_decision() {
 static IN_CALLBACK_STUDY: OnceLock<(Arc<MemStorage>, Study)> = OnceLock::new();
 
 thread_local! {
-    static IN_CALLBACK: std::cell::RefCell<Option<TrialCtx<'static>>> =
-        const { std::cell::RefCell::new(None) };
+    static IN_CALLBACK: RefCell<Option<TrialCtx<'static>>> =
+        const { RefCell::new(None) };
 }
 
 /// A scheduler that prunes every report it sees and, inside its terminal
@@ -555,11 +559,11 @@ fn a_report_from_inside_a_callback_is_dropped_and_warned() {
     let finishing = study.ask().unwrap().unwrap();
     let reporting = study.ask().unwrap().unwrap();
     IN_CALLBACK.with_borrow_mut(|parked| *parked = Some(reporting));
-    crate::telemetry::tests::open_global_gates();
+    tests::open_global_gates();
     let capture = StudyEvents::default();
     let seen = Arc::clone(&capture.seen);
 
-    tracing::subscriber::with_default(capture, || study.tell(finishing, 0.0.into())).unwrap();
+    subscriber::with_default(capture, || study.tell(finishing, 0.0.into())).unwrap();
 
     let reporting = IN_CALLBACK
         .with_borrow_mut(Option::take)

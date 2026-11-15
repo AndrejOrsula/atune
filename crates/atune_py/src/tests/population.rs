@@ -3,6 +3,10 @@
 use pyo3::prelude::*;
 
 use super::support;
+use crate::dto;
+use atune_facade::pb2::Best;
+use atune_facade::space::{Assignment, SpaceSchema};
+use std::ffi::CStr;
 
 #[test]
 fn population_bindings_validate_construction_and_restore() {
@@ -87,7 +91,7 @@ atune.pb2.Ipbt(space, 4, 20, 2, direction='minimize', oversample=1,
 }
 
 /// Assert Python scalars keep the Rust assignment's exact float bits/int values.
-fn assert_population_params(params: &Bound<'_, PyAny>, expected: &atune_facade::space::Assignment) {
+fn assert_population_params(params: &Bound<'_, PyAny>, expected: &Assignment) {
     use atune_facade::space::ParamValue;
     assert_eq!(params.len().unwrap(), expected.len());
     for (name, value) in expected {
@@ -102,7 +106,7 @@ fn assert_population_params(params: &Bound<'_, PyAny>, expected: &atune_facade::
     }
 }
 
-fn population_test_space() -> atune_facade::space::SpaceSchema {
+fn population_test_space() -> SpaceSchema {
     use atune_facade::space::{Distribution, ParamSpec, Scale, SpaceSchema};
     SpaceSchema::try_new(vec![
         ParamSpec::try_new(
@@ -119,7 +123,7 @@ fn population_test_space() -> atune_facade::space::SpaceSchema {
     .unwrap()
 }
 
-const INRUN_PYTHON_LOOP: &std::ffi::CStr = c"
+const INRUN_PYTHON_LOOP: &CStr = c"
 import atune
 import atune.pb2
 space = {'x': {'kind': 'float', 'low': 0.01, 'high': 1.0, 'log': True},
@@ -224,7 +228,7 @@ fn inrun_python_loop_matches_rust_and_snapshot_continuation() {
     });
 }
 
-const IPBT_PYTHON_LOOP: &std::ffi::CStr = c"
+const IPBT_PYTHON_LOOP: &CStr = c"
 import atune
 import atune.pb2
 space = {'x': {'kind': 'float', 'low': 0.01, 'high': 1.0, 'log': True},
@@ -304,7 +308,7 @@ fn ipbt_python_loop_applies_actions_matches_rust_and_restores() {
         let mut index = 0;
         while let Some(interval) = rust.round() {
             let row = trace.get_item(index).unwrap();
-            let actual_interval = crate::dto::json_from_py(&row.get_item(0).unwrap()).unwrap();
+            let actual_interval = dto::json_from_py(&row.get_item(0).unwrap()).unwrap();
             assert_eq!(
                 actual_interval,
                 json!({"slots": interval.slots, "step": interval.step, "evaluate_start": interval.evaluate_start})
@@ -325,7 +329,7 @@ fn ipbt_python_loop_applies_actions_matches_rust_and_restores() {
                 _ => panic!("unsupported IPBT action in parity fixture: {action:?}"),
             }).collect();
             assert_eq!(
-                crate::dto::json_from_py(&row.get_item(1).unwrap()).unwrap(),
+                dto::json_from_py(&row.get_item(1).unwrap()).unwrap(),
                 json!(expected)
             );
             for slot in 0..rust.slots() {
@@ -339,16 +343,16 @@ fn ipbt_python_loop_applies_actions_matches_rust_and_restores() {
                 serde_json::to_vec(&rust.snapshot().unwrap()).unwrap()
             );
             let expected_best = match rust.best().unwrap() {
-                atune_facade::pb2::Best::Member { slot, fitness } => {
+                Best::Member { slot, fitness } => {
                     json!({"kind": "member", "slot": slot, "fitness": fitness})
                 }
-                atune_facade::pb2::Best::Archived { restart, fitness } => {
+                Best::Archived { restart, fitness } => {
                     json!({"kind": "archived", "restart": restart, "fitness": fitness})
                 }
                 other => panic!("unsupported IPBT best checkpoint in parity fixture: {other:?}"),
             };
             assert_eq!(
-                crate::dto::json_from_py(&row.get_item(4).unwrap()).unwrap(),
+                dto::json_from_py(&row.get_item(4).unwrap()).unwrap(),
                 expected_best
             );
             index += 1;

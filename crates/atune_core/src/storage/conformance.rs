@@ -145,8 +145,9 @@ pub use studies::{
 pub use sync::{
     check_refused_writes_leave_sync_at_the_head, check_sync_at_head_is_empty_and_idempotent,
     check_sync_coalesces_latest_snapshot_per_changed_trial,
-    check_sync_limited_pages_fold_to_one_full_sync, check_sync_returns_deltas_after_the_cursor,
-    check_sync_survives_interleaved_writers, check_sync_tolerates_a_cursor_from_the_future,
+    check_sync_head_is_the_full_sync_cursor, check_sync_limited_pages_fold_to_one_full_sync,
+    check_sync_returns_deltas_after_the_cursor, check_sync_survives_interleaved_writers,
+    check_sync_tolerates_a_cursor_from_the_future,
 };
 pub use trials::{
     check_contiguous_trial_numbers, check_create_trial_honours_the_template,

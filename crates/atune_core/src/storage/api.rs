@@ -10,8 +10,11 @@ use crate::id::{StudyId, TrialId};
 use crate::space::{Distribution, ParamValue};
 use crate::study_data::StudyConfig;
 use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use core::fmt;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 /// A position in a study's change log.
 ///
@@ -50,8 +53,8 @@ impl Cursor {
     }
 }
 
-impl core::fmt::Display for Cursor {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Display for Cursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "cursor@{}", self.0)
     }
 }
@@ -194,7 +197,7 @@ impl StateBlob {
     /// not match `T`.
     pub fn decode<T>(&self) -> Result<T>
     where
-        T: serde::de::DeserializeOwned,
+        T: DeserializeOwned,
     {
         serde_json::from_value(self.data.clone()).map_err(|err| {
             Error::Storage(format!(
@@ -395,7 +398,7 @@ pub trait Storage: Send + Sync {
     /// backend with no local backing files. Paths must be absolute and captured
     /// at opening, not resolved against a later working directory. This
     /// additive capability performs no filesystem operations in the model layer.
-    fn backing_paths(&self) -> Option<Vec<std::path::PathBuf>> {
+    fn backing_paths(&self) -> Option<Vec<PathBuf>> {
         None
     }
 
@@ -865,6 +868,23 @@ pub trait Storage: Send + Sync {
     /// [`Error::NotFound`] if the study does
     /// not exist.
     fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)>;
+
+    /// The study's current head: exactly the cursor a full
+    /// [`sync`](Storage::sync) from [`Cursor::BEGIN`] would return, without
+    /// reading any trial.
+    ///
+    /// A remote server pins it as the read epoch of a paged walk, so
+    /// each page stays one bounded [`sync_limited`](Storage::sync_limited)
+    /// read. The default is correct but reads the whole feed; a backend that
+    /// keeps its study head overrides it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] if the study does
+    /// not exist.
+    fn sync_head(&self, study: StudyId) -> Result<Cursor> {
+        self.sync(study, Cursor::BEGIN).map(|(_, head)| head)
+    }
 
     /// [`sync`](Storage::sync), bounded to at most `max_trials` deltas.
     ///

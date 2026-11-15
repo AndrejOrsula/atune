@@ -13,6 +13,7 @@ use super::importer::{
     IMPORT_LINE_BYTES_RESOURCE, IMPORT_MODEL_ENTRIES_RESOURCE, IMPORT_OPERATIONS_RESOURCE,
     IMPORT_SOURCE_BYTES_RESOURCE, ImportOptions,
 };
+use core::result;
 
 // Quoted sentinels the non-finite sanitizer substitutes for the bare Python
 // JSON tokens, chosen so they cannot collide with real string data.
@@ -237,7 +238,7 @@ impl<'json_bytes> JsonEntryScanner<'json_bytes> {
         }
     }
 
-    pub(super) fn scan(mut self) -> core::result::Result<(), JsonScanError> {
+    pub(super) fn scan(mut self) -> result::Result<(), JsonScanError> {
         loop {
             self.skip_whitespace();
             match self.frames.last().copied() {
@@ -314,7 +315,7 @@ impl<'json_bytes> JsonEntryScanner<'json_bytes> {
         }
     }
 
-    fn start_value(&mut self, count_entry: bool) -> core::result::Result<(), JsonScanError> {
+    fn start_value(&mut self, count_entry: bool) -> result::Result<(), JsonScanError> {
         self.skip_whitespace();
         let byte = self.peek().ok_or(JsonScanError::Malformed)?;
         if count_entry {
@@ -354,7 +355,7 @@ impl<'json_bytes> JsonEntryScanner<'json_bytes> {
         Ok(())
     }
 
-    fn start_object_key(&mut self) -> core::result::Result<(), JsonScanError> {
+    fn start_object_key(&mut self) -> result::Result<(), JsonScanError> {
         if self.peek() != Some(b'"') {
             return Err(JsonScanError::Malformed);
         }
@@ -363,7 +364,7 @@ impl<'json_bytes> JsonEntryScanner<'json_bytes> {
         self.set_object_state(ObjectState::Colon)
     }
 
-    fn complete_value(&mut self) -> core::result::Result<(), JsonScanError> {
+    fn complete_value(&mut self) -> result::Result<(), JsonScanError> {
         match self.frames.last_mut() {
             None => {
                 if self.root_done {
@@ -387,7 +388,7 @@ impl<'json_bytes> JsonEntryScanner<'json_bytes> {
         Ok(())
     }
 
-    fn set_array_state(&mut self, state: ArrayState) -> core::result::Result<(), JsonScanError> {
+    fn set_array_state(&mut self, state: ArrayState) -> result::Result<(), JsonScanError> {
         match self.frames.last_mut() {
             Some(JsonFrame::Array(current)) if *current == ArrayState::CommaOrEnd => {
                 *current = state;
@@ -397,7 +398,7 @@ impl<'json_bytes> JsonEntryScanner<'json_bytes> {
         }
     }
 
-    fn set_object_state(&mut self, state: ObjectState) -> core::result::Result<(), JsonScanError> {
+    fn set_object_state(&mut self, state: ObjectState) -> result::Result<(), JsonScanError> {
         match self.frames.last_mut() {
             Some(JsonFrame::Object(current)) => {
                 *current = state;
@@ -407,7 +408,7 @@ impl<'json_bytes> JsonEntryScanner<'json_bytes> {
         }
     }
 
-    fn push_frame(&mut self, frame: JsonFrame) -> core::result::Result<(), JsonScanError> {
+    fn push_frame(&mut self, frame: JsonFrame) -> result::Result<(), JsonScanError> {
         if self.frames.len() >= JSON_MAX_FRAMES {
             return Err(JsonScanError::Malformed);
         }
@@ -418,7 +419,7 @@ impl<'json_bytes> JsonEntryScanner<'json_bytes> {
         Ok(())
     }
 
-    fn bump_entry(&mut self) -> core::result::Result<(), JsonScanError> {
+    fn bump_entry(&mut self) -> result::Result<(), JsonScanError> {
         let next = self.entries.checked_add(1).ok_or(JsonScanError::Limit)?;
         if next > self.limit {
             return Err(JsonScanError::Limit);
@@ -427,7 +428,7 @@ impl<'json_bytes> JsonEntryScanner<'json_bytes> {
         Ok(())
     }
 
-    fn scan_string(&mut self) -> core::result::Result<(), JsonScanError> {
+    fn scan_string(&mut self) -> result::Result<(), JsonScanError> {
         if !self.take(b'"') {
             return Err(JsonScanError::Malformed);
         }
@@ -448,7 +449,7 @@ impl<'json_bytes> JsonEntryScanner<'json_bytes> {
         Err(JsonScanError::Malformed)
     }
 
-    fn scan_literal(&mut self, literal: &[u8]) -> core::result::Result<(), JsonScanError> {
+    fn scan_literal(&mut self, literal: &[u8]) -> result::Result<(), JsonScanError> {
         let end = self
             .index
             .checked_add(literal.len())

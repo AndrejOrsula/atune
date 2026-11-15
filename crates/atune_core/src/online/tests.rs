@@ -11,6 +11,8 @@
 )]
 
 use super::{Mabc, OnlineTuner, PbtLite};
+use crate::error;
+use crate::storage::StateBlob;
 use crate::study::Direction;
 use rand::RngExt;
 use std::collections::BTreeSet;
@@ -416,14 +418,13 @@ fn restore_refuses_a_mismatched_shape() {
     let _ = pbt.restore(&blob).expect_err("policy mismatch is refused");
 
     // Another producer or schema version is incompatible persisted state.
-    let foreign = crate::storage::StateBlob::new("tpe", blob.version, blob.data.clone());
-    let future =
-        crate::storage::StateBlob::new(blob.kind.clone(), blob.version + 1, blob.data.clone());
+    let foreign = StateBlob::new("tpe", blob.version, blob.data.clone());
+    let future = StateBlob::new(blob.kind.clone(), blob.version + 1, blob.data.clone());
     for wrong in [&foreign, &future] {
         assert!(
             matches!(
                 tuner.restore(wrong),
-                Err(crate::error::Error::Incompatible { ref param, .. }) if param == "online snapshot"
+                Err(error::Error::Incompatible { ref param, .. }) if param == "online snapshot"
             ),
             "wrong kind or version is incompatible"
         );
@@ -451,7 +452,7 @@ fn restore_refuses_a_mismatched_shape() {
     assert!(
         matches!(
             &error,
-            crate::error::Error::Storage(message) if message.contains("candidate values")
+            error::Error::Storage(message) if message.contains("candidate values")
         ),
         "{error}"
     );
@@ -518,7 +519,7 @@ fn restore_rejects_mabc_arms_that_do_not_match_candidates_atomically() {
     let before = restored.snapshot().unwrap();
     assert!(matches!(
         restored.restore(&blob),
-        Err(crate::error::Error::Storage(_))
+        Err(error::Error::Storage(_))
     ));
     assert_eq!(restored.snapshot().unwrap(), before);
 }
@@ -536,7 +537,7 @@ fn restore_rejects_mabc_ring_capacity_mismatch_atomically() {
     let before = restored.snapshot().unwrap();
     assert!(matches!(
         restored.restore(&blob),
-        Err(crate::error::Error::Storage(_))
+        Err(error::Error::Storage(_))
     ));
     assert_eq!(restored.snapshot().unwrap(), before);
 }
@@ -555,7 +556,7 @@ fn restore_rejects_mabc_ring_head_outside_window_atomically() {
     let before = restored.snapshot().unwrap();
     assert!(matches!(
         restored.restore(&blob),
-        Err(crate::error::Error::Storage(_))
+        Err(error::Error::Storage(_))
     ));
     assert_eq!(restored.snapshot().unwrap(), before);
 }
@@ -572,7 +573,7 @@ fn restore_rejects_mabc_ring_arm_out_of_range_atomically() {
     let before = restored.snapshot().unwrap();
     assert!(matches!(
         restored.restore(&blob),
-        Err(crate::error::Error::Storage(_))
+        Err(error::Error::Storage(_))
     ));
     assert_eq!(restored.snapshot().unwrap(), before);
 }
@@ -589,7 +590,7 @@ fn restore_rejects_mabc_arm_counts_that_disagree_with_ring_atomically() {
     let before = restored.snapshot().unwrap();
     assert!(matches!(
         restored.restore(&blob),
-        Err(crate::error::Error::Storage(_))
+        Err(error::Error::Storage(_))
     ));
     assert_eq!(restored.snapshot().unwrap(), before);
 }
@@ -636,7 +637,7 @@ fn restore_rejects_pbt_current_outside_bounds_atomically() {
     let before = restored.snapshot().unwrap();
     assert!(matches!(
         restored.restore(&blob),
-        Err(crate::error::Error::Storage(_))
+        Err(error::Error::Storage(_))
     ));
     assert_eq!(restored.snapshot().unwrap(), before);
 }
@@ -657,7 +658,7 @@ fn restore_rejects_pbt_period_count_at_boundary_atomically() {
     let before = restored.snapshot().unwrap();
     assert!(matches!(
         restored.restore(&blob),
-        Err(crate::error::Error::Storage(_))
+        Err(error::Error::Storage(_))
     ));
     assert_eq!(restored.snapshot().unwrap(), before);
 }
@@ -717,7 +718,7 @@ fn snapshot_refuses_a_non_finite_return_naming_its_pointer() {
         assert!(
             matches!(
                 &error,
-                crate::error::Error::Storage(message) if message
+                error::Error::Storage(message) if message
                     == "state serialization (atune.online, v1): non-finite float at \
                         /engine/Mabc/clusters/0/arms/0/win_sum; persist it through SafeF64"
             ),
@@ -751,7 +752,7 @@ fn snapshot_refuses_a_non_finite_return_naming_its_pointer() {
     assert!(
         matches!(
             &error,
-            crate::error::Error::Storage(message)
+            error::Error::Storage(message)
                 if message.ends_with("non-finite float at /engine/PbtLite/period_sum; persist it through SafeF64")
         ),
         "{error}"

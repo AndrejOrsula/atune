@@ -4,7 +4,8 @@ use super::support;
 use crate::clock::ManualClock;
 use crate::error::{Error, Result};
 use crate::objective::{Outcome, TrialCtx};
-use crate::scheduler::{Command, Decision, Scheduler};
+use crate::scheduler::{Command, Decision, FanReportMode, Scheduler};
+use crate::seed_protocol;
 use crate::seed_protocol::{FAN_BLOB_KIND, FAN_BLOB_VERSION, ReplicateFan, ReplicateResult};
 use crate::storage::{MemStorage, StateBlob, Storage};
 use crate::study::{Budget, Study, StudyConfig, StudyView};
@@ -24,7 +25,7 @@ fn study_reads_a_fan_from_its_independent_typed_scope() {
     let fan = ReplicateFan::new_with_tune(vec![ReplicateResult::new(0, 7, vec![1.0])]);
     storage
         .put_state(
-            crate::seed_protocol::fan_scope(study.id(), trial),
+            seed_protocol::fan_scope(study.id(), trial),
             StateBlob::encode(FAN_BLOB_KIND, FAN_BLOB_VERSION, &fan).unwrap(),
         )
         .unwrap();
@@ -46,8 +47,8 @@ struct FanWatcher {
 }
 
 impl Scheduler for FanWatcher {
-    fn fan_report_mode(&self) -> crate::scheduler::FanReportMode {
-        crate::scheduler::FanReportMode::AlignedAggregate
+    fn fan_report_mode(&self) -> FanReportMode {
+        FanReportMode::AlignedAggregate
     }
 
     fn on_report(
@@ -184,8 +185,8 @@ struct AggregateFanPruner {
 type FanReports = Arc<Mutex<Vec<(u64, Vec<f64>)>>>;
 
 impl Scheduler for AggregateFanPruner {
-    fn fan_report_mode(&self) -> crate::scheduler::FanReportMode {
-        crate::scheduler::FanReportMode::AlignedAggregate
+    fn fan_report_mode(&self) -> FanReportMode {
+        FanReportMode::AlignedAggregate
     }
 
     fn on_report(

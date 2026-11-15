@@ -12,8 +12,9 @@ use super::{
     TerminalRequest, TrialId, TrialNumber, TrialOwnerToken, TrialReservation, TrialState,
     TrialTemplateRepr, WorkerId,
 };
+use crate::storage;
 use crate::storage::lifecycle::{ParamWrite, ReserveAndCreateRequest};
-use crate::storage::{finalization, lifecycle};
+use crate::storage::{FinalizedStateRequest, finalization, lifecycle};
 
 impl JournalState {
     /// The study of a trial that may still be written to.
@@ -753,8 +754,7 @@ impl JournalState {
             .trials
             .get(&effect_key.outbox().trial_id())
             .ok_or_else(|| super::no_trial(effect_key.outbox().trial_id()))?;
-        let next_scope =
-            crate::storage::replacement_scope(source.study, TrialId::new(self.next_trial));
+        let next_scope = storage::replacement_scope(source.study, TrialId::new(self.next_trial));
         let states = self.lifecycle_states([next_scope]);
         let targets = self.lifecycle_effect_targets(&record.intent.effects);
         let plan = {
@@ -804,12 +804,15 @@ impl JournalState {
     /// Plans a terminal trial-scoped finalized-state replacement.
     pub(crate) fn plan_lifecycle_finalized_state(
         &self,
-        request: crate::storage::FinalizedStateRequest,
+        request: FinalizedStateRequest,
     ) -> Result<Op> {
         let states = self.lifecycle_states([request.scope.clone()]);
         let facts = self.lifecycle_facts(request.trial, &states, None, &[])?;
         let plan = lifecycle::plan_lifecycle(&facts, LifecycleRequest::FinalizedState(&request))?;
-        debug_assert!(matches!(plan, LifecyclePlan::FinalizedState));
+        debug_assert!(
+            matches!(plan, LifecyclePlan::FinalizedState),
+            "the lifecycle planner answers a finalized-state request only with `FinalizedState`"
+        );
         Ok(Op::LifecycleFinalizedState {
             trial: request.trial,
             scope: request.scope,

@@ -1,8 +1,6 @@
-use super::MoProblem;
-use super::mo_problem;
-use atune_core::Result;
-use atune_core::pareto;
+use super::{MoProblem, mo_problem};
 use atune_core::study::Direction;
+use atune_core::{Result, pareto};
 
 // ====================================================================== the report
 

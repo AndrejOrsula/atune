@@ -11,6 +11,8 @@ use atune::trial::{FrozenTrial, TrialState};
 use super::chart;
 use crate::common;
 use crate::summary::{self, StudySummary};
+use atune::diagnose::Unchecked;
+use atune::{diagnose, importance};
 
 /// Renders a study summary as one self-contained HTML document.
 ///
@@ -263,7 +265,7 @@ fn push_history(out: &mut String, summary: &StudySummary) {
         .map(|&(number, value)| (number as f64, value))
         .collect();
     out.push_str("<div class=\"chartwrap\">\n");
-    out.push_str(&chart::chart_svg(&points, true));
+    out.push_str(&chart::chart_svg(&points, chart::Marks::Line));
     out.push_str("</div>\n");
     out.push_str("<p class=\"caption\">x: trial number · y: best objective so far</p>\n");
 }
@@ -289,7 +291,7 @@ fn push_parameters(out: &mut String, summary: &StudySummary) {
             continue;
         }
         out.push_str("<div class=\"chartwrap\">\n");
-        out.push_str(&chart::chart_svg(&points, false));
+        out.push_str(&chart::chart_svg(&points, chart::Marks::Points));
         out.push_str("</div>\n");
         let _ = writeln!(
             out,
@@ -384,7 +386,7 @@ fn importance_of(summary: &StudySummary) -> atune::Result<Vec<(String, f64)>> {
     for trial in &summary.trials {
         view.upsert(trial.clone());
     }
-    let raw = atune::importance::param_importances(&view, 0)?;
+    let raw = importance::param_importances(&view, 0)?;
     Ok(atune::normalized(&raw))
 }
 
@@ -412,7 +414,7 @@ fn push_findings(out: &mut String, summary: &StudySummary) {
             "<p class=\"empty\">Too few trials to say anything yet ({} completed; the doctor \
              needs at least {}).</p>",
             diagnosis.completed,
-            atune::diagnose::MIN_TRIALS_TO_DIAGNOSE,
+            diagnose::MIN_TRIALS_TO_DIAGNOSE,
         );
         return;
     }
@@ -458,7 +460,7 @@ fn push_findings(out: &mut String, summary: &StudySummary) {
 /// The rules the diagnosis did not run, then the caption routing to the
 /// sampler-aware CLI — after the findings table, or after a qualified
 /// all-clear note.
-fn push_unchecked(out: &mut String, unchecked: &[atune::diagnose::Unchecked]) {
+fn push_unchecked(out: &mut String, unchecked: &[Unchecked]) {
     if !unchecked.is_empty() {
         out.push_str("<p class=\"caption\">Not checked:</p>\n<ul>\n");
         for check in unchecked {
@@ -548,7 +550,7 @@ pub(super) fn esc(text: &str) -> String {
 mod tests {
     use super::render_html;
     use crate::summary::{self, StudySummary};
-    use atune::id::{StudyId, TrialId, TrialNumber};
+    use atune::id::{StudyId, TrialId, TrialNumber, WorkerId};
     use atune::space::{Distribution, ParamValue};
     use atune::storage::{
         FinalizationIntent, OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord,
@@ -691,7 +693,7 @@ mod tests {
         let config = StudyConfig::new("pending");
         let view = StudyView::new(STUDY, vec![Direction::Minimize], None);
         let mut summary = StudySummary::new(&config, &view);
-        let key = OutboxKey::new(TrialId::new(1), atune::id::WorkerId::new(7), 3);
+        let key = OutboxKey::new(TrialId::new(1), WorkerId::new(7), 3);
         let pending = OutboxRecord {
             key,
             terminal: TerminalOutcome::Complete(vec![1.0]),
@@ -716,7 +718,7 @@ mod tests {
         let view = StudyView::new(STUDY, vec![Direction::Minimize], None);
         let mut summary = StudySummary::new(&config, &view);
         summary.consistency = SnapshotConsistency::BestEffort;
-        let key = OutboxKey::new(TrialId::new(1), atune::id::WorkerId::new(7), 3);
+        let key = OutboxKey::new(TrialId::new(1), WorkerId::new(7), 3);
         summary.pending_finalizations.push(OutboxRecord {
             key,
             terminal: TerminalOutcome::Complete(vec![1.0]),

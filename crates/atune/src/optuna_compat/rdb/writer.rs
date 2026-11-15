@@ -7,10 +7,9 @@ use std::path::Path;
 
 use crate::output::OutputPlan;
 
-use super::super::ExportTrial;
-use super::super::mapping;
-use super::encoding;
-use super::schema;
+use super::super::{ExportTrial, mapping};
+use super::{encoding, schema};
+use std::path::PathBuf;
 
 /// The single study's id in the RDB (Optuna ids are 1-based).
 const STUDY_ID: i64 = 1;
@@ -35,7 +34,7 @@ pub(super) fn write_rdb(
 /// path. The connection is closed before the staged artifact is published.
 pub(super) fn write_rdb_with_provenance(
     path: &Path,
-    protected: Option<Vec<std::path::PathBuf>>,
+    protected: Option<Vec<PathBuf>>,
     config: &StudyConfig,
     user_attrs: &UserAttrs,
     trials: &[ExportTrial<'_>],

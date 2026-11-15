@@ -2,14 +2,13 @@
 
 #[cfg(test)]
 use super::ClientRole;
-use super::paging_handlers;
 use super::{
     AbandonRequest, AtomicImportRequestEnvelope, AtomicImportResponseEnvelope,
     AtomicImportV1Request, AtomicImportV1Response, ClaimRequest, Error, FailStaleRequest,
     FencedMutationRequest, ImportSessionCache, LifecycleRequestEnvelope, LifecycleStateWriteRepr,
     LifecycleV1Request, LifecycleV1Response, NegotiatedCapabilities, PageSessionCache, Payload,
     RenewRequest, Request, ReserveAndCreateRequest, Result, Storage, StudyId, TerminalRequest,
-    TrialId, WireF64, WorkerId,
+    TrialId, WireF64, WorkerId, paging_handlers,
 };
 use crate::remote::wire;
 

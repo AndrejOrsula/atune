@@ -52,13 +52,14 @@
 use atune_bench::kurobako::{SolverArgs, SolverMessage};
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
+use std::{env, io};
 
 /// The stdio message loop.
 fn run() -> Result<(), String> {
-    let mut adapter = SolverArgs::parse(std::env::args().skip(1))?.adapter();
+    let mut adapter = SolverArgs::parse(env::args().skip(1))?.adapter();
 
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
+    let stdin = io::stdin();
+    let stdout = io::stdout();
     let mut out = stdout.lock();
 
     // Announce the solver spec first — kurobako reads exactly one spec message

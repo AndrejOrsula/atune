@@ -15,12 +15,15 @@ use atune_core::error::Error;
 use atune_core::id::{StudyId, TrialId, TrialNumber, WorkerId};
 use atune_core::seed_protocol::ReplicateResult;
 use atune_core::space::{CatChoices, Distribution, ParamValue};
+use atune_core::storage;
 use atune_core::storage::{
-    ImportBatchResult, ImportTrialOutcome, OutboxCursor, OutboxKey, OutboxPageItem,
-    OutboxPageRequest, OutboxPhase, OutboxRecord, SyncPage, TerminalOutcome,
+    FinalizationIntent, ImportBatchResult, ImportTrialOutcome, OutboxCursor, OutboxKey,
+    OutboxPageItem, OutboxPageRequest, OutboxPhase, OutboxRecord, SyncPage, TerminalOutcome,
 };
 use atune_core::trial::{FrozenTrial, TrialDelta};
 use std::io::Cursor;
+use std::sync::mpsc::channel;
+use std::{io, thread};
 
 /// A trial with `reports` intermediate values, the only dimension a study's
 /// history — rather than its shape — can grow without bound.
@@ -186,7 +189,7 @@ fn a_single_report_over_the_page_budget_is_rejected_before_emission() {
     trial.intermediates = vec![(0, vec![0.5; 20_000])];
     let error = super::representation::chunk_trial(&trial, 0, PageLimit::default(), MIN_PAGE_BYTES)
         .expect_err("a report larger than one page must fail closed");
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(error.to_string().contains("page budget"), "{error}");
 }
 
@@ -199,7 +202,7 @@ fn a_trial_head_over_the_page_budget_is_rejected_before_emission() {
     );
     let error = super::representation::chunk_trial(&trial, 0, PageLimit::default(), MIN_PAGE_BYTES)
         .expect_err("a trial head larger than one page must fail closed");
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(error.to_string().contains("page budget"), "{error}");
 }
 
@@ -212,7 +215,7 @@ fn a_sync_page_over_budget_drops_a_delta_instead_of_covering_it() {
             TrialDelta::new(10, dense_trial(1, 20_000)),
             TrialDelta::new(20, dense_trial(2, 20_000)),
         ],
-        cursor: atune_core::storage::Cursor::new(20),
+        cursor: storage::Cursor::new(20),
         more: false,
     };
     let payload = super::representation::chunk_sync_page(
@@ -246,7 +249,7 @@ fn a_sync_page_over_budget_drops_a_delta_instead_of_covering_it() {
 fn an_untruncated_sync_page_keeps_the_backend_cursor() {
     let page = SyncPage {
         deltas: vec![TrialDelta::new(7, dense_trial(1, 4))],
-        cursor: atune_core::storage::Cursor::new(9),
+        cursor: storage::Cursor::new(9),
         more: false,
     };
     let payload = super::representation::chunk_sync_page(page, PageLimit::default())
@@ -292,7 +295,7 @@ fn a_paged_response_stays_within_encoded_budget_plus_stated_overhead() {
         let payload = super::representation::chunk_sync_page(
             SyncPage {
                 deltas: whole.clone(),
-                cursor: atune_core::storage::Cursor::new(640),
+                cursor: storage::Cursor::new(640),
                 more: false,
             },
             limit,
@@ -422,7 +425,7 @@ fn an_oversized_frame_is_rejected_at_the_cap() {
     // 40 bytes with no newline, against a 16-byte cap.
     let mut reader = Cursor::new(vec![b'x'; 40]);
     let err = super::framing::read_frame(&mut reader, 16).expect_err("must reject");
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert!(err.to_string().contains("cap"), "{err}");
 
     // A line exactly at the cap is fine; one byte over is not.
@@ -538,7 +541,7 @@ fn outbox_page_final_wire_size_trims_trailing_items_with_a_cursor() {
                 key,
                 terminal: TerminalOutcome::Pruned(None),
                 phase: OutboxPhase::Initial,
-                intent: atune_core::storage::FinalizationIntent::new(),
+                intent: FinalizationIntent::new(),
                 completed_effects: Vec::new(),
             },
         ))
@@ -641,8 +644,8 @@ fn read_frame_surfaces_a_socket_timeout_instead_of_hanging() {
     // open until the client is done, so a slow client sees its timeout, never
     // the peer's EOF. The hold is bounded: a `read_frame` that ignored the
     // timeout and blocked would otherwise hang the suite instead of failing.
-    let (done, wait) = std::sync::mpsc::channel::<()>();
-    let server = std::thread::spawn(move || {
+    let (done, wait) = channel::<()>();
+    let server = thread::spawn(move || {
         let _held = listener.accept().unwrap();
         let _ = wait.recv_timeout(Duration::from_secs(30));
     });
@@ -659,7 +662,7 @@ fn read_frame_surfaces_a_socket_timeout_instead_of_hanging() {
     assert!(
         matches!(
             err.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
         ),
         "expected a timeout error, got {err:?}"
     );
@@ -676,7 +679,7 @@ fn read_frame_surfaces_a_socket_timeout_instead_of_hanging() {
 fn a_torn_frame_is_an_error() {
     let mut reader = Cursor::new(b"half a line".to_vec());
     let err = super::framing::read_frame(&mut reader, MAX_FRAME_BYTES).expect_err("torn");
-    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 }
 
 /// The non-finite trio survives a JSON round trip; a finite value stays a

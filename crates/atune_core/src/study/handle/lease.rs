@@ -6,9 +6,10 @@ use super::{
     TrialOwnerToken, TrialRuntime, TrialState, TrialTemplate, WriteScope,
 };
 use crate::seed::Stream;
-use crate::storage::ParamWrite;
-use crate::study::{ForkOrigin, Restart};
+use crate::storage::{FencedMutationRequest, ParamWrite};
+use crate::study::{ForkOrigin, Restart, lineage, runtime};
 use crate::telemetry::{Metric, OperationId, Outcome};
+use crate::{seed, telemetry};
 
 impl Study {
     // ---------------------------------------------------------------- ask/tell
@@ -354,11 +355,7 @@ impl Study {
                     parent_step,
                     Some(Restart::new(
                         restart.mode,
-                        crate::seed::seed_for(
-                            self.config.seed(),
-                            record.number.get(),
-                            Stream::Restart,
-                        ),
+                        seed::seed_for(self.config.seed(), record.number.get(), Stream::Restart),
                     )),
                 )),
                 (None, Some(parent)) => Some(ForkOrigin::new(parent, parent_step, None)),
@@ -368,12 +365,7 @@ impl Study {
         let lineage_state = match origin
             .as_ref()
             .map(|origin| {
-                crate::study::lineage::LINEAGE_STATE.prepare_write(
-                    self.storage.as_ref(),
-                    self.id,
-                    trial,
-                    origin,
-                )
+                lineage::LINEAGE_STATE.prepare_write(self.storage.as_ref(), self.id, trial, origin)
             })
             .transpose()
         {
@@ -446,7 +438,7 @@ impl Study {
                 continue;
             }
             let value = if dist.is_single_valued() {
-                match crate::study::runtime::sole_value(dist) {
+                match runtime::sole_value(dist) {
                     Ok(value) => value,
                     Err(error) => {
                         return Err(self.reservation_failure(
@@ -500,7 +492,7 @@ impl Study {
         // time base could not be compared with the grace period it competes
         // against. Under a manual clock it reads zero, which is the honest
         // answer for a clock that did not move.
-        crate::telemetry::record(
+        telemetry::record(
             Metric::ClaimLatency,
             match &claimed {
                 Ok(_) => Outcome::Ok,
@@ -817,10 +809,8 @@ impl Study {
             };
             if let Err(error) = self.begin_trial_operation(target, operation) {
                 ctx.stop_lease();
-                let pause = lifecycle.fenced_mutate(crate::storage::FencedMutationRequest::new(
-                    token,
-                    FencedMutation::Pause,
-                ));
+                let pause = lifecycle
+                    .fenced_mutate(FencedMutationRequest::new(token, FencedMutation::Pause));
                 let queue = self.lock_resume_queue().map(|mut queue| {
                     queue.push_front(target);
                 });
@@ -910,10 +900,7 @@ impl Study {
         token: TrialOwnerToken,
         cause: &Error,
     ) -> Result<()> {
-        match lifecycle.fenced_mutate(crate::storage::FencedMutationRequest::new(
-            token,
-            FencedMutation::Pause,
-        )) {
+        match lifecycle.fenced_mutate(FencedMutationRequest::new(token, FencedMutation::Pause)) {
             Ok(()) => {
                 self.lock_resume_queue()?.push_front(target);
                 Ok(())

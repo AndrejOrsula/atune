@@ -12,19 +12,23 @@ use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::objective::TrialCtx;
 use atune_core::seed_protocol::SeedProtocol;
-use atune_core::space::Scale;
+use atune_core::space::{Distribution, ParamValue, Scale};
 use atune_core::storage::{
-    AbandonRequest, ClaimRequest, Cursor, FailStaleRequest, FencedMutationRequest,
+    AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FencedMutationRequest,
     FinalizationIntent, FinalizedStateRequest, LeaseObservation, MemStorage, OutboxAdvanceRequest,
-    OutboxEffectCompletion, OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord,
+    OutboxEffectCompletion, OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord, RenewRequest,
     ReplacementOutcome, ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage,
     TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
 };
 use atune_core::study::{Budget, Study, StudyConfig, StudyEvent};
 use atune_core::telemetry::OperationId;
 use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use core::fmt;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Record};
+use tracing::{span, subscriber};
 
 /// One captured `atune::remote` event, reduced to its fields.
 #[derive(Debug, Default, Clone)]
@@ -38,18 +42,18 @@ impl Event {
     }
 }
 
-impl tracing::field::Visit for Event {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn core::fmt::Debug) {
+impl Visit for Event {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         self.fields
             .insert(field.name().to_owned(), format!("{value:?}"));
     }
 
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+    fn record_str(&mut self, field: &Field, value: &str) {
         self.fields
             .insert(field.name().to_owned(), value.to_owned());
     }
 
-    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+    fn record_u64(&mut self, field: &Field, value: u64) {
         self.fields
             .insert(field.name().to_owned(), value.to_string());
     }
@@ -97,7 +101,7 @@ impl TrialLifecycleStorage for CorrelationLifecycle {
         unsupported()
     }
 
-    fn renew(&self, _request: atune_core::storage::RenewRequest) -> Result<LeaseObservation> {
+    fn renew(&self, _request: RenewRequest) -> Result<LeaseObservation> {
         unsupported()
     }
 
@@ -219,11 +223,7 @@ impl Storage for CorrelationStorage {
     fn write_params(
         &self,
         _trial: TrialId,
-        _batch: &[(
-            String,
-            atune_core::space::Distribution,
-            atune_core::space::ParamValue,
-        )],
+        _batch: &[(String, Distribution, ParamValue)],
     ) -> Result<()> {
         unsupported()
     }
@@ -276,13 +276,13 @@ impl tracing::Subscriber for Capture {
         metadata.target() == "atune::remote"
     }
 
-    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
+    fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
     }
 
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record(&self, _span: &span::Id, _values: &Record<'_>) {}
 
-    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
 
     fn event(&self, event: &tracing::Event<'_>) {
         let mut captured = Event::default();
@@ -293,9 +293,9 @@ impl tracing::Subscriber for Capture {
         events.push(captured);
     }
 
-    fn enter(&self, _span: &tracing::span::Id) {}
+    fn enter(&self, _span: &span::Id) {}
 
-    fn exit(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &span::Id) {}
 }
 
 /// The id a study mints for one trial lifecycle is the id the storage server
@@ -314,7 +314,7 @@ impl tracing::Subscriber for Capture {
 fn a_studys_operation_id_reaches_the_storage_server_that_serves_it() {
     let capture = Capture::default();
     let seen = capture.clone();
-    tracing::subscriber::set_global_default(capture).expect("one subscriber, one test binary");
+    subscriber::set_global_default(capture).expect("one subscriber, one test binary");
 
     let events: Arc<Mutex<Vec<StudyEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let collected = Arc::clone(&events);
@@ -365,17 +365,15 @@ fn a_studys_operation_id_reaches_the_storage_server_that_serves_it() {
     };
     let token = low_lifecycle
         .claim(ClaimRequest::new(
-            atune_core::storage::ClaimTarget::Reservation(reservation),
+            ClaimTarget::Reservation(reservation),
             WorkerId::new(91),
             10,
         ))
         .unwrap();
-    low_lifecycle
-        .renew(atune_core::storage::RenewRequest::new(token, 20))
-        .unwrap();
+    low_lifecycle.renew(RenewRequest::new(token, 20)).unwrap();
     let explicit = OperationId::new(70_001);
     low_lifecycle
-        .renew(atune_core::storage::RenewRequest::new(token, 30).with_operation(explicit))
+        .renew(RenewRequest::new(token, 30).with_operation(explicit))
         .unwrap();
 
     // Keep the four legacy wire bodies source-compatible while carrying a

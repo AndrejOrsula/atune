@@ -142,12 +142,13 @@ mod tests {
     use crate::pbt_bench::ScheduleProblem;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
+    use std::thread;
 
     #[test]
     fn checkpoint_helpers_reject_poisoned_store() {
         let store = Arc::new(Mutex::new(HashMap::new()));
         let poisoner = Arc::clone(&store);
-        let result = std::thread::spawn(move || {
+        let result = thread::spawn(move || {
             let _guard = poisoner.lock().unwrap();
             panic!("poison checkpoint store");
         })

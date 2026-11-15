@@ -62,17 +62,22 @@ use numpy::PyArray1;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyDict, PyList};
 
-use crate::convert;
-use crate::dto;
-use crate::enums;
 use crate::errors::{self, AtuneError};
 use crate::frozen::FrozenTrial;
-use crate::objective;
 use crate::objective::{CallbackScheduler, ErrSlot, PyObjective};
-use crate::ownership;
 use crate::ownership::{ActiveRunGuard, ActiveRunSlot, ParkedTrial, Term};
 use crate::report::{LineageNode, ReevalReport, ResourceLedger};
 use crate::trial::Trial;
+use crate::{constraints, convert, dto, enums, history, objective, optuna_interop, ownership};
+use atune_facade::diagnose::Diagnosis;
+use atune_facade::objective::Objective;
+use atune_facade::sampler::Sampler;
+use atune_facade::storage::Storage;
+use atune_facade::study::{FinalReport, StudyBuilder};
+use atune_facade::trial::TrialTemplate;
+use atune_facade::{optuna_compat, trial};
+use std::fmt;
+use std::path::PathBuf;
 
 /// A Python-callable study handle.
 #[pyclass(name = "Study", module = "atune")]
@@ -95,8 +100,8 @@ pub(crate) struct Study {
     /// seams (and their restored state). Independent `Arc` clones of what
     /// `inner` already holds, so their drop order relative to `inner` and the
     /// parked ctx is irrelevant.
-    storage: Arc<dyn atune_facade::storage::Storage>,
-    sampler: Arc<dyn atune_facade::sampler::Sampler>,
+    storage: Arc<dyn Storage>,
+    sampler: Arc<dyn Sampler>,
     scheduler: Arc<dyn Scheduler>,
     /// The handle-local settings `inner` was built with, re-applied to every
     /// handle `optimize` rebuilds.
@@ -151,10 +156,7 @@ impl HandleSettings {
     }
 
     /// Applies these settings to a core study builder.
-    pub(crate) fn apply(
-        &self,
-        builder: atune_facade::study::StudyBuilder,
-    ) -> atune_facade::study::StudyBuilder {
+    pub(crate) fn apply(&self, builder: StudyBuilder) -> StudyBuilder {
         let builder = builder.fan_sync_steps(self.fan_sync_steps.iter().copied());
         match self.target_value {
             Some(target) => builder.target_value(target),
@@ -163,8 +165,8 @@ impl HandleSettings {
     }
 }
 
-impl std::fmt::Debug for Study {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Study {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Study")
             .field("owner_thread", &self.owner_thread)
             .field("parked", &self.parked)
@@ -178,8 +180,8 @@ impl Study {
     /// was built from so `optimize` can rebuild a resuming handle.
     pub(crate) fn new(
         inner: atune_facade::Study,
-        storage: Arc<dyn atune_facade::storage::Storage>,
-        sampler: Arc<dyn atune_facade::sampler::Sampler>,
+        storage: Arc<dyn Storage>,
+        sampler: Arc<dyn Sampler>,
         scheduler: Arc<dyn Scheduler>,
         settings: HandleSettings,
     ) -> Self {
@@ -386,14 +388,13 @@ impl Study {
                 }
             }
         }
-        let keys = crate::history::constraint_keys(trial)?;
-        crate::constraints::validate_keys(&self.inner, &keys)?;
-        crate::constraints::remember_keys(&self.inner, &keys)?;
+        let keys = history::constraint_keys(trial)?;
+        constraints::validate_keys(&self.inner, &keys)?;
+        constraints::remember_keys(&self.inner, &keys)?;
         self.inner
             .recover_finalizations()
             .map_err(errors::err_to_py)?;
-        crate::history::append(self.storage.as_ref(), self.inner.id(), trial)
-            .map_err(errors::err_to_py)
+        history::append(self.storage.as_ref(), self.inner.id(), trial).map_err(errors::err_to_py)
     }
 
     /// Rejects live operations from a thread other than the creating thread.
@@ -1031,9 +1032,7 @@ impl Study {
             fixed.insert(name.clone(), self.enqueued_value(&name, &value)?);
         }
         self.inner
-            .enqueue(atune_facade::trial::TrialTemplate::new_with_fixed_params(
-                fixed,
-            ))
+            .enqueue(TrialTemplate::new_with_fixed_params(fixed))
             .map_err(errors::err_to_py)
     }
 
@@ -1047,7 +1046,7 @@ impl Study {
 
     /// Inserts or replaces one JSON-compatible user attribute on this study.
     fn set_user_attr(&self, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        if key == crate::constraints::KEYS_ATTR {
+        if key == constraints::KEYS_ATTR {
             return Err(AtuneError::new_err(
                 "atune_py.constraint_keys is binding-owned metadata",
             ));
@@ -1323,9 +1322,7 @@ impl Study {
     fn diagnose<'py>(&self, py: Python<'py>, sampler: Option<&str>) -> PyResult<Bound<'py, PyAny>> {
         self.ensure_owner()?;
         let sampler = sampler.map(convert::sampler_choice_from_str).transpose()?;
-        let diagnosis = self.detached(py, |inner| {
-            atune_facade::diagnose::Diagnosis::compute_study(inner, sampler)
-        })?;
+        let diagnosis = self.detached(py, |inner| Diagnosis::compute_study(inner, sampler))?;
         let json = serde_json::to_string(&diagnosis).map_err(|error| {
             AtuneError::new_err(format!("the diagnosis did not serialize: {error}"))
         })?;
@@ -1343,10 +1340,10 @@ impl Study {
     /// temporary sibling and published only once complete, and a `path` that
     /// is one of this study's own files raises `AtuneError`. Needs no Optuna
     /// install.
-    fn export_optuna_journal(&self, py: Python<'_>, path: std::path::PathBuf) -> PyResult<()> {
+    fn export_optuna_journal(&self, py: Python<'_>, path: PathBuf) -> PyResult<()> {
         self.ensure_owner()?;
         self.detached(py, move |inner| {
-            crate::optuna_interop::export_journal(inner, &path)
+            optuna_interop::export_journal(inner, &path)
         })
     }
 
@@ -1358,10 +1355,10 @@ impl Study {
     /// [`export_optuna_journal`](Self::export_optuna_journal) maps them. An
     /// existing file at `path` is replaced once the new database is complete,
     /// and a `path` that is one of this study's own files raises `AtuneError`.
-    fn export_optuna_rdb(&self, py: Python<'_>, path: std::path::PathBuf) -> PyResult<()> {
+    fn export_optuna_rdb(&self, py: Python<'_>, path: PathBuf) -> PyResult<()> {
         self.ensure_owner()?;
         self.detached(py, move |inner| {
-            atune_facade::optuna_compat::export_study_rdb(inner, path)
+            optuna_compat::export_study_rdb(inner, path)
         })
     }
 
@@ -1383,7 +1380,7 @@ impl Study {
             let snapshot = inner.snapshot()?;
             let view = snapshot.view();
             let entries = snapshot.lineage();
-            let all: Vec<atune_facade::trial::FrozenTrial> = view.all().cloned().collect();
+            let all: Vec<trial::FrozenTrial> = view.all().cloned().collect();
             Ok(entries
                 .iter()
                 .map(|entry| {
@@ -1552,7 +1549,7 @@ impl Study {
                 "trials_dataframe() requires numpy; install it with `pip install 'atune[dataframe]'`",
             )
         })?;
-        let trials: Vec<atune_facade::trial::FrozenTrial> = self.detached(py, |inner| {
+        let trials: Vec<trial::FrozenTrial> = self.detached(py, |inner| {
             Ok(inner.snapshot()?.view().all().cloned().collect())
         })?;
         let directions = self.inner.config().directions().len();
@@ -1638,10 +1635,7 @@ impl Study {
         &self,
         py: Python<'_>,
         objective: Py<PyAny>,
-        stage: impl FnOnce(
-            &atune_facade::Study,
-            &dyn atune_facade::objective::Objective,
-        ) -> atune_facade::Result<atune_facade::study::FinalReport>
+        stage: impl FnOnce(&atune_facade::Study, &dyn Objective) -> atune_facade::Result<FinalReport>
         + Send,
     ) -> PyResult<ReevalReport> {
         self.ensure_owner()?;

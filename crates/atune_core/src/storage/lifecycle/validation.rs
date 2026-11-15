@@ -2,7 +2,8 @@ use super::types::TerminalOutcome;
 use crate::error::{Error, Result};
 use crate::id::TrialId;
 use crate::storage::{OutboxKey, OutboxRecord, StateBlob};
-use crate::trial::TrialState;
+use crate::trial::{FrozenTrial, TrialState};
+use std::cmp;
 
 /// Plans one lifecycle-owned state replacement from the only facts that can
 /// affect its schema decision.
@@ -96,6 +97,43 @@ pub fn validate_outbox_terminal(
         )));
     }
     Ok(())
+}
+
+/// Checks that an outbox record agrees with its trial in state and in the
+/// objective values its terminal outcome carries.
+///
+/// A complete outcome and a pruned outcome with values must carry the trial's
+/// values (IEEE equality, so `-0.0` matches `0.0` as a backend may store it,
+/// and every NaN matches every NaN);
+/// a pruned outcome without values keeps whatever the trial holds, and
+/// a failed outcome carries no values.
+///
+/// # Errors
+///
+/// [`Error::Conflict`] when the state or the carried values disagree.
+pub(crate) fn validate_outbox_trial(record: &OutboxRecord, trial: &FrozenTrial) -> Result<()> {
+    validate_outbox_terminal("outbox", record.key, record, trial.state)?;
+    let carried = match &record.terminal {
+        TerminalOutcome::Complete(values) => Some(values.as_slice()),
+        TerminalOutcome::Pruned(values) => values.as_deref(),
+        TerminalOutcome::Failed(_) => None,
+    };
+    let agrees = carried.is_none_or(|carried| {
+        trial.values.as_deref().is_some_and(|stored| {
+            stored.len() == carried.len()
+                && stored.iter().zip(carried).all(|(a, b)| {
+                    a.partial_cmp(b) == Some(cmp::Ordering::Equal) || (a.is_nan() && b.is_nan())
+                })
+        })
+    });
+    if agrees {
+        return Ok(());
+    }
+    Err(Error::Conflict(format!(
+        "outbox {}:{} terminal values disagree with trial values",
+        record.key.trial_id(),
+        record.key.epoch()
+    )))
 }
 
 #[cfg(test)]

@@ -7,13 +7,13 @@ use atune::space::{Distribution, ParamSpec, SpaceSchema};
 use atune::{Budget, Direction, Study, StudyConfig};
 use atune_core::space::MAX_GRID_POINTS;
 
-use crate::cartpole;
-use crate::landscape;
 use crate::problem::Problem;
 use crate::training::STEPS;
+use crate::{cartpole, landscape};
 
 use super::sampler::BuiltSampler;
 use super::{SamplerChoice, SchedulerChoice};
+use core::cmp;
 
 /// The public seed every demo run starts from.
 pub const DEFAULT_SEED: u64 = 42;
@@ -104,16 +104,16 @@ impl RunConfig {
         let side = self.grid_side();
         let points = side * side;
         let fit = match points.cmp(&self.budget) {
-            core::cmp::Ordering::Equal => "the whole budget".to_owned(),
-            core::cmp::Ordering::Less if self.budget.isqrt() > MAX_GRID_SIDE => format!(
+            cmp::Ordering::Equal => "the whole budget".to_owned(),
+            cmp::Ordering::Less if self.budget.isqrt() > MAX_GRID_SIDE => format!(
                 "the most atune's Grid enumerates, fewer than the {}-trial budget, so the run ends after them",
                 self.budget
             ),
-            core::cmp::Ordering::Less => format!(
+            cmp::Ordering::Less => format!(
                 "the largest square lattice within the {}-trial budget, so the run ends after them",
                 self.budget
             ),
-            core::cmp::Ordering::Greater => format!(
+            cmp::Ordering::Greater => format!(
                 "more than the {}-trial budget, so the run stops before the lattice is complete",
                 self.budget
             ),

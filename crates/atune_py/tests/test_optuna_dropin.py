@@ -1025,6 +1025,49 @@ def test_categorical_internal_repr_is_the_choice_index(optuna: Any) -> None:
         distribution.to_internal_repr("b")
 
 
+@pytest.mark.parametrize("optuna", [real, facade], ids=["optuna", "facade"])
+def test_a_nan_categorical_choice_maps_to_its_index(optuna: Any) -> None:
+    """a NaN choice is found by index, as Optuna 5.0.0 finds it."""
+    distribution = optuna.distributions.CategoricalDistribution(("a", math.nan, 2))
+    assert distribution.to_internal_repr(math.nan) == 1
+    assert distribution.to_internal_repr(2) == 2
+
+
+def test_true_and_one_stay_distinct_categorical_choices() -> None:
+    """Optuna's documented True/1 conflation is not mirrored."""
+    distribution = facade.distributions.CategoricalDistribution((1, True))
+    assert [distribution.to_internal_repr(v) for v in (1, True)] == [0, 1]
+
+
+@pytest.mark.parametrize("optuna", [real, facade], ids=["optuna", "facade"])
+def test_a_created_pruned_trial_keeps_its_explicit_values(optuna: Any) -> None:
+    """``create_trial(state=PRUNED, value=...)`` keeps the value, and a
+    study the trial is added to reports it."""
+    frozen = optuna.trial.create_trial(
+        state=optuna.trial.TrialState.PRUNED,
+        value=2.5,
+        params={"x": 0.5},
+        distributions={"x": optuna.distributions.FloatDistribution(0, 1)},
+        intermediate_values={1: 4.0},
+    )
+    assert (frozen.state.name, frozen.values) == ("PRUNED", [2.5])
+    study = optuna.create_study()
+    study.add_trial(frozen)
+    assert [(t.state.name, t.values) for t in study.trials] == [("PRUNED", [2.5])]
+
+
+def test_native_create_trial_keeps_pruned_values_and_refuses_failed_ones() -> None:
+    """ in the native binding: explicit pruned values are kept with the
+    complete-trial checks; a failed trial still carries none."""
+    pruned = atune.create_trial(state="pruned", values=[1.0, 2.0])
+    assert (pruned.state, pruned.values) == (atune.TrialState.PRUNED, [1.0, 2.0])
+    for values in ([], [math.nan]):
+        with pytest.raises(atune.AtuneError, match="nonempty, non-NaN"):
+            atune.create_trial(state="pruned", values=values)
+    with pytest.raises(atune.AtuneError, match="failed trials cannot carry"):
+        atune.create_trial(state="failed", value=1.0)
+
+
 def test_optuna_classes_count_as_facade_subclasses() -> None:
     assert issubclass(real.samplers.TPESampler, facade.samplers.BaseSampler)
     assert issubclass(real.pruners.MedianPruner, facade.pruners.BasePruner)

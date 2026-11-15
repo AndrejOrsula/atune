@@ -230,7 +230,7 @@ pub fn noise_seed(seed: u64, number: u64) -> u64 {
     reason = "only the top 53 bits are taken, which form an exact f64 mantissa"
 )]
 fn unit_noise(seed: u64, step: u64) -> f64 {
-    let hashed = splitmix64(seed ^ splitmix64(step.wrapping_add(0x9E37_79B9)));
+    let hashed = splitmix64(seed ^ splitmix64(step.wrapping_add(0x9e37_79b9)));
     // The high 53 bits map exactly onto an f64 in [0, 1); rescale to [-1, 1).
     let unit = (hashed >> 11) as f64 / ((1_u64 << 53) as f64);
     2.0_f64.mul_add(unit, -1.0)
@@ -243,9 +243,9 @@ fn unit_noise(seed: u64, step: u64) -> f64 {
 /// cryptographic hash. The PBT, online and DEHB benches draw their noise
 /// through this same function.
 pub(crate) const fn splitmix64(x: u64) -> u64 {
-    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
 }
 
@@ -333,7 +333,7 @@ mod tests {
             assert!((-1.0..1.0).contains(&noise));
         }
         // A fixed check value pins the mixer so the noise is reproducible.
-        assert_eq!(splitmix64(0), 0xE220_A839_7B1D_CDAF);
+        assert_eq!(splitmix64(0), 0xe220_a839_7b1d_cdaf);
     }
 
     #[test]

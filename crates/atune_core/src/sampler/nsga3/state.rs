@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 
 use super::niching;
 use super::sampler::{MAX_PENDING_JOBS, Params, STATE_KIND};
+use crate::{pareto, seed};
+use core::mem;
 
 /// The mutable NSGA-III state persisted through
 /// [`Scope::Sampler`](crate::storage::Scope).
@@ -54,7 +56,7 @@ impl Nsga3State {
             fitness,
             rng,
             |points, directions| {
-                let ranks = crate::pareto::non_domination_ranks(points, directions);
+                let ranks = pareto::non_domination_ranks(points, directions);
                 // Rank-only tournament: with no crowding, an equal-rank pair goes
                 // to the second draw (see the module documentation).
                 let crowding = vec![0.0; ranks.len()];
@@ -112,14 +114,14 @@ impl Nsga3State {
     /// stored order (parents before children within a front) never depends on
     /// the order the niche draws picked them in.
     pub(super) fn survive(&mut self, directions: &[Direction], references: &[Vec<f64>]) {
-        let mut pool = core::mem::take(&mut self.elite);
+        let mut pool = mem::take(&mut self.elite);
         pool.append(&mut self.offspring);
         let points: Vec<Point<'_>> = pool
             .iter()
             .map(|individual| Point::new(&individual.values, &individual.constraints))
             .collect();
-        let fronts = crate::pareto::fast_non_dominated_sort(&points, directions);
-        let seed = crate::seed::seed_for_name(
+        let fronts = pareto::fast_non_dominated_sort(&points, directions);
+        let seed = seed::seed_for_name(
             self.survival_seed.unwrap_or(0),
             &format!("generation/{}", self.generation),
         );
@@ -141,7 +143,7 @@ impl Nsga3State {
                 room,
                 directions,
                 references,
-                &mut crate::seed::rng_from_seed(seed),
+                &mut seed::rng_from_seed(seed),
             );
             truncated.sort_unstable();
             chosen.append(&mut truncated);

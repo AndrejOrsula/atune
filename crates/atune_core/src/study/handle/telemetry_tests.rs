@@ -5,10 +5,14 @@
 use super::Study;
 use crate::clock::ManualClock;
 use crate::objective::TrialCtx;
+use crate::space::Distribution;
 use crate::study::{Budget, StudyConfig, StudyEvent};
-use crate::telemetry::OperationId;
+use crate::telemetry::{OperationId, tests};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use tracing::span::{Attributes, Record};
+use tracing::{span, subscriber};
 
 /// A study whose events are collected in emission order.
 fn observed(name: &str, trials: u64) -> (Study, Arc<Mutex<Vec<StudyEvent>>>) {
@@ -196,21 +200,21 @@ impl tracing::Subscriber for CountingSubscriber {
         metadata.target() == "atune_core::study"
     }
 
-    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
+    fn new_span(&self, _span: &Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
     }
 
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record(&self, _span: &span::Id, _values: &Record<'_>) {}
 
-    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
 
     fn event(&self, _event: &tracing::Event<'_>) {
         self.seen.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn enter(&self, _span: &tracing::span::Id) {}
+    fn enter(&self, _span: &span::Id) {}
 
-    fn exit(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &span::Id) {}
 }
 
 /// Runs a fixed study and returns everything a caller can see of it.
@@ -222,7 +226,7 @@ fn run(name: &str) -> (usize, Vec<f64>) {
         .unwrap();
     study
         .optimize(|ctx: &mut TrialCtx<'_>| {
-            let dist = crate::space::Distribution::try_new_with_float(0.0, 1.0)?;
+            let dist = Distribution::try_new_with_float(0.0, 1.0)?;
             let x = ctx.suggest("x", &dist)?.as_f64().unwrap();
             Ok(x.into())
         })
@@ -288,7 +292,7 @@ fn run(name: &str) -> (usize, Vec<f64>) {
 /// binaries — so it is written out twice, deliberately.
 #[test]
 fn installing_a_subscriber_changes_nothing_a_caller_can_observe() {
-    crate::telemetry::tests::open_global_gates();
+    tests::open_global_gates();
     let dark = run("telemetry-off");
 
     let seen = Arc::new(AtomicUsize::new(0));
@@ -297,14 +301,14 @@ fn installing_a_subscriber_changes_nothing_a_caller_can_observe() {
         seen: Arc::clone(&seen),
         asked: Arc::clone(&asked),
     };
-    let lit = tracing::subscriber::with_default(subscriber, || run("telemetry-on"));
+    let lit = subscriber::with_default(subscriber, || run("telemetry-on"));
 
     assert!(
         seen.load(Ordering::Relaxed) > 0,
         "the subscriber really was installed, so the comparison means something \
              [DIAG asked={} thread={:?} dark_trials={} lit_trials={}]",
         asked.load(Ordering::Relaxed),
-        std::thread::current().id(),
+        thread::current().id(),
         dark.0,
         lit.0
     );

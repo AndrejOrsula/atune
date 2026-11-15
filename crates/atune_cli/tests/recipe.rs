@@ -17,7 +17,9 @@ use atune::atune_core::space::{Assignment, ParamValue, Scale};
 use atune::atune_core::storage::{JournalStorage, Storage};
 use atune::atune_core::study::{Budget, Study, StudyConfig, StudyView};
 use atune::atune_core::trial::TrialMeta;
+use predicates::str;
 use serde_json::Value;
+use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -128,7 +130,7 @@ fn recipe_prints_the_forked_schedule_and_writes_the_same_bytes_to_a_file() {
         .assert()
         .success()
         .stdout("");
-    assert_eq!(std::fs::read(&out).unwrap(), stdout);
+    assert_eq!(fs::read(&out).unwrap(), stdout);
 }
 
 #[test]
@@ -142,7 +144,7 @@ fn recipe_refuses_an_unknown_trial_and_an_absent_study() {
         .args(["--trial", "9"])
         .assert()
         .code(2)
-        .stderr(predicates::str::contains("trial 9 is not in"));
+        .stderr(str::contains("trial 9 is not in"));
     atune()
         .args(["recipe", "--study"])
         .arg(dir.path().join("missing.atj"))

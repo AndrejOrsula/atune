@@ -10,13 +10,15 @@ use atune_facade::study::StudyConfig;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
 
-use crate::convert;
-use crate::errors;
 use crate::errors::AtuneError;
-use crate::history;
 use crate::sampler::Sampler;
 use crate::scheduler::Scheduler;
 use crate::study::{HandleSettings, Study};
+use crate::{convert, errors, history};
+use atune_facade::id::StudyId;
+use atune_facade::scheduler::NopScheduler;
+use atune_facade::study::ResourceUnit;
+use atune_facade::{sampler, scheduler};
 
 /// Creates a study.
 ///
@@ -260,7 +262,7 @@ pub(crate) fn create_study(
 /// steps, the default), `"episodes"`, `"walltime"` (milliseconds; its label
 /// `"walltime_ms"` is accepted too), or any other non-empty name as a custom
 /// unit.
-fn resource_unit_from_py(unit: &str) -> PyResult<atune_facade::study::ResourceUnit> {
+fn resource_unit_from_py(unit: &str) -> PyResult<ResourceUnit> {
     use atune_facade::study::ResourceUnit;
     Ok(match unit {
         "steps" => ResourceUnit::Steps,
@@ -420,10 +422,10 @@ pub(crate) fn open_backend(
 fn load_resolved(
     spec: &str,
     backend: Arc<dyn Storage>,
-    id: atune_facade::id::StudyId,
+    id: StudyId,
     expected: Option<&str>,
-    sampler: Arc<dyn atune_facade::sampler::Sampler>,
-    scheduler: Arc<dyn atune_facade::scheduler::Scheduler>,
+    sampler: Arc<dyn sampler::Sampler>,
+    scheduler: Arc<dyn scheduler::Scheduler>,
     settings: HandleSettings,
 ) -> PyResult<Study> {
     if let Some(expected) = expected {
@@ -478,9 +480,7 @@ fn one_spelling<T>(
 }
 
 /// The core sampler an optional handle names, or the default uniform `Random`.
-fn sampler_or_default(
-    handle: Option<&Bound<'_, Sampler>>,
-) -> Arc<dyn atune_facade::sampler::Sampler> {
+fn sampler_or_default(handle: Option<&Bound<'_, Sampler>>) -> Arc<dyn sampler::Sampler> {
     match handle {
         Some(handle) => handle.borrow().inner(),
         None => Arc::new(atune_facade::Random::new()),
@@ -488,17 +488,15 @@ fn sampler_or_default(
 }
 
 /// The core scheduler an optional handle names, or the default "prune nothing".
-fn scheduler_or_default(
-    handle: Option<PyRef<'_, Scheduler>>,
-) -> Arc<dyn atune_facade::scheduler::Scheduler> {
+fn scheduler_or_default(handle: Option<PyRef<'_, Scheduler>>) -> Arc<dyn scheduler::Scheduler> {
     match handle {
         Some(handle) => handle.inner(),
-        None => Arc::new(atune_facade::scheduler::NopScheduler::new()),
+        None => Arc::new(NopScheduler::new()),
     }
 }
 
 /// Resolves the only study in a storage catalog.
-fn resolve_one(locator: StudyLocator<'_>, spec: &str) -> PyResult<atune_facade::id::StudyId> {
+fn resolve_one(locator: StudyLocator<'_>, spec: &str) -> PyResult<StudyId> {
     match locator.load_only().map_err(errors::err_to_py)? {
         StudyLoadOutcome::Loaded(id) => Ok(id),
         StudyLoadOutcome::NotFound => Err(no_study(spec)),
@@ -517,7 +515,7 @@ fn resolve_load(
     locator: StudyLocator<'_>,
     spec: &str,
     expected: Option<&str>,
-) -> PyResult<atune_facade::id::StudyId> {
+) -> PyResult<StudyId> {
     let Some(expected) = expected else {
         return resolve_one(locator, spec);
     };

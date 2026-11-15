@@ -26,9 +26,9 @@ schema: 1
 # a published crate, on a released site version, goes to docs.rs; everything
 # else goes to that version's own `/api/rust/`, which is built for every site
 # version so that the `publish = false` crates have a reference at all.
-# Nothing is released yet, so `dev` is the only version and every Rust link is
-# self-hosted today — publishing changes which branch the resolver takes, not a
-# byte of this file. The crate of a `rust:` path is its first segment, which is
+# Before a release, `dev` is the current version and Rust links are self-hosted.
+# A release selects the docs.rs branch for published crates without changing
+# this map structure. The crate of a `rust:` path is its first segment, which is
 # how the resolver decides which list a symbol is on.
 #
 # `site_base` is read from `mkdocs.yml`'s `site_url` when this file is
@@ -649,6 +649,7 @@ rust:
   "atune::storage::conformance::check_study_creation_and_config_round_trip": "atune/storage/conformance/fn.check_study_creation_and_config_round_trip.html"
   "atune::storage::conformance::check_sync_at_head_is_empty_and_idempotent": "atune/storage/conformance/fn.check_sync_at_head_is_empty_and_idempotent.html"
   "atune::storage::conformance::check_sync_coalesces_latest_snapshot_per_changed_trial": "atune/storage/conformance/fn.check_sync_coalesces_latest_snapshot_per_changed_trial.html"
+  "atune::storage::conformance::check_sync_head_is_the_full_sync_cursor": "atune/storage/conformance/fn.check_sync_head_is_the_full_sync_cursor.html"
   "atune::storage::conformance::check_sync_limited_pages_fold_to_one_full_sync": "atune/storage/conformance/fn.check_sync_limited_pages_fold_to_one_full_sync.html"
   "atune::storage::conformance::check_sync_returns_deltas_after_the_cursor": "atune/storage/conformance/fn.check_sync_returns_deltas_after_the_cursor.html"
   "atune::storage::conformance::check_sync_survives_interleaved_writers": "atune/storage/conformance/fn.check_sync_survives_interleaved_writers.html"

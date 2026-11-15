@@ -109,6 +109,8 @@ all three are load-bearing:
   successive-halving schedulers correct, and it is why a pruning example's
   learning curve must *fall* with the resource — a rising curve would make being
   pruned early look like winning.
+  A pruned trial that was imported or created with explicit values keeps those
+  instead.
 - **A failed trial keeps its record and disappears from the search.** The
   parameters, the error text and the timestamps all survive, so you can go and
   read what happened; but samplers do not learn from a failure, because a crash

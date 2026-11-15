@@ -5,6 +5,7 @@
 //! the direction without importing `study`. The public path is
 //! unchanged: `study::Direction` re-exports it.
 
+use core::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Which way is better for one objective.
@@ -56,8 +57,8 @@ impl Direction {
 }
 
 /// Writes [`as_str`](Direction::as_str).
-impl core::fmt::Display for Direction {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Display for Direction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.pad(self.as_str())
     }
 }

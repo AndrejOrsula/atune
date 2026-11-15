@@ -3,13 +3,17 @@
 use pyo3::prelude::*;
 
 use super::support;
+use crate::frozen::FrozenTrial;
+use atune_facade::space::Assignment;
+use atune_facade::trial;
+use atune_facade::trial::TrialState;
 
 #[test]
 fn categorical_labels_preserve_custom_rust_labels_and_selected_index() {
     use atune_facade::space::{CatChoiceValue, CatChoices, Distribution, ParamValue};
     crate::init_python();
     let mut trial = fabricated_trial();
-    trial.params = atune_facade::space::Assignment::new();
+    trial.params = Assignment::new();
     trial.distributions.clear();
     trial.params.insert("flag", ParamValue::Cat(1));
     trial.distributions.insert(
@@ -23,7 +27,7 @@ fn categorical_labels_preserve_custom_rust_labels_and_selected_index() {
         ),
     );
     Python::attach(|py| {
-        let frozen = Py::new(py, crate::frozen::FrozenTrial::new(trial)).unwrap();
+        let frozen = Py::new(py, FrozenTrial::new(trial)).unwrap();
         let labels = frozen.bind(py).getattr("categorical_labels").unwrap();
         let flag: (Vec<String>, String) = labels.get_item("flag").unwrap().extract().unwrap();
         assert_eq!(flag, (vec!["disabled".into(), "off".into()], "off".into()));
@@ -43,19 +47,19 @@ fn categorical_labels_preserve_custom_rust_labels_and_selected_index() {
 ///
 /// Created at 2023-11-14T22:13:20.123Z and finished 1500 ms later; the `.123` is
 /// the millisecond a `millis / 1000` float division would round away.
-fn fabricated_trial() -> atune_facade::trial::FrozenTrial {
+fn fabricated_trial() -> trial::FrozenTrial {
     use std::collections::BTreeMap;
 
     use atune_facade::id::{StudyId, TrialId, TrialNumber};
     use atune_facade::space::Distribution;
 
-    let mut core = atune_facade::trial::FrozenTrial::new(
+    let mut core = trial::FrozenTrial::new(
         TrialId::new(1),
         TrialNumber::new(0),
         StudyId::new(0),
         1_700_000_000_123,
     );
-    core.state = atune_facade::trial::TrialState::Complete;
+    core.state = TrialState::Complete;
     core.finished_at_millis = Some(1_700_000_001_623);
     core.values = Some(vec![0.25, 0.75]);
     // Deliberately out of step order, and with one step reported twice.
@@ -90,9 +94,8 @@ fn frozen_trial_constraints_are_typed_and_optional() {
     Python::attach(|py| {
         let mut constrained = fabricated_trial();
         constrained.constraints = vec![1.0, -0.5];
-        let constrained = Bound::new(py, crate::frozen::FrozenTrial::new(constrained)).unwrap();
-        let undeclared =
-            Bound::new(py, crate::frozen::FrozenTrial::new(fabricated_trial())).unwrap();
+        let constrained = Bound::new(py, FrozenTrial::new(constrained)).unwrap();
+        let undeclared = Bound::new(py, FrozenTrial::new(fabricated_trial())).unwrap();
         let module = support::run(
             py,
             c"frozen_constraints",
@@ -129,7 +132,7 @@ def inspect(constrained, undeclared):
 fn frozen_trial_timestamps_are_aware_utc_datetimes_and_duration_is_their_difference() {
     crate::init_python();
     Python::attach(|py| {
-        let frozen = Bound::new(py, crate::frozen::FrozenTrial::new(fabricated_trial())).unwrap();
+        let frozen = Bound::new(py, FrozenTrial::new(fabricated_trial())).unwrap();
         let module = support::run(
             py,
             c"frozen_times",
@@ -194,7 +197,7 @@ def inspect(trial):
 fn last_step_is_the_largest_and_intermediate_values_keeps_every_component() {
     crate::init_python();
     Python::attach(|py| {
-        let frozen = Bound::new(py, crate::frozen::FrozenTrial::new(fabricated_trial())).unwrap();
+        let frozen = Bound::new(py, FrozenTrial::new(fabricated_trial())).unwrap();
         let module = support::run(
             py,
             c"frozen_steps",
@@ -251,7 +254,7 @@ def inspect(trial):
 fn distributions_describe_each_kind_with_its_bounds_or_choices() {
     crate::init_python();
     Python::attach(|py| {
-        let frozen = Bound::new(py, crate::frozen::FrozenTrial::new(fabricated_trial())).unwrap();
+        let frozen = Bound::new(py, FrozenTrial::new(fabricated_trial())).unwrap();
         let dists = frozen.getattr("distributions").unwrap();
         let entry = |name: &str| dists.get_item(name).unwrap();
         let kind = |name: &str| {

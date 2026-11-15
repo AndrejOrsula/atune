@@ -1681,6 +1681,7 @@ mod tests {
     // ---- end to end through the real study loop ----------------------------
 
     use crate::clock::ManualClock;
+    use crate::error;
     use crate::objective::{Outcome, TrialCtx};
     use crate::space::{ParamSpec, Scale, SpaceSchema};
     use crate::study::{Budget, Study, StudyConfig};
@@ -1720,7 +1721,7 @@ mod tests {
             .unwrap();
 
         study
-            .optimize(|ctx: &mut TrialCtx<'_>| -> crate::error::Result<Outcome> {
+            .optimize(|ctx: &mut TrialCtx<'_>| -> error::Result<Outcome> {
                 let _lr = ctx.suggest_f64("lr", 1e-3..=1.0, Scale::Linear)?;
                 // Record a checkpoint so exploit has a reference to copy.
                 ctx.record_checkpoint(1, format!("ckpt/{}", ctx.meta().id.get()))?;

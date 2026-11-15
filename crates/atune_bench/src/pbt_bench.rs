@@ -56,13 +56,16 @@
 //! (`parallelism(1)`), so the whole population trajectory, the winner and its
 //! lineage replay bit-for-bit (`docs/concepts/determinism.md`).
 
+use crate::synthetic;
 use atune_core::clock::ManualClock;
 use atune_core::objective::{Outcome, TrialCtx};
 use atune_core::scheduler::{Pbt, Perturb, Scheduler};
 use atune_core::space::{Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
 use atune_core::study::{Budget, Direction, Study, StudyConfig};
 use atune_core::{Error, Result};
+use std::cmp;
 use std::collections::HashMap;
+use std::f64::consts;
 use std::sync::{Arc, Mutex};
 
 /// The nonstationary, schedule-dependent synthetic problem.
@@ -113,7 +116,7 @@ impl Default for ScheduleProblem {
             x0: -1.0,
             // log10(1/0.5) == 0.30103: one PBT "explore down" (×0.5) step per
             // segment tracks the optimum exactly.
-            shift: std::f64::consts::LN_2 / std::f64::consts::LN_10, // log10(2)
+            shift: consts::LN_2 / consts::LN_10, // log10(2)
             peak: 10.0,
             penalty: 8.0,
             noise: 0.15,
@@ -449,7 +452,7 @@ pub(crate) fn report_from_study(problem: &ScheduleProblem, study: &Study) -> Res
         .max_by(|a, b| {
             a.progress
                 .partial_cmp(&b.progress)
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .unwrap_or(cmp::Ordering::Equal)
                 .then(b.number.cmp(&a.number)) // ties: prefer the lower number
         })
         .ok_or_else(|| Error::Sampler("PBT run produced no finished trial".into()))?
@@ -505,8 +508,8 @@ pub fn random_search_best(problem: &ScheduleProblem, pbt_budget: u64, seed: u64)
     let (x_low, x_high) = (problem.lr_low.log10(), problem.lr_high.log10());
     let mut best = f64::NEG_INFINITY;
     for schedule in 0..n {
-        let mut rng = Splitmix::new(crate::synthetic::splitmix64(
-            seed ^ crate::synthetic::splitmix64(schedule.wrapping_add(1)),
+        let mut rng = Splitmix::new(synthetic::splitmix64(
+            seed ^ synthetic::splitmix64(schedule.wrapping_add(1)),
         ));
         let noise_seed = rng.next();
         let total: f64 = (0..problem.segments)
@@ -593,8 +596,8 @@ impl Splitmix {
 
     /// The next raw `u64`.
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        crate::synthetic::splitmix64(self.0)
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        synthetic::splitmix64(self.0)
     }
 
     /// The next draw in `[0, 1)`.
@@ -613,9 +616,8 @@ impl Splitmix {
     reason = "only the top 53 bits are taken, which form an exact f64 mantissa"
 )]
 fn unit_noise(seed: u64, segment: u64) -> f64 {
-    let hashed = crate::synthetic::splitmix64(
-        seed ^ crate::synthetic::splitmix64(segment.wrapping_add(0x9E37_79B9)),
-    );
+    let hashed =
+        synthetic::splitmix64(seed ^ synthetic::splitmix64(segment.wrapping_add(0x9e37_79b9)));
     let unit = (hashed >> 11) as f64 / ((1_u64 << 53) as f64);
     2.0_f64.mul_add(unit, -1.0)
 }
@@ -639,11 +641,15 @@ pub fn tuned_pbt() -> Result<Pbt> {
 #[cfg(test)]
 mod tests {
     use super::ScheduleProblem;
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicU32;
+    use std::sync::{Arc, Mutex, atomic};
+    use std::thread;
 
     fn poisoned_store() -> super::CheckpointStore {
-        let store = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-        let poisoner = std::sync::Arc::clone(&store);
-        let joined = std::thread::spawn(move || {
+        let store = Arc::new(Mutex::new(HashMap::new()));
+        let poisoner = Arc::clone(&store);
+        let joined = thread::spawn(move || {
             let mut map = poisoner.lock().unwrap();
             map.insert(
                 "known".to_owned(),
@@ -686,7 +692,7 @@ mod tests {
 
     #[test]
     fn healthy_checkpoint_store_keeps_missing_reference_behavior() {
-        let store = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let store = Arc::new(Mutex::new(HashMap::new()));
         let fresh = super::Carried {
             segment: 0,
             progress: 0.0,
@@ -725,7 +731,7 @@ mod tests {
 
     /// The deepest segment any checkpoint of
     /// `a_lineage_stops_advancing_at_the_last_segment` stored.
-    static DEEPEST_STORED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static DEEPEST_STORED: AtomicU32 = AtomicU32::new(0);
 
     /// [`super::store_checkpoint`] that also records the deepest stored segment.
     fn store_recording_depth(
@@ -733,7 +739,7 @@ mod tests {
         reference: &str,
         carried: super::Carried,
     ) -> super::Result<()> {
-        DEEPEST_STORED.fetch_max(carried.segment, std::sync::atomic::Ordering::Relaxed);
+        DEEPEST_STORED.fetch_max(carried.segment, atomic::Ordering::Relaxed);
         super::store_checkpoint(store, reference, carried)
     }
 
@@ -751,7 +757,7 @@ mod tests {
             resolve: super::resolve,
             store: store_recording_depth,
         };
-        let pbt = std::sync::Arc::new(super::tuned_pbt().unwrap());
+        let pbt = Arc::new(super::tuned_pbt().unwrap());
         let report = super::run_checkpointed(&problem, pbt, &run, 90, 7).unwrap();
         assert!(
             report.max_depth > problem.segments,
@@ -759,7 +765,7 @@ mod tests {
             report.max_depth
         );
         assert_eq!(
-            DEEPEST_STORED.load(std::sync::atomic::Ordering::Relaxed),
+            DEEPEST_STORED.load(atomic::Ordering::Relaxed),
             problem.segments
         );
     }

@@ -103,6 +103,7 @@ pub(crate) fn log_sum_exp(terms: impl Iterator<Item = f64> + Clone) -> f64 {
 )]
 mod tests {
     use super::{ln_norm_cdf, ln_norm_pdf, log_gauss_mass, log_sum_exp, norm_cdf};
+    use core::iter;
 
     /// The interval mass agrees with the CDF difference where that is well
     /// conditioned, with a fine-cell midpoint estimate where it cancels, and
@@ -151,7 +152,7 @@ mod tests {
         let tiny = [-2000.0_f64, -2001.0];
         let got = log_sum_exp(tiny.iter().copied());
         assert!((got - (-2000.0 + (1.0 + (-1.0_f64).exp()).ln())).abs() < 1e-12);
-        assert_eq!(log_sum_exp(core::iter::empty()), f64::NEG_INFINITY);
+        assert_eq!(log_sum_exp(iter::empty()), f64::NEG_INFINITY);
         assert_eq!(
             log_sum_exp([f64::NEG_INFINITY, 0.0].into_iter()),
             0.0,

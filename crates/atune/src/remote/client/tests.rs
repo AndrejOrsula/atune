@@ -1,17 +1,18 @@
 //! Remote client protocol tests.
 
-use super::atomic_import;
 use super::paging::{MAX_WALK_PAGES, PageWalkKey, TRIAL_REPORT_BYTES_RESOURCE, WalkProgress};
-use super::{Connection, RemoteStorage};
+use super::{Connection, RemoteStorage, atomic_import};
 use crate::remote::server::DEFAULT_MAX_PAGE_SESSION_BYTES;
+use crate::remote::wire;
 use crate::remote::wire::{
     AtomicImportCapability, AtomicImportRequestEnvelope, AtomicImportResponseEnvelope,
     AtomicImportToken, AtomicImportV1Request, AtomicImportV1Response, ClientHello, ClientRole,
-    DEFAULT_IMPORT_CHUNK_BYTES, FrozenTrialRepr, LifecycleCapability, MAX_FRAME_BYTES, PageLimit,
-    PageToken, Payload, REQUEST_ID_FIRST, Request, RequestEnvelope, RequestEnvelopeRef,
-    ResponseEnvelopeRef, ServerHello, SnapshotPageRepr, StorageErrorEscapingCapability,
-    TrialChunkRepr, TrialDeltaChunkRepr, WIRE_VERSION, WireError, WireF64, WireResult, encoded_len,
-    encoded_len_frozen_trial, read_frame, write_frame,
+    DEFAULT_IMPORT_CHUNK_BYTES, FrozenTrialRepr, LifecycleAttempt, LifecycleCapability,
+    LifecycleRequestEnvelope, MAX_FRAME_BYTES, PageLimit, PageToken, Payload, REQUEST_ID_FIRST,
+    Request, RequestEnvelope, RequestEnvelopeRef, ResponseEnvelopeRef, ServerHello,
+    SnapshotPageRepr, StorageErrorEscapingCapability, TrialChunkRepr, TrialDeltaChunkRepr,
+    WIRE_VERSION, WireError, WireF64, WireResult, encoded_len, encoded_len_frozen_trial,
+    read_frame, write_frame,
 };
 use atune_core::error::Error;
 use atune_core::id::{StudyId, TrialId, TrialNumber, WorkerId};
@@ -24,9 +25,8 @@ use atune_core::trial::FrozenTrial;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufReader;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
-use std::sync::mpsc;
+use std::sync::{Mutex, atomic, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -366,7 +366,7 @@ fn read_snapshot_refuses_repeated_side_state_at_an_unchanged_cursor() {
     let answered = AtomicU64::new(0);
     let (addr, peer) = scripted_peer(move |request| {
         assert!(matches!(request, Request::Snapshot { .. }), "{request:?}");
-        let page = answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let page = answered.fetch_add(1, atomic::Ordering::Relaxed);
         WireResult::Ok(Payload::Snapshot(SnapshotPageRepr {
             deltas: Vec::new(),
             cursor: Cursor::BEGIN,
@@ -849,7 +849,7 @@ fn packed_v2_pruned_import_chunks_match_actual_frames() {
         let request = Request::AtomicImport {
             request: AtomicImportRequestEnvelope::new(plan.request(session, &batch), 2),
         };
-        let frame = crate::remote::wire::encode_frame(
+        let frame = wire::encode_frame(
             &RequestEnvelopeRef {
                 seq: u64::MAX,
                 request_id: u64::MAX,
@@ -890,15 +890,12 @@ fn uncertain_replay_peer(reply: ReplayPeerReply) -> (SocketAddr, thread::JoinHan
             .unwrap();
         let initial: RequestEnvelope = serde_json::from_slice(&bytes).unwrap();
         let Request::Lifecycle {
-            envelope: crate::remote::wire::LifecycleRequestEnvelope::LifecycleV1(initial),
+            envelope: LifecycleRequestEnvelope::LifecycleV1(initial),
         } = initial.request
         else {
             panic!("expected lifecycle request");
         };
-        assert_eq!(
-            initial.attempt,
-            crate::remote::wire::LifecycleAttempt::Initial
-        );
+        assert_eq!(initial.attempt, LifecycleAttempt::Initial);
         let operation_id = initial.operation_id;
         drop(first_reader);
         drop(first); // the first operation may have committed before its reply was lost
@@ -927,15 +924,12 @@ fn uncertain_replay_peer(reply: ReplayPeerReply) -> (SocketAddr, thread::JoinHan
         let bytes = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
         let retry_request: RequestEnvelope = serde_json::from_slice(&bytes).unwrap();
         let Request::Lifecycle {
-            envelope: crate::remote::wire::LifecycleRequestEnvelope::LifecycleV1(retried_lifecycle),
+            envelope: LifecycleRequestEnvelope::LifecycleV1(retried_lifecycle),
         } = retry_request.request
         else {
             panic!("expected lifecycle replay");
         };
-        assert_eq!(
-            retried_lifecycle.attempt,
-            crate::remote::wire::LifecycleAttempt::Replay
-        );
+        assert_eq!(retried_lifecycle.attempt, LifecycleAttempt::Replay);
         assert_eq!(
             retried_lifecycle.operation_id, operation_id,
             "replay keeps the original operation id"
@@ -1168,7 +1162,7 @@ fn a_server_hello_with_an_unselectable_atomic_import_version_is_refused() {
             max_version: None,
         },
         AtomicImportCapability {
-            version: crate::remote::wire::ATOMIC_IMPORT_VERSION + 1,
+            version: wire::ATOMIC_IMPORT_VERSION + 1,
             max_version: None,
         },
         AtomicImportCapability {

@@ -63,15 +63,19 @@ mod journal_support;
 mod support;
 
 use atune_core::clock::{Clock, ManualClock};
+use atune_core::error;
 use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::storage::{Cursor, Durability, JournalOptions, JournalStorage, Storage};
 use atune_core::study::StudyConfig;
 use atune_core::trial::TrialState;
+use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, atomic};
 use std::time::{Duration, Instant};
+use std::{env, fs, process};
 use support::TempDir;
 
 fn quiet_options(worker: u64) -> JournalOptions {
@@ -85,7 +89,7 @@ fn quiet_options(worker: u64) -> JournalOptions {
 /// Appends raw bytes to a file behind the journal's back — the way a *different*
 /// NFS client, mid-append, would make bytes visible non-atomically.
 fn raw_append(path: &Path, bytes: &[u8]) {
-    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    let mut file = OpenOptions::new().append(true).open(path).unwrap();
     file.write_all(bytes).unwrap();
     file.flush().unwrap();
 }
@@ -129,7 +133,7 @@ fn require_real_nfs_mount(path: &Path) -> String {
     let canonical = path
         .canonicalize()
         .expect("ATUNE_NFS_DIR scratch path must be canonicalizable");
-    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo")
         .expect("live-NFS evidence requires readable /proc/self/mountinfo");
     let filesystem = mount_type_from_mountinfo(&mountinfo, &canonical).unwrap_or_else(|| {
         panic!(
@@ -163,10 +167,10 @@ fn plant_lease(lock_path: &Path, nonce: u64, worker: u64, epoch: u64, at_millis:
         format!("atune-journal-lock worker={worker} nonce={nonce} epoch={epoch} at={at_millis}");
     let mut heartbeat = lock_path.as_os_str().to_os_string();
     heartbeat.push(format!(".lease-{nonce}"));
-    std::fs::write(PathBuf::from(heartbeat), &owner).unwrap();
-    std::fs::create_dir(lock_path).unwrap();
-    std::fs::write(lock_path.join(format!("lease-{nonce}")), owner).unwrap();
-    std::fs::write(
+    fs::write(PathBuf::from(heartbeat), &owner).unwrap();
+    fs::create_dir(lock_path).unwrap();
+    fs::write(lock_path.join(format!("lease-{nonce}")), owner).unwrap();
+    fs::write(
         append_ticket_path(lock_path, nonce),
         b"stale generation must never publish this ticket\n",
     )
@@ -174,12 +178,12 @@ fn plant_lease(lock_path: &Path, nonce: u64, worker: u64, epoch: u64, at_millis:
 }
 
 fn remove_planted_lease(lock_path: &Path, nonce: u64) {
-    let _ = std::fs::remove_file(lock_path.join(format!("lease-{nonce}")));
-    let _ = std::fs::remove_dir(lock_path);
+    let _ = fs::remove_file(lock_path.join(format!("lease-{nonce}")));
+    let _ = fs::remove_dir(lock_path);
     let mut heartbeat = lock_path.as_os_str().to_os_string();
     heartbeat.push(format!(".lease-{nonce}"));
-    let _ = std::fs::remove_file(PathBuf::from(heartbeat));
-    let _ = std::fs::remove_file(append_ticket_path(lock_path, nonce));
+    let _ = fs::remove_file(PathBuf::from(heartbeat));
+    let _ = fs::remove_file(append_ticket_path(lock_path, nonce));
 }
 
 #[cfg(target_os = "linux")]
@@ -249,11 +253,11 @@ fn a_torn_tail_from_a_non_atomic_append_is_never_applied() {
         reader.get_trial(TrialId::new(0)).unwrap().heartbeat_millis,
         None
     );
-    let sealed = std::fs::read(&data_path).unwrap();
+    let sealed = fs::read(&data_path).unwrap();
     let writer = JournalStorage::try_new_with_options(&path, quiet_options(0)).unwrap();
     writer.heartbeat(TrialId::new(0), 777).unwrap();
     assert_ne!(journal_support::tip_path(&path), data_path);
-    assert_eq!(std::fs::read(&data_path).unwrap(), sealed);
+    assert_eq!(fs::read(&data_path).unwrap(), sealed);
     // Only a generation-fenced head publication makes the record visible.
     let after = reader.get_trial(TrialId::new(0)).unwrap();
     assert_eq!(
@@ -310,13 +314,13 @@ fn a_reader_that_sees_the_file_shrink_fails_cleanly() {
         reader.create_trial(study, None).unwrap();
     }
     // The reader has now applied the whole file.
-    let full_len = std::fs::metadata(&path).unwrap().len();
+    let full_len = fs::metadata(&path).unwrap().len();
 
     // Simulate an inconsistent-metadata NFS moment: the reader's next look sees
     // the file *shorter* than what it already applied (a replaced or truncated
     // file surfacing through a stale cache). This must be a clean, descriptive
     // error — never a panic and never a silent misparse into a bogus state.
-    std::fs::OpenOptions::new()
+    OpenOptions::new()
         .write(true)
         .open(&path)
         .unwrap()
@@ -326,8 +330,7 @@ fn a_reader_that_sees_the_file_shrink_fails_cleanly() {
     let err = reader.sync(study, Cursor::BEGIN).unwrap_err();
     let msg = err.to_string();
     assert!(
-        matches!(err, atune_core::error::Error::Storage(_))
-            && msg.contains("short committed metadata"),
+        matches!(err, error::Error::Storage(_)) && msg.contains("short committed metadata"),
         "a file that shrank under a reader must be a clean error, got: {msg}"
     );
 }
@@ -356,14 +359,14 @@ fn a_torn_snapshot_falls_back_to_the_log() {
         let trial = storage.create_trial(study, None).unwrap().id;
         (study, trial)
     };
-    let good = std::fs::read(&snapshot_path).unwrap();
+    let good = fs::read(&snapshot_path).unwrap();
     assert!(!good.is_empty(), "a snapshot should have been written");
 
     // Model the worst case a non-atomic rename could expose: a reader glimpses
     // a *half-published* snapshot (a truncated but otherwise valid JSON
     // prefix). The journal validates the snapshot on read, so it is ignored and
     // the log is replayed in full — the study is intact.
-    std::fs::write(&snapshot_path, &good[..good.len() / 2]).unwrap();
+    fs::write(&snapshot_path, &good[..good.len() / 2]).unwrap();
 
     let resumed = JournalStorage::try_new(&path).unwrap();
     assert_eq!(resumed.get_trial(trial).unwrap().state, TrialState::Waiting);
@@ -397,14 +400,14 @@ fn concurrent_snapshot_publishers_never_expose_a_torn_snapshot() {
         .map(|w| Arc::new(JournalStorage::try_new_with_options(&path, quiet_options(w)).unwrap()))
         .collect();
 
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
     let handles: Vec<_> = publishers
         .iter()
         .map(|p| {
             let p = Arc::clone(p);
             let stop = Arc::clone(&stop);
             thread::spawn(move || {
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                while !stop.load(atomic::Ordering::Relaxed) {
                     p.snapshot().expect("publish a snapshot");
                 }
             })
@@ -431,7 +434,7 @@ fn concurrent_snapshot_publishers_never_expose_a_torn_snapshot() {
         );
         opens += 1;
     }
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    stop.store(true, atomic::Ordering::Relaxed);
     for h in handles {
         h.join().unwrap();
     }
@@ -450,25 +453,25 @@ fn concurrent_snapshot_publishers_never_expose_a_torn_snapshot() {
 /// A no-op unless invoked as a child via `ATUNE_NFS_ROLE`.
 #[test]
 fn nfs_worker_child() {
-    if std::env::var_os("ATUNE_NFS_ROLE").is_none() {
+    if env::var_os("ATUNE_NFS_ROLE").is_none() {
         return;
     }
-    let path = PathBuf::from(std::env::var("ATUNE_NFS_PATH").unwrap());
-    let worker: u64 = std::env::var("ATUNE_NFS_WORKER").unwrap().parse().unwrap();
-    let per: usize = std::env::var("ATUNE_NFS_PER").unwrap().parse().unwrap();
+    let path = PathBuf::from(env::var("ATUNE_NFS_PATH").unwrap());
+    let worker: u64 = env::var("ATUNE_NFS_WORKER").unwrap().parse().unwrap();
+    let per: usize = env::var("ATUNE_NFS_PER").unwrap().parse().unwrap();
     let storage = match JournalStorage::try_new_with_options(&path, quiet_options(worker)) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("nfs worker {worker}: open failed: {err}");
-            std::process::exit(3);
+            process::exit(3);
         }
     };
     for _ in 0..per {
         if storage.create_trial(StudyId::new(0), None).is_err() {
-            std::process::exit(2);
+            process::exit(2);
         }
     }
-    std::process::exit(0);
+    process::exit(0);
 }
 
 /// Runs the multi-process contention against a real shared filesystem.
@@ -487,14 +490,14 @@ fn nfs_real_filesystem_contention() {
     const WORKERS: usize = 6;
     const PER_WORKER: usize = 25;
 
-    let base = PathBuf::from(std::env::var_os("ATUNE_NFS_DIR").expect(
+    let base = PathBuf::from(env::var_os("ATUNE_NFS_DIR").expect(
         "ATUNE_NFS_DIR is unset; refusing to report a passing live-NFS test without an NFS scratch path",
     ));
     assert!(
         base.is_absolute(),
         "ATUNE_NFS_DIR must be an absolute scratch path; refusing to call a relative path live-NFS evidence"
     );
-    let dir = TempDir::new_with_path(base.join(format!("run-{}", std::process::id())));
+    let dir = TempDir::new_with_path(base.join(format!("run-{}", process::id())));
     let filesystem = require_real_nfs_mount(dir.path());
     let path = dir.join("study.jsonl");
     // A fresh study for the workers to share.
@@ -512,8 +515,8 @@ fn nfs_real_filesystem_contention() {
     // against a live successor. The old nonce-specific claim must not remove
     // the successor's non-empty lease directory.
     let lock_path = sibling(&path, ".lock");
-    let old_nonce = 9_000_000_000_u64 + u64::from(std::process::id());
-    let journal_before_reclaim = std::fs::read(&path).unwrap();
+    let old_nonce = 9_000_000_000_u64 + u64::from(process::id());
+    let journal_before_reclaim = fs::read(&path).unwrap();
     plant_lease(&lock_path, old_nonce, 700, 1, 0);
     let old_ticket = append_ticket_path(&lock_path, old_nonce);
     // The observer clock is intentionally maximally skewed; reclaim is based
@@ -537,10 +540,10 @@ fn nfs_real_filesystem_contention() {
     old_ticket.symlink_metadata().expect_err(
         "stale reclaim must remove the observed generation's append ticket before takeover",
     );
-    std::fs::rename(&old_ticket, &path)
+    fs::rename(&old_ticket, &path)
         .expect_err("a delayed stale writer must have no ticket pathname left to publish");
     assert_eq!(
-        std::fs::read(&path).unwrap(),
+        fs::read(&path).unwrap(),
         journal_before_reclaim,
         "stale append-ticket fencing must leave the canonical journal unchanged"
     );
@@ -550,8 +553,8 @@ fn nfs_real_filesystem_contention() {
     // The stale predecessor's cleanup is intentionally delayed until after
     // the successor is present. It may remove only its own claim and the
     // non-recursive directory; the successor must remain visible.
-    let _ = std::fs::remove_file(lock_path.join(format!("lease-{old_nonce}")));
-    let _ = std::fs::remove_dir(&lock_path);
+    let _ = fs::remove_file(lock_path.join(format!("lease-{old_nonce}")));
+    let _ = fs::remove_dir(&lock_path);
     lock_path
         .symlink_metadata()
         .expect("a delayed old generation must not unlink a successor lease");
@@ -560,7 +563,7 @@ fn nfs_real_filesystem_contention() {
         .expect("delayed old cleanup must not remove the successor's append ticket");
     remove_planted_lease(&lock_path, successor_nonce);
 
-    let exe = std::env::current_exe().expect("current exe");
+    let exe = env::current_exe().expect("current exe");
     #[expect(
         clippy::needless_collect,
         reason = "the collect starts every worker child before the first join; iterating lazily would run them one at a time"

@@ -5,8 +5,8 @@
     reason = "paging regressions use small deterministic fixtures"
 )]
 
-use super::SqliteStorage;
-use super::encode;
+use super::{SqliteStorage, encode};
+use crate::test_support::TempDir;
 use atune_core::error::Error;
 use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::storage::{
@@ -391,7 +391,7 @@ fn page_does_not_decode_rows_after_a_bounded_selection() {
 
 #[test]
 fn pages_reopen_with_the_same_horizon_and_payload() {
-    let dir = crate::test_support::TempDir::new("sqlite-outbox-page-reopen");
+    let dir = TempDir::new("sqlite-outbox-page-reopen");
     let path = dir.join("study.db");
     let (study_id, first_key, second_key, horizon, cursor) = {
         let storage = SqliteStorage::try_new(&path).expect("open writer");

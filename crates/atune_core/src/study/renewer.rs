@@ -37,11 +37,13 @@
 //! too. Backends bound renewal I/O with their own timeouts; a timeout is an
 //! ordinary [`Renewal::Failed`] attempt under the loss rule.
 
+use core::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use std::{io, thread};
 
 /// What one renewal attempt established about the claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,8 +166,8 @@ pub(crate) struct Renewer {
     worker: Option<JoinHandle<()>>,
 }
 
-impl core::fmt::Debug for Renewer {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Debug for Renewer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Renewer")
             .field("lost", &self.is_lost())
             .field("running", &self.is_running())
@@ -186,7 +188,7 @@ impl Renewer {
         grace: Duration,
         renew: R,
         on_lost: L,
-    ) -> std::io::Result<Self>
+    ) -> io::Result<Self>
     where
         R: FnMut() -> Renewal + Send + 'static,
         L: FnOnce() + Send + 'static,
@@ -210,7 +212,7 @@ impl Renewer {
         on_lost: L,
         window: GraceWindow,
         mut elapsed: C,
-    ) -> std::io::Result<Self>
+    ) -> io::Result<Self>
     where
         R: FnMut() -> Renewal + Send + 'static,
         L: FnOnce() + Send + 'static,
@@ -219,7 +221,7 @@ impl Renewer {
         let lost = Arc::new(AtomicBool::new(false));
         let thread_lost = Arc::clone(&lost);
         let (stop, wake) = mpsc::sync_channel(1);
-        let worker = std::thread::Builder::new().name(name).spawn(move || {
+        let worker = thread::Builder::new().name(name).spawn(move || {
             let mut loss_guard = WorkerLossGuard {
                 lost: Arc::clone(&thread_lost),
                 armed: true,
@@ -228,7 +230,7 @@ impl Renewer {
                 match wake.recv_timeout(interval) {
                     Ok(()) | Err(RecvTimeoutError::Disconnected) => break false,
                     Err(RecvTimeoutError::Timeout) => {
-                        let renewer = std::thread::current();
+                        let renewer = thread::current();
                         let renewer = renewer.name().unwrap_or("");
                         if window.judge(renew(), elapsed(), grace, renewer) != Verdict::Live {
                             break true;
@@ -299,9 +301,9 @@ impl Drop for Renewer {
 #[cfg(test)]
 mod tests {
     use super::{GraceWindow, Renewal, Renewer};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use std::sync::mpsc;
+    use std::sync::{Arc, mpsc};
+    use std::thread;
     use std::time::Duration;
 
     const TICK: Duration = Duration::from_millis(1);
@@ -510,7 +512,7 @@ mod tests {
 
     #[test]
     fn a_join_failure_marks_loss() {
-        let worker = std::thread::spawn(|| panic!("injected renewer join failure"));
+        let worker = thread::spawn(|| panic!("injected renewer join failure"));
         let mut renewer = Renewer::new_with_worker(worker);
         renewer.stop();
         assert!(renewer.is_lost());

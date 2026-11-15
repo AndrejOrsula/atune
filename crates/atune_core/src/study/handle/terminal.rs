@@ -6,8 +6,10 @@ use super::{
     TerminalRequest, TrialCtx, TrialId, TrialLifecycleStorage, TrialNumber, TrialOwnerToken,
     TrialState, TrialTemplate,
 };
+use crate::storage::{OutboxRecord, StateBlob};
 use crate::study::finalization::FinalizationLease;
-use crate::telemetry::OperationId;
+use crate::telemetry;
+use crate::telemetry::{Metric, OperationId};
 
 /// The trial state committed by a terminal lifecycle outcome.
 const fn terminal_state(outcome: &TerminalOutcome) -> TrialState {
@@ -948,7 +950,7 @@ impl Study {
     fn capture_sampler_state(
         &self,
         admission: &FinalizationLease<'_>,
-    ) -> Result<Option<crate::storage::StateBlob>> {
+    ) -> Result<Option<StateBlob>> {
         self.restore_unrestored_seams_owned(admission)?;
         let baseline_present = self.storage.get_state(Scope::Sampler(self.id))?.is_some();
         admission.call_with_baseline(baseline_present, || self.sampler.state())
@@ -959,7 +961,7 @@ impl Study {
     fn capture_scheduler_state(
         &self,
         admission: &FinalizationLease<'_>,
-    ) -> Result<Option<crate::storage::StateBlob>> {
+    ) -> Result<Option<StateBlob>> {
         self.restore_unrestored_seams_owned(admission)?;
         let baseline_present = self.storage.get_state(Scope::Scheduler(self.id))?.is_some();
         admission.call_with_baseline(baseline_present, || self.scheduler.state())
@@ -1120,7 +1122,7 @@ impl Study {
     /// owes an effect acknowledgement.
     fn drive_phase(
         &self,
-        record: &crate::storage::OutboxRecord,
+        record: &OutboxRecord,
         operation: OperationId,
         admission: &FinalizationLease<'_>,
         advanced: u64,
@@ -1153,7 +1155,7 @@ impl Study {
     /// Returns how many phases the call advanced.
     fn drive_callback_phases(
         &self,
-        record: &crate::storage::OutboxRecord,
+        record: &OutboxRecord,
         operation: OperationId,
         admission: &FinalizationLease<'_>,
     ) -> Result<u64> {
@@ -1179,7 +1181,7 @@ impl Study {
     /// contended lag and returns `None`.
     fn drive_effects_phase(
         &self,
-        record: &crate::storage::OutboxRecord,
+        record: &OutboxRecord,
         operation: OperationId,
         admission: &FinalizationLease<'_>,
         advanced: u64,
@@ -1192,9 +1194,9 @@ impl Study {
         )?;
         if phase == OutboxPhase::Effects {
             // The contended lag counts this visit too, as it always has.
-            crate::telemetry::record(
-                crate::telemetry::Metric::OutboxLag,
-                crate::telemetry::Outcome::Contended,
+            telemetry::record(
+                Metric::OutboxLag,
+                telemetry::Outcome::Contended,
                 advanced.saturating_add(1),
                 operation,
             );
@@ -1204,11 +1206,7 @@ impl Study {
     }
 
     /// Executes pending durable effects and acknowledges only completed work.
-    fn replay_outbox_effects(
-        &self,
-        record: &crate::storage::OutboxRecord,
-        operation: OperationId,
-    ) -> Result<()> {
+    fn replay_outbox_effects(&self, record: &OutboxRecord, operation: OperationId) -> Result<()> {
         for intent in &record.intent.effects {
             let effect_key = intent.key(record.key);
             if record.completed_effects.contains(&effect_key) {
@@ -1265,7 +1263,7 @@ impl Study {
     /// This closes the crash window between effect acknowledgement and queueing.
     fn rehydrate_outbox_effects(
         &self,
-        record: &crate::storage::OutboxRecord,
+        record: &OutboxRecord,
         operation: OperationId,
     ) -> Result<()> {
         for intent in &record.intent.effects {
@@ -1337,11 +1335,6 @@ impl Study {
 /// `lag` of its phases: zero, the healthy steady state, is not recorded.
 fn record_outbox_lag(lag: u64, operation: OperationId) {
     if lag != 0 {
-        crate::telemetry::record(
-            crate::telemetry::Metric::OutboxLag,
-            crate::telemetry::Outcome::Ok,
-            lag,
-            operation,
-        );
+        telemetry::record(Metric::OutboxLag, telemetry::Outcome::Ok, lag, operation);
     }
 }

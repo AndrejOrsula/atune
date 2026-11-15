@@ -3,7 +3,9 @@
 
 use crate::error::Result;
 use crate::rust_source::{self, SourceFile};
+use core::result;
 use std::collections::{BTreeMap, BTreeSet};
+use syn::punctuated::Punctuated;
 use syn::{Attribute, Item, ItemUse, Meta, UseTree};
 
 /// The facade, whose re-export lists are the Rust half of the map.
@@ -476,7 +478,7 @@ impl Walk<'_> {
         reference: &str,
         here: &str,
         leaf: &Leaf,
-    ) -> core::result::Result<(String, Kind, String), String> {
+    ) -> result::Result<(String, Kind, String), String> {
         // A bare `pub use atune_core;` re-exports a whole crate: its pages are the
         // crate's own tree, not the re-exporting one's.
         if leaf.from.is_empty() {
@@ -827,7 +829,7 @@ impl Sources {
         from: &str,
         name: &str,
         hops: usize,
-    ) -> core::result::Result<Kind, String> {
+    ) -> result::Result<Kind, String> {
         if hops == 0 {
             return Err(format!(
                 "the re-export chain reaching `{from}::{name}` is longer than {MAX_HOPS} hops, or \
@@ -894,7 +896,7 @@ impl Sources {
         from: &str,
         name: &str,
         hops: usize,
-    ) -> core::result::Result<(String, String), String> {
+    ) -> result::Result<(String, String), String> {
         if hops == 0 {
             return Err(format!(
                 "the re-export chain reaching `{from}::{name}` is longer than {MAX_HOPS} hops, or \
@@ -969,7 +971,7 @@ impl Sources {
         from: &str,
         name: &str,
         hops: usize,
-    ) -> core::result::Result<bool, String> {
+    ) -> result::Result<bool, String> {
         if hops == 0 {
             return Err(format!(
                 "the re-export chain reaching `{from}::{name}` is longer than {MAX_HOPS} hops, or \
@@ -1074,9 +1076,7 @@ fn has_doc_attribute(attrs: &[Attribute], name: &str) -> bool {
     attrs.iter().any(|attr| {
         attr.path().is_ident("doc")
             && attr
-                .parse_args_with(
-                    syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
-                )
+                .parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)
                 .is_ok_and(|metas| metas.iter().any(|meta| meta.path().is_ident(name)))
     })
 }
@@ -1163,9 +1163,7 @@ fn proc_macro_kind(attrs: &[Attribute], own: &str) -> Option<(String, Kind)> {
             // The argument list is `Space, attributes(space)`, and the first entry
             // is the derive's name. Parsed whole so that the trailing
             // `attributes(…)` does not make the parse fail.
-            let parsed = attr.parse_args_with(
-                syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
-            );
+            let parsed = attr.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated);
             let name = parsed
                 .ok()
                 .and_then(|args| args.into_iter().next())

@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+// Google Rust Style Guide: library assertions carry a context string that
+// names the broken contract. Clippy exempts test code from this lint.
+#![warn(clippy::missing_assert_message)]
 //! Core model, traits and reference implementations for `atune`, a Rust-native
 //! hyperparameter optimization framework built for reinforcement learning.
 //!

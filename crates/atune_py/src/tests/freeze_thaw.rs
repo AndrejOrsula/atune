@@ -5,10 +5,11 @@
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use std::ffi::{CStr, CString};
 
 /// The seam scenario, run under the scheduler `SCHEDULER` names in globals;
 /// `CATCH` is `optimize`'s `catch=` tuple.
-const SEAM: &std::ffi::CStr = cr#"
+const SEAM: &CStr = cr#"
 import math
 import atune
 
@@ -62,7 +63,7 @@ fn run_seam(scheduler: &str) -> (Vec<u64>, Vec<u64>, Vec<String>) {
     crate::init_python();
     Python::attach(|py| {
         let globals = PyDict::new(py);
-        let build = std::ffi::CString::new(format!(
+        let build = CString::new(format!(
             "import atune\nSCHEDULER = {scheduler}\nCATCH = (atune.AtuneError,)"
         ))
         .unwrap_or_else(|error| panic!("scheduler expression: {error}"));

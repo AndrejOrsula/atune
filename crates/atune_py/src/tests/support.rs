@@ -2,14 +2,12 @@
 
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
+use std::env;
+use std::ffi::CStr;
 
 /// Runs `code` as a fresh module named `name` and returns it for attribute
 /// reads. Panics (failing the test) if the code raises.
-pub(super) fn run<'py>(
-    py: Python<'py>,
-    name: &std::ffi::CStr,
-    code: &std::ffi::CStr,
-) -> Bound<'py, PyModule> {
+pub(super) fn run<'py>(py: Python<'py>, name: &CStr, code: &CStr) -> Bound<'py, PyModule> {
     PyModule::from_code(py, code, c"test.py", name)
         .unwrap_or_else(|error| panic!("python raised:\n{error}"))
 }
@@ -24,7 +22,7 @@ pub(super) fn numpy_or_skip(py: Python<'_>, what: &str) -> bool {
         return true;
     }
     assert!(
-        std::env::var_os("CI").is_none(),
+        env::var_os("CI").is_none(),
         "{what} needs numpy, which CI installs, and numpy is not importable"
     );
     eprintln!("skipping {what}: numpy is not importable");

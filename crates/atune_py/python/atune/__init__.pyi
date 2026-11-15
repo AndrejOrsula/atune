@@ -1404,9 +1404,10 @@ def create_trial(*, state: str | TrialState = "complete", value: float | None = 
     nonempty, non-NaN objective vector. `params` and `distributions` must have
     identical keys; distributions use atune description dicts, not Optuna
     objects. Named `constraints` are finite and use numeric-then-lexical order.
-    Only complete, pruned, and failed states are supported. A pruned value is
-    derived from the last intermediate; explicit values on pruned/failed
-    records are refused. User attributes are JSON-compatible; there is no
+    Only complete, pruned, and failed states are supported. A pruned trial
+    keeps explicit values, checked as a complete trial's are; without
+    them its value is derived from the last intermediate. A failed record
+    refuses values. User attributes are JSON-compatible; there is no
     `system_attrs` junk drawer. The detached number is -1; adding assigns new
     destination numbers and timestamps. The returned object stays immutable.
     """

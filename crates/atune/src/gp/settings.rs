@@ -2,6 +2,7 @@
 
 use super::mle::HyperFit;
 use super::model::Gp;
+use crate::sampler_utils;
 use atune_core::seed;
 use atune_core::study::Direction;
 use rand::RngExt;
@@ -168,8 +169,7 @@ impl GpEi {
     /// the default Optuna-style search uses [`crate::gp::OPTUNA_CANDIDATES`].
     #[must_use]
     pub const fn with_candidates(mut self, candidates: usize) -> Self {
-        self.config.candidates =
-            crate::sampler_utils::clamp_candidate_count(candidates, MAX_CANDIDATES);
+        self.config.candidates = sampler_utils::clamp_candidate_count(candidates, MAX_CANDIDATES);
         self
     }
 

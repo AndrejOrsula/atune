@@ -111,6 +111,10 @@ repos:
     rev: 67040d6a664d4431d07bea87683a1f916f8a8437 # 0.3.0
     hooks:
       - id: cargo-fmt
+        # Nightly-only options carry the Google Rust Style Guide's import,
+        # hex-literal and macro-matcher rules (docs/project/contributing.md).
+        entry: cargo +nightly-2026-07-26 fmt
+        args: ["--all", "--", "--config", "imports_granularity=Module,hex_literal_case=Lower,format_macro_matchers=true"]
       - id: cargo-update
       - id: cargo-clippy
         args: ["--locked", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"]

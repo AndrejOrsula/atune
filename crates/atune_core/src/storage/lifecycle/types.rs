@@ -2,7 +2,7 @@ use crate::id::{StudyId, TrialId, WorkerId};
 use crate::space::{Distribution, ParamValue};
 use crate::storage::{FinalizationIntent, Scope, StateBlob};
 use crate::telemetry::OperationId;
-use crate::trial::{TrialState, TrialTemplate};
+use crate::trial::{FrozenTrial, TrialState, TrialTemplate};
 use serde::ser::SerializeTuple;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -551,7 +551,7 @@ impl TerminalOutcome {
     /// Sets a trial mirror's terminal state and the values or error this
     /// outcome carries; a pruned outcome without values keeps the trial's
     /// values. Shared by the in-process backends' mirrors.
-    pub(crate) fn apply_to(&self, trial: &mut crate::trial::FrozenTrial) {
+    pub(crate) fn apply_to(&self, trial: &mut FrozenTrial) {
         match self {
             Self::Complete(values) => {
                 trial.values = Some(values.clone());
@@ -578,10 +578,10 @@ impl Serialize for TerminalOutcome {
         // unit encoding.
         #[derive(Serialize)]
         #[serde(rename = "TerminalOutcome")]
-        enum Legacy<'a> {
-            Complete(&'a [f64]),
+        enum Legacy<'values> {
+            Complete(&'values [f64]),
             Pruned,
-            Failed(&'a str),
+            Failed(&'values str),
         }
         match self {
             Self::Complete(values) => Legacy::Complete(values),

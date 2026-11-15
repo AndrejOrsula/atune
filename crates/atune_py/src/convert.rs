@@ -9,6 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
 
 use crate::errors::AtuneError;
+use atune_facade::auto_sampler::SamplerChoice;
 
 /// Numeric controller assignments as ordinary Python scalars, preserving types.
 /// Controllers accept only float/int axes; refuse an unexpected domain value.
@@ -48,7 +49,7 @@ pub(crate) fn direction_from_str(direction: &str) -> PyResult<Direction> {
 
 /// `atune doctor --sampler`'s spellings and the facade's
 /// [`SamplerChoice`](atune_facade::auto_sampler::SamplerChoice) each names.
-const SAMPLER_CHOICES: [(&str, atune_facade::auto_sampler::SamplerChoice); 7] = {
+const SAMPLER_CHOICES: [(&str, SamplerChoice); 7] = {
     use atune_facade::auto_sampler::SamplerChoice;
     [
         ("random", SamplerChoice::Random),
@@ -68,9 +69,7 @@ const SAMPLER_CHOICES: [(&str, atune_facade::auto_sampler::SamplerChoice); 7] = 
 ///
 /// [`AtuneError`] naming the offending string and the accepted names when it
 /// is none of them.
-pub(crate) fn sampler_choice_from_str(
-    sampler: &str,
-) -> PyResult<atune_facade::auto_sampler::SamplerChoice> {
+pub(crate) fn sampler_choice_from_str(sampler: &str) -> PyResult<SamplerChoice> {
     SAMPLER_CHOICES
         .iter()
         .find(|(name, _)| *name == sampler)

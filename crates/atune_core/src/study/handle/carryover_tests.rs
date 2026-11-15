@@ -9,8 +9,11 @@ use crate::id::{StudyId, TrialId};
 use crate::space::{Distribution, ParamValue};
 use crate::storage::{
     AbandonRequest, ClaimRequest, Cursor, FailStaleRequest, FencedMutationRequest,
-    LeaseObservation, MemStorage, RenewRequest, ReservationOutcome, ReserveAndCreateRequest, Scope,
-    StateBlob, Storage, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+    FinalizationAcquireRequest, FinalizationIntent, FinalizationObservation, FinalizationToken,
+    FinalizedStateRequest, LeaseObservation, MemStorage, OutboxAdvanceRequest,
+    OutboxEffectCompletion, OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord, RenewRequest,
+    ReplacementOutcome, ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage,
+    TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
 };
 use crate::study::{Budget, StudyConfig};
 use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
@@ -111,28 +114,22 @@ impl TrialLifecycleStorage for FaultCreate {
         TrialLifecycleStorage::observe(&self.inner, trial)
     }
 
-    fn observe_finalization(
-        &self,
-        study: StudyId,
-    ) -> Result<crate::storage::FinalizationObservation> {
+    fn observe_finalization(&self, study: StudyId) -> Result<FinalizationObservation> {
         TrialLifecycleStorage::observe_finalization(&self.inner, study)
     }
 
     fn acquire_finalization(
         &self,
-        request: crate::storage::FinalizationAcquireRequest,
-    ) -> Result<crate::storage::FinalizationToken> {
+        request: FinalizationAcquireRequest,
+    ) -> Result<FinalizationToken> {
         TrialLifecycleStorage::acquire_finalization(&self.inner, request)
     }
 
-    fn renew_finalization(
-        &self,
-        token: crate::storage::FinalizationToken,
-    ) -> Result<crate::storage::FinalizationObservation> {
+    fn renew_finalization(&self, token: FinalizationToken) -> Result<FinalizationObservation> {
         TrialLifecycleStorage::renew_finalization(&self.inner, token)
     }
 
-    fn release_finalization(&self, token: crate::storage::FinalizationToken) -> Result<()> {
+    fn release_finalization(&self, token: FinalizationToken) -> Result<()> {
         TrialLifecycleStorage::release_finalization(&self.inner, token)
     }
 
@@ -159,70 +156,54 @@ impl TrialLifecycleStorage for FaultCreate {
     fn terminal_with_intent(
         &self,
         request: TerminalRequest,
-        intent: crate::storage::FinalizationIntent,
-    ) -> Result<crate::storage::OutboxKey> {
+        intent: FinalizationIntent,
+    ) -> Result<OutboxKey> {
         TrialLifecycleStorage::terminal_with_intent(&self.inner, request, intent)
     }
 
     fn terminal_with_intent_owned(
         &self,
-        owner: crate::storage::FinalizationToken,
+        owner: FinalizationToken,
         request: TerminalRequest,
-        intent: crate::storage::FinalizationIntent,
-    ) -> Result<crate::storage::OutboxKey> {
+        intent: FinalizationIntent,
+    ) -> Result<OutboxKey> {
         TrialLifecycleStorage::terminal_with_intent_owned(&self.inner, owner, request, intent)
     }
 
-    fn advance_outbox(
-        &self,
-        request: crate::storage::OutboxAdvanceRequest,
-    ) -> Result<crate::storage::OutboxPhase> {
+    fn advance_outbox(&self, request: OutboxAdvanceRequest) -> Result<OutboxPhase> {
         TrialLifecycleStorage::advance_outbox(&self.inner, request)
     }
 
-    fn mutate_owned(
-        &self,
-        owner: crate::storage::FinalizationToken,
-        request: FencedMutationRequest,
-    ) -> Result<()> {
+    fn mutate_owned(&self, owner: FinalizationToken, request: FencedMutationRequest) -> Result<()> {
         TrialLifecycleStorage::mutate_owned(&self.inner, owner, request)
     }
 
     fn advance_outbox_owned(
         &self,
-        owner: crate::storage::FinalizationToken,
-        request: crate::storage::OutboxAdvanceRequest,
+        owner: FinalizationToken,
+        request: OutboxAdvanceRequest,
         operation: crate::OperationId,
-    ) -> Result<crate::storage::OutboxPhase> {
+    ) -> Result<OutboxPhase> {
         TrialLifecycleStorage::advance_outbox_owned(&self.inner, owner, request, operation)
     }
 
-    fn get_outbox(
-        &self,
-        key: crate::storage::OutboxKey,
-    ) -> Result<Option<crate::storage::OutboxRecord>> {
+    fn get_outbox(&self, key: OutboxKey) -> Result<Option<OutboxRecord>> {
         TrialLifecycleStorage::get_outbox(&self.inner, key)
     }
 
-    fn list_outbox(&self) -> Result<Vec<crate::storage::OutboxRecord>> {
+    fn list_outbox(&self) -> Result<Vec<OutboxRecord>> {
         TrialLifecycleStorage::list_outbox(&self.inner)
     }
 
-    fn complete_outbox_effect(
-        &self,
-        request: crate::storage::OutboxEffectCompletion,
-    ) -> Result<()> {
+    fn complete_outbox_effect(&self, request: OutboxEffectCompletion) -> Result<()> {
         TrialLifecycleStorage::complete_outbox_effect(&self.inner, request)
     }
 
-    fn create_replacement(
-        &self,
-        effect: crate::storage::OutboxEffectKey,
-    ) -> Result<crate::storage::ReplacementOutcome> {
+    fn create_replacement(&self, effect: OutboxEffectKey) -> Result<ReplacementOutcome> {
         TrialLifecycleStorage::create_replacement(&self.inner, effect)
     }
 
-    fn put_finalized_state(&self, request: crate::storage::FinalizedStateRequest) -> Result<()> {
+    fn put_finalized_state(&self, request: FinalizedStateRequest) -> Result<()> {
         TrialLifecycleStorage::put_finalized_state(&self.inner, request)
     }
 }

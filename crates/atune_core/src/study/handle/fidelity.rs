@@ -2,13 +2,12 @@ use super::Study;
 use crate::error::Result;
 use crate::id::{StudyId, TrialId, TrialNumber};
 use crate::storage::{Cursor, Storage};
-use crate::study::{StudyView, ledger};
+use crate::study::{ForkOrigin, StudyView, ledger, lineage};
 use crate::trial::TrialDelta;
 use std::collections::BTreeMap;
 
 fn read_fork_base(storage: &dyn Storage, study: StudyId, trial: TrialId) -> Result<u64> {
-    let origin = crate::study::lineage::LINEAGE_STATE
-        .read::<crate::study::ForkOrigin>(storage, study, trial)?;
+    let origin = lineage::LINEAGE_STATE.read::<ForkOrigin>(storage, study, trial)?;
     Ok(ledger::charge_base(origin.as_ref()))
 }
 
@@ -180,12 +179,10 @@ mod tests {
     use super::{CachedView, FidelityTally};
     use crate::clock::ManualClock;
     use crate::error::Error;
-    use crate::id::StudyId;
-    use crate::id::{TrialId, TrialNumber};
-    use crate::storage::{Cursor, MemStorage};
-    use crate::study::StudyView;
+    use crate::id::{StudyId, TrialId, TrialNumber};
+    use crate::storage::{Cursor, MemStorage, Storage};
     use crate::study::handle::fidelity_used;
-    use crate::study::{Budget, Direction, Study, StudyConfig};
+    use crate::study::{Budget, Direction, Study, StudyConfig, StudyView};
     use crate::trial::{FrozenTrial, TrialDelta};
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -396,7 +393,7 @@ mod tests {
 
     #[test]
     fn fidelity_budget_tracks_reports_and_begin_load_with_older_view_clones() {
-        let storage: Arc<dyn crate::storage::Storage> = Arc::new(MemStorage::new());
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
         let builder = || {
             Study::builder()
                 .storage(Arc::clone(&storage))

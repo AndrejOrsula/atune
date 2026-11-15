@@ -133,6 +133,7 @@ mod rdb;
 pub use export::{
     ExportTrial, export_reader, export_study, write_journal, write_journal_with_attrs,
 };
+#[cfg(feature = "optuna-rdb")]
 use export::{study_user_attrs, trial_system_attrs, trial_user_attrs, validate_export_attrs};
 pub use import::{
     DEFAULT_IMPORT_MAX_LINE_BYTES, DEFAULT_IMPORT_MAX_MODEL_ENTRIES, DEFAULT_IMPORT_MAX_OPERATIONS,
@@ -153,6 +154,8 @@ mod tests {
     use atune_core::study::{Direction, StudyConfig};
     use atune_core::trial::{FrozenTrial, TrialState};
     use serde_json::Value;
+    use std::collections::BTreeMap;
+    use std::io;
 
     fn trial(number: u64, id: u64) -> FrozenTrial {
         FrozenTrial::new(
@@ -447,7 +450,7 @@ mod tests {
         study_attrs.insert("atune:seed".into(), serde_json::json!("spoofed"));
 
         let error = write_journal_with_attrs(Vec::new(), &config, &study_attrs, &[]).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 
         let mut t = trial(0, 1);
         t.user_attrs
@@ -459,7 +462,7 @@ mod tests {
             &[ExportTrial::new(&t, None)],
         )
         .unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     /// Trials crossing every branch of the export's state, value, param,
@@ -563,7 +566,7 @@ mod tests {
 
     /// The complete fixture trial's distributions: every kind, typed choices,
     /// and one (`mismatch`) whose kind its param disagrees with.
-    fn fixture_distributions() -> std::collections::BTreeMap<String, Distribution> {
+    fn fixture_distributions() -> BTreeMap<String, Distribution> {
         use atune_core::space::CatChoiceValue;
         [
             (

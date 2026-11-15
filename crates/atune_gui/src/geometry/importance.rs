@@ -49,6 +49,7 @@ pub(crate) fn importance_bars(importances: &[(String, f64)]) -> Vec<ImportanceBa
 mod tests {
     use super::importance_bars;
     use crate::demo;
+    use crate::geometry::importance::ImportanceBar;
 
     #[test]
     fn the_top_bar_fills_the_axis() {
@@ -66,10 +67,7 @@ mod tests {
 
     #[test]
     fn an_empty_input_yields_no_bars() {
-        assert_eq!(
-            importance_bars(&[]),
-            [] as [crate::geometry::importance::ImportanceBar; 0]
-        );
+        assert_eq!(importance_bars(&[]), [] as [ImportanceBar; 0]);
     }
 
     #[test]

@@ -23,9 +23,12 @@
 //! committed file instead of transcribed stdout.
 
 use atune_bench::dehb_bench::{DeKnobs, MultiFidelity};
-use atune_bench::{Problem, SamplerKind};
+use atune_bench::{Problem, SamplerKind, dehb_bench};
+use core::fmt;
+use core::str::FromStr;
 use serde_json::json;
 use std::process::ExitCode;
+use std::{env, fs};
 
 /// The default number of trials per run.
 const DEFAULT_BUDGET: usize = 200;
@@ -108,8 +111,8 @@ const USAGE: &str = "usage: atune_bench [BUDGET] [SEEDS]   (both positive intege
 /// A message naming the argument, the value, and what was expected.
 fn positional<T>(raw: Option<String>, name: &str, default: T) -> Result<T, String>
 where
-    T: core::str::FromStr + PartialEq + From<u8>,
-    T::Err: core::fmt::Display,
+    T: FromStr + PartialEq + From<u8>,
+    T::Err: fmt::Display,
 {
     let Some(raw) = raw else {
         return Ok(default);
@@ -127,7 +130,7 @@ where
 
 /// Runs the sweep and prints it.
 fn run() -> Result<(), String> {
-    let mut args = std::env::args().skip(1);
+    let mut args = env::args().skip(1);
     let budget = positional(args.next(), "BUDGET", DEFAULT_BUDGET)?;
     let seeds = positional(args.next(), "SEEDS", DEFAULT_SEEDS)?;
     if let Some(extra) = args.next() {
@@ -198,7 +201,7 @@ fn write_json_artifact(
     single: &[serde_json::Value],
     multi_fidelity: &[serde_json::Value],
 ) -> Result<(), String> {
-    let Ok(path) = std::env::var("ATUNE_BENCH_JSON") else {
+    let Ok(path) = env::var("ATUNE_BENCH_JSON") else {
         return Ok(());
     };
     let artifact = json!({
@@ -210,7 +213,7 @@ fn write_json_artifact(
     });
     let mut text = serde_json::to_string_pretty(&artifact).map_err(|e| e.to_string())?;
     text.push('\n');
-    std::fs::write(&path, text).map_err(|e| format!("writing `{path}`: {e}"))?;
+    fs::write(&path, text).map_err(|e| format!("writing `{path}`: {e}"))?;
     println!("json artifact: {path}");
     Ok(())
 }
@@ -239,22 +242,12 @@ fn multi_fidelity(seeds: u64) -> Result<Vec<serde_json::Value>, String> {
         println!("{label} ({}, ladder {ladder:?})", problem.name());
         let mut rows: Vec<(String, f64, f64)> = Vec::new();
         for seed in 0..seeds.max(1) {
-            let dehb = atune_bench::dehb_bench::run_dehb(
-                &problem,
-                DeKnobs::new(),
-                DEFAULT_UNIT_BUDGET,
-                seed,
-            )
-            .map_err(|e| e.to_string())?;
+            let dehb = dehb_bench::run_dehb(&problem, DeKnobs::new(), DEFAULT_UNIT_BUDGET, seed)
+                .map_err(|e| e.to_string())?;
             accumulate(&mut rows, "dehb", dehb.incumbent_true, dehb.evaluations());
             for kind in [SamplerKind::Random, SamplerKind::Tpe] {
-                let run = atune_bench::dehb_bench::run_full_fidelity(
-                    &problem,
-                    kind,
-                    DEFAULT_UNIT_BUDGET,
-                    seed,
-                )
-                .map_err(|e| e.to_string())?;
+                let run = dehb_bench::run_full_fidelity(&problem, kind, DEFAULT_UNIT_BUDGET, seed)
+                    .map_err(|e| e.to_string())?;
                 accumulate(
                     &mut rows,
                     kind.label(),

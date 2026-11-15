@@ -8,17 +8,17 @@ use super::{
     OutboxEffectCompletion, OutboxKey, OutboxPage, OutboxPageRequest, OutboxPhase, OutboxRecord,
     RenewRequest, ReplacementOutcome, ReservationOutcome, ReserveAndCreateRequest, Result, Scope,
     SqliteStorage, StudyId, TerminalOutcome, TerminalRequest, TrialId, TrialLifecycleStorage,
-    TrialLock, TrialOwnerToken, TrialReservation, TrialState, WorkerId, advance_outbox_tx,
-    fenced_mutate_tx, fenced_params, finalization_blob, finalization_scope, find_effect,
+    TrialLock, TrialOwnerToken, TrialReservation, TrialState, WorkerId, advance_outbox_tx, encode,
+    fenced_mutate_tx, fenced_params, finalization_blob, finalization_scope, find_effect, lifecycle,
     lifecycle_effect_targets, lifecycle_entry, lifecycle_facts, lifecycle_seen, lifecycle_states,
-    list_outbox_page_tx, next_trial_id, plan_finalization_acquire, plan_finalization_release,
-    plan_finalization_renew, plan_lifecycle, put_constraints, put_param_batch, put_report,
-    put_state_row, read_finalization_observation, replacement_scope, reserve_lifecycle_trial_tx,
-    study_row, terminal_with_intent_tx, token_matches, touch, trial_state_row,
-    validate_finalization_write,
+    list_outbox_page_tx, next_trial_id, outbox, plan_finalization_acquire,
+    plan_finalization_release, plan_finalization_renew, plan_lifecycle, put_constraints,
+    put_param_batch, put_report, put_state_row, read_finalization_observation, replacement_scope,
+    reserve_lifecycle_trial_tx, study_row, terminal_with_intent_tx, token_matches, touch,
+    trial_state_row, validate_finalization_write,
 };
-use super::{encode, lifecycle, outbox};
 use atune_core::storage::OutboxEffectKey;
+use atune_core::telemetry::OperationId;
 use core::ops::Deref;
 use rusqlite::{Connection, OptionalExtension};
 
@@ -482,7 +482,7 @@ impl TrialLifecycleStorage for SqliteStorage {
                     false
                 }
                 FencedMutation::PutConstraints { scope, blob, arity } => {
-                    debug_assert_eq!(planned_constraint_arity, Some(arity));
+                    debug_assert_eq!(planned_constraint_arity, Some(arity), "the mutation must write the constraint arity the lifecycle planner validated");
                     put_constraints(tx, current.study, &scope, &blob, arity)?;
                     false
                 }
@@ -573,7 +573,7 @@ impl TrialLifecycleStorage for SqliteStorage {
                     ));
                 }
             };
-            debug_assert_eq!(planned_pause, applied_pause);
+            debug_assert_eq!(planned_pause, applied_pause, "the lifecycle planner and this backend's mutation must agree on whether the commit pauses the trial");
 
             let lock = TrialLock {
                 study: current.study,
@@ -697,7 +697,7 @@ impl TrialLifecycleStorage for SqliteStorage {
         &self,
         owner: FinalizationToken,
         request: OutboxAdvanceRequest,
-        _operation: atune_core::telemetry::OperationId,
+        _operation: OperationId,
     ) -> Result<OutboxPhase> {
         self.write(|tx| advance_outbox_tx(tx, &request, Some(owner)))
     }
@@ -908,7 +908,10 @@ impl TrialLifecycleStorage for SqliteStorage {
             let seen = lifecycle_seen(tx, current.study, &[])?;
             let facts = lifecycle_facts(tx, request.trial, &seen, &states, None, &[])?;
             let plan = plan_lifecycle(&facts, LifecycleRequest::FinalizedState(&request))?;
-            debug_assert!(matches!(plan, LifecyclePlan::FinalizedState));
+            debug_assert!(
+                matches!(plan, LifecyclePlan::FinalizedState),
+                "the lifecycle planner answers a finalized-state request only with `FinalizedState`"
+            );
             let data = encode::to_json("a finalized state blob", &request.blob.data)?;
             put_state_row(tx, &request.scope, &request.blob, &data)
         })

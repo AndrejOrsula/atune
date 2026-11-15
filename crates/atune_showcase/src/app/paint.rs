@@ -14,6 +14,7 @@ use crate::controller::{SearchDistribution, TrialOutcome, TrialRecord};
 use crate::heatmap::{self, Field, Ramp, Shaded};
 use crate::model_job::ModelRaster;
 use crate::problem::Problem;
+use core::f32::consts;
 
 /// CMA-ES's search distribution: its mean, and the ellipses one (solid) and
 /// two (dashed) standard deviations around it.
@@ -313,9 +314,7 @@ pub(super) fn frame_and_axes(painter: &Painter, plot: Rect, problem: &Problem, p
         let galley = painter.layout_no_wrap(by.label.to_owned(), small, palette.text);
         let size = galley.size();
         let corner = pos2(plot.left() - 6.0 - size.y, plot.center().y + 0.5 * size.x);
-        painter.add(
-            TextShape::new(corner, galley, palette.text).with_angle(-core::f32::consts::FRAC_PI_2),
-        );
+        painter.add(TextShape::new(corner, galley, palette.text).with_angle(-consts::FRAC_PI_2));
     } else {
         painter.text(
             pos2(plot.left() - 4.0, plot.center().y - 14.0),

@@ -11,8 +11,8 @@ use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::space::{Assignment, ParamValue};
 use atune_core::storage::{
     ClaimRequest, ClaimTarget, DEFAULT_OUTBOX_PAGE_MAX_BYTES, DEFAULT_OUTBOX_PAGE_MAX_RECORDS,
-    FinalizationIntent, MemStorage, OutboxAdvanceRequest, OutboxEffectIntent, OutboxKey,
-    OutboxPage, OutboxPageRequest, OutboxPhase, ReplacementSpec, ReservationOutcome,
+    FinalizationIntent, MemStorage, OutboxAdvanceRequest, OutboxCursor, OutboxEffectIntent,
+    OutboxKey, OutboxPage, OutboxPageRequest, OutboxPhase, ReplacementSpec, ReservationOutcome,
     ReserveAndCreateRequest, Storage, TerminalOutcome, TerminalRequest, TrialOwnerToken,
     TrialReservation,
 };
@@ -356,7 +356,7 @@ fn cursor_scope_anchor_and_limits_fail_closed() {
     );
     let valid = first
         .next
-        .unwrap_or_else(|| atune_core::storage::OutboxCursor::new(first_study, 100, 1, key));
+        .unwrap_or_else(|| OutboxCursor::new(first_study, 100, 1, key));
     assert!(matches!(
         storage
             .trial_lifecycle()
@@ -367,7 +367,7 @@ fn cursor_scope_anchor_and_limits_fail_closed() {
             ),
         Err(Error::Conflict(_))
     ));
-    let missing = atune_core::storage::OutboxCursor::new(
+    let missing = OutboxCursor::new(
         first_study,
         valid.horizon(),
         valid.position(),

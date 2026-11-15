@@ -4,13 +4,17 @@
 
 use std::io::Cursor;
 
+use crate::test_support::TempDir;
 use atune_facade::optuna_compat;
 use pyo3::conversion::FromPyObjectOwned;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use std::ffi::CStr;
+use std::fs;
+use std::path::Path;
 
 /// Runs `code` with `globals`, panicking with the Python error if it raises.
-fn run_python(py: Python<'_>, globals: &Bound<'_, PyDict>, code: &std::ffi::CStr) {
+fn run_python(py: Python<'_>, globals: &Bound<'_, PyDict>, code: &CStr) {
     py.run(code, Some(globals), None)
         .unwrap_or_else(|error| panic!("python raised:\n{error}"));
 }
@@ -31,11 +35,11 @@ fn global<'py, T: FromPyObjectOwned<'py>>(globals: &Bound<'py, PyDict>, name: &s
 #[test]
 fn exports_match_the_cli_writers_and_refuse_the_study_file() {
     crate::init_python();
-    let dir = crate::test_support::TempDir::new("optuna-export");
+    let dir = TempDir::new("optuna-export");
     let study_path = dir.join("study.atj");
     let journal_path = dir.join("export.log");
     let rdb_path = dir.join("export.db");
-    let utf8 = |path: &std::path::Path| path.to_str().unwrap_or_else(|| panic!("utf-8")).to_owned();
+    let utf8 = |path: &Path| path.to_str().unwrap_or_else(|| panic!("utf-8")).to_owned();
     let refused: Vec<String> = Python::attach(|py| {
         let globals = PyDict::new(py);
         globals.set_item("study_path", utf8(&study_path)).unwrap();
@@ -81,13 +85,13 @@ del study
     let reader = atune_facade::StudyReader::try_new_with_storage(storage).unwrap();
     let mut cli = Vec::new();
     optuna_compat::export_reader(&reader, &mut cli).unwrap();
-    let python = std::fs::read(&journal_path).unwrap();
+    let python = fs::read(&journal_path).unwrap();
     assert_eq!(
         String::from_utf8_lossy(&python),
         String::from_utf8_lossy(&cli)
     );
     assert!(python.windows(4).any(|window| window == b"[32,"));
-    let rdb = std::fs::read(&rdb_path).unwrap();
+    let rdb = fs::read(&rdb_path).unwrap();
     assert!(rdb.starts_with(b"SQLite format 3\0"));
 }
 
@@ -164,9 +168,9 @@ fn import_report_mirrors_the_facade_report() {
     );
 
     crate::init_python();
-    let dir = crate::test_support::TempDir::new("optuna-import");
+    let dir = TempDir::new("optuna-import");
     let source = dir.join("optuna.log");
-    std::fs::write(&source, &text).unwrap();
+    fs::write(&source, &text).unwrap();
     let destination = dir.join("imported.atj");
     let (fields, repr, values): (Fields, String, Vec<f64>) = Python::attach(|py| {
         let globals = PyDict::new(py);
@@ -222,9 +226,9 @@ del study
 #[test]
 fn import_limits_reach_the_facade_options() {
     crate::init_python();
-    let dir = crate::test_support::TempDir::new("optuna-import-limits");
+    let dir = TempDir::new("optuna-import-limits");
     let source = dir.join("optuna.log");
-    std::fs::write(&source, mixed_journal()).unwrap();
+    fs::write(&source, mixed_journal()).unwrap();
     let destination = dir.join("never.atj");
     let messages: Vec<(String, String)> = Python::attach(|py| {
         let globals = PyDict::new(py);
@@ -283,9 +287,9 @@ for path, storage, limits in cases:
 #[test]
 fn import_journal_caps_reach_a_journal_destination() {
     crate::init_python();
-    let dir = crate::test_support::TempDir::new("optuna-import-journal-caps");
+    let dir = TempDir::new("optuna-import-journal-caps");
     let source = dir.join("optuna.log");
-    std::fs::write(&source, mixed_journal()).unwrap();
+    fs::write(&source, mixed_journal()).unwrap();
     let capped = dir.join("capped.atj");
     let db = dir.join("never.db");
     let zero = dir.join("zero.atj");
@@ -362,7 +366,7 @@ zero_cap = refusal(lambda: atune.import_optuna_journal(source, str(zero), journa
 #[test]
 fn exports_are_bound_to_the_owner_thread() {
     crate::init_python();
-    let dir = crate::test_support::TempDir::new("optuna-export-thread");
+    let dir = TempDir::new("optuna-export-thread");
     let target = dir.join("export.out");
     let messages: Vec<String> = Python::attach(|py| {
         let globals = PyDict::new(py);
