@@ -30,6 +30,7 @@ use crate::rust_source::{self, SourceFile};
 use crate::{generated_doc, markdown};
 use std::fmt::Write as _;
 use std::fs;
+use std::path::Path;
 
 /// This generator's name, for fail-closed error messages.
 const GENERATOR: &str = "space-dsl";
@@ -103,7 +104,7 @@ impl GeneratedDoc for SpaceDsl {
 /// Writes one source's sections.
 fn render_source(out: &mut String, source: &Source) -> Result<()> {
     let text = fs::read_to_string(generated_doc::repo_root().join(source.path))
-        .map_err(|io| Error::io(source.path, io))?;
+        .map_err(|io| Error::io(Path::new(source.path), io))?;
     let parsed = SourceFile {
         path: source.path.to_owned(),
         file: syn::parse_file(&text).map_err(|error| {

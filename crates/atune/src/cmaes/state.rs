@@ -1,9 +1,11 @@
 //! Persisted CMA-ES state and derived learning constants.
 
+use super::linalg::Decomposition;
 use super::settings::{
     Config, MAX_DIMENSION, MAX_POPULATION, MIN_POPULATION, OPTUNA_INITIAL_SIGMA, Settings,
 };
-use super::{helpers, linalg, margin, warm_start};
+use super::warm_start::Estimate;
+use super::{helpers, linalg, margin};
 use atune_core::error::{Error, Result};
 #[cfg(doc)]
 use atune_core::sampler::Sampler;
@@ -358,7 +360,7 @@ impl CmaesState {
         &mut self,
         config: &Config,
         driven: &[String],
-        warm: Option<warm_start::Estimate>,
+        warm: Option<Estimate>,
     ) {
         let dim = driven.len();
         let lambda = config
@@ -474,7 +476,7 @@ impl CmaesState {
 
     /// Draws one offspring `x = clamp(m + σ·B·D·z)` from `rng`.
     pub(super) fn draw_offspring(&self, rng: &mut ChaCha8Rng) -> Offspring {
-        let decomposition = linalg::Decomposition {
+        let decomposition = Decomposition {
             basis: self.basis.clone(),
             scales: self.scales.clone(),
             repaired: None,
@@ -503,7 +505,7 @@ impl CmaesState {
                 break;
             }
         }
-        let x = last
+        let x: Vec<f64> = last
             .into_iter()
             .map(|value| {
                 // Keep default behavior bit-identical. In opt-in mode this is

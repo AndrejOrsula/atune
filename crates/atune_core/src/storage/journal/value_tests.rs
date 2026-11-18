@@ -11,7 +11,7 @@ use crate::storage::{
     TerminalRequest,
 };
 use crate::study::{Direction, StudyConfig};
-use crate::trial::TrialState;
+use crate::trial::{Intermediate, TrialState};
 use std::path::Path;
 use std::sync::Arc;
 use std::{env, fs};
@@ -64,7 +64,10 @@ fn assert_pruned(storage: &JournalStorage, key: OutboxKey, report: bool) {
     assert_eq!(
         trial.intermediates,
         if report {
-            vec![(2, vec![0.55, 4.0])]
+            vec![Intermediate {
+                step: 2,
+                values: vec![0.55, 4.0],
+            }]
         } else {
             vec![]
         }
@@ -280,7 +283,13 @@ fn v7_fixture_replays_snapshots_and_appends() {
     let trial = storage.get_trial(TrialId::new(0)).unwrap();
     assert_eq!(trial.state, TrialState::Pruned);
     assert_eq!(trial.values, None);
-    assert_eq!(trial.intermediates, vec![(2, vec![0.55, 4.0])]);
+    assert_eq!(
+        trial.intermediates,
+        vec![Intermediate {
+            step: 2,
+            values: vec![0.55, 4.0],
+        }]
+    );
     let study = storage.create_study(StudyConfig::new("appended")).unwrap();
     drop(storage);
     let storage = JournalStorage::try_new_read_only(&path).unwrap();

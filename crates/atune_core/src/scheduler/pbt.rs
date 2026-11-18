@@ -19,6 +19,7 @@ use super::api::{
 use super::rung;
 use crate::direction::Direction;
 use crate::error::{Error, Result};
+use crate::sampler;
 use crate::seed::{self, Stream};
 use crate::space::{Assignment, Distribution, ParamValue};
 use crate::study_data::RestartMode;
@@ -492,11 +493,7 @@ impl Pbt {
     /// scheduler.
     #[must_use]
     pub fn with_bottom_fraction(mut self, fraction: f64) -> Self {
-        self.bottom_fraction = if fraction.is_finite() {
-            fraction.clamp(0.0, 1.0)
-        } else {
-            fraction
-        };
+        self.bottom_fraction = sampler::clamp_finite_probability(fraction, fraction);
         self
     }
 
@@ -506,11 +503,7 @@ impl Pbt {
     /// scheduler.
     #[must_use]
     pub fn with_top_fraction(mut self, fraction: f64) -> Self {
-        self.top_fraction = if fraction.is_finite() {
-            fraction.clamp(0.0, 1.0)
-        } else {
-            fraction
-        };
+        self.top_fraction = sampler::clamp_finite_probability(fraction, fraction);
         self
     }
 
@@ -984,7 +977,7 @@ mod tests {
     };
     use crate::seed::{self, Stream};
     use crate::space::{Distribution, ParamValue};
-    use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+    use crate::trial::{FrozenTrial, Intermediate, TrialMeta, TrialState};
     use crate::view::StudyView;
     use rand::RngExt;
     use std::collections::BTreeSet;
@@ -1011,7 +1004,10 @@ mod tests {
             0,
         );
         trial.state = TrialState::Complete;
-        trial.intermediates = vec![(step, vec![value])];
+        trial.intermediates = vec![Intermediate {
+            step,
+            values: vec![value],
+        }];
         trial.params.insert("lr", ParamValue::F64(lr));
         trial.distributions.insert(
             "lr".into(),
@@ -1245,7 +1241,7 @@ mod tests {
                 parent.distributions.insert("x".into(), float.clone());
                 parent.params.insert("n", ParamValue::I64(n));
                 parent.distributions.insert("n".into(), int.clone());
-                let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+                let mut rng = ChaCha8Rng::seed_from_u64(seed);
                 let mutation = Perturb::default()
                     .mutate(&parent, &BTreeSet::new(), &mut rng)
                     .unwrap();
@@ -1265,7 +1261,7 @@ mod tests {
             "lr".into(),
             Distribution::try_new_with_float(0.0, 1.0).unwrap(),
         );
-        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(3);
+        let mut rng = ChaCha8Rng::seed_from_u64(3);
         let lr = Perturb::default()
             .mutate(&parent, &BTreeSet::new(), &mut rng)
             .unwrap()
@@ -1299,7 +1295,7 @@ mod tests {
         parent.params.insert("opt", ParamValue::Cat(1));
         parent.params.insert("use_gae", ParamValue::Bool(true));
 
-        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(7);
+        let mut rng = ChaCha8Rng::seed_from_u64(7);
         let mutation = Perturb::default()
             .mutate(&parent, &BTreeSet::new(), &mut rng)
             .unwrap();
@@ -1343,11 +1339,11 @@ mod tests {
         // the upward factor that overflows this deliberately extreme value.
         let seed = (0_u64..1_000)
             .find(|&seed| {
-                let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+                let mut rng = ChaCha8Rng::seed_from_u64(seed);
                 rng.random::<bool>()
             })
             .expect("a seed with an upward first draw");
-        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let result =
             Perturb::new_with_factors(0.8, 2.0).mutate(&parent, &BTreeSet::new(), &mut rng);
         let _ = result.expect_err("overflow must not silently omit the scalar");
@@ -1356,7 +1352,7 @@ mod tests {
         integer_parent
             .params
             .insert("steps", ParamValue::I64(i64::MAX));
-        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let _ = Perturb::new_with_factors(0.8, 2.0)
             .mutate(&integer_parent, &BTreeSet::new(), &mut rng)
             .expect_err("integer overflow must not silently saturate the scalar");
@@ -1386,7 +1382,7 @@ mod tests {
         );
 
         // Unfrozen: an integer width IS perturbed — the trap.
-        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(11);
+        let mut rng = ChaCha8Rng::seed_from_u64(11);
         let unfrozen = Perturb::default()
             .mutate(&parent, &BTreeSet::new(), &mut rng)
             .unwrap();
@@ -1399,7 +1395,7 @@ mod tests {
         // Frozen: absent from the mutation entirely, so the fork child inherits
         // the parent's width verbatim and the checkpoint still loads.
         let frozen = BTreeSet::from(["sac.hidden".to_owned()]);
-        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(11);
+        let mut rng = ChaCha8Rng::seed_from_u64(11);
         let mutated = Perturb::default()
             .mutate(&parent, &frozen, &mut rng)
             .unwrap();
@@ -1591,7 +1587,10 @@ mod tests {
         let mut v = StudyView::new(STUDY, vec![Direction::Minimize, Direction::Maximize], None);
         for n in 0..5 {
             let mut m = member(n, 10, 9.0, 0.1);
-            m.intermediates = vec![(10, vec![9.0, 9.0])];
+            m.intermediates = vec![Intermediate {
+                step: 10,
+                values: vec![9.0, 9.0],
+            }];
             v.upsert(m);
         }
         assert_eq!(
@@ -1685,6 +1684,7 @@ mod tests {
     use crate::objective::{Outcome, TrialCtx};
     use crate::space::{ParamSpec, Scale, SpaceSchema};
     use crate::study::{Budget, Study, StudyConfig};
+    use rand_chacha::ChaCha8Rng;
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -1790,7 +1790,7 @@ mod tests {
     /// same values as [`population`]'s completed members plus a laggard.
     fn running_batch(direction: Direction, sign: f64) -> (StudyView, Vec<PopulationReport>) {
         let mut study = view(direction);
-        let reports = [10.0, 20.0, 30.0, 40.0, 99.0]
+        let reports: Vec<PopulationReport> = [10.0, 20.0, 30.0, 40.0, 99.0]
             .into_iter()
             .enumerate()
             .map(|(n, value)| {

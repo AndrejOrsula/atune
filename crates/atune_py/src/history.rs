@@ -7,7 +7,7 @@ use atune_facade::id::{StudyId, TrialId, TrialNumber};
 use atune_facade::space::{CatChoices, Distribution, ParamValue, Scale};
 use atune_facade::storage::Storage;
 use atune_facade::trial::TrialState;
-use pyo3::prelude::*;
+use pyo3::prelude::{Bound, PyAny, PyAnyMethods, PyDictMethods, PyResult, pyfunction};
 use pyo3::types::PyDict;
 
 use crate::constraints::{self, KEYS_ATTR};
@@ -16,6 +16,7 @@ use crate::frozen::FrozenTrial;
 use crate::{convert, dto};
 use atune_facade::atune_core::attrs;
 use atune_facade::space::{ParamSpec, SpaceSchema};
+use atune_facade::trial::Intermediate;
 use atune_facade::{storage, trial};
 
 fn required<'py>(dict: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
@@ -71,10 +72,10 @@ pub(crate) fn distribution_from_py(value: &Bound<'_, PyAny>) -> PyResult<Distrib
                 .unwrap_or(1),
         ),
         "categorical" => {
-            let choices = required(dict, "choices")?
+            let choices: Vec<_> = required(dict, "choices")?
                 .try_iter()?
                 .map(|choice| convert::categorical_choice(&choice?))
-                .collect::<PyResult<Vec<_>>>()?;
+                .collect::<PyResult<_>>()?;
             CatChoices::try_new_with_typed_choices(choices)
                 .map(Distribution::new_with_categorical_choices)
         }
@@ -187,12 +188,15 @@ fn fill_params(
 }
 
 /// Step-ordered single-value intermediate reports from a `{step: value}` dict.
-fn intermediates_from_py(intermediates: &Bound<'_, PyDict>) -> PyResult<Vec<(u64, Vec<f64>)>> {
+fn intermediates_from_py(intermediates: &Bound<'_, PyDict>) -> PyResult<Vec<Intermediate>> {
     let mut sorted = BTreeMap::new();
     for (step, value) in intermediates {
         sorted.insert(step.extract::<u64>()?, vec![value.extract::<f64>()?]);
     }
-    Ok(sorted.into_iter().collect())
+    Ok(sorted
+        .into_iter()
+        .map(|(step, values)| Intermediate { step, values })
+        .collect())
 }
 
 /// Fills JSON user attributes, refusing the binding-owned constraint-key slot.
@@ -301,7 +305,7 @@ pub(crate) fn append(
 #[cfg(test)]
 mod tests {
     use crate::test_support::TempDir;
-    use pyo3::prelude::*;
+    use pyo3::prelude::Python;
     use pyo3::types::PyModule;
     use std::ffi::CString;
 

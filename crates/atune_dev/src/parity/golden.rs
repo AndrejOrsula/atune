@@ -50,10 +50,11 @@ pub(super) fn check_against_golden(root: &Path, pair: &Pair, blessing: bool) -> 
 
     if blessing {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|source| Error::io(GOLDEN_DIR, source))?;
+            fs::create_dir_all(parent)
+                .map_err(|source| Error::io(Path::new(GOLDEN_DIR), source))?;
         }
         fs::write(&path, golden_text(pair, &rendered))
-            .map_err(|source| Error::io(relative.clone(), source))?;
+            .map_err(|source| Error::io(Path::new(&relative), source))?;
         println!("blessed {relative}");
         return Ok(());
     }

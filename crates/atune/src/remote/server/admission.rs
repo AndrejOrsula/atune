@@ -217,8 +217,10 @@ mod tests {
     use crate::remote::wire::{self, HANDSHAKE_TIMEOUT, ServerHello, WireError};
     use std::io::{self, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc::RecvTimeoutError;
     use std::sync::{Arc, mpsc};
     use std::thread;
+    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     /// How long a dropped peer may take to observe its close.
@@ -261,12 +263,11 @@ mod tests {
 
     /// A peer that trickles its hello one byte at a time, each byte inside the
     /// old per-read timeout, never finishing the frame.
-    fn trickling_peer(peer: TcpStream) -> (mpsc::Sender<()>, thread::JoinHandle<()>) {
+    fn trickling_peer(peer: TcpStream) -> (mpsc::Sender<()>, JoinHandle<()>) {
         let (stop, stopped) = mpsc::channel::<()>();
         let writer = thread::spawn(move || {
             let mut peer = peer;
-            while stopped.recv_timeout(Duration::from_millis(900))
-                == Err(mpsc::RecvTimeoutError::Timeout)
+            while stopped.recv_timeout(Duration::from_millis(900)) == Err(RecvTimeoutError::Timeout)
             {
                 if peer.write_all(b" ").is_err() {
                     break;

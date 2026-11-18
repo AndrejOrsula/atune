@@ -2,15 +2,17 @@
 
 use super::finite;
 use super::import_batch::AtomicImportStorage;
-use super::lifecycle::TrialLifecycleStorage;
+use super::lifecycle::{ParamWrite, TrialLifecycleStorage};
 use super::snapshot::{SnapshotConsistency, SnapshotRequest, StorageSnapshot};
 use crate::attrs::UserAttrs;
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId};
-use crate::space::{Distribution, ParamValue};
+#[cfg(doc)]
+use crate::space::Distribution;
 use crate::study_data::StudyConfig;
 use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
 use core::fmt;
+use core::fmt::{Display, Formatter};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -53,18 +55,18 @@ impl Cursor {
     }
 }
 
-impl fmt::Display for Cursor {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Cursor {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "cursor@{}", self.0)
     }
 }
 
-/// One bounded page of [`Storage::sync_limited`].
+/// One page of [`Storage::sync`] or [`Storage::sync_limited`].
 ///
 /// `more` is the only thing a caller cannot reconstruct from the deltas: an
 /// exactly-full page and a truncated one look identical otherwise, and the
 /// difference decides whether the caller must come back.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SyncPage {
     /// The page's deltas, ordered by sequence, one per changed trial.
     pub deltas: Vec<TrialDelta>,
@@ -168,7 +170,7 @@ impl StateBlob {
     where
         T: Serialize + ?Sized,
     {
-        let kind = kind.into();
+        let kind: String = kind.into();
         if let Some(pointer) = finite::first_non_finite(value) {
             let at = if pointer.is_empty() {
                 "(root)"
@@ -580,11 +582,7 @@ pub trait Storage: Send + Sync {
     /// malformed distribution and
     /// [`Error::OutOfRange`] for a value its
     /// own distribution does not [`contain`](Distribution::contains).
-    fn write_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()>;
+    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()>;
 
     /// Appends an intermediate report.
     ///
@@ -737,7 +735,7 @@ pub trait Storage: Send + Sync {
     ///
     /// [`Error::Storage`] on a backend fault. A
     /// missing blob is `Ok(None)`, not an error.
-    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>>;
+    fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>>;
 
     /// Reads trial deltas, requested side state, and optional finalization
     /// records for one observation.
@@ -770,10 +768,10 @@ pub trait Storage: Send + Sync {
     ///
     /// Any trial, state, or outbox read error from the backend.
     fn read_snapshot(&self, request: &SnapshotRequest) -> Result<StorageSnapshot> {
-        let (deltas, cursor) = self.sync(request.study(), request.cursor())?;
+        let SyncPage { deltas, cursor, .. } = self.sync(request.study(), request.cursor())?;
         let mut states = BTreeMap::new();
         for scope in request.concrete_scopes(&deltas) {
-            if let Some(blob) = self.get_state(scope.clone())? {
+            if let Some(blob) = self.get_state(&scope)? {
                 states.insert(scope, blob);
             }
         }
@@ -867,7 +865,7 @@ pub trait Storage: Send + Sync {
     ///
     /// [`Error::NotFound`] if the study does
     /// not exist.
-    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)>;
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage>;
 
     /// The study's current head: exactly the cursor a full
     /// [`sync`](Storage::sync) from [`Cursor::BEGIN`] would return, without
@@ -883,7 +881,7 @@ pub trait Storage: Send + Sync {
     /// [`Error::NotFound`] if the study does
     /// not exist.
     fn sync_head(&self, study: StudyId) -> Result<Cursor> {
-        self.sync(study, Cursor::BEGIN).map(|(_, head)| head)
+        self.sync(study, Cursor::BEGIN).map(|page| page.cursor)
     }
 
     /// [`sync`](Storage::sync), bounded to at most `max_trials` deltas.
@@ -921,7 +919,11 @@ pub trait Storage: Send + Sync {
     /// [`Error::NotFound`] if the study does
     /// not exist.
     fn sync_limited(&self, study: StudyId, cursor: Cursor, max_trials: usize) -> Result<SyncPage> {
-        let (mut deltas, next) = self.sync(study, cursor)?;
+        let SyncPage {
+            mut deltas,
+            cursor: next,
+            ..
+        } = self.sync(study, cursor)?;
         if max_trials == 0 || deltas.len() <= max_trials {
             return Ok(SyncPage {
                 deltas,

@@ -111,7 +111,7 @@ impl Block {
             .rposition(|line| line.starts_with(HEADER_PREFIX))
             .ok_or_else(|| {
                 Error::arm(
-                    origin,
+                    origin.to_owned(),
                     format!(
                         "printed no `{HEADER}` block\nhint: a parity example ends by printing the \
                          block, and the header line must start at column 1\nhint: what it printed \
@@ -123,7 +123,7 @@ impl Block {
 
         if lines[start] != HEADER {
             return Err(Error::arm(
-                origin,
+                origin.to_owned(),
                 format!(
                     "unsupported parity block header `{}`; expected `{HEADER}`",
                     lines[start]
@@ -137,7 +137,7 @@ impl Block {
             let (key, value) = split_field(line, origin, number)?;
             if fields.iter().any(|(seen, _)| seen == key) {
                 return Err(Error::arm(
-                    origin,
+                    origin.to_owned(),
                     format!("line {number}: `{key}` appears twice in the block"),
                 ));
             }
@@ -182,7 +182,7 @@ impl Block {
         for required in REQUIRED_KEYS {
             if !self.fields.iter().any(|(key, _)| key == required) {
                 return Err(Error::arm(
-                    origin,
+                    origin.to_owned(),
                     format!("its parity block has no `{required}` line"),
                 ));
             }
@@ -193,7 +193,7 @@ impl Block {
             .any(|(key, _)| key == VALUE_KEY || key.starts_with(VALUE_PREFIX))
         {
             return Err(Error::arm(
-                origin,
+                origin.to_owned(),
                 format!(
                     "its parity block has no `{VALUE_KEY}` line (a multi-objective example prints \
                      `{VALUE_PREFIX}<metric>` instead)"
@@ -210,7 +210,7 @@ impl Block {
                     && name <= previous
                 {
                     return Err(Error::arm(
-                        origin,
+                        origin.to_owned(),
                         format!(
                             "its parity block lists `{PARAM_PREFIX}{name}` after \
                              `{PARAM_PREFIX}{previous}`\nhint: the printer sorts the parameter \
@@ -222,7 +222,7 @@ impl Block {
                 previous = Some(name);
             } else if previous.is_some() {
                 return Err(Error::arm(
-                    origin,
+                    origin.to_owned(),
                     format!(
                         "its parity block prints `{key}` after a `{PARAM_PREFIX}*` line\nhint: the \
                          parameter lines come last"
@@ -232,7 +232,7 @@ impl Block {
         }
         if params == 0 {
             return Err(Error::arm(
-                origin,
+                origin.to_owned(),
                 format!(
                     "its parity block has no `{PARAM_PREFIX}*` line, so it asserts nothing about \
                      what the sampler chose"
@@ -431,7 +431,7 @@ fn mismatch(
 fn split_field<'a>(line: &'a str, origin: &str, number: usize) -> Result<(&'a str, &'a str)> {
     let bad = |detail: &str| {
         Error::arm(
-            origin,
+            origin.to_owned(),
             format!(
                 "line {number} of its parity block is not `key: value`: {detail}\nhint: the line \
                  was {line:?}"

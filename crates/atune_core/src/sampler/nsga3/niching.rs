@@ -249,7 +249,7 @@ fn inverse_intercepts(
                         .fold(0.0_f64, f64::max)
                 })
                 .collect();
-            let inverse = maxima
+            let inverse: Vec<f64> = maxima
                 .iter()
                 .map(|max| if *max > 0.0 { 1.0 / max } else { 1.0 })
                 .collect();

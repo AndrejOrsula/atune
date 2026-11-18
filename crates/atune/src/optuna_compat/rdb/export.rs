@@ -3,8 +3,10 @@ use std::path::Path;
 use atune_core::error::Result;
 use atune_core::study::{Study, StudyReader};
 
+#[cfg(test)]
 use super::super::ExportTrial;
 use super::writer;
+use crate::optuna_compat::export;
 
 /// Reads a study through its handle and writes it as an Optuna RDB-sqlite file.
 ///
@@ -24,14 +26,7 @@ pub fn export_study_rdb(study: &Study, path: impl AsRef<Path>) -> Result<()> {
     let config = study.config();
     let user_attrs = study.user_attrs()?;
     let snapshot = study.snapshot()?;
-    let view = snapshot.view();
-
-    // `all()` is already ordered by trial number; the writer borrows each trial
-    // and its fan straight from the snapshot (mirrors `export_study`).
-    let exports: Vec<ExportTrial<'_>> = view
-        .all()
-        .map(|trial| ExportTrial::new(trial, snapshot.trial_fan(trial.id)))
-        .collect();
+    let exports = export::export_trials(&snapshot);
 
     writer::write_rdb_with_provenance(
         path.as_ref(),
@@ -53,12 +48,7 @@ pub fn export_study_rdb(study: &Study, path: impl AsRef<Path>) -> Result<()> {
 pub fn export_reader_rdb(reader: &StudyReader, path: impl AsRef<Path>) -> Result<()> {
     let config = reader.config();
     let user_attrs = reader.user_attrs()?;
-    let snapshot = reader.snapshot();
-    let view = snapshot.view();
-    let exports: Vec<ExportTrial<'_>> = view
-        .all()
-        .map(|trial| ExportTrial::new(trial, snapshot.trial_fan(trial.id)))
-        .collect();
+    let exports = export::export_trials(reader.snapshot());
 
     writer::write_rdb_with_provenance(
         path.as_ref(),

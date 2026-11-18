@@ -161,7 +161,7 @@ pub fn run_one(doc: &dyn GeneratedDoc, mode: Mode) -> Result<Outcome> {
         {
             String::new()
         }
-        Err(source) => return Err(Error::io(doc.path(), source)),
+        Err(source) => return Err(Error::io(Path::new(doc.path()), source)),
     };
     let expected = match doc.framing() {
         Framing::Pragmas => normalise_final_newline(&splice(doc, &existing, &content)?),
@@ -173,7 +173,8 @@ pub fn run_one(doc: &dyn GeneratedDoc, mode: Mode) -> Result<Outcome> {
     }
     match mode {
         Mode::Write => {
-            fs::write(&absolute, &expected).map_err(|source| Error::io(doc.path(), source))?;
+            fs::write(&absolute, &expected)
+                .map_err(|source| Error::io(Path::new(doc.path()), source))?;
             Ok(Outcome::Updated)
         }
         Mode::Check => Err(drift(doc, &expected, &existing)),

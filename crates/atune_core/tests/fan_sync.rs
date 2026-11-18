@@ -7,6 +7,7 @@
 
 #![expect(clippy::unwrap_used, reason = "integration test helpers may unwrap")]
 
+use atune_core::checkpoint::CheckpointRef;
 use atune_core::clock::ManualClock;
 use atune_core::error::{Error, Result};
 use atune_core::id::TrialId;
@@ -16,6 +17,7 @@ use atune_core::seed_protocol::SeedProtocol;
 use atune_core::space::{Assignment, Scale};
 use atune_core::study::{Budget, Study, StudyBuilder, StudyConfig, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
+use std::io;
 use std::sync::{Arc, Mutex};
 
 /// Where every replicate segment ends.
@@ -480,11 +482,20 @@ fn fan_checkpoints_are_kept_per_replicate() {
     for replicate in 0..3_u32 {
         assert_eq!(
             checkpoints.latest_for(replicate),
-            Some((30, format!("t0/r{replicate}/s30").as_str()))
+            Some(CheckpointRef {
+                step: 30,
+                reference: format!("t0/r{replicate}/s30").as_str(),
+            })
         );
     }
     // The trial level still holds the most recent reference at each step.
-    assert_eq!(checkpoints.latest(), Some((30, "t0/r2/s30")));
+    assert_eq!(
+        checkpoints.latest(),
+        Some(CheckpointRef {
+            step: 30,
+            reference: "t0/r2/s30",
+        })
+    );
 }
 
 /// Sync steps need a fan wider than one seed, and positive steps.
@@ -503,4 +514,59 @@ fn fan_sync_steps_are_validated_at_create() {
         matches!(zero, Err(Error::OutOfRange { ref param, .. }) if param == "fan_sync_steps"),
         "{zero:?}"
     );
+}
+
+/// Runs a synced fan whose trial 0 replicate 1 returns `exit` at its first
+/// segment instead of training; every other replicate is [`resumable`].
+fn run_with_replicate_exit(exit: fn() -> Error) -> (Study, Trace) {
+    let study = builder(Arc::new(PruneTrialOne::default()))
+        .fan_sync_steps([10])
+        .create(StudyConfig::new("fan-sync-exit").with_seed(7))
+        .unwrap();
+    let trace = Trace::default();
+    study
+        .optimize(|ctx| {
+            if ctx.meta().number.get() == 0 && ctx.replicate_index() == Some(1) {
+                return Err(exit());
+            }
+            resumable(&trace, ctx)
+        })
+        .unwrap();
+    (study, trace)
+}
+
+/// The replicates of trial 0 that started a segment, in order.
+fn trial_zero_replicates(trace: &Trace) -> Vec<u32> {
+    let starts = trace.starts.lock().unwrap();
+    let trial_zero = starts.iter().filter(|start| start.0 == 0);
+    trial_zero.map(|start| start.1).collect()
+}
+
+/// A replicate that prunes itself inside a sync segment prunes the whole fan
+/// there: no later replicate starts, and the study moves on to the next trial.
+#[test]
+fn a_replicate_that_prunes_itself_prunes_the_synced_fan() {
+    let (study, trace) = run_with_replicate_exit(|| Error::TrialPruned);
+
+    let view = study.view().unwrap();
+    let trials: Vec<&FrozenTrial> = view.all().collect();
+    assert_eq!(trials[0].state, TrialState::Pruned);
+    assert_eq!(trial_zero_replicates(&trace), [0], "replicate 2 never ran");
+    assert!(study.trial_fan(trials[0].id).unwrap().is_none());
+    assert_eq!(trials[2].state, TrialState::Complete);
+}
+
+/// A replicate whose objective fails inside a sync segment fails the whole
+/// fan there, and the study moves on to the next trial.
+#[test]
+fn a_replicate_that_fails_fails_the_synced_fan() {
+    let (study, trace) =
+        run_with_replicate_exit(|| Error::objective(io::Error::other("replicate crashed")));
+
+    let view = study.view().unwrap();
+    let trials: Vec<&FrozenTrial> = view.all().collect();
+    assert_eq!(trials[0].state, TrialState::Failed);
+    assert_eq!(trial_zero_replicates(&trace), [0], "replicate 2 never ran");
+    assert!(study.trial_fan(trials[0].id).unwrap().is_none());
+    assert_eq!(trials[2].state, TrialState::Complete);
 }

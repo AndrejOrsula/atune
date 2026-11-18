@@ -12,23 +12,23 @@ use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::objective::TrialCtx;
 use atune_core::seed_protocol::SeedProtocol;
-use atune_core::space::{Distribution, ParamValue, Scale};
+use atune_core::space::Scale;
 use atune_core::storage::{
     AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FencedMutationRequest,
     FinalizationIntent, FinalizedStateRequest, LeaseObservation, MemStorage, OutboxAdvanceRequest,
-    OutboxEffectCompletion, OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord, RenewRequest,
-    ReplacementOutcome, ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage,
-    TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+    OutboxEffectCompletion, OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord, ParamWrite,
+    RenewRequest, ReplacementOutcome, ReservationOutcome, ReserveAndCreateRequest, Scope,
+    StateBlob, Storage, SyncPage, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
 };
 use atune_core::study::{Budget, Study, StudyConfig, StudyEvent};
 use atune_core::telemetry::OperationId;
-use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
-use core::fmt;
+use atune_core::trial::{FrozenTrial, TrialRecord, TrialState, TrialTemplate};
+use core::fmt::Debug;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Record};
-use tracing::{span, subscriber};
+use tracing::{Subscriber, span, subscriber};
 
 /// One captured `atune::remote` event, reduced to its fields.
 #[derive(Debug, Default, Clone)]
@@ -43,7 +43,7 @@ impl Event {
 }
 
 impl Visit for Event {
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
         self.fields
             .insert(field.name().to_owned(), format!("{value:?}"));
     }
@@ -220,11 +220,7 @@ impl Storage for CorrelationStorage {
         unsupported()
     }
 
-    fn write_params(
-        &self,
-        _trial: TrialId,
-        _batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, _trial: TrialId, _batch: &[ParamWrite]) -> Result<()> {
         unsupported()
     }
 
@@ -248,11 +244,11 @@ impl Storage for CorrelationStorage {
         unsupported()
     }
 
-    fn get_state(&self, _scope: Scope) -> Result<Option<StateBlob>> {
+    fn get_state(&self, _scope: &Scope) -> Result<Option<StateBlob>> {
         unsupported()
     }
 
-    fn sync(&self, _study: StudyId, _cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, _study: StudyId, _cursor: Cursor) -> Result<SyncPage> {
         unsupported()
     }
 
@@ -271,7 +267,7 @@ struct Capture {
     events: Arc<Mutex<Vec<Event>>>,
 }
 
-impl tracing::Subscriber for Capture {
+impl Subscriber for Capture {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         metadata.target() == "atune::remote"
     }

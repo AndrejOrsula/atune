@@ -24,7 +24,7 @@ use super::encode;
 use atune_core::error::{Error, Result};
 use atune_core::id::{TrialId, WorkerId};
 use atune_core::storage::{FinalizationIntent, OutboxEffect, OutboxEffectKey, OutboxKey};
-use core::fmt;
+use core::fmt::Display;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde_json::Value;
 
@@ -356,7 +356,7 @@ const MIGRATIONS: [(u32, &str); 8] = [
     (8, V8),
 ];
 
-fn legacy_completed_effect_error(key: OutboxKey, detail: impl fmt::Display) -> Error {
+fn legacy_completed_effect_error(key: OutboxKey, detail: impl Display) -> Error {
     Error::Storage(format!(
         "sqlite: legacy outbox {}:{}:{} has invalid completed_effects: {detail}",
         key.trial_id(),
@@ -770,7 +770,7 @@ fn climb_ladder(tx: &Transaction<'_>) -> Result<()> {
 /// rung's data rewrite, its DDL and its version stamp land together or not at
 /// all.
 fn apply_rung(tx: &Transaction<'_>, target: u32, statements: &str) -> Result<()> {
-    let failed = |err: &dyn fmt::Display| {
+    let failed = |err: &dyn Display| {
         Error::Storage(format!(
             "sqlite: migrating the schema to version {target}: {err}"
         ))

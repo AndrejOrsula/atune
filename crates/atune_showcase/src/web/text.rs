@@ -10,7 +10,7 @@ use crate::chart::ChartKind;
 use crate::controller::{
     Controller, PauseReason, RunConfig, SamplerChoice, SchedulerChoice, Status, TrialRecord,
 };
-use crate::landscape;
+use crate::{cartpole, landscape};
 
 /// The canvas's text alternative for what it currently shows.
 pub(super) fn canvas_label(session: &Session) -> String {
@@ -188,7 +188,7 @@ fn best_sentence(controller: &Controller) -> String {
         format!(
             "{} is a lower bound: it would mean balancing the pole for all {} steps from the first epoch on.",
             problem.optimum(),
-            crate::cartpole::MAX_STEPS
+            cartpole::MAX_STEPS
         )
     } else if problem.optimum_is_known() {
         format!("The global minimum is {} {minimum}.", problem.optimum())

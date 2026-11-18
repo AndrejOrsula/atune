@@ -36,7 +36,7 @@
 
 use super::kernel::{MAX_EPSILON, TvKernel};
 use crate::gp::linalg::Cholesky;
-use crate::gp::{self, HALF_LN_2PI, linalg};
+use crate::gp::{self, HALF_LN_2PI, Posterior, linalg};
 use atune_core::error::{Error, Result};
 
 /// The signal variance `σ_f²` after standardization (unit-variance targets).
@@ -386,12 +386,12 @@ impl TvGp {
     /// The posterior mean and variance at `(t, theta)` in the objective's own
     /// units (the standardization is undone).
     #[must_use]
-    pub fn posterior(&self, t: f64, theta: &[f64]) -> (f64, f64) {
-        let (mean, variance) = self.posterior_standardized(t, theta);
-        (
-            mean.mul_add(self.target_std, self.target_mean),
-            variance * self.target_std * self.target_std,
-        )
+    pub fn posterior(&self, t: f64, theta: &[f64]) -> Posterior {
+        let Posterior { mean, variance } = self.posterior_standardized(t, theta);
+        Posterior {
+            mean: mean.mul_add(self.target_std, self.target_mean),
+            variance: variance * self.target_std * self.target_std,
+        }
     }
 
     /// The posterior mean and variance in **standardized** space — the space the
@@ -402,11 +402,17 @@ impl TvGp {
     /// posterior: both moments are `NaN` in every build, so it can never pass
     /// for a prediction.
     #[must_use]
-    pub fn posterior_standardized(&self, t: f64, theta: &[f64]) -> (f64, f64) {
-        self.cross_covariance(t, theta)
-            .map_or((f64::NAN, f64::NAN), |cross| {
-                (self.mean_from(&cross), self.variance_from(&cross))
-            })
+    pub fn posterior_standardized(&self, t: f64, theta: &[f64]) -> Posterior {
+        self.cross_covariance(t, theta).map_or(
+            Posterior {
+                mean: f64::NAN,
+                variance: f64::NAN,
+            },
+            |cross| Posterior {
+                mean: self.mean_from(&cross),
+                variance: self.variance_from(&cross),
+            },
+        )
     }
 
     /// The kernel row between `(t, theta)` and every training input, or `None`
@@ -542,7 +548,7 @@ fn log_marginal_likelihood(
 )]
 #[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
-    use super::TvGp;
+    use super::{Posterior, TvGp};
     use crate::gp;
     use std::f64::consts;
 
@@ -653,8 +659,14 @@ mod tests {
         )
         .unwrap();
         for (t, theta) in [(2.5, 0.6), (5.0, 0.2)] {
-            let (m_fit, v_fit) = fit.posterior_standardized(t, &[theta]);
-            let (m_exp, v_exp) = explicit.posterior_standardized(t, &[theta]);
+            let Posterior {
+                mean: m_fit,
+                variance: v_fit,
+            } = fit.posterior_standardized(t, &[theta]);
+            let Posterior {
+                mean: m_exp,
+                variance: v_exp,
+            } = explicit.posterior_standardized(t, &[theta]);
             close(m_fit, m_exp, 1e-12, "mean");
             close(v_fit, v_exp, 1e-12, "variance");
         }
@@ -687,7 +699,10 @@ mod tests {
         // Query exactly on a training point (t=2, θ=0.5): mean recovers y₂=0.3 and
         // variance collapses to ≈ σ_n². mpmath: 0.2999997139257536656,
         // 9.9999789200134233119e-7.
-        let (mean, var) = gp.posterior(2.0, &[0.5]);
+        let Posterior {
+            mean,
+            variance: var,
+        } = gp.posterior(2.0, &[0.5]);
         close(
             mean,
             0.299_999_713_925_753_665_6,
@@ -703,7 +718,10 @@ mod tests {
 
         // A genuine interpolation query (t=1.5, θ=0.35) — discriminating in the
         // temporal factor. mpmath: 0.65785731462410857507, 0.15029881443130252661.
-        let (mean2, var2) = gp.posterior(1.5, &[0.35]);
+        let Posterior {
+            mean: mean2,
+            variance: var2,
+        } = gp.posterior(1.5, &[0.35]);
         close(
             mean2,
             0.657_857_314_624_108_575_07,
@@ -746,8 +764,8 @@ mod tests {
     #[test]
     fn the_posterior_is_time_sensitive() {
         let gp = golden_gp();
-        let (m_early, _) = gp.posterior(0.5, &[0.35]);
-        let (m_late, _) = gp.posterior(1.9, &[0.35]);
+        let Posterior { mean: m_early, .. } = gp.posterior(0.5, &[0.35]);
+        let Posterior { mean: m_late, .. } = gp.posterior(1.9, &[0.35]);
         assert_ne!(
             m_early, m_late,
             "a time-varying GP must give a θ a different mean at a different time"
@@ -760,12 +778,18 @@ mod tests {
     fn pending_points_shrink_variance_without_moving_the_mean() {
         let gp = golden_gp();
         let query_theta = [0.35];
-        let (mean, base_var) = gp.posterior_standardized(1.5, &query_theta);
+        let Posterior {
+            mean,
+            variance: base_var,
+        } = gp.posterior_standardized(1.5, &query_theta);
 
         // A pending suggestion right at the query θ, at the query time.
         let padded = gp.with_pending(1.5, &[query_theta.to_vec()]).unwrap();
-        let (mean_m, _) = gp.posterior_standardized(1.5, &query_theta);
-        let (_, padded_var) = padded.posterior_standardized(1.5, &query_theta);
+        let Posterior { mean: mean_m, .. } = gp.posterior_standardized(1.5, &query_theta);
+        let Posterior {
+            variance: padded_var,
+            ..
+        } = padded.posterior_standardized(1.5, &query_theta);
 
         assert_eq!(mean, mean_m, "the mean model is unchanged");
         assert!(
@@ -809,13 +833,54 @@ mod tests {
         if let Ok(gp) = TvGp::try_new(&times, &thetas, &targets) {
             assert!(gp.std_targets.iter().all(|value| value.is_finite()));
             assert!(gp.alpha.iter().all(|value| value.is_finite()));
-            let (mean, variance) = gp.posterior(0.5, &[0.5]);
+            let Posterior { mean, variance } = gp.posterior(0.5, &[0.5]);
             assert!(mean.is_finite(), "accepted TV-GP has finite mean: {mean}");
             assert!(
                 variance.is_finite(),
                 "accepted TV-GP has finite variance: {variance}"
             );
         }
+    }
+
+    /// The posterior returns to the objective's scale: scaling every target by
+    /// three leaves the standardized posterior unchanged, triples the mean and
+    /// multiplies the variance by nine.
+    #[test]
+    fn posterior_undoes_target_standardization() {
+        let times = [0.0, 1.0, 2.0];
+        let thetas = [vec![0.2], vec![0.5], vec![0.9]];
+        let targets = [1.0, 2.0, 4.0];
+        let scaled: Vec<f64> = targets.iter().map(|value| 3.0 * value).collect();
+        let fit = |targets: &[f64]| {
+            TvGp::try_new(&times, &thetas, targets).expect("three distinct rows fit")
+        };
+        let (base, tripled) = (fit(&targets), fit(&scaled));
+        assert!(
+            base.target_std > 1.0,
+            "the targets are not already standardized"
+        );
+        let standardized = base.posterior_standardized(1.5, &[0.4]);
+        let standardized_tripled = tripled.posterior_standardized(1.5, &[0.4]);
+        assert!(
+            (standardized.mean - standardized_tripled.mean).abs() < 1e-12
+                && (standardized.variance - standardized_tripled.variance).abs() < 1e-12,
+            "standardization removes the scale: {standardized:?} vs {standardized_tripled:?}"
+        );
+        let raw = base.posterior(1.5, &[0.4]);
+        let raw_tripled = tripled.posterior(1.5, &[0.4]);
+        assert!(
+            (raw_tripled.mean - 3.0 * raw.mean).abs() < 1e-9,
+            "mean scales with the targets: {raw:?} vs {raw_tripled:?}"
+        );
+        assert!(
+            (raw_tripled.variance - 9.0 * raw.variance).abs() < 1e-9 * raw_tripled.variance,
+            "variance scales with the square: {raw:?} vs {raw_tripled:?}"
+        );
+        assert!(
+            (raw.variance - standardized.variance * base.target_std * base.target_std).abs()
+                < 1e-12,
+            "variance is the standardized variance times the target variance"
+        );
     }
 
     /// Large finite constants have representable zero variance and must keep
@@ -827,7 +892,7 @@ mod tests {
         let targets = [1e308, 1e308];
         let gp = TvGp::try_new(&times, &thetas, &targets)
             .expect("a finite constant target has representable variance");
-        let (mean, variance) = gp.posterior(0.5, &[0.5]);
+        let Posterior { mean, variance } = gp.posterior(0.5, &[0.5]);
         assert!(mean.is_finite(), "accepted TV-GP has finite mean: {mean}");
         assert!(
             variance.is_finite(),
@@ -882,7 +947,7 @@ mod tests {
         // oracle goldens above pin that a well-formed fit is unchanged).
         let rectangular = [vec![0.1, 0.2], vec![0.3, 0.4], vec![0.5, 0.6]];
         let fitted = TvGp::try_new(&times, &rectangular, &targets).unwrap();
-        let (mean, variance) = fitted.posterior(0.5, &[0.3, 0.4]);
+        let Posterior { mean, variance } = fitted.posterior(0.5, &[0.3, 0.4]);
         assert!(mean.is_finite() && variance.is_finite());
         TvGp::try_new_with_noise(&times, &rectangular, &targets).unwrap();
         TvGp::try_new_with_hyperparameters(&times, &rectangular, &targets, 0.1, 0.4, 1.0, 1e-6)
@@ -897,7 +962,7 @@ mod tests {
         // would otherwise compare the shared prefix and return a plausible
         // but meaningless prediction.
         for query in [&[0.3][..], &[0.3, 0.4, 0.5][..]] {
-            let (mean, variance) = fitted.posterior(0.5, query);
+            let Posterior { mean, variance } = fitted.posterior(0.5, query);
             assert!(mean.is_nan() && variance.is_nan(), "{query:?}");
             assert!(fitted.ucb(&fitted, 0.5, query, 2.0).is_nan(), "{query:?}");
         }

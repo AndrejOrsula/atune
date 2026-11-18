@@ -50,7 +50,7 @@ pub(crate) struct SliceGeometry {
 pub(crate) fn slice_geometry(points: &[SlicePoint]) -> SliceGeometry {
     let (x_lo, x_hi) = super::shared::bounds(points.iter().map(|p| p.raw));
     let (y_lo, y_hi) = super::shared::bounds(points.iter().map(|p| p.value));
-    let markers = points
+    let markers: Vec<P> = points
         .iter()
         .map(|p| {
             P::new(

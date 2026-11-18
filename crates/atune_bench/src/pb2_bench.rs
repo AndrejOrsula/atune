@@ -4,7 +4,7 @@
 //! **random-perturbation** PBT on a non-stationary problem where modelling
 //! `(time, hyperparameter) → improvement` genuinely pays.
 //!
-//! This is the sibling of [`pbt_bench`](crate::pbt_bench): it drives the **real
+//! This is the sibling of [`pbt_bench`]: it drives the **real
 //! study loop** with the real `Pb2` scheduler over the same
 //! [`ScheduleProblem`] — the
 //! [`Fork`](atune_core::scheduler::Decision::Fork) path, the
@@ -35,11 +35,10 @@
 //! (`docs/concepts/determinism.md`). The reward path uses `libm`
 //! transcendentals (`log10`/`powf`), so the *headline margins* are asserted with
 //! tolerance, not as exact goldens — the same stance
-//! [`pbt_bench`](crate::pbt_bench) takes.
+//! [`pbt_bench`] takes.
 
 use crate::pbt_bench::{
-    Carried, CheckpointStore, CheckpointedRun, PbtReport, ScheduleProblem, resolve_in,
-    run_checkpointed, store_in,
+    self, Carried, CheckpointStore, CheckpointedRun, PbtReport, ScheduleProblem,
 };
 use atune::scheduler::Pb2;
 use atune_core::Result;
@@ -62,7 +61,7 @@ const POISONED: &str = "PB2 checkpoint store lock poisoned";
 ///
 /// Anything the study loop, storage or the objective reports.
 pub fn run_pb2(problem: &ScheduleProblem, pb2: &Pb2, budget: u64, seed: u64) -> Result<PbtReport> {
-    run_checkpointed(problem, Arc::new(pb2.clone()), &RUN, budget, seed)
+    pbt_bench::run_checkpointed(problem, Arc::new(pb2.clone()), &RUN, budget, seed)
 }
 
 /// The PB2 driver's study name and checkpoint-store accessors.
@@ -74,12 +73,12 @@ const RUN: CheckpointedRun = CheckpointedRun {
 
 /// Reads the carried state a checkpoint reference points at.
 fn resolve(store: &CheckpointStore, reference: &str) -> Result<Carried> {
-    resolve_in(store, reference, POISONED)
+    pbt_bench::resolve_in(store, reference, POISONED)
 }
 
 /// Writes the carried state a checkpoint reference points at.
 fn store_checkpoint(store: &CheckpointStore, reference: &str, carried: Carried) -> Result<()> {
-    store_in(store, reference, carried, POISONED)
+    pbt_bench::store_in(store, reference, carried, POISONED)
 }
 
 /// The **fast-drift** non-stationary problem the ablation runs on — the regime

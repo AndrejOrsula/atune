@@ -7,7 +7,7 @@ targets = [
     { triple = "x86_64-apple-darwin" },
     { triple = "x86_64-pc-windows-gnu" },
     { triple = "x86_64-pc-windows-msvc" },
-
+    # `atune_core` supports this target without default features.
     { triple = "wasm32-unknown-unknown" },
 ]
 all-features = true
@@ -30,16 +30,23 @@ ignore = [
     # the linear algebra the importance analysis is built on. Reviewed when
     # `faer` is next upgraded — if it has moved off `paste` by then, delete this.
     "RUSTSEC-2024-0436",
+    # `humantime` is reached only through `trycmd` → `humantime-serde`, a
+    # dev-dependency of `atune_cli` that runs the CLI documentation as tests
+    # (`tests/cli_docs.rs`); it is in no shipped binary or library. The
+    # advisory is `unmaintained` (it follows chrono's), not a vulnerability,
+    # and no safe upgrade exists: `trycmd` 1.2.1, the latest release, depends on
+    # `humantime-serde` unconditionally. Reviewed when `trycmd` is next
+    # upgraded — if it has moved off `humantime` by then, delete this.
+    "RUSTSEC-2026-0542",
 ]
 
 # Considered when running `cargo deny check bans`
 # https://embarkstudios.github.io/cargo-deny/checks/bans/cfg.html
 [bans]
 multiple-versions = "warn"
-# A `*` requirement would let any future release in silently. The one
-# exception is a path dependency of an unpublished crate (`atune_dev`,
-# `atune_plugin_example`, `atune_showcase`); published crates pin a version
-# beside their path.
+# A `*` requirement would allow any future release to enter silently. The
+# exception is a path dependency of an unpublished workspace crate; published
+# crates pin a version beside each path dependency.
 wildcards = "deny"
 allow-wildcard-paths = true
 deny = []

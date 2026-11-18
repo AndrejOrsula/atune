@@ -4,21 +4,20 @@
 
 use super::encode;
 use atune_core::error::{Error, Result};
-use rusqlite::{Connection, ffi};
+use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
 use std::path::{Path, PathBuf};
-use std::{path, thread, time};
+use std::time::{Duration, Instant};
+use std::{path, thread};
 
 /// How long to sleep between two attempts at the WAL conversion, at most.
 ///
 /// The retry backs off from 1 ms to this; the cap keeps a handle that lost the
 /// race from sitting idle long after the winner finished.
-pub(super) const WAL_RETRY_CAP: time::Duration = time::Duration::from_millis(20);
+pub(super) const WAL_RETRY_CAP: Duration = Duration::from_millis(20);
 
 /// The flags a read-only connection opens with: no `CREATE`, no write.
-pub(super) fn read_only_flags() -> rusqlite::OpenFlags {
-    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-        | rusqlite::OpenFlags::SQLITE_OPEN_URI
-        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+pub(super) fn read_only_flags() -> OpenFlags {
+    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX
 }
 
 /// Whether a `rusqlite` failure is "somebody else holds the lock".
@@ -30,7 +29,7 @@ pub(super) fn is_busy(err: &rusqlite::Error) -> bool {
         err,
         rusqlite::Error::SqliteFailure(
             ffi::Error {
-                code: rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked,
+                code: ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked,
                 ..
             },
             _
@@ -48,7 +47,7 @@ pub(super) fn is_read_only_fault(err: &rusqlite::Error) -> bool {
         err,
         rusqlite::Error::SqliteFailure(
             ffi::Error {
-                code: rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen,
+                code: ErrorCode::ReadOnly | ErrorCode::CannotOpen,
                 ..
             },
             _
@@ -113,11 +112,7 @@ fn probe_mode(read: rusqlite::Result<String>) -> Result<ModeProbe> {
 /// what is left of the budget; otherwise every statement that met the lock
 /// could wait out a fresh full budget. The configured wait is restored for the
 /// statements that follow.
-pub(super) fn select_wal(
-    conn: &Connection,
-    path: Option<&Path>,
-    budget: time::Duration,
-) -> Result<()> {
+pub(super) fn select_wal(conn: &Connection, path: Option<&Path>, budget: Duration) -> Result<()> {
     let negotiated = negotiate_wal(conn, path, budget);
     let restored = conn
         .busy_timeout(budget)
@@ -126,15 +121,15 @@ pub(super) fn select_wal(
 }
 
 /// Caps the busy handler for the next statement at what is left of `budget`.
-fn wait_at_most(conn: &Connection, budget: time::Duration, start: time::Instant) -> Result<()> {
+fn wait_at_most(conn: &Connection, budget: Duration, start: Instant) -> Result<()> {
     conn.busy_timeout(budget.saturating_sub(start.elapsed()))
         .map_err(|err| encode::sql("setting the busy timeout", &err))
 }
 
 /// The retry loop of [`select_wal`], run under budget-capped busy waits.
-fn negotiate_wal(conn: &Connection, path: Option<&Path>, budget: time::Duration) -> Result<()> {
-    let start = time::Instant::now();
-    let mut backoff = time::Duration::from_millis(1);
+fn negotiate_wal(conn: &Connection, path: Option<&Path>, budget: Duration) -> Result<()> {
+    let start = Instant::now();
+    let mut backoff = Duration::from_millis(1);
     let mut last: Option<rusqlite::Error> = None;
 
     loop {

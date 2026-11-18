@@ -14,6 +14,7 @@ use atune::storage::JournalOptions;
 use clap::builder::RangedU64ValueParser;
 use clap::{Parser, Subcommand, ValueEnum};
 use core::fmt;
+use core::fmt::{Display, Formatter};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
@@ -660,8 +661,8 @@ pub enum SamplerKind {
     Cmaes,
 }
 
-impl fmt::Display for SamplerKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for SamplerKind {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Random => "random",
             Self::Tpe => "tpe",
@@ -702,8 +703,8 @@ pub enum SamplerChoiceKind {
     Cmaes,
 }
 
-impl fmt::Display for SamplerChoiceKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for SamplerChoiceKind {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Random => "random",
             Self::Tpe => "tpe",
@@ -729,8 +730,8 @@ pub enum AggregateKind {
     MeanMinusStd,
 }
 
-impl fmt::Display for AggregateKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for AggregateKind {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Mean => "mean",
             Self::Median => "median",
@@ -749,8 +750,8 @@ pub enum PairingKind {
     Independent,
 }
 
-impl fmt::Display for PairingKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for PairingKind {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Paired => "paired",
             Self::Independent => "independent",
@@ -767,8 +768,8 @@ pub enum OutputFormat {
     Json,
 }
 
-impl fmt::Display for OutputFormat {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for OutputFormat {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Text => "text",
             Self::Json => "json",
@@ -788,13 +789,14 @@ fn positive_usize() -> RangedU64ValueParser<usize> {
 mod tests {
     use super::{SamplerChoiceKind, SamplerKind};
     use clap::ValueEnum;
-    use core::fmt;
+
+    use core::fmt::Display;
 
     /// Every sampler name the CLI prints (the `run` banner, `ATUNE_SAMPLER`,
     /// the session pointer) is the spelling its `--sampler` flag parses.
     #[test]
     fn sampler_names_print_as_their_flag_spelling() {
-        fn names<T: ValueEnum + fmt::Display>() -> Vec<(String, String)> {
+        fn names<T: ValueEnum + Display>() -> Vec<(String, String)> {
             T::value_variants()
                 .iter()
                 .map(|kind| {

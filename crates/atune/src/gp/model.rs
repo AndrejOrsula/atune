@@ -1,5 +1,6 @@
 //! Fitting and querying the Gaussian-process posterior.
 
+use super::ard::MapFit;
 use super::kernel::{self, ArdMatern52, Matern52 as Kernel};
 use super::linalg::{self, Cholesky};
 use super::{ard, logei as logei_functions, mle};
@@ -229,6 +230,15 @@ impl GpKernel {
     }
 }
 
+/// The Gaussian-process posterior at one query point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Posterior {
+    /// The posterior mean.
+    pub mean: f64,
+    /// The posterior variance.
+    pub variance: f64,
+}
+
 /// A fitted Gaussian process over the unit hypercube: a posterior mean and
 /// variance at any point, and the logEI acquisition over it.
 ///
@@ -423,7 +433,7 @@ impl Gp {
         }
         let (mean, std, standardized) = standardize(targets)?;
         let fit = ard::fit_map(inputs, &standardized, categorical, !ard);
-        let build = |fit: ard::MapFit| {
+        let build = |fit: MapFit| {
             Self::try_new_with_gp_kernel(
                 inputs.to_vec(),
                 standardized.clone(),
@@ -438,7 +448,7 @@ impl Gp {
                 n,
             )
         };
-        build(fit).or_else(|_| build(ard::MapFit::new(dim)))
+        build(fit).or_else(|_| build(MapFit::new(dim)))
     }
 
     /// The **kriging believer**: this model conditioned on `pending` points at
@@ -497,10 +507,10 @@ impl Gp {
     /// `optuna/_gp/acqf.py`, with its `1e-12` stabilizing variance).
     ///
     /// ```
-    /// use atune::gp::{Gp, log_std_normal_cdf};
+    /// use atune::gp::{Gp, Posterior, log_std_normal_cdf};
     ///
     /// let gp = Gp::try_new_with_hyperparameters(&[vec![0.0], vec![1.0]], &[-1.0, 1.0], 1.0, 1.0, 1e-6)?;
-    /// let (mean, variance) = gp.posterior(&[0.25]);
+    /// let Posterior { mean, variance } = gp.posterior(&[0.25]);
     /// let want = log_std_normal_cdf((0.0 - mean) / (variance + 1e-12).sqrt());
     /// assert!((gp.log_prob_below(&[0.25], 0.0) - want).abs() < 1e-12);
     /// # Ok::<(), atune::Error>(())
@@ -609,12 +619,12 @@ impl Gp {
     /// The variance is clamped at `0` — a rounding error near a training point can
     /// make the raw `k(x*, x*) − vᵀv` marginally negative.
     #[must_use]
-    pub fn posterior(&self, x: &[f64]) -> (f64, f64) {
+    pub fn posterior(&self, x: &[f64]) -> Posterior {
         let (mean, variance) = self.posterior_standardized(x);
-        (
-            mean.mul_add(self.target_std, self.target_mean),
-            variance * self.target_std * self.target_std,
-        )
+        Posterior {
+            mean: mean.mul_add(self.target_std, self.target_mean),
+            variance: variance * self.target_std * self.target_std,
+        }
     }
 
     /// The posterior mean and variance in **standardized** space (zero-mean,

@@ -36,6 +36,7 @@ use std::sync::Arc;
 
 use atune::id::{StudyId, TrialId};
 use atune::optuna_compat;
+use atune::optuna_compat::ImportReport;
 use atune::seed_protocol::{Aggregate, SeedProtocol};
 use atune::space::{CatChoiceValue, CatChoices, Distribution, ParamValue, Scale};
 use atune::storage::{MemStorage, Storage};
@@ -53,7 +54,7 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 /// Imports a fixture journal into a fresh `MemStorage`.
-fn import_fixture(name: &str) -> (Arc<dyn Storage>, optuna_compat::ImportReport) {
+fn import_fixture(name: &str) -> (Arc<dyn Storage>, ImportReport) {
     let text = fs::read_to_string(fixture(name)).unwrap();
     let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
     let report = optuna_compat::import_journal(Cursor::new(text.into_bytes()), storage.as_ref())
@@ -94,10 +95,10 @@ fn granular_optimize_fixture_imports_exactly() {
         t0.distributions.get("units"),
         Some(Distribution::Int { log: true, .. })
     ));
-    let steps: Vec<u64> = t0.intermediates.iter().map(|(s, _)| *s).collect();
+    let steps: Vec<u64> = t0.intermediates.iter().map(|i| i.step).collect();
     assert_eq!(steps, vec![0, 1, 2, 3, 4]);
-    assert_eq!(t0.intermediates[0].1, vec![0.020407021240364375]);
-    assert_eq!(t0.intermediates[4].1, vec![0.4204070212403644]);
+    assert_eq!(t0.intermediates[0].values, vec![0.020407021240364375]);
+    assert_eq!(t0.intermediates[4].values, vec![0.4204070212403644]);
 
     // #1 is pruned; its objective is the recorded last intermediate.
     let t1 = storage.get_trial(TrialId::new(1)).unwrap();
@@ -580,7 +581,7 @@ study.optimize(objective, n_trials=6)
     assert!(matches!(t0.params.get("c"), Some(ParamValue::Cat(_))));
     assert!(t0.single_objective_value().is_some());
     // The reported intermediate survived.
-    assert_eq!(t0.intermediates.first().map(|(s, _)| *s), Some(0));
+    assert_eq!(t0.intermediates.first().map(|i| i.step), Some(0));
 }
 
 /// Writes a journal (path `argv[1]`) holding operations Optuna 5.0.0 appends
@@ -717,7 +718,7 @@ fn imported_view(storage: &MemStorage) -> Vec<serde_json::Value> {
                 "state": state,
                 "values": trial.values,
                 "params": trial.params.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(),
-                "steps": trial.intermediates.iter().map(|(step, _)| *step).collect::<Vec<_>>(),
+                "steps": trial.intermediates.iter().map(|i| i.step).collect::<Vec<_>>(),
                 "user_attrs": trial.user_attrs.keys().cloned().collect::<Vec<_>>(),
             }));
     }
@@ -745,7 +746,7 @@ fn assert_constrained_fixture(
     ns: &[i64],
     kinds: Option<&[&str]>,
     values: &[[f64; 2]],
-) -> optuna_compat::ImportReport {
+) -> ImportReport {
     let (storage, report) = import_fixture(name);
     assert_eq!(
         (

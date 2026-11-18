@@ -9,8 +9,8 @@ use atune_core::study::Direction;
 use serde_json::Value;
 
 use super::super::mapping::{
-    OP_CREATE_STUDY, OP_CREATE_TRIAL, OP_SET_STUDY_USER_ATTR, STATE_COMPLETE, STATE_FAIL,
-    STATE_PRUNED, STATE_RUNNING, direction_from_code,
+    self, OP_CREATE_STUDY, OP_CREATE_TRIAL, OP_SET_STUDY_USER_ATTR, STATE_COMPLETE, STATE_FAIL,
+    STATE_PRUNED, STATE_RUNNING,
 };
 use super::importer::{
     IMPORT_MODEL_BYTES_RESOURCE, IMPORT_MODEL_ENTRIES_RESOURCE, ImportOptions, ImportReport,
@@ -122,30 +122,22 @@ pub(super) struct ModelAdmission {
 
 impl ModelAdmission {
     fn admit_entries(&mut self, count: usize) -> Result<()> {
-        let next = self.entries.checked_add(count).ok_or_else(|| {
-            importer::resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, self.max_entries)
-        })?;
-        if next > self.max_entries {
-            return Err(importer::resource_limit(
-                IMPORT_MODEL_ENTRIES_RESOURCE,
-                self.max_entries,
-            ));
-        }
-        self.entries = next;
+        self.entries = checked_admission(
+            self.entries,
+            count,
+            self.max_entries,
+            IMPORT_MODEL_ENTRIES_RESOURCE,
+        )?;
         Ok(())
     }
 
     fn admit_bytes(&mut self, count: usize) -> Result<()> {
-        let next = self.json_bytes.checked_add(count).ok_or_else(|| {
-            importer::resource_limit(IMPORT_MODEL_BYTES_RESOURCE, self.max_json_bytes)
-        })?;
-        if next > self.max_json_bytes {
-            return Err(importer::resource_limit(
-                IMPORT_MODEL_BYTES_RESOURCE,
-                self.max_json_bytes,
-            ));
-        }
-        self.json_bytes = next;
+        self.json_bytes = checked_admission(
+            self.json_bytes,
+            count,
+            self.max_json_bytes,
+            IMPORT_MODEL_BYTES_RESOURCE,
+        )?;
         Ok(())
     }
 
@@ -191,28 +183,34 @@ impl ModelAdmission {
     }
 
     fn admit_shape(&mut self, bytes: usize, entries: usize) -> Result<()> {
-        let next_entries = self.entries.checked_add(entries).ok_or_else(|| {
-            importer::resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, self.max_entries)
-        })?;
-        if next_entries > self.max_entries {
-            return Err(importer::resource_limit(
-                IMPORT_MODEL_ENTRIES_RESOURCE,
-                self.max_entries,
-            ));
-        }
-        let next_bytes = self.json_bytes.checked_add(bytes).ok_or_else(|| {
-            importer::resource_limit(IMPORT_MODEL_BYTES_RESOURCE, self.max_json_bytes)
-        })?;
-        if next_bytes > self.max_json_bytes {
-            return Err(importer::resource_limit(
-                IMPORT_MODEL_BYTES_RESOURCE,
-                self.max_json_bytes,
-            ));
-        }
+        let next_entries = checked_admission(
+            self.entries,
+            entries,
+            self.max_entries,
+            IMPORT_MODEL_ENTRIES_RESOURCE,
+        )?;
+        let next_bytes = checked_admission(
+            self.json_bytes,
+            bytes,
+            self.max_json_bytes,
+            IMPORT_MODEL_BYTES_RESOURCE,
+        )?;
         self.entries = next_entries;
         self.json_bytes = next_bytes;
         Ok(())
     }
+}
+
+/// Adds `count` to `current`, failing with a resource-limit error for
+/// `resource` when the sum overflows or exceeds `max`.
+fn checked_admission(current: usize, count: usize, max: usize, resource: &str) -> Result<usize> {
+    let next = current
+        .checked_add(count)
+        .ok_or_else(|| importer::resource_limit(resource, max))?;
+    if next > max {
+        return Err(importer::resource_limit(resource, max));
+    }
+    Ok(next)
 }
 
 /// Computes a checked upper bound for a JSON value's encoded size and the
@@ -892,14 +890,11 @@ fn apply_intermediate_op(
     trials: &mut [PendingTrial],
     admission: &mut ModelAdmission,
 ) -> Result<()> {
-    let trial_id = trial_index(op).ok_or_else(|| {
-        importer::malformed("SET_TRIAL_INTERMEDIATE_VALUE references an unknown trial_id")
-    })?;
-    if trials.get(trial_id).is_none() {
-        return Err(importer::malformed(
-            "SET_TRIAL_INTERMEDIATE_VALUE references an unknown trial_id",
-        ));
-    }
+    let trial = trial_index(op)
+        .and_then(|trial_id| trials.get_mut(trial_id))
+        .ok_or_else(|| {
+            importer::malformed("SET_TRIAL_INTERMEDIATE_VALUE references an unknown trial_id")
+        })?;
     let step = op
         .get("step")
         .and_then(Value::as_u64)
@@ -908,14 +903,14 @@ fn apply_intermediate_op(
         .get("intermediate_value")
         .and_then(importer::tolerant_f64)
         .ok_or_else(|| importer::malformed("intermediate value is not numeric"))?;
-    let replaces = trials[trial_id].intermediates.contains_key(&step);
+    let replaces = trial.intermediates.contains_key(&step);
     if !replaces {
         admission.admit_entries(1)?;
         if let Some(value) = op.get("intermediate_value") {
             admission.admit_json(value)?;
         }
     }
-    trials[trial_id].intermediates.insert(step, value);
+    trial.intermediates.insert(step, value);
     Ok(())
 }
 
@@ -1073,7 +1068,7 @@ fn parse_directions(
         let code = entry
             .as_i64()
             .ok_or_else(|| importer::malformed("study direction is not an integer"))?;
-        directions.push(direction_from_code(code).ok_or_else(|| {
+        directions.push(mapping::direction_from_code(code).ok_or_else(|| {
             importer::incompatible(
                 "study direction",
                 format!("unknown Optuna direction code {code}"),
@@ -1081,4 +1076,56 @@ fn parse_directions(
         })?);
     }
     Ok(directions)
+}
+
+#[cfg(test)]
+mod tests {
+    use atune_core::error::Error;
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+
+    use super::{ModelAdmission, PendingTrial, apply_intermediate_op, checked_admission};
+
+    #[test]
+    fn intermediate_ops_need_a_known_trial_and_keep_the_last_value_per_step() {
+        let mut trials = vec![PendingTrial::new(0)];
+        let mut admission = ModelAdmission {
+            max_entries: 10,
+            entries: 0,
+            max_json_bytes: 1 << 10,
+            json_bytes: 0,
+        };
+        let op = |trial_id: i64, step: u64, value: f64| -> Value {
+            json!({"trial_id": trial_id, "step": step, "intermediate_value": value})
+        };
+        for unknown in [
+            json!({"step": 0, "intermediate_value": 1.0}),
+            op(1, 0, 1.0),
+            op(-1, 0, 1.0),
+        ] {
+            let error = apply_intermediate_op(&unknown, &mut trials, &mut admission).unwrap_err();
+            assert!(
+                matches!(&error, Error::Storage(message)
+                    if message.ends_with("SET_TRIAL_INTERMEDIATE_VALUE references an unknown trial_id")),
+                "{error}"
+            );
+        }
+        apply_intermediate_op(&op(0, 3, 0.5), &mut trials, &mut admission).unwrap();
+        apply_intermediate_op(&op(0, 3, 0.25), &mut trials, &mut admission).unwrap();
+        assert_eq!(trials[0].intermediates, BTreeMap::from([(3, 0.25)]));
+        assert_eq!(admission.entries, 1, "a replaced step admits no new entry");
+    }
+
+    #[test]
+    fn admission_accepts_a_sum_equal_to_the_cap_and_refuses_one_past_it() {
+        assert_eq!(checked_admission(2, 3, 5, "entries").unwrap(), 5);
+        assert!(matches!(
+            checked_admission(2, 4, 5, "entries"),
+            Err(Error::ResourceLimit { resource, limit: 5 }) if resource == "entries"
+        ));
+        assert!(matches!(
+            checked_admission(usize::MAX, 1, usize::MAX, "bytes"),
+            Err(Error::ResourceLimit { resource, limit: usize::MAX }) if resource == "bytes"
+        ));
+    }
 }

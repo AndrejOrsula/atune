@@ -11,6 +11,7 @@
     reason = "the test is a deterministic lifecycle probe"
 )]
 
+use atune_core::OperationId;
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::objective::{Outcome, TrialCtx};
@@ -22,18 +23,18 @@ use atune_core::storage::{
     FailStaleRequest, FencedMutationRequest, FinalizationAcquireRequest, FinalizationIntent,
     FinalizationObservation, FinalizationToken, FinalizedStateRequest, LeaseObservation,
     MemStorage, OutboxAdvanceRequest, OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey,
-    OutboxKey, OutboxPage, OutboxPageRequest, OutboxPhase, OutboxRecord, RenewRequest,
+    OutboxKey, OutboxPage, OutboxPageRequest, OutboxPhase, OutboxRecord, ParamWrite, RenewRequest,
     ReplacementOutcome, ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest, Scope,
-    StateBlob, Storage, TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+    StateBlob, Storage, SyncPage, TerminalOutcome, TerminalRequest, TrialLifecycleStorage,
+    TrialOwnerToken,
 };
 use atune_core::study::{Budget, RetryPolicy, Study, StudyConfig, StudyEvent, StudyView};
-use atune_core::trial::{
-    FrozenTrial, TrialDelta, TrialMeta, TrialRecord, TrialState, TrialTemplate,
-};
+use atune_core::trial::{FrozenTrial, TrialMeta, TrialRecord, TrialState, TrialTemplate};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::{env, process, result, thread};
 
@@ -266,7 +267,7 @@ struct CrossThreadJoin {
     owner: OnceLock<Arc<Study>>,
     attempted: AtomicBool,
     timed_out: AtomicBool,
-    child: Mutex<Option<thread::JoinHandle<Result<()>>>>,
+    child: Mutex<Option<JoinHandle<Result<()>>>>,
 }
 
 impl CrossThreadJoin {
@@ -1040,11 +1041,7 @@ impl Storage for ScopedStorage {
         self.inner.try_transition(trial, from, to)
     }
 
-    fn write_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
         self.inner.write_params(trial, batch)
     }
 
@@ -1068,7 +1065,7 @@ impl Storage for ScopedStorage {
         self.inner.put_state(scope, blob)
     }
 
-    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+    fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
         self.inner.get_state(scope)
     }
 
@@ -1076,7 +1073,7 @@ impl Storage for ScopedStorage {
         Some(&self.lifecycle)
     }
 
-    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
         self.inner.sync(study, cursor)
     }
 
@@ -1243,7 +1240,7 @@ impl TrialLifecycleStorage for ScopedLifecycle {
         &self,
         owner: FinalizationToken,
         request: OutboxAdvanceRequest,
-        operation: atune_core::OperationId,
+        operation: OperationId,
     ) -> Result<OutboxPhase> {
         self.advance_outbox_probe(&request);
         self.delegate()
@@ -1508,7 +1505,7 @@ fn spawn_recoverer(
     key: OutboxKey,
     probe: &Arc<Probe>,
     worker: u64,
-) -> (thread::JoinHandle<()>, Receiver<Result<Study>>) {
+) -> (JoinHandle<()>, Receiver<Result<Study>>) {
     let scoped = Arc::new(ScopedStorage::new(
         Arc::clone(storage),
         key,
@@ -1535,19 +1532,25 @@ fn load_recoverers_with_live_owner(
     keys: &[OutboxKey],
     probe: &Arc<Probe>,
 ) -> Vec<Result<Study>> {
-    assert_eq!(keys.len(), 2, "the overlap probe needs two recoverers");
+    let [owner_key, competitor_key] = keys else {
+        panic!(
+            "the overlap probe needs two recoverers (expected length 2, got {})",
+            keys.len()
+        );
+    };
     let hold = probe
         .callback_hold
         .as_ref()
         .expect("live-owner overlap probe has a callback hold");
-    let (owner, owner_result) = spawn_recoverer(storage, study, keys[0], probe, 100);
+    let (owner, owner_result) = spawn_recoverer(storage, study, *owner_key, probe, 100);
     if hold.wait_for_entry().is_err() {
         hold.release();
         let _ = owner.join();
         panic!("the recovery owner never entered its sampler callback");
     }
 
-    let (competitor, competitor_result) = spawn_recoverer(storage, study, keys[1], probe, 101);
+    let (competitor, competitor_result) =
+        spawn_recoverer(storage, study, *competitor_key, probe, 101);
     let competitor_while_held = competitor_result.recv_timeout(ACTIVE_RECOVERY_TIMEOUT);
     let competitor_returned_while_held = competitor_while_held.is_ok();
 
@@ -1623,7 +1626,7 @@ fn load_one_recoverer(
         .load(study)
 }
 
-fn state_count(storage: &MemStorage, scope: Scope, kind: &str) -> u64 {
+fn state_count(storage: &MemStorage, scope: &Scope, kind: &str) -> u64 {
     let blob = storage
         .get_state(scope)
         .expect("read persisted seam state")
@@ -1779,12 +1782,12 @@ fn contend_then_retry(
 
 fn assert_seam_state_counts(storage: &MemStorage, study: StudyId, expected: u64) {
     assert_eq!(
-        state_count(storage, Scope::Sampler(study), SAMPLER_KIND),
+        state_count(storage, &Scope::Sampler(study), SAMPLER_KIND),
         expected,
         "one serialized sampler state snapshot per outbox"
     );
     assert_eq!(
-        state_count(storage, Scope::Scheduler(study), SCHEDULER_KIND),
+        state_count(storage, &Scope::Scheduler(study), SCHEDULER_KIND),
         expected,
         "one serialized scheduler state snapshot per outbox"
     );
@@ -2128,12 +2131,12 @@ fn callback_triggered_reentry_gets_typed_backpressure() {
     );
     assert_done(&storage, 1);
     assert_eq!(
-        state_count(&storage, Scope::Sampler(study), SAMPLER_KIND),
+        state_count(&storage, &Scope::Sampler(study), SAMPLER_KIND),
         1,
         "reentrant recovery leaves one durable sampler snapshot"
     );
     assert_eq!(
-        state_count(&storage, Scope::Scheduler(study), SCHEDULER_KIND),
+        state_count(&storage, &Scope::Scheduler(study), SCHEDULER_KIND),
         1,
         "reentrant recovery leaves one durable scheduler snapshot"
     );
@@ -2336,8 +2339,7 @@ fn observer_cross_thread_reentry_waits_for_the_observer() {
     let storage = Arc::new(MemStorage::new());
     let storage_trait: Arc<dyn Storage> = Arc::clone(&storage) as Arc<dyn Storage>;
     let pre_admitted: Arc<Mutex<Option<TrialCtx<'static>>>> = Arc::new(Mutex::new(None));
-    let child_slot: Arc<Mutex<Option<thread::JoinHandle<ChildReport>>>> =
-        Arc::new(Mutex::new(None));
+    let child_slot: Arc<Mutex<Option<JoinHandle<ChildReport>>>> = Arc::new(Mutex::new(None));
     let finished = Arc::new(AtomicBool::new(false));
     let observer_context = Arc::clone(&pre_admitted);
     let observer_child = Arc::clone(&child_slot);

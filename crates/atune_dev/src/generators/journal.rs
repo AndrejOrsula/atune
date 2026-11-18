@@ -29,6 +29,7 @@ use crate::rust_source::SourceFile;
 use crate::{generated_doc, markdown, rust_source};
 use std::fmt::Write as _;
 use std::fs;
+use std::path::Path;
 use syn::punctuated::Punctuated;
 use syn::{Attribute, Expr, ExprLit, Fields, Item, ItemEnum, ItemStruct, Lit, Meta};
 
@@ -59,7 +60,7 @@ impl GeneratedDoc for JournalFormat {
 
     fn render(&self) -> Result<String> {
         let source = fs::read_to_string(generated_doc::repo_root().join(SOURCE))
-            .map_err(|io| Error::io(SOURCE, io))?;
+            .map_err(|io| Error::io(Path::new(SOURCE), io))?;
         let parsed = SourceFile {
             path: SOURCE.to_owned(),
             file: syn::parse_file(&source).map_err(|error| {
@@ -206,7 +207,7 @@ fn render_envelope(
 fn render_extent_layout(out: &mut String) -> Result<()> {
     const EXTENTS: &str = "crates/atune_core/src/storage/journal/extent.rs";
     let source = fs::read_to_string(generated_doc::repo_root().join(EXTENTS))
-        .map_err(|io| Error::io(EXTENTS, io))?;
+        .map_err(|io| Error::io(Path::new(EXTENTS), io))?;
     let file = syn::parse_file(&source)
         .map_err(|error| Error::unclassifiable(GENERATOR, error.to_string()))?;
     let items = rust_source::items(&file);
@@ -306,10 +307,10 @@ fn render_floats(out: &mut String, parsed: &SourceFile) -> Result<()> {
 fn render_golden(out: &mut String, version: u64, operations: &[Operation]) -> Result<()> {
     let path = format!("{GOLDENS}/journal_full_study_v{version}.jsonl");
     let golden = fs::read_to_string(generated_doc::repo_root().join(&path))
-        .map_err(|io| Error::io(&path, io))?;
+        .map_err(|io| Error::io(Path::new(&path), io))?;
     let data_path = format!("{path}.d/data-0000000000000000-00000000-0000000000000000");
     let data = fs::read_to_string(generated_doc::repo_root().join(&data_path))
-        .map_err(|io| Error::io(&data_path, io))?;
+        .map_err(|io| Error::io(Path::new(&data_path), io))?;
     let lines: Vec<&str> = golden.lines().collect();
     let operation_lines: Vec<&str> = data
         .lines()
@@ -511,7 +512,8 @@ fn require_serde(declaration: &ItemEnum, tag: &str) -> Result<()> {
 /// The arguments of every `#[serde(…)]` attribute on an item, as written.
 fn serde_arguments(attrs: &[Attribute]) -> Vec<String> {
     let mut arguments = Vec::new();
-    for attr in attrs.iter().filter(|attr| attr.path().is_ident("serde")) {
+    let serde_attrs = attrs.iter().filter(|attr| attr.path().is_ident("serde"));
+    for attr in serde_attrs {
         let Ok(list) = attr.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)
         else {
             continue;

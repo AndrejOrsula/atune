@@ -8,7 +8,7 @@ use atune::space::SpaceSchema;
 use atune::{Error, Outcome, ParamValue, Study, TrialCtx};
 use atune_core::study::StudySnapshot;
 
-use crate::cartpole::{self, Learner};
+use crate::cartpole::{self, Hyper, Learner};
 use crate::problem::Problem;
 use crate::training::{self, STEPS};
 
@@ -435,7 +435,7 @@ impl Controller {
             };
             Trainer::Policy {
                 learner: Learner::new(),
-                hyper: cartpole::Hyper::new(x, y),
+                hyper: Hyper::new(x, y),
             }
         } else {
             let value = evaluate(problem, &params);
@@ -593,10 +593,7 @@ enum Trainer {
         start: u64,
     },
     /// A real ARS run at fixed hyperparameters.
-    Policy {
-        learner: Learner,
-        hyper: cartpole::Hyper,
-    },
+    Policy { learner: Learner, hyper: Hyper },
 }
 
 impl Trainer {

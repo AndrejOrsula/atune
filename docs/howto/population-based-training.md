@@ -298,7 +298,8 @@ interval. Set `members` explicitly; the default oversampling multiplier is two.
 For each `round()`, evaluate every listed slot before training when
 `evaluate_start` is true and call `report_start(slot, fitness)`, passing NaN for an infeasible start. Train each
 slot for `round.step` using `params(slot)`, then
-`report(slot, fitness, feasible)`. After every active slot reports, call
+`report(slot, fitness, feasibility)`, with `Feasibility::Feasible` or
+`Feasibility::Infeasible`. After every active slot reports, call
 `decide()` and apply all returned actions in order: `Archive` preserves a
 checkpoint, `Copy` overwrites a recipient's learner, `Reinit` computes
 `w = shrink*w + perturb*w_fresh`, and `Retire` stops training a slot. Install

@@ -16,8 +16,8 @@
 
 use super::super::motpe;
 use super::{
-    Draw, Obs, ParamEstimator, Tpe, decompose, linear_split_point, normalize_loss, recency_weights,
-    split_point,
+    Draw, Observation, ParamEstimator, Tpe, decompose, linear_split_point, normalize_loss,
+    recency_weights, split_point,
 };
 use crate::clock::ManualClock;
 use crate::error::Result;
@@ -296,7 +296,7 @@ fn model_group_samples_near_the_good_region() {
     for k in 0..40_u64 {
         let x = f64::from(u32::try_from(k).unwrap()) / 40.0;
         let objective = (x - 0.25).powi(2);
-        obs.push(Obs {
+        obs.push(Observation {
             number: k,
             loss: objective,
             losses: vec![objective],
@@ -358,8 +358,10 @@ fn decompose_partitions_parameters_by_co_occurrence() {
     view2.upsert(with(0, &["a", "b"]));
     view2.upsert(with(1, &["a", "b"]));
     let groups2 = decompose(&[("a", &f), ("b", &f)], &view2);
-    assert_eq!(groups2.len(), 1, "co-occurring parameters share a group");
-    assert_eq!(groups2[0], vec!["a".to_owned(), "b".to_owned()]);
+    let [group] = groups2.as_slice() else {
+        panic!("co-occurring parameters share a group");
+    };
+    assert_eq!(group, &vec!["a".to_owned(), "b".to_owned()]);
 }
 
 // ===================================================== PENDING AWARENESS / LIAR
@@ -894,7 +896,7 @@ fn a_feasibility_first_split_samples_the_feasible_region() {
         (0..40_u64)
             .map(|k| {
                 let x = f64::from(u32::try_from(k).unwrap()) / 40.0;
-                Obs {
+                Observation {
                     number: k,
                     loss: (x - 0.25).powi(2),
                     losses: vec![(x - 0.25).powi(2)],
@@ -1299,12 +1301,12 @@ fn sharpening_acts_only_with_the_multivariate_kernel() {
 #[test]
 fn sharpening_stands_aside_once_the_space_moved() {
     let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
-    let observations = |moved_at: Option<u64>| -> Vec<Obs> {
+    let observations = |moved_at: Option<u64>| -> Vec<Observation> {
         (0..40_u64)
             .map(|k| {
                 let x = f64::from(u32::try_from(k).unwrap()) / 40.0;
                 let objective = (x - 0.25).powi(2);
-                Obs {
+                Observation {
                     number: k,
                     loss: objective,
                     losses: vec![objective],
@@ -1711,7 +1713,7 @@ fn multivariate_follows_a_correlated_valley() {
 /// uniform fallback.
 #[test]
 fn motpe_splits_a_partial_front_with_hssp() {
-    let make = |number: u64, losses: Vec<f64>, pending: bool| Obs {
+    let make = |number: u64, losses: Vec<f64>, pending: bool| Observation {
         number,
         loss: losses[0],
         losses,
@@ -1794,7 +1796,7 @@ fn hssp_accepts_a_finite_loss_near_f64_max() {
 /// compares lower (`-0.0` against `+0.0`).
 #[test]
 fn tied_pending_rows_never_enter_the_good_set() {
-    let make = |number: u64, loss: f64, violation: &[f64], pending: bool| Obs {
+    let make = |number: u64, loss: f64, violation: &[f64], pending: bool| Observation {
         number,
         loss,
         losses: Vec::new(),
@@ -1803,7 +1805,7 @@ fn tied_pending_rows_never_enter_the_good_set() {
         pending,
         moved: false,
     };
-    let numbers = |rows: &[Obs]| rows.iter().map(|obs| obs.number).collect::<Vec<_>>();
+    let numbers = |rows: &[Observation]| rows.iter().map(|obs| obs.number).collect::<Vec<_>>();
 
     // One completed row and nineteen pending rows tied with it.
     let mut tied = vec![make(0, 1.0, &[], false)];
@@ -1983,7 +1985,7 @@ fn motpe_is_deterministic_across_repeated_sequences() {
 /// every infeasible trial, then fills any remaining good slots by violation.
 #[test]
 fn motpe_preserves_feasibility_first_ordering() {
-    let make = |number: u64, losses: Vec<f64>, violation: &[f64]| Obs {
+    let make = |number: u64, losses: Vec<f64>, violation: &[f64]| Observation {
         number,
         loss: losses[0],
         losses,
@@ -2012,7 +2014,7 @@ fn motpe_preserves_feasibility_first_ordering() {
 /// feasible and the infeasible set and leaving the good set short.
 #[test]
 fn motpe_ranks_a_nan_violation_after_every_finite_one() {
-    let make = |number: u64, losses: Vec<f64>, violation: &[f64]| Obs {
+    let make = |number: u64, losses: Vec<f64>, violation: &[f64]| Observation {
         number,
         loss: losses[0],
         losses,
@@ -2104,6 +2106,99 @@ fn tpe_preserves_extreme_constraint_order_across_general_and_scalar_paths() {
     );
 }
 
+/// The scalar path gathers what the general path gathers, for float (from the
+/// view's cached history), integer and categorical parameters alike: a
+/// non-finite objective is skipped, a trial without the parameter still raises
+/// the constant liar's maxima (so running trials join even when no finished
+/// trial has the parameter), and a running trial without the parameter adds no
+/// row. Both paths then sample the same value.
+#[test]
+fn scalar_path_matches_general_gathering_for_every_parameter_kind() {
+    type Row = (Option<u32>, f64, TrialState);
+    /// A distribution and how a row's index becomes one of its values.
+    type Case<'dist> = (&'dist Distribution, fn(u32) -> ParamValue);
+    let mixed: &[Row] = &[
+        (Some(1), 4.0, TrialState::Complete),
+        (Some(7), 1.0, TrialState::Complete),
+        (Some(3), f64::NAN, TrialState::Complete),
+        (None, 50.0, TrialState::Complete),
+        (Some(5), 2.5, TrialState::Pruned),
+        (Some(2), 3.0, TrialState::Complete),
+        (Some(8), 0.5, TrialState::Complete),
+        (Some(6), 0.0, TrialState::Running),
+        (None, 0.0, TrialState::Running),
+    ];
+    let only_pending: &[Row] = &[
+        (None, 1.0, TrialState::Complete),
+        (Some(3), 0.0, TrialState::Running),
+        (Some(6), 0.0, TrialState::Running),
+    ];
+    let float = Distribution::try_new_with_float(0.0, 1.0).unwrap();
+    let int = Distribution::try_new_with_int(0, 9).unwrap();
+    let cat = Distribution::try_new_with_categorical_labels(["a", "b", "c", "d"]).unwrap();
+    let cases: [Case<'_>; 3] = [
+        (&float, |i| ParamValue::F64(f64::from(i) / 10.0)),
+        (&int, |i| ParamValue::I64(i64::from(i))),
+        (&cat, |i| ParamValue::Cat(i % 4)),
+    ];
+    let scenarios: [(&[Row], &[u64], f64); 2] = [
+        (mixed, &[0, 1, 4, 5, 6, 7], 50.0),
+        (only_pending, &[1, 2], 1.0),
+    ];
+    let runs = cases
+        .into_iter()
+        .flat_map(|case| scenarios.into_iter().map(move |scenario| (case, scenario)));
+    for ((dist, value), (rows, numbers, liar_loss)) in runs {
+        let space = SpaceSchema::try_new([ParamSpec::try_new("x", dist.clone()).unwrap()]).unwrap();
+        let mut view = StudyView::new(STUDY, vec![Direction::Minimize], Some(space));
+        for (number, &(x, objective, state)) in rows.iter().enumerate() {
+            let number = number as u64;
+            let mut trial =
+                FrozenTrial::new(TrialId::new(number + 1), TrialNumber::new(number), STUDY, 0);
+            trial.state = state;
+            if state != TrialState::Running {
+                trial.values = Some(vec![objective]);
+                trial.constraints = vec![(number % 3) as f64 - 1.0];
+            }
+            if let Some(x) = x {
+                trial.params.insert("x", value(x));
+                trial.distributions.insert("x".to_owned(), dist.clone());
+            }
+            view.upsert(trial);
+        }
+        let tpe = Tpe::new()
+            .with_constraints(true)
+            .with_multivariate(false)
+            .with_constant_liar(true)
+            .with_startup_trials(0)
+            .with_gamma(0.5)
+            .with_ei_candidates(32);
+        let params = [("x", dist)];
+        for seed in 0..16 {
+            let meta = meta(100, seed);
+            let general: Vec<_> = tpe
+                .gather(&view, Direction::Minimize, &params)
+                .into_iter()
+                .filter(|row| row.coords.contains_key("x"))
+                .collect();
+            assert_eq!(
+                general.iter().map(|row| row.number).collect::<Vec<_>>(),
+                numbers
+            );
+            assert_eq!(
+                general.last().unwrap().loss,
+                liar_loss,
+                "the liar takes the parameterless worst"
+            );
+            let general = tpe.model_group(&params, general, &meta).unwrap()[0].1;
+            let scalar = tpe
+                .sample_single(&view, Direction::Minimize, &meta, "x", dist)
+                .unwrap();
+            assert_eq!(scalar, general, "seed {seed}");
+        }
+    }
+}
+
 /// MOTPE orders infeasible finite vectors by their exact rank even when both
 /// displayed `f64` totals overflow, independently of trial and objective order.
 #[test]
@@ -2142,7 +2237,7 @@ fn motpe_boundary_selection_supports_more_than_three_objectives() {
         vec![4.0, 4.0, 4.0, 1.0],
         vec![2.0, 2.0, 2.0, 2.0],
     ];
-    let make = |number: u64, losses: Vec<f64>| Obs {
+    let make = |number: u64, losses: Vec<f64>| Observation {
         number,
         loss: losses[0],
         losses,
@@ -2259,7 +2354,7 @@ fn motpe_hssp_cuts_a_four_objective_front_through_the_sampler() {
 /// A seeded MOTPE history: `n` completed rows with `m` objectives on a
 /// coarse grid (so fronts hold ties and exact duplicates), every seventh row
 /// infeasible, and two pending liar rows that must never enter the good set.
-fn motpe_seeded_rows(n: u64, m: usize) -> Vec<Obs> {
+fn motpe_seeded_rows(n: u64, m: usize) -> Vec<Observation> {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ (m as u64);
     let mut next = || {
         state = state
@@ -2277,7 +2372,7 @@ fn motpe_seeded_rows(n: u64, m: usize) -> Vec<Obs> {
             } else {
                 ViolationRank::ZERO
             };
-            Obs {
+            Observation {
                 number,
                 loss: losses[0],
                 losses,
@@ -2386,10 +2481,10 @@ fn motpe_seeded_proposals_are_pinned() {
     let mut bits = Vec::new();
     for m in [2, 3] {
         let mut view = StudyView::new(STUDY, vec![Direction::Minimize; m], Some(space.clone()));
-        for row in motpe_seeded_rows(300, m)
+        let completed = motpe_seeded_rows(300, m)
             .into_iter()
-            .filter(|row| !row.pending)
-        {
+            .filter(|row| !row.pending);
+        for row in completed {
             let number = row.number;
             let mut trial =
                 FrozenTrial::new(TrialId::new(number + 1), TrialNumber::new(number), STUDY, 0);
@@ -2438,7 +2533,7 @@ fn motpe_seeded_proposals_are_pinned() {
 /// incomparable (`NaN`) rows.
 #[test]
 fn motpe_leading_ranks_match_the_full_sort_on_the_fronts_they_cover() {
-    use crate::pareto::{Point, non_domination_ranks};
+    use crate::pareto::{self, Point};
     for m in 1..=4 {
         let mut rows: Vec<Vec<f64>> = motpe_seeded_rows(40, m)
             .into_iter()
@@ -2451,7 +2546,7 @@ fn motpe_leading_ranks_match_the_full_sort_on_the_fronts_they_cover() {
             .map(|row| Point::new_with_unconstrained(row))
             .collect();
         let directions = vec![Direction::Minimize; m];
-        let full = non_domination_ranks(&points, &directions);
+        let full = pareto::non_domination_ranks(&points, &directions);
         let last = *full.iter().max().unwrap();
         assert_eq!(full[5], last, "NaN ranks last");
         for needed in 0..=points.len() + 1 {

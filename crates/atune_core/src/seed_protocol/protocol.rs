@@ -1,7 +1,39 @@
-use super::{Aggregate, PAIRED_TRIAL_SLOT, TEST_REPLICATE_OFFSET};
+use super::Aggregate;
 use crate::seed;
 use crate::seed::Stream;
 use serde::{Deserialize, Serialize};
+
+/// The fixed trial-number slot paired ([`Pairing::Paired`]) seeds are derived
+/// from, in place of the real trial number.
+///
+/// Using a constant here is exactly what makes a paired replicate seed a pure
+/// function of `(study_seed, replicate_index)` — independent of which trial is
+/// being evaluated — and therefore identical across every trial. Its value is
+/// part of the stability commitment: changing it resamples every paired study.
+pub const PAIRED_TRIAL_SLOT: u64 = 0;
+
+/// The offset added to a test replicate's index so the test seed stream is
+/// disjoint from the tune stream.
+///
+/// Tune replicate *j* uses <code>[Stream::Replicate](crate::seed::Stream::Replicate)\(j)</code>; test replicate *j* uses
+/// `Stream::Replicate(TEST_REPLICATE_OFFSET + j)`. As long as the tune fan
+/// width stays below `2^31` (it always does — it is a handful of seeds) the two
+/// streams can never overlap, so a configuration is never tested on a seed it
+/// was tuned on. Part of the stability commitment.
+pub const TEST_REPLICATE_OFFSET: u32 = 1 << 31;
+
+/// The largest fan width, tune or test, a study configuration may declare.
+///
+/// Two limits meet here and the tighter one wins. The *correctness* limit is
+/// [`TEST_REPLICATE_OFFSET`]: at or above it the tune stream would reach into
+/// the test stream's replicate indices and a configuration could be tested on a
+/// seed it was tuned on, while `test_seed`'s saturating add would collapse
+/// every high replicate onto one stream. The *practical* limit is far lower —
+/// every replicate in a fan is a whole evaluation of the objective, held in
+/// memory together — so the enforced cap sits where a fan is still a fan rather
+/// than an accident, and a study that wants more is asking for something the
+/// aggregate was never meant to average.
+pub const MAX_FAN_WIDTH: u32 = 4096;
 
 /// How a replicate's seed depends on the trial it belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -81,14 +113,16 @@ impl SeedProtocol {
         self
     }
 
-    /// Sets the pairing.
+    /// Sets how each replicate's seed depends on its trial (default
+    /// [`Paired`](Pairing::Paired)).
     #[must_use]
     pub const fn with_pairing(mut self, pairing: Pairing) -> Self {
         self.pairing = pairing;
         self
     }
 
-    /// Sets the aggregate.
+    /// Sets how a fan's per-seed values collapse into the sampler-visible
+    /// objective (default [`Mean`](Aggregate::Mean)).
     #[must_use]
     pub const fn with_aggregate(mut self, aggregate: Aggregate) -> Self {
         self.aggregate = aggregate;
@@ -107,13 +141,13 @@ impl SeedProtocol {
         self.test_seeds
     }
 
-    /// The pairing.
+    /// How each replicate's seed depends on its trial.
     #[must_use]
     pub const fn pairing(&self) -> Pairing {
         self.pairing
     }
 
-    /// The aggregate.
+    /// How a fan's per-seed values collapse into the sampler-visible objective.
     #[must_use]
     pub const fn aggregate(&self) -> Aggregate {
         self.aggregate

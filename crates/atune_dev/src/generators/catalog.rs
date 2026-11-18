@@ -30,7 +30,7 @@ use crate::markdown;
 use crate::rust_source::{self, SourceFile};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use syn::{Item, ItemUse, Type, UseTree};
+use syn::{Item, ItemUse, Type, UseTree, Visibility};
 
 /// This generator's name, for fail-closed error messages.
 const GENERATOR: &str = "catalog";
@@ -175,7 +175,7 @@ fn facade_modules(lib: &SourceFile) -> BTreeMap<String, Vec<Export>> {
 
 /// Flattens one `pub use` into its leaf names, keeping the path and the gate.
 fn collect_exports(use_item: &ItemUse, into: &mut Vec<Export>) {
-    if !matches!(use_item.vis, syn::Visibility::Public(_)) {
+    if !matches!(use_item.vis, Visibility::Public(_)) {
         return;
     }
     let feature = rust_source::cfg_feature(&use_item.attrs);
@@ -281,7 +281,7 @@ fn public_type_name(item: &Item) -> Option<String> {
         Item::Type(declaration) => (&declaration.vis, &declaration.ident),
         _ => return None,
     };
-    matches!(vis, syn::Visibility::Public(_)).then(|| ident.to_string())
+    matches!(vis, Visibility::Public(_)).then(|| ident.to_string())
 }
 
 /// Every public type declaration in the two crates, by name.

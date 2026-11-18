@@ -393,8 +393,8 @@ impl StudyView {
         Ok(())
     }
 
+    // Kept private to the crate so that `Random` remains a stateless unit struct.
     /// Reads the cached visible intersection, validating only surviving names.
-    /// Kept private to the crate so Random remains a stateless unit struct.
     pub(crate) fn intersection_space(&self) -> Result<SpaceSchema> {
         let mut schema = SpaceSchema::new();
         if let Some(common) = self.trials.common() {

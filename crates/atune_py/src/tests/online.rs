@@ -2,7 +2,7 @@
 
 use atune_facade::online::{Mabc, OnlineTuner, PbtLite, Policy};
 use atune_facade::study::Direction;
-use pyo3::prelude::*;
+use pyo3::prelude::{Bound, PyAny, PyAnyMethods, Python};
 
 use super::support;
 use pyo3::types::PyBytes;
@@ -94,10 +94,10 @@ fn assert_case_matches(
             .unwrap()
             .extract::<Vec<(String, f64)>>()
             .unwrap();
-        let expected = expected
+        let expected: Vec<_> = expected
             .iter()
             .map(|(name, value)| (name.to_owned(), value))
-            .collect::<Vec<_>>();
+            .collect();
         assert_eq!(actual.len(), expected.len());
         for ((actual_name, actual_value), (expected_name, expected_value)) in
             actual.iter().zip(&expected)

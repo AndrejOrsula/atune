@@ -341,10 +341,12 @@ fn a_resumed_retry_child_keeps_its_attempt() {
     );
     let view = study.view().unwrap();
     let ids: Vec<TrialId> = view.all().map(|trial| trial.id).collect();
-    assert_eq!(ids.len(), 4);
-    assert_eq!(study.retry_record(ids[1]).unwrap().unwrap().attempt, 1);
+    let [_, retried, _, completed] = ids.as_slice() else {
+        panic!("expected four trial ids");
+    };
+    assert_eq!(study.retry_record(*retried).unwrap().unwrap().attempt, 1);
     assert_eq!(
-        study.retry_record(ids[3]).unwrap(),
+        study.retry_record(*completed).unwrap(),
         None,
         "the spent retry budget creates no further retry"
     );

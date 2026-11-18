@@ -173,10 +173,10 @@ impl CommandTemplate {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let args = args
+        let args: Vec<_> = args
             .into_iter()
             .map(|arg| ArgTemplate::parse(arg.as_ref()))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<_>>()?;
         Ok(Self {
             program: program.into(),
             args,

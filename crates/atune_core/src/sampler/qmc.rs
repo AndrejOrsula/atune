@@ -495,6 +495,19 @@ impl super::Sampler for Qmc {
     fn reseed(&self, _seed: u64) {}
 }
 
+/// Folds the Gray code of `index` over `directions` starting from `initial`,
+/// returning the resulting `32`-bit coordinate in `[0, 1)`.
+fn gray_xor_coordinate(index: u64, directions: &[u32], initial: u32) -> f64 {
+    let gray = index ^ (index >> 1);
+    let mut acc = initial;
+    for (bit, &direction) in directions.iter().enumerate() {
+        if (gray >> bit) & 1 == 1 {
+            acc ^= direction;
+        }
+    }
+    f64::from(acc) / SCALE
+}
+
 /// The `dim`-th Sobol coordinate of point `index`, in `[0, 1)`.
 ///
 /// `None` when `dim` is beyond [`SOBOL_DIMENSIONS`]. Uses the Gray-code direct
@@ -502,14 +515,7 @@ impl super::Sampler for Qmc {
 /// bits of `gray(index)`.
 fn sobol_coordinate(index: u64, dim: usize) -> Option<f64> {
     let v = direction_numbers(dim)?;
-    let gray = index ^ (index >> 1);
-    let mut acc: u32 = 0;
-    for (bit, &direction) in v.iter().enumerate() {
-        if (gray >> bit) & 1 == 1 {
-            acc ^= direction;
-        }
-    }
-    Some(f64::from(acc) / SCALE)
+    Some(gray_xor_coordinate(index, &v, 0))
 }
 
 /// The 32 direction numbers of Sobol dimension `dim` (0-indexed).
@@ -559,14 +565,7 @@ fn direction_numbers(dim: usize) -> Option<[u32; BITS]> {
 /// `_cscramble`).
 fn scrambled_sobol_coordinate(index: u64, dim: usize, seed: u64) -> Option<f64> {
     let (directions, shift) = scrambled_direction_numbers(dim, seed)?;
-    let gray = index ^ (index >> 1);
-    let mut acc = shift;
-    for (bit, &direction) in directions.iter().enumerate() {
-        if (gray >> bit) & 1 == 1 {
-            acc ^= direction;
-        }
-    }
-    Some(f64::from(acc) / SCALE)
+    Some(gray_xor_coordinate(index, &directions, shift))
 }
 
 /// Dimension `dim`'s direction numbers under a **linear matrix scramble**

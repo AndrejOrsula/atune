@@ -17,6 +17,8 @@
 //! positive, the truncation mass is floored, and densities are floored before
 //! the logarithm — so no value a TPE decision rests on is ever NaN or `±∞`.
 
+use std::iter;
+
 use crate::sampler::tpe::math;
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
@@ -185,85 +187,13 @@ impl NumericParzen {
         prior_weight: f64,
         bandwidth: impl Into<Bandwidth>,
     ) -> Self {
-        let bandwidth = bandwidth.into();
-        // A positive, in-range floor: a non-positive or NaN request would make a
-        // component degenerate, so it is clamped defensively.
-        let sigma_min = match bandwidth {
-            Bandwidth::Floor(floor) if floor.is_finite() && floor > 0.0 => floor.min(PRIOR_SIGMA),
-            Bandwidth::Floor(_) | Bandwidth::Optuna | Bandwidth::Sharpened(_) => PRIOR_SIGMA,
-        };
-        // A coordinate can only have arrived through `to_unit`, so it is in
-        // `[0, 1]`; clamp defensively rather than trust it.
-        let coords: Vec<f64> = observations
-            .iter()
-            .map(|&(coord, _)| coord.clamp(0.0, 1.0))
-            .collect();
-        let optuna = match bandwidth {
-            Bandwidth::Floor(_) => None,
-            Bandwidth::Optuna => Some(optuna_sigmas(&coords, 0.0, 1.0)),
-            Bandwidth::Sharpened(dims) => Some(sharpened_sigmas(&coords, 0.0, 1.0, dims)),
-        };
-        // Every mean and raw weight, tagged with its observation index.
-        // usize::MAX identifies the prior; every observation index is smaller.
-        // A plain index avoids Option's extra word in these sorted rows.
-        let mut means: Vec<(f64, f64, usize)> = Vec::with_capacity(observations.len() + 1);
-        let coordinate_weights = coords.iter().zip(observations).enumerate();
-        for (index, (&coord, &(_, weight))) in coordinate_weights {
-            means.push((coord, weight.max(0.0), index));
-        }
-        means.push((0.5, prior_weight.max(0.0), usize::MAX));
-        // The index reproduces stable input order for equal means, including
-        // the appended prior. The total key allows an in-place unstable sort.
-        means.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
-
-        let count = means.len();
-        let mut components = Vec::with_capacity(count);
-        let mut weight_sum = 0.0;
-        for i in 0..count {
-            let (mu, weight, index) = means[i];
-            let sigma = match (index, &optuna) {
-                (usize::MAX, _) => PRIOR_SIGMA,
-                (index, Some(sigmas)) => sigmas[index],
-                (_, None) => {
-                    let left = if i == 0 {
-                        // Gap to the right neighbour only.
-                        means.get(1).map_or(PRIOR_SIGMA, |n| n.0 - mu)
-                    } else {
-                        mu - means[i - 1].0
-                    };
-                    let right = if i + 1 >= count {
-                        // Gap to the left neighbour only (already in `left`).
-                        left
-                    } else {
-                        means[i + 1].0 - mu
-                    };
-                    left.max(right).clamp(sigma_min, PRIOR_SIGMA)
-                }
-            };
-            let mass = (math::norm_cdf((1.0 - mu) / sigma) - math::norm_cdf(-mu / sigma))
-                .max(DENSITY_FLOOR);
-            weight_sum += weight;
-            components.push(Component {
-                mu,
-                sigma,
-                weight,
-                ln_sigma: sigma.ln(),
-                ln_mass: mass.ln(),
-                ln_weight: 0.0,
-            });
-        }
-
-        // Normalize the weights. `weight_sum > 0` because the prior weight is
-        // positive by contract; the guard keeps it total regardless.
-        let inv = if weight_sum > 0.0 {
-            1.0 / weight_sum
-        } else {
-            1.0
-        };
-        for component in &mut components {
-            component.weight *= inv;
-            component.ln_weight = component.weight.ln();
-        }
+        let bandwidth: Bandwidth = bandwidth.into();
+        let sigma_min = numeric_sigma_min(bandwidth);
+        let coords = numeric_coords(observations);
+        let optuna = numeric_optuna_sigmas(bandwidth, &coords);
+        let means = numeric_means(observations, &coords, prior_weight);
+        let (mut components, weight_sum) = numeric_components(&means, optuna.as_deref(), sigma_min);
+        normalize_numeric_weights(&mut components, weight_sum);
         Self { components }
     }
 
@@ -344,6 +274,125 @@ impl NumericParzen {
     }
 }
 
+/// A positive, in-range floor for observation bandwidths.
+///
+/// A non-positive or NaN request would make a component degenerate, so it is
+/// clamped defensively.
+fn numeric_sigma_min(bandwidth: Bandwidth) -> f64 {
+    match bandwidth {
+        Bandwidth::Floor(floor) if floor.is_finite() && floor > 0.0 => floor.min(PRIOR_SIGMA),
+        Bandwidth::Floor(_) | Bandwidth::Optuna | Bandwidth::Sharpened(_) => PRIOR_SIGMA,
+    }
+}
+
+/// Clamps observation coordinates to the estimator's unit interval.
+///
+/// A coordinate can only have arrived through `to_unit`, so it is in `[0, 1]`;
+/// the clamp is defensive rather than trusting it.
+fn numeric_coords(observations: &[(f64, f64)]) -> Vec<f64> {
+    observations
+        .iter()
+        .map(|&(coord, _)| coord.clamp(0.0, 1.0))
+        .collect()
+}
+
+/// Selects the optional Optuna-style bandwidth vector for the observations.
+fn numeric_optuna_sigmas(bandwidth: Bandwidth, coords: &[f64]) -> Option<Vec<f64>> {
+    match bandwidth {
+        Bandwidth::Floor(_) => None,
+        Bandwidth::Optuna => Some(optuna_sigmas(coords, 0.0, 1.0)),
+        Bandwidth::Sharpened(dims) => Some(sharpened_sigmas(coords, 0.0, 1.0, dims)),
+    }
+}
+
+/// Sorts observation means and the prior, retaining input order for ties.
+fn numeric_means(
+    observations: &[(f64, f64)],
+    coords: &[f64],
+    prior_weight: f64,
+) -> Vec<(f64, f64, usize)> {
+    // usize::MAX identifies the prior; every observation index is smaller.
+    // A plain index avoids Option's extra word in these sorted rows.
+    let observed = coords.iter().zip(observations).enumerate();
+    let prior = (0.5, prior_weight.max(0.0), usize::MAX);
+    let mut means: Vec<(f64, f64, usize)> = observed
+        .map(|(index, (&coord, &(_, weight)))| (coord, weight.max(0.0), index))
+        .chain(iter::once(prior))
+        .collect();
+    // The index reproduces stable input order for equal means, including
+    // the appended prior. The total key allows an in-place unstable sort.
+    means.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
+    means
+}
+
+/// Gets one observation sigma from the selected rule or neighbouring means.
+fn numeric_sigma(
+    means: &[(f64, f64, usize)],
+    index: usize,
+    sigma_min: f64,
+    optuna: Option<&[f64]>,
+) -> f64 {
+    let (mu, _, component_index) = means[index];
+    match (component_index, optuna) {
+        (usize::MAX, _) => PRIOR_SIGMA,
+        (component_index, Some(sigmas)) => sigmas[component_index],
+        (_, None) => {
+            let left = index.checked_sub(1).map(|previous| mu - means[previous].0);
+            let right = means.get(index + 1).map(|next| next.0 - mu);
+            let gap = match (left, right) {
+                (Some(left), Some(right)) => left.max(right),
+                // An endpoint uses its single gap.
+                (Some(gap), None) | (None, Some(gap)) => gap,
+                // Unreachable while the prior is among the means.
+                (None, None) => PRIOR_SIGMA,
+            };
+            gap.clamp(sigma_min, PRIOR_SIGMA)
+        }
+    }
+}
+
+/// Creates components in sorted order and retain the original weight sum.
+fn numeric_components(
+    means: &[(f64, f64, usize)],
+    optuna: Option<&[f64]>,
+    sigma_min: f64,
+) -> (Vec<Component>, f64) {
+    let count = means.len();
+    let mut components = Vec::with_capacity(count);
+    let mut weight_sum = 0.0;
+    for i in 0..count {
+        let (mu, weight, _) = means[i];
+        let sigma = numeric_sigma(means, i, sigma_min, optuna);
+        let mass =
+            (math::norm_cdf((1.0 - mu) / sigma) - math::norm_cdf(-mu / sigma)).max(DENSITY_FLOOR);
+        weight_sum += weight;
+        components.push(Component {
+            mu,
+            sigma,
+            weight,
+            ln_sigma: sigma.ln(),
+            ln_mass: mass.ln(),
+            ln_weight: 0.0,
+        });
+    }
+    (components, weight_sum)
+}
+
+/// Normalizes component weights in the same order used to build the mixture.
+fn normalize_numeric_weights(components: &mut [Component], weight_sum: f64) {
+    // `weight_sum > 0` because the prior weight is positive by contract; the
+    // guard keeps it total regardless.
+    let inv = if weight_sum > 0.0 {
+        1.0 / weight_sum
+    } else {
+        1.0
+    };
+    for component in components {
+        component.weight *= inv;
+        component.ln_weight = component.weight.ln();
+    }
+}
+
 /// A weighted categorical distribution with uniform prior mass.
 ///
 /// The categorical counterpart of [`NumericParzen`]: probabilities are the
@@ -385,7 +434,8 @@ impl CategoricalParzen {
         }
         let total: f64 = counts.iter().sum();
         let ln_total = if total > 0.0 { total.ln() } else { 0.0 };
-        let log_probabilities = counts.iter().map(|&count| count.ln() - ln_total).collect();
+        let log_probabilities: Vec<f64> =
+            counts.iter().map(|&count| count.ln() - ln_total).collect();
         let inv = if total > 0.0 { 1.0 / total } else { 1.0 };
         for slot in &mut counts {
             // Never exactly zero: `prior_each` is floored positive above.
@@ -440,12 +490,68 @@ impl CategoricalParzen {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bandwidth, CategoricalParzen, NumericParzen, optuna_sigmas, sharpened_sigmas};
+    use super::{
+        Bandwidth, CategoricalParzen, NumericParzen, PRIOR_SIGMA, optuna_sigmas, sharpened_sigmas,
+    };
     use rand_chacha::ChaCha8Rng;
 
     fn rng(seed: u64) -> ChaCha8Rng {
         use rand::SeedableRng;
         ChaCha8Rng::seed_from_u64(seed)
+    }
+
+    /// The sigma of the component centred at `mu`, matched bit for bit.
+    fn sigma_at(parzen: &NumericParzen, mu: f64) -> f64 {
+        parzen
+            .components
+            .iter()
+            .find(|component| component.mu.to_bits() == mu.to_bits())
+            .map_or_else(
+                || panic!("no component at {mu}"),
+                |component| component.sigma,
+            )
+    }
+
+    /// An observation's sigma is the larger of the gaps to its two sorted
+    /// neighbours, the prior's mean `0.5` among them; an endpoint takes its
+    /// single gap.
+    #[test]
+    fn an_observation_takes_the_larger_of_its_neighbour_gaps() {
+        let parzen = NumericParzen::new(&[(0.1, 1.0), (0.2, 1.0), (0.9, 1.0)], 1.0, 0.01);
+        // Sorted means: 0.1, 0.2, 0.5 (the prior), 0.9.
+        assert_eq!(sigma_at(&parzen, 0.1).to_bits(), (0.2_f64 - 0.1).to_bits());
+        assert_eq!(sigma_at(&parzen, 0.2).to_bits(), (0.5_f64 - 0.2).to_bits());
+        assert_eq!(sigma_at(&parzen, 0.9).to_bits(), (0.9_f64 - 0.5).to_bits());
+    }
+
+    /// A floor that is not a positive number cannot bound a sigma from below,
+    /// so every component falls back to the full-range sigma instead of
+    /// collapsing onto a duplicate observation.
+    #[test]
+    fn a_floor_that_is_not_positive_falls_back_to_the_full_range_sigma() {
+        for floor in [0.0, -0.5, f64::NAN] {
+            let parzen =
+                NumericParzen::new(&[(0.3, 1.0), (0.3, 1.0)], 1.0, Bandwidth::Floor(floor));
+            for component in &parzen.components {
+                assert_eq!(
+                    component.sigma.to_bits(),
+                    PRIOR_SIGMA.to_bits(),
+                    "floor {floor}"
+                );
+            }
+            assert!(parzen.log_density(0.3).is_finite(), "floor {floor}");
+        }
+    }
+
+    /// With no positive weight anywhere (a zero prior weight, which the
+    /// sampler's configuration rejects, and zero-weight observations), the
+    /// normalization leaves every weight at zero instead of dividing by zero.
+    #[test]
+    fn a_zero_weight_sum_leaves_the_weights_at_zero() {
+        let parzen = NumericParzen::new(&[(0.3, 0.0)], 0.0, 0.01);
+        for component in &parzen.components {
+            assert_eq!(component.weight.to_bits(), 0.0_f64.to_bits());
+        }
     }
 
     /// A subnormal positive prior weight underflows the per-category prior

@@ -58,7 +58,7 @@
 )]
 
 use atune_bench::dehb_bench;
-use atune_bench::dehb_bench::{DeKnobs, MfReport, MultiFidelity};
+use atune_bench::dehb_bench::{DeKnobs, MultiFidelity, MultiFidelityReport};
 use atune_bench::sampler::SamplerKind;
 use std::ops::Range;
 
@@ -97,7 +97,7 @@ fn assert_win_rate(wins: usize, n: usize, min_rate: f64, claim: &str) {
 
 /// Asserts the baseline was not handed a bigger budget than DEHB — without this
 /// every margin below would be meaningless.
-fn assert_matched(dehb: &MfReport, baseline: &MfReport) {
+fn assert_matched(dehb: &MultiFidelityReport, baseline: &MultiFidelityReport) {
     assert!(
         dehb.units_spent <= baseline.units_spent,
         "the budgets must be matched: dehb spent {} units, {} spent {}",

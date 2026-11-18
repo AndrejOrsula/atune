@@ -180,11 +180,11 @@ pub(crate) fn bands_geometry(curves: &[SeedCurve]) -> BandsGeometry {
         )
     };
 
-    let curve_lines = curves
+    let curve_lines: Vec<Vec<P>> = curves
         .iter()
         .map(|c| c.points.iter().map(|(s, v)| map(*s, *v)).collect())
         .collect();
-    let mean = envelope.iter().map(|b| map(b.step, b.mean)).collect();
+    let mean: Vec<P> = envelope.iter().map(|b| map(b.step, b.mean)).collect();
     let lo: Vec<P> = envelope.iter().map(|b| map(b.step, b.lo)).collect();
     let hi: Vec<P> = envelope.iter().map(|b| map(b.step, b.hi)).collect();
 
@@ -247,14 +247,16 @@ mod tests {
         let curves = seed_curves(&fan_trial(), 0);
         assert_eq!(curves.len(), 2);
         let env = band_envelope(&curves);
-        assert_eq!(env.len(), 3, "three aligned steps");
+        let [first_step, _, third_step] = env.as_slice() else {
+            panic!("three aligned steps");
+        };
         // Step 1: seeds 1.0 and 1.4.
-        assert_eq!(env[0].lo, 1.0);
-        assert_eq!(env[0].hi, 1.4);
-        assert_eq!(env[0].mean, 1.2);
+        assert_eq!(first_step.lo, 1.0);
+        assert_eq!(first_step.hi, 1.4);
+        assert_eq!(first_step.mean, 1.2);
         // Step 3: seeds 0.2 and 0.4.
-        assert_eq!(env[2].lo, 0.2);
-        assert_eq!(env[2].hi, 0.4);
+        assert_eq!(third_step.lo, 0.2);
+        assert_eq!(third_step.hi, 0.4);
     }
 
     #[test]
@@ -274,8 +276,10 @@ mod tests {
         t.state = TrialState::Complete;
         t.replicates = vec![ReplicateResult::new(0, 7, vec![0.9])];
         let curves = seed_curves(&t, 0);
-        assert_eq!(curves.len(), 1);
-        assert_eq!(curves[0].points, vec![(0.0, 0.9)]);
+        let [curve] = curves.as_slice() else {
+            panic!("expected one seed curve");
+        };
+        assert_eq!(curve.points, vec![(0.0, 0.9)]);
     }
 
     /// RAGGED per-seed step grids do not pinch the band to a false zero-width line.

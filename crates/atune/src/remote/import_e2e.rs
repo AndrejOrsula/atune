@@ -10,19 +10,19 @@ use atune_core::id::{StudyId, TrialId};
 use atune_core::space::{Distribution, ParamValue};
 use atune_core::storage::{
     Cursor, FinalizationAcquireRequest, ImportBatch, ImportOutcome, ImportStudy, ImportTrial,
-    ImportTrialOutcome, JournalStorage, MemStorage, OutboxRecord, ParamWrite, Scope, StateBlob,
-    Storage, StudySummary,
+    ImportTrialOutcome, MemStorage, OutboxRecord, ParamWrite, Scope, StateBlob, Storage,
+    StudySummary, SyncPage,
 };
 use atune_core::study::{Direction, StudyConfig};
-use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use atune_core::trial::{
+    FrozenTrial, Intermediate, TrialDelta, TrialRecord, TrialState, TrialTemplate,
+};
 use std::collections::BTreeMap;
 use std::io::{self, BufReader, ErrorKind, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime};
-use std::{env, fs, process, time};
+use std::time::{Duration, Instant};
 
 const PROXY_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const PROXY_ACCEPT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -239,10 +239,10 @@ fn write_raw_frame(stream: &TcpStream, frame: &[u8]) -> io::Result<()> {
 }
 
 fn imported_trials(storage: &MemStorage, id: StudyId) -> Vec<FrozenTrial> {
-    let (deltas, _) = storage
+    let page = storage
         .sync(id, Cursor::BEGIN)
         .expect("backend snapshot is readable");
-    deltas
+    page.deltas
         .into_iter()
         .map(|delta: TrialDelta| delta.trial)
         .collect()
@@ -390,9 +390,11 @@ fn remote_late_backend_conflict_rolls_back_every_imported_study() {
     assert!(matches!(error, Error::Conflict(_)), "{error:?}");
     let catalog = backend.study_catalog().expect("memory catalog exists");
     let summaries = catalog.list_studies().expect("study list reads");
-    assert_eq!(summaries.len(), 1);
-    assert_eq!(summaries[0].id, existing);
-    assert_eq!(summaries[0].name, "retained");
+    let [summary] = summaries.as_slice() else {
+        panic!("expected exactly one study summary");
+    };
+    assert_eq!(summary.id, existing);
+    assert_eq!(summary.name, "retained");
     assert_eq!(
         backend.study_user_attrs(existing).unwrap()["source"],
         "unchanged"
@@ -654,11 +656,7 @@ impl Storage for UnsupportedImportStorage {
     fn try_transition(&self, _trial: TrialId, _from: TrialState, _to: TrialState) -> Result<bool> {
         unsupported()
     }
-    fn write_params(
-        &self,
-        _trial: TrialId,
-        _batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, _trial: TrialId, _batch: &[ParamWrite]) -> Result<()> {
         unsupported()
     }
     fn report(&self, _trial: TrialId, _step: u64, _values: &[f64]) -> Result<()> {
@@ -676,10 +674,10 @@ impl Storage for UnsupportedImportStorage {
     fn put_state(&self, _scope: Scope, _blob: StateBlob) -> Result<()> {
         unsupported()
     }
-    fn get_state(&self, _scope: Scope) -> Result<Option<StateBlob>> {
+    fn get_state(&self, _scope: &Scope) -> Result<Option<StateBlob>> {
         unsupported()
     }
-    fn sync(&self, _study: StudyId, _cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, _study: StudyId, _cursor: Cursor) -> Result<SyncPage> {
         unsupported()
     }
     fn get_trial(&self, _trial: TrialId) -> Result<FrozenTrial> {
@@ -719,8 +717,14 @@ fn pruned_values_round_trip_remote_v2_sqlite() {
     assert_pruned_values_round_trip(&Arc::new(SqliteStorage::try_new_in_memory().unwrap()));
 }
 
+#[cfg(feature = "system")]
 #[test]
 fn pruned_values_round_trip_remote_v2_journal() {
+    use atune_core::storage::JournalStorage;
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+    use std::{env, fs, process, time};
+
     struct Scratch(PathBuf);
     impl Drop for Scratch {
         fn drop(&mut self) {
@@ -762,7 +766,10 @@ fn assert_pruned_values_round_trip<S: Storage + 'static>(backend: &Arc<S>) {
         .import_batch(&batch)
         .unwrap();
     assert_eq!(result.outcomes, vec![ImportTrialOutcome::Committed; 2]);
-    let imported = backend.sync(result.study_ids[0], Cursor::BEGIN).unwrap().0;
+    let imported = backend
+        .sync(result.study_ids[0], Cursor::BEGIN)
+        .unwrap()
+        .deltas;
     assert_eq!(imported.len(), 2);
     for (source, delta) in batch.trials.iter().zip(imported) {
         let id = delta.trial.id;
@@ -772,7 +779,15 @@ fn assert_pruned_values_round_trip<S: Storage + 'static>(backend: &Arc<S>) {
         ] {
             assert_eq!(actual.state, TrialState::Pruned);
             assert_eq!(actual.values, Some(vec![0.7, 3.0]));
-            assert_eq!(actual.intermediates, source.intermediates);
+            assert_eq!(
+                actual.intermediates,
+                source
+                    .intermediates
+                    .iter()
+                    .cloned()
+                    .map(Intermediate::from)
+                    .collect::<Vec<_>>()
+            );
         }
     }
 }
@@ -957,8 +972,8 @@ fn pruned_values_count_toward_remote_staging_budget() {
 #[test]
 fn v1_connection_refuses_unnegotiated_v2_frames() {
     use super::wire::{
-        self, AtomicImportRequestEnvelope, AtomicImportToken, ResponseEnvelope, ServerHello,
-        WireError, WireResult,
+        self, AtomicImportRequestEnvelope, AtomicImportToken, RequestEnvelopeRef, ResponseEnvelope,
+        ServerHello, WireError, WireResult,
     };
     let backend = Arc::new(MemStorage::new());
     let server = EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).unwrap();
@@ -994,7 +1009,7 @@ fn v1_connection_refuses_unnegotiated_v2_frames() {
     };
     wire::write_frame(
         reader.get_ref(),
-        &wire::RequestEnvelopeRef {
+        &RequestEnvelopeRef {
             seq: request.seq,
             request_id: request.request_id,
             request: &request.request,

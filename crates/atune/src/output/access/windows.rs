@@ -1,3 +1,4 @@
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::path::Path;
 
@@ -9,7 +10,7 @@ use crate::error::{Error, Result};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PlatformAccess {
-    security_descriptor: std::ffi::OsString,
+    security_descriptor: OsString,
 }
 
 #[cfg(windows)]
@@ -79,7 +80,7 @@ fn establish_private_access(temp: &mut NamedTempFile) -> Result<()> {
     .map_err(|error| Error::Storage(format!("encoding private staged descriptor: {error}")))?;
     let actual = capture_file(temp.as_file())?;
     if windows_dacl_section(&actual.security_descriptor)
-        != windows_dacl_section(std::ffi::OsStr::new(&expected))
+        != windows_dacl_section(OsStr::new(&expected))
     {
         return Err(Error::Storage(
             "staged file DACL is not owner-only after configuration".to_owned(),
@@ -149,7 +150,7 @@ fn capture_file(file: &File) -> Result<PlatformAccess> {
 }
 
 #[cfg(windows)]
-fn validate_windows_access_descriptor(sddl: &std::ffi::OsStr) -> Result<()> {
+fn validate_windows_access_descriptor(sddl: &OsStr) -> Result<()> {
     if windows_dacl_section(sddl).is_none() {
         return Err(Error::Storage(
             "Windows security descriptor has no representable DACL".to_owned(),
@@ -159,7 +160,7 @@ fn validate_windows_access_descriptor(sddl: &std::ffi::OsStr) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn windows_dacl_protection(sddl: &std::ffi::OsStr) -> Result<SecurityInformation> {
+fn windows_dacl_protection(sddl: &OsStr) -> Result<SecurityInformation> {
     let section = windows_dacl_section(sddl)
         .ok_or_else(|| Error::Storage("Windows security descriptor has no DACL".to_owned()))?;
     if section[2..].starts_with('P') {
@@ -170,7 +171,7 @@ fn windows_dacl_protection(sddl: &std::ffi::OsStr) -> Result<SecurityInformation
 }
 
 #[cfg(windows)]
-fn windows_dacl_section(sddl: &std::ffi::OsStr) -> Option<String> {
+fn windows_dacl_section(sddl: &OsStr) -> Option<String> {
     let text = sddl.to_string_lossy();
     let start = text.find("D:")?;
     let rest = &text[start..];
@@ -187,7 +188,7 @@ pub(super) fn apply(temp: &mut NamedTempFile, access: &PlatformAccess) -> Result
 }
 
 #[cfg(test)]
-pub(super) fn file_access_descriptor(file: &File) -> Result<std::ffi::OsString> {
+pub(super) fn file_access_descriptor(file: &File) -> Result<OsString> {
     Ok(capture_file(file)?.security_descriptor)
 }
 

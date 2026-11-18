@@ -2,6 +2,7 @@
 
 use crate::error::{Error, Result};
 use core::cmp::Ordering;
+use core::fmt::{Display, Formatter};
 use core::hash::{Hash, Hasher};
 use core::{fmt, mem, result, slice};
 use serde::de::DeserializeOwned;
@@ -159,8 +160,8 @@ impl From<bool> for ParamValue {
     }
 }
 
-impl fmt::Display for ParamValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for ParamValue {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::F64(v) => write!(f, "{v}"),
             Self::I64(v) => write!(f, "{v}"),
@@ -371,10 +372,10 @@ impl CatChoices {
         I: IntoIterator<Item = (S, CatChoiceValue)>,
         S: Into<String>,
     {
-        let choices = choices
+        let choices: Vec<_> = choices
             .into_iter()
             .map(|(label, value)| (label.into(), value))
-            .collect::<Vec<_>>();
+            .collect();
         validate_choice_count(choices.len())?;
 
         let mut seen = BTreeSet::new();

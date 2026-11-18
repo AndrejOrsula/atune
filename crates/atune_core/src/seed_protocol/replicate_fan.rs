@@ -1,7 +1,35 @@
 use super::{Aggregate, json_safe};
 use crate::direction::Direction;
 use crate::error::{Error, Result};
+use crate::id::{StudyId, TrialId};
+use crate::storage::Scope;
+use crate::storage::trial_state::TrialStateSpec;
 use serde::{Deserialize, Serialize};
+
+/// The `kind` tag of the per-trial replicate-fan state blob.
+///
+/// The fan is persisted as a typed [`StateBlob`](crate::storage::StateBlob) on
+/// an independently keyed [`Scope::Named`] slot.
+/// Historical v1 data in [`Scope::Trial`] remains
+/// readable, but new fan and retry writes cannot collide.
+pub const FAN_BLOB_KIND: &str = "atune.fan";
+
+/// The schema version of the [`FAN_BLOB_KIND`] payload ([`ReplicateFan`]).
+pub const FAN_BLOB_VERSION: u32 = 1;
+
+pub(crate) const FAN_STATE: TrialStateSpec =
+    TrialStateSpec::new(FAN_BLOB_KIND, FAN_BLOB_VERSION, true);
+
+/// The independently keyed state scope for a trial's replicate fan.
+///
+/// Readers retain compatibility with the historical
+/// [`Scope::Trial`] slot,
+/// but all new fan writes use this key so retry lineage cannot overwrite the
+/// fan (or vice versa).
+#[must_use]
+pub fn fan_scope(study: StudyId, trial: TrialId) -> Scope {
+    FAN_STATE.scope(study, trial)
+}
 
 /// One replicate's result within a fan.
 ///

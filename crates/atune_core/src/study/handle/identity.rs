@@ -7,11 +7,12 @@ use crate::id::{StudyId, WorkerId};
 use crate::seed_protocol::SeedProtocol;
 use crate::study::{Budget, StudyConfig};
 use core::fmt;
+use core::fmt::{Debug, Formatter};
 use std::path::PathBuf;
 
-impl fmt::Debug for Study {
+impl Debug for Study {
     /// The identity and the knobs; the seam handles are opaque by design.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Study")
             .field("id", &self.id)
             .field("name", &self.config.name())
@@ -83,7 +84,7 @@ impl Study {
     /// storage's error if the study does not exist or the value cannot be
     /// stored.
     pub fn set_user_attr(&self, key: impl Into<String>, value: serde_json::Value) -> Result<()> {
-        let key = key.into();
+        let key: String = key.into();
         self.storage.set_study_user_attr(self.id, &key, value)
     }
 

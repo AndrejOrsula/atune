@@ -12,9 +12,9 @@ use syn::{Attribute, Item, Meta, Token};
 /// Maximum number of `#[expect(...)]` attributes.
 const EXPECT_CEILING: usize = 425;
 /// Maximum number of `too_many_lines` expectations.
-const TOO_MANY_LINES_CEILING: usize = 59;
+const TOO_MANY_LINES_CEILING: usize = 54;
 /// Maximum production `too_many_lines` expectations.
-const PRODUCTION_TOO_MANY_LINES_CEILING: usize = 30;
+const PRODUCTION_TOO_MANY_LINES_CEILING: usize = 25;
 
 /// A ceiling's constant name, the count it bounds, and its value.
 type Ceiling = (&'static str, fn(&Counts) -> usize, usize);

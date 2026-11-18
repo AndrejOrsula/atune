@@ -37,8 +37,20 @@
 //! lifetime erasure.
 //! Each carries a `// SAFETY:` proof. Pyo3's own proc-macros also expand to
 //! `unsafe` a crate-level `forbid` would reject.
+//!
+//! Why not safe code: the core lends an objective its context as
+//! `&mut TrialCtx<'_>`, a borrow of the running study
+//! (`Objective::evaluate`), while a Python `Trial` is a `#[pyclass]`, which
+//! `PyO3` requires to be `'static` and which Python may keep, share or drop
+//! on any thread. No safe type lets a `'static`, shareable object reach a
+//! borrow that ends when `evaluate` returns, and ask/tell parks a context that
+//! borrows the study it is stored beside. The safe alternative is a core
+//! that hands out owned, shareable contexts, a different API for every Rust
+//! caller. The choice is not about speed, so no benchmark backs it.
 
-use pyo3::prelude::*;
+use pyo3::prelude::{
+    Bound, PyAnyMethods, PyModuleMethods, PyResult, Python, pymodule, wrap_pyfunction,
+};
 use pyo3::types::PyModule;
 
 mod callback;
@@ -68,10 +80,15 @@ mod test_support;
 mod tests;
 
 use errors::{AtuneError, OutcomeUncertainError, Paused, Pruned, RetryableError};
+use frozen::FrozenTrial;
+use online::{Mabc, OnlineTuner, PbtLite};
+use optuna_interop::OptunaImportReport;
+use pb2::{InRunPopulation, Ipbt};
 use sampler::Sampler;
 use scheduler::Scheduler;
 use study::Study;
 pub(crate) use study_factory::{create_study, load_study};
+use trial::Trial;
 
 /// The dotted name the compiled module is imported under.
 ///
@@ -145,17 +162,17 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("StudyDirection", enums::study_direction_type(py)?)?;
 
     module.add_class::<Study>()?;
-    module.add_class::<trial::Trial>()?;
-    module.add_class::<frozen::FrozenTrial>()?;
+    module.add_class::<Trial>()?;
+    module.add_class::<FrozenTrial>()?;
     module.add_class::<report::ReevalReport>()?;
     module.add_class::<report::ReevalEntry>()?;
     module.add_class::<report::LineageNode>()?;
     module.add_class::<report::ResourceLedger>()?;
     module.add_class::<report::LedgerEntry>()?;
-    module.add_class::<online::Mabc>()?;
-    module.add_class::<online::PbtLite>()?;
-    module.add_class::<online::OnlineTuner>()?;
-    module.add_class::<optuna_interop::OptunaImportReport>()?;
+    module.add_class::<Mabc>()?;
+    module.add_class::<PbtLite>()?;
+    module.add_class::<OnlineTuner>()?;
+    module.add_class::<OptunaImportReport>()?;
     module.add_function(wrap_pyfunction!(callback::max_trials_callback, module)?)?;
     module.add_function(wrap_pyfunction!(history::create_trial, module)?)?;
     module.add_function(wrap_pyfunction!(create_study, module)?)?;
@@ -212,8 +229,8 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
         "pb2",
         "Storage-free population controllers. The host owns learners and checkpoints.",
     )?;
-    pb2.add_class::<pb2::InRunPopulation>()?;
-    pb2.add_class::<pb2::Ipbt>()?;
+    pb2.add_class::<InRunPopulation>()?;
+    pb2.add_class::<Ipbt>()?;
 
     Ok(())
 }

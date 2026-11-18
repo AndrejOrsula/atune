@@ -70,13 +70,54 @@ full.
   bookkeeping as a lost lease, and stopping its guard becomes best-effort, so
   the backend's token fence decides ownership. `atune_gui`'s derived-view
   cache, once poisoned, rebuilds each view instead of reading cached entries.
+- **Style-guide surface:** `atune::output::StagedOutput` is
+  `#[must_use]`, so dropping the guard without committing it warns. The
+  `atune_gui` chart extension trait is renamed from `EguiCharts` to
+  `EguiChartsExt`; import the new name.
+- **Style-guide pass 4:** `WilcoxonReport::one_sided_p` takes the
+  study's `Direction` instead of a `positive_is_worse` flag: pass
+  `Direction::Minimize` where you passed `true` and `Direction::Maximize`
+  where you passed `false`.
+- **Style-guide follow-ups:** `atune::scheduler::RestartMode`,
+  `atune::pb2::Explore` and `atune_core::exec::CappedRun` are
+  `#[non_exhaustive]`, so a `match` on one outside its crate needs a wildcard
+  arm. `atune::storage::FailedOver` is `#[non_exhaustive]`: read its fields;
+  only `atune_core` builds it.
+- **Style-guide iterator parameters:** `wilcoxon_signed_rank` and
+  `wilcoxon_worse` take `impl IntoIterator<Item: Borrow<f64>>` instead of
+  `&[f64]`. Slices, arrays, `&Vec<f64>` and iterators all pass; an empty
+  literal needs its element type, and the functions no longer coerce to a
+  `fn(&[f64])` pointer.
+- **Rust API borrow and named-field pass:** `Storage::get_state`
+  takes `&Scope`; pass a reference. `Storage::write_params` takes
+  `&[ParamWrite]` instead of `(name, distribution, value)` triples; build each
+  entry as a `ParamWrite` struct literal. `Storage::sync` returns a `SyncPage`
+  instead of a `(deltas, cursor)` pair; read `page.deltas` and `page.cursor`
+  (`more` is always `false` for this unbounded read), and implementors build
+  the page. `FrozenTrial::intermediates` holds `Intermediate { step, values }`
+  and `last_intermediate` returns `Option<&Intermediate>`; replace tuple
+  construction and `.0`/`.1` access with the named fields. Its serde form is
+  still the `(step, values)` tuple, so journal, SQLite and wire bytes do not
+  change. `FinalizationObservation::new` takes a `FinalizationHold` (`Held` or
+  `Vacant`) instead of `held: bool`; `held()` still returns a `bool`, and the
+  serialized field is still a bool. `Gp::posterior`, `TvGp::posterior`, and
+  `TvGp::posterior_standardized` return `Posterior { mean, variance }`
+  instead of a `(mean, variance)` pair. `Ipbt::report` and
+  `InRunPopulation::report` take a `Feasibility` (`Feasible` or `Infeasible`;
+  `Feasibility::from_feasible` converts a bool) instead of `feasible: bool`;
+  Python keeps its `feasible=` keyword. The importance functions and
+  `importance::normalized` use `ParamImportance { name, importance }` instead
+  of `(name, importance)` pairs; Python still returns a dict and the CLI's
+  output is unchanged. `TrialCheckpoints::latest` and `latest_for` return
+  `Option<CheckpointRef<'_>>` with `step` and `reference` fields instead of a
+  `(step, reference)` pair.
 - **Rust API migration:** fallible constructors use
   `try_new` names. `ParamWrite` now has named `name`, `distribution`, and
   `value` fields; migrate tuple construction to a struct literal. Its serde
   representation remains the same three-element tuple, and
-  `Storage::write_params` still accepts tuples. The options constructors now
-  take `Scale` in place of `log: bool`; `Distribution` still serializes its
-  `log: bool` field. `FencedMutation` is non-exhaustive, and future operations
+  `Storage::write_params` takes `&[ParamWrite]`. The options
+  constructors now take `Scale` in place of `log: bool`; `Distribution` still
+  serializes its `log: bool` field. `FencedMutation` is non-exhaustive, and future operations
   must yield `Error::Unsupported` before mutation or send; fallible external
   conversion uses `TryFrom`. Existing mutation wire variants are unchanged.
   The version 1 fixture remains as a historical compatibility fixture.

@@ -8,7 +8,7 @@ use crate::objective::{Outcome, TrialCtx};
 use crate::scheduler::Decision;
 use crate::space::Scale;
 use crate::study::{Budget, Study, StudyConfig};
-use crate::trial::TrialState;
+use crate::trial::{Intermediate, TrialState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -57,7 +57,12 @@ fn pruning_leaves_the_last_intermediate_as_the_objective_value() {
         trial.values, None,
         "the loop writes no second source of truth"
     );
-    assert_eq!(trial.last_intermediate().map(|(step, _)| *step), Some(3));
+    assert_eq!(
+        trial
+            .last_intermediate()
+            .map(|Intermediate { step, .. }| *step),
+        Some(3)
+    );
     assert_eq!(trial.single_objective_value(), Some(0.25));
     assert_eq!(
         view.best().map(|t| t.number.get()),

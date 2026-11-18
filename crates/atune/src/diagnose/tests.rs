@@ -1255,8 +1255,9 @@ fn json_shape_is_stable() {
     assert_eq!(json["completed"], 16);
     assert_eq!(json["insufficient_data"], false);
     let findings = json["findings"].as_array().unwrap();
-    assert_eq!(findings.len(), 1);
-    let finding = &findings[0];
+    let [finding] = findings.as_slice() else {
+        panic!("expected exactly one finding");
+    };
     assert_eq!(finding["parameter"], "lr");
     assert!(finding["message"].as_str().unwrap().contains("lr"));
     assert_eq!(finding["rule"]["kind"], "BoundaryPressure");

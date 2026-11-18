@@ -9,7 +9,7 @@ use crate::seed_protocol;
 use crate::seed_protocol::{FAN_BLOB_KIND, FAN_BLOB_VERSION, ReplicateFan, ReplicateResult};
 use crate::storage::{MemStorage, StateBlob, Storage};
 use crate::study::{Budget, Study, StudyConfig, StudyView};
-use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+use crate::trial::{FrozenTrial, Intermediate, TrialMeta, TrialState};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -260,7 +260,13 @@ fn a_cut_short_pruned_fan_still_consumes_the_durable_fidelity_budget() {
     assert_eq!(view.len(), 2, "two 2-unit fans spend a 3-unit budget");
     for trial in view.all() {
         assert_eq!(trial.state, TrialState::Pruned);
-        assert_eq!(trial.intermediates, vec![(2, Vec::<f64>::new())]);
+        assert_eq!(
+            trial.intermediates,
+            vec![Intermediate {
+                step: 2,
+                values: Vec::<f64>::new()
+            }]
+        );
         assert_eq!(
             trial.objective_value(),
             None,
@@ -311,7 +317,16 @@ fn every_core_builtin_executes_an_aligned_two_seed_report() {
         assert_eq!(trial.state, TrialState::Complete, "{name}");
         assert_eq!(
             trial.intermediates,
-            vec![(1, vec![2.0]), (2, vec![2.0])],
+            vec![
+                Intermediate {
+                    step: 1,
+                    values: vec![2.0]
+                },
+                Intermediate {
+                    step: 2,
+                    values: vec![2.0]
+                }
+            ],
             "{name}: aligned report plus total fan-fidelity charge"
         );
         assert_eq!(

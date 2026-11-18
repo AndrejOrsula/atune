@@ -8,9 +8,7 @@ use crate::common::{self, CliResult};
 use crate::summary::StudySummary;
 use atune::study::StudyReader;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-};
+use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
@@ -49,7 +47,7 @@ impl RawTerminal {
     /// terminal.
     fn enter() -> CliResult<Self> {
         let mut rollback = TerminalSetupRollback::default();
-        enable_raw_mode()?;
+        terminal::enable_raw_mode()?;
         rollback.raw_mode = true;
         // Mark the screen before issuing the command: a short write can leave
         // the terminal in the alternate screen even when `execute!` reports
@@ -83,7 +81,7 @@ impl TerminalSetupRollback {
 impl Drop for TerminalSetupRollback {
     fn drop(&mut self) {
         if self.raw_mode {
-            let _ = disable_raw_mode();
+            let _ = terminal::disable_raw_mode();
         }
         if self.alternate_screen {
             let _ = crossterm::execute!(io::stdout(), LeaveAlternateScreen);
@@ -96,7 +94,7 @@ impl Drop for RawTerminal {
     /// cursor. Every step is ignore-on-error because a failing restore must not
     /// panic during unwinding.
     fn drop(&mut self) {
-        let _ = disable_raw_mode();
+        let _ = terminal::disable_raw_mode();
         let _ = crossterm::execute!(io::stdout(), LeaveAlternateScreen);
         let _ = self.terminal.show_cursor();
     }
@@ -178,17 +176,16 @@ fn is_quit(key: &KeyEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{TerminalSetupRollback, run_loop_with_events};
-    use crate::summary;
-    use crate::summary::StudySummary;
+    use crate::summary::{self, StudySummary};
     use atune::id::{StudyId, TrialId, TrialNumber, WorkerId};
     use atune::space::{Distribution, ParamValue};
     use atune::storage::{
         Cursor, FinalizationIntent, JournalStorage, MemStorage, OutboxEffectKey, OutboxKey,
-        OutboxPhase, OutboxRecord, Scope, SnapshotConsistency, SnapshotRequest, StateBlob, Storage,
-        StorageSnapshot, TerminalOutcome,
+        OutboxPhase, OutboxRecord, ParamWrite, Scope, SnapshotConsistency, SnapshotRequest,
+        StateBlob, Storage, StorageSnapshot, SyncPage, TerminalOutcome,
     };
     use atune::study::{Direction, StudyConfig, StudyReader, StudyView};
-    use atune::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+    use atune::trial::{FrozenTrial, Intermediate, TrialRecord, TrialState, TrialTemplate};
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -249,11 +246,7 @@ mod tests {
             self.inner.try_transition(trial, from, to)
         }
 
-        fn write_params(
-            &self,
-            trial: TrialId,
-            batch: &[(String, Distribution, ParamValue)],
-        ) -> atune::Result<()> {
+        fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> atune::Result<()> {
             self.inner.write_params(trial, batch)
         }
 
@@ -277,7 +270,7 @@ mod tests {
             self.inner.put_state(scope, blob)
         }
 
-        fn get_state(&self, scope: Scope) -> atune::Result<Option<StateBlob>> {
+        fn get_state(&self, scope: &Scope) -> atune::Result<Option<StateBlob>> {
             self.inner.get_state(scope)
         }
 
@@ -286,7 +279,7 @@ mod tests {
             self.inner.read_snapshot(request)
         }
 
-        fn sync(&self, study: StudyId, cursor: Cursor) -> atune::Result<(Vec<TrialDelta>, Cursor)> {
+        fn sync(&self, study: StudyId, cursor: Cursor) -> atune::Result<SyncPage> {
             self.inner.sync(study, cursor)
         }
 
@@ -321,7 +314,10 @@ mod tests {
         view.upsert(trial(2, TrialState::Complete, Some(324.77), 5e-3));
         view.upsert(trial(3, TrialState::Running, None, 2e-3));
         let mut pruned = trial(4, TrialState::Pruned, None, 4e-3);
-        pruned.intermediates.push((10, vec![50.0]));
+        pruned.intermediates.push(Intermediate {
+            step: 10,
+            values: vec![50.0],
+        });
         view.upsert(pruned);
         view.upsert(trial(5, TrialState::Failed, None, 9e-3));
         StudySummary::new(&config, &view)
@@ -752,15 +748,20 @@ mod tests {
         // Maximize: an improving curve → non-decreasing bars, best is tallest.
         let hist = vec![(0, 1.0), (1, 5.0), (2, 9.0)];
         let bars = super::super::render::spark_bars(&hist, Some(Direction::Maximize));
-        assert_eq!(bars.len(), 3);
-        assert!(bars[0] <= bars[1] && bars[1] <= bars[2]);
-        assert_eq!(bars[2], 100, "the incumbent best is a full bar");
+        let [bar_zero, bar_one, bar_two] = bars.as_slice() else {
+            panic!("expected `bars` to have length 3, got {}", bars.len());
+        };
+        assert!(bar_zero <= bar_one && bar_one <= bar_two);
+        assert_eq!(*bar_two, 100, "the incumbent best is a full bar");
 
         // Minimize: a decreasing best-so-far is still improvement → rising bars.
         let hist = vec![(0, 9.0), (1, 5.0), (2, 1.0)];
         let bars = super::super::render::spark_bars(&hist, Some(Direction::Minimize));
-        assert!(bars[0] <= bars[1] && bars[1] <= bars[2]);
-        assert_eq!(bars[2], 100);
+        let [bar_zero, bar_one, bar_two] = bars.as_slice() else {
+            panic!("expected `bars` to have length 3, got {}", bars.len());
+        };
+        assert!(bar_zero <= bar_one && bar_one <= bar_two);
+        assert_eq!(*bar_two, 100);
 
         // Degenerate cases: flat, empty, and directionless.
         assert_eq!(

@@ -345,7 +345,7 @@ impl Drop for OwnerPermit {
 /// the map. A stale owner can wake its own waiters, but cannot remove or
 /// overwrite a newer ledger entry.
 fn complete_owner(
-    state_ref: &Arc<Mutex<ReplayState>>,
+    state_ref: &Mutex<ReplayState>,
     operation: LifecycleOperationId,
     inflight: &Arc<InFlight>,
     request: Vec<u8>,

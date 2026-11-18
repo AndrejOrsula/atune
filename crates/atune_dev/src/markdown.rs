@@ -634,7 +634,7 @@ mod tests {
         SITE_PAGE_PREFIX, code_span, demote_headings, one_line, paragraphs,
         resolve_reference_links, sections, site_links_page_relative, strip_intra_doc_links,
     };
-    use crate::generators::api_links::yaml::site_base;
+    use crate::generators::api_links::yaml;
 
     /// The site's address is written down twice, and this is what keeps the two
     /// honest.
@@ -649,7 +649,7 @@ mod tests {
     /// wrong published link.
     #[test]
     fn the_page_prefix_is_the_maps_site_base_plus_the_latest_alias() {
-        let base = site_base().expect("mkdocs.yml carries a site_url");
+        let base = yaml::site_base().expect("mkdocs.yml carries a site_url");
         assert_eq!(SITE_PAGE_PREFIX, format!("{base}latest/"));
     }
 
@@ -669,10 +669,12 @@ mod tests {
             .map(ToOwned::to_owned)
             .collect();
         let split = sections(&lines);
-        assert_eq!(split.len(), 2);
-        assert_eq!(split[0].0, "One");
-        assert!(split[0].1.contains("## Deeper"), "{:?}", split[0].1);
-        assert_eq!(split[1].0, "Two");
+        let [one, two] = split.as_slice() else {
+            panic!("expected two sections, got: {split:?}");
+        };
+        assert_eq!(one.0, "One");
+        assert!(one.1.contains("## Deeper"), "{:?}", one.1);
+        assert_eq!(two.0, "Two");
     }
 
     #[test]

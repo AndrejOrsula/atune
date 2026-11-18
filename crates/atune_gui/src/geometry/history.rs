@@ -76,7 +76,7 @@ pub(crate) struct HistoryGeometry {
 pub(crate) fn history_geometry(points: &[HistoryPoint]) -> HistoryGeometry {
     let (lo, hi) = super::shared::bounds(points.iter().map(|p| p.value));
     let n = points.len();
-    let markers = points
+    let markers: Vec<P> = points
         .iter()
         .enumerate()
         .map(|(i, p)| {
@@ -86,7 +86,7 @@ pub(crate) fn history_geometry(points: &[HistoryPoint]) -> HistoryGeometry {
             )
         })
         .collect();
-    let best_line = points
+    let best_line: Vec<P> = points
         .iter()
         .enumerate()
         .map(|(i, p)| {

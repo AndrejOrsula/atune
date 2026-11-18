@@ -4,8 +4,10 @@ use atune_core::attrs::UserAttrs;
 use atune_core::id::{StudyId, TrialId, TrialNumber, WorkerId};
 use atune_core::seed_protocol::ReplicateResult;
 use atune_core::space::{Assignment, Distribution, ParamValue};
-use atune_core::storage::{Cursor, Scope, SnapshotConsistency, SnapshotRequest, StateBlob};
-use atune_core::trial::{FrozenTrial, TrialDelta, TrialState, TrialTemplate};
+use atune_core::storage::{
+    Cursor, ParamWrite, Scope, SnapshotConsistency, SnapshotRequest, StateBlob,
+};
+use atune_core::trial::{FrozenTrial, Intermediate, TrialDelta, TrialState, TrialTemplate};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -101,24 +103,26 @@ pub(crate) struct ParamEntryRepr {
 }
 
 /// Converts a `write_params` batch for the wire.
-pub(crate) fn batch_to_repr(batch: &[(String, Distribution, ParamValue)]) -> Vec<ParamEntryRepr> {
+pub(crate) fn batch_to_repr(batch: &[ParamWrite]) -> Vec<ParamEntryRepr> {
     batch
         .iter()
-        .map(|(name, dist, value)| ParamEntryRepr {
-            name: name.clone(),
-            dist: dist.clone(),
-            value: (*value).into(),
+        .map(|write| ParamEntryRepr {
+            name: write.name.clone(),
+            dist: write.distribution.clone(),
+            value: write.value.into(),
         })
         .collect()
 }
 
 /// Converts a `write_params` batch that came off the wire.
-pub(crate) fn batch_from_repr(
-    batch: Vec<ParamEntryRepr>,
-) -> Vec<(String, Distribution, ParamValue)> {
+pub(crate) fn batch_from_repr(batch: Vec<ParamEntryRepr>) -> Vec<ParamWrite> {
     batch
         .into_iter()
-        .map(|entry| (entry.name, entry.dist, entry.value.into()))
+        .map(|entry| ParamWrite {
+            name: entry.name,
+            distribution: entry.dist,
+            value: entry.value.into(),
+        })
         .collect()
 }
 
@@ -350,7 +354,7 @@ impl From<FrozenTrial> for FrozenTrialRepr {
         // Keep this owned conversion move-based.  Page sizing uses the
         // borrowed `from_trial_head` helper, but a complete response must not
         // clone every immutable trial field before serializing it.
-        let params = trial
+        let params: BTreeMap<String, ParamValueRepr> = trial
             .params
             .into_iter()
             .map(|(name, value)| (name, value.into()))
@@ -368,7 +372,12 @@ impl From<FrozenTrial> for FrozenTrialRepr {
             intermediates: trial
                 .intermediates
                 .into_iter()
-                .map(|(step, values)| (step, values.into_iter().map(WireF64).collect::<Vec<_>>()))
+                .map(|report| {
+                    (
+                        report.step,
+                        report.values.into_iter().map(WireF64).collect::<Vec<_>>(),
+                    )
+                })
                 .collect(),
             created_at_millis: trial.created_at_millis,
             finished_at_millis: trial.finished_at_millis,
@@ -394,7 +403,10 @@ impl From<FrozenTrialRepr> for FrozenTrial {
         trial.intermediates = repr
             .intermediates
             .into_iter()
-            .map(|(step, values)| (step, WireF64::unwrap_all(&values)))
+            .map(|(step, values)| Intermediate {
+                step,
+                values: WireF64::unwrap_all(&values),
+            })
             .collect();
         trial.finished_at_millis = repr.finished_at_millis;
         trial.heartbeat_millis = repr.heartbeat_millis;

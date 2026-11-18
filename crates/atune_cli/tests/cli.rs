@@ -33,7 +33,8 @@ use std::io::PipeWriter;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
-use std::{env, fs, io, process, time};
+use std::time::Duration;
+use std::{env, fs, io, process};
 use tempfile::TempDir;
 
 /// The source of the toy child, compiled at test time.
@@ -407,10 +408,12 @@ fn ask_then_tell_do_one_scripted_round() {
 
     // The trial is complete with exactly the value we told.
     let trials = trials_json(&study);
-    assert_eq!(trials.len(), 1);
-    assert_eq!(trials[0]["state"], "complete");
-    assert_eq!(trials[0]["value"].as_f64().unwrap(), 0.123);
-    assert_eq!(trials[0]["params"]["x"].as_f64().unwrap(), value);
+    let [trial] = trials.as_slice() else {
+        panic!("expected `trials` to have length 1, got {}", trials.len());
+    };
+    assert_eq!(trial["state"], "complete");
+    assert_eq!(trial["value"].as_f64().unwrap(), 0.123);
+    assert_eq!(trial["params"]["x"].as_f64().unwrap(), value);
 }
 
 /// A pointer publish failure retires the live owner instead of stranding it.
@@ -431,10 +434,12 @@ fn failed_session_publish_leaves_no_running_trial() {
         .stderr(str::contains("injected scripted-session publish failure"));
 
     let trials = trials_json(&study);
-    assert_eq!(trials.len(), 1);
-    assert_eq!(trials[0]["state"], "failed");
+    let [trial] = trials.as_slice() else {
+        panic!("expected `trials` to have length 1, got {}", trials.len());
+    };
+    assert_eq!(trial["state"], "failed");
     assert!(
-        trials[0]["error"]
+        trial["error"]
             .as_str()
             .is_some_and(|error| error.contains("scripted handoff failed"))
     );
@@ -469,8 +474,10 @@ fn failed_suggest_preserves_a_recoverable_session() {
         "the failed ask remains addressable"
     );
     let trials = trials_json(&study);
-    assert_eq!(trials.len(), 2);
-    assert_eq!(trials[1]["state"], "running");
+    let [_, running_trial] = trials.as_slice() else {
+        panic!("expected `trials` to have length 2, got {}", trials.len());
+    };
+    assert_eq!(running_trial["state"], "running");
 
     atune()
         .args(["tell", "--study", &study, "0.2"])
@@ -497,8 +504,10 @@ fn failed_handoff_token_leaves_no_running_trial() {
         .stderr(str::contains("injected scripted-handoff token failure"));
 
     let trials = trials_json(&study);
-    assert_eq!(trials.len(), 1);
-    assert_eq!(trials[0]["state"], "failed");
+    let [trial] = trials.as_slice() else {
+        panic!("expected `trials` to have length 1, got {}", trials.len());
+    };
+    assert_eq!(trial["state"], "failed");
 }
 
 /// A custom/pruning scheduler is marked unsupported and rejected before CLI
@@ -682,10 +691,12 @@ fn complete_environment_handoff_uses_the_owner_epoch() {
         .success();
 
     let trials = trials_json(&study);
-    assert_eq!(trials.len(), 1);
-    assert_eq!(trials[0]["state"], "complete");
-    assert!(trials[0]["params"]["x"].is_number());
-    assert!(trials[0]["params"]["y"].is_number());
+    let [trial] = trials.as_slice() else {
+        panic!("expected `trials` to have length 1, got {}", trials.len());
+    };
+    assert_eq!(trial["state"], "complete");
+    assert!(trial["params"]["x"].is_number());
+    assert!(trial["params"]["y"].is_number());
 }
 
 /// A crash after terminal commit but before pointer removal is an idempotent
@@ -713,9 +724,11 @@ fn tell_replays_terminal_before_pointer_cleanup() {
 
     assert!(!pointer.exists());
     let trials = trials_json(&study);
-    assert_eq!(trials.len(), 1);
-    assert_eq!(trials[0]["state"], "complete");
-    assert_eq!(trials[0]["value"], 0.75);
+    let [trial] = trials.as_slice() else {
+        panic!("expected `trials` to have length 1, got {}", trials.len());
+    };
+    assert_eq!(trial["state"], "complete");
+    assert_eq!(trial["value"], 0.75);
 }
 
 /// A child that exits non-zero is recorded `failed`, and the run keeps going.
@@ -743,13 +756,18 @@ fn a_failed_child_is_recorded_and_the_run_continues() {
         .stdout(str::contains("3 failed"));
 
     let trials = trials_json(&study);
-    assert_eq!(trials.len(), 3, "the run created all three trials");
+    let [trial, _, _] = trials.as_slice() else {
+        panic!(
+            "the run created all three trials (expected length 3, got {})",
+            trials.len()
+        );
+    };
     assert!(
         trials.iter().all(|t| t["state"] == "failed"),
         "every trial failed"
     );
     // The failing configuration's parameter survives on the record.
-    assert!(trials[0]["params"]["x"].is_number());
+    assert!(trial["params"]["x"].is_number());
 }
 
 /// The prune sentinel exit code records a `pruned` trial, not a failure.
@@ -1537,11 +1555,13 @@ fn race_standalone_asks(envs: &[(&str, &str)]) {
         .iter()
         .filter(|trial| trial["state"] == "running")
         .collect();
-    assert_eq!(running.len(), 1, "{trials:#?}");
+    let [running_trial]: [&Value; 1] = running
+        .try_into()
+        .expect("exactly one trial must be running; the error lists every running trial");
     let pointer: Value =
         serde_json::from_str(&fs::read_to_string(session(&study)).expect("read the pointer"))
             .expect("parse the pointer");
-    assert_eq!(pointer["trial"], running[0]["id"], "{trials:#?}");
+    assert_eq!(pointer["trial"], running_trial["id"], "{trials:#?}");
 }
 
 /// A pipe whose read end is already closed: every write to it fails with
@@ -1758,7 +1778,7 @@ fn zero_counts_are_refused_at_parse_time() {
     ] {
         let refused = atune()
             .args(&args)
-            .timeout(time::Duration::from_secs(20))
+            .timeout(Duration::from_secs(20))
             .output()
             .expect("run atune");
         let stderr = String::from_utf8_lossy(&refused.stderr);
@@ -1930,8 +1950,10 @@ fn standalone_ask_takes_gp_and_refuses_cmaes() {
         .assert()
         .success();
     let trials = trials_json(&study);
-    assert_eq!(trials.len(), 1);
-    assert_eq!(trials[0]["state"], "complete");
+    let [trial] = trials.as_slice() else {
+        panic!("expected `trials` to have length 1, got {}", trials.len());
+    };
+    assert_eq!(trial["state"], "complete");
 
     let refused = journal(&dir, "cmaes.atj");
     atune()

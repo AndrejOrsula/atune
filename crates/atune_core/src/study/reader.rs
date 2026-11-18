@@ -14,6 +14,7 @@ use crate::space::Open;
 use crate::storage::{OutboxRecord, SnapshotConsistency, Storage};
 use crate::study::{StudyConfig, StudySnapshot, StudyView};
 use std::fmt;
+use std::fmt::{Debug, Formatter};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -32,8 +33,8 @@ pub struct StudyReader {
     snapshot: StudySnapshot,
 }
 
-impl fmt::Debug for StudyReader {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for StudyReader {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("StudyReader")
             .field("storage", &"<dyn Storage>")
             .field("id", &self.id)

@@ -15,10 +15,11 @@ use std::sync::{Arc, Mutex};
 use crate::space::{Open, SpacePolicy};
 use crate::study::{StudyEvent, StudyObserver};
 use std::sync::{OnceLock, Weak, mpsc};
-use std::{thread, time};
+use std::thread;
+use std::time::Duration;
 
 /// Diagnostic bound for a hung study, never a pass condition.
-const DIAGNOSTIC: time::Duration = time::Duration::from_mins(2);
+const DIAGNOSTIC: Duration = Duration::from_mins(2);
 
 /// The open seed range of `x`.
 fn seed() -> Distribution {

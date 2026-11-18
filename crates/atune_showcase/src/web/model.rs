@@ -1,7 +1,9 @@
 //! Worker lifetime, readiness queue, and repaint notifications.
 
 use std::cell::RefCell;
+use std::fmt::{Debug, Formatter};
 use std::rc::Rc;
+use std::{fmt, mem};
 
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -26,8 +28,8 @@ pub(super) struct WorkerService {
     _error: Closure<dyn FnMut(Event)>,
 }
 
-impl core::fmt::Debug for WorkerService {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl Debug for WorkerService {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("WorkerService").finish_non_exhaustive()
     }
 }
@@ -55,7 +57,7 @@ impl WorkerService {
             match model_worker::kind(&data).as_deref() {
                 Ok("ready") => {
                     inbox.ready = true;
-                    for queued in core::mem::take(&mut inbox.queued) {
+                    for queued in mem::take(&mut inbox.queued) {
                         if sender.post_message(&queued).is_err() {
                             inbox.failed = true;
                             break;
@@ -112,7 +114,7 @@ impl ModelService for WorkerService {
         if inbox.failed {
             Err("model worker failed".into())
         } else {
-            Ok(core::mem::take(&mut inbox.replies))
+            Ok(mem::take(&mut inbox.replies))
         }
     }
 }

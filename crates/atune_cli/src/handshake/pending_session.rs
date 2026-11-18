@@ -109,7 +109,9 @@ pub(super) fn reject_state_change(
 
 /// The refusal both stateful-sampler checks report.
 fn stateful_sampler_error() -> CliError {
-    CliError::usage("scripted ask/tell does not support stateful samplers; use `atune run`")
+    CliError::usage(
+        "scripted ask/tell does not support stateful samplers; use `atune run`".to_owned(),
+    )
 }
 
 /// Refuses a study whose scheduler is not exactly the built-in no-op scheduler
@@ -118,11 +120,11 @@ pub(super) fn require_scripted_scheduler(config: &StudyConfig) -> CliResult<()> 
     match config.scheduler_capability() {
         Some(ScriptedSchedulerCapability::Nop) => Ok(()),
         Some(ScriptedSchedulerCapability::Unsupported) => Err(CliError::usage(
-            "scripted ask/tell cannot reconstruct this study's pruning/stateful/custom scheduler",
+            "scripted ask/tell cannot reconstruct this study's pruning/stateful/custom scheduler".to_owned(),
         )),
         Some(_) => reject_unrecognized_scheduler_capability(),
         None => Err(CliError::usage(
-            "scripted ask/tell refuses a legacy or ambiguous study without a scheduler capability marker",
+            "scripted ask/tell refuses a legacy or ambiguous study without a scheduler capability marker".to_owned(),
         )),
     }
 }
@@ -130,7 +132,8 @@ pub(super) fn require_scripted_scheduler(config: &StudyConfig) -> CliResult<()> 
 /// Rejects a capability marker added after this CLI was compiled.
 fn reject_unrecognized_scheduler_capability() -> CliResult<()> {
     Err(CliError::usage(
-        "scripted ask/tell cannot reconstruct this study's pruning/stateful/custom scheduler",
+        "scripted ask/tell cannot reconstruct this study's pruning/stateful/custom scheduler"
+            .to_owned(),
     ))
 }
 
@@ -144,10 +147,7 @@ pub(super) fn resolve_session_identity(path: &Path) -> CliResult<Option<PendingS
         ENV_TRIAL_EPOCH,
         ENV_SAMPLER,
     ];
-    let parsed = names
-        .into_iter()
-        .map(read_env)
-        .collect::<CliResult<Vec<_>>>()?;
+    let parsed: Vec<_> = names.into_iter().map(read_env).collect::<CliResult<_>>()?;
     if parsed.iter().all(Option::is_none) {
         return Ok(session::read_session(path)?.map(|identity| PendingSession {
             identity,

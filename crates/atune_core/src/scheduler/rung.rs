@@ -36,7 +36,7 @@
 use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialNumber};
-use crate::trial::{FrozenTrial, TrialState};
+use crate::trial::{FrozenTrial, Intermediate, TrialState};
 use crate::view::StudyView;
 use core::cmp;
 use serde::{Deserialize, Serialize};
@@ -196,8 +196,8 @@ pub fn value_at_step(trial: &FrozenTrial, step: u64, obj: usize) -> Option<f64> 
     trial
         .intermediates
         .iter()
-        .find(|(reported, _)| *reported == step)
-        .and_then(|(_, values)| values.get(obj).copied())
+        .find(|Intermediate { step: reported, .. }| *reported == step)
+        .and_then(|Intermediate { values, .. }| values.get(obj).copied())
 }
 
 /// Whether a trial's life-cycle state lets it occupy a rung — or, by the same
@@ -364,7 +364,7 @@ impl RungTable {
         obj: usize,
         in_bracket: impl Fn(TrialNumber) -> bool,
     ) -> Self {
-        let rungs = ladder
+        let rungs: Vec<RungOccupancy> = ladder
             .rungs()
             .iter()
             .map(|&resource| RungOccupancy {
@@ -424,7 +424,7 @@ mod tests {
     use crate::direction::Direction;
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::storage::StateBlob;
-    use crate::trial::{FrozenTrial, TrialState};
+    use crate::trial::{FrozenTrial, Intermediate, TrialState};
     use crate::view::StudyView;
 
     const STUDY: StudyId = StudyId::new(1);
@@ -437,7 +437,13 @@ mod tests {
             0,
         );
         trial.state = state;
-        trial.intermediates = curve.iter().map(|&(s, v)| (s, vec![v])).collect();
+        trial.intermediates = curve
+            .iter()
+            .map(|&(s, v)| Intermediate {
+                step: s,
+                values: vec![v],
+            })
+            .collect();
         trial
     }
 
@@ -462,7 +468,20 @@ mod tests {
     #[test]
     fn value_at_step_reads_the_first_exact_report_of_one_objective() {
         let mut t = trial(0, TrialState::Running, &[]);
-        t.intermediates = vec![(2, vec![0.5, 7.0]), (4, vec![0.25]), (2, vec![0.9, 8.0])];
+        t.intermediates = vec![
+            Intermediate {
+                step: 2,
+                values: vec![0.5, 7.0],
+            },
+            Intermediate {
+                step: 4,
+                values: vec![0.25],
+            },
+            Intermediate {
+                step: 2,
+                values: vec![0.9, 8.0],
+            },
+        ];
         assert_eq!(value_at_step(&t, 2, 0), Some(0.5));
         assert_eq!(value_at_step(&t, 2, 1), Some(7.0));
         assert_eq!(value_at_step(&t, 4, 0), Some(0.25));
@@ -636,10 +655,12 @@ mod tests {
         view.upsert(trial(1, TrialState::Complete, &[(1, 0.7), (3, 0.6)]));
 
         let table = RungTable::build(&view, &ladder, 0, |_| true);
-        assert_eq!(table.rungs.len(), 3);
-        assert_eq!(table.rungs[0].resource, 1);
-        assert_eq!(table.rungs[0].values, [0.5, 0.7]);
-        assert_eq!(table.rungs[2].values, [0.3], "only trial 0 reached rung 9");
+        let [first, _, third] = table.rungs.as_slice() else {
+            panic!("expected three rungs");
+        };
+        assert_eq!(first.resource, 1);
+        assert_eq!(first.values, [0.5, 0.7]);
+        assert_eq!(third.values, [0.3], "only trial 0 reached rung 9");
 
         let blob = StateBlob::encode("atune.asha", 1, &table).unwrap();
         assert!(blob.is("atune.asha", 1));

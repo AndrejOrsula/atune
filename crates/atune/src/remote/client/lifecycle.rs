@@ -282,6 +282,20 @@ impl RemoteStorage {
         }
     }
 
+    /// A lifecycle call whose only successful answer is `Bool`; `method`
+    /// names it in the unexpected-response error.
+    fn lifecycle_bool_call<R: Into<LifecycleV1Request>>(
+        &self,
+        request: R,
+        correlation: OperationId,
+        method: &'static str,
+    ) -> Result<bool> {
+        match self.lifecycle_call_for(request.into(), correlation)? {
+            LifecycleV1Response::Bool(value) => Ok(value),
+            _ => Err(super::unexpected(method)),
+        }
+    }
+
     /// [`lifecycle_call`](Self::lifecycle_call) carrying the caller's
     /// correlation id, so the server logs the same id the worker's own events
     /// carry and the two processes' records of one trial can be joined.
@@ -431,10 +445,7 @@ impl TrialLifecycleStorage for RemoteStorage {
 
     fn abandon(&self, request: AbandonRequest) -> Result<bool> {
         let correlation = request.operation;
-        match self.lifecycle_call_for(request.into(), correlation)? {
-            LifecycleV1Response::Bool(value) => Ok(value),
-            _ => Err(super::unexpected("lifecycle.abandon")),
-        }
+        self.lifecycle_bool_call(request, correlation, "lifecycle.abandon")
     }
 
     fn observe(&self, trial: TrialId) -> Result<LeaseObservation> {
@@ -499,10 +510,7 @@ impl TrialLifecycleStorage for RemoteStorage {
 
     fn fail_stale(&self, request: FailStaleRequest) -> Result<bool> {
         let correlation = request.operation;
-        match self.lifecycle_call_for(request.into(), correlation)? {
-            LifecycleV1Response::Bool(value) => Ok(value),
-            _ => Err(super::unexpected("lifecycle.fail_stale")),
-        }
+        self.lifecycle_bool_call(request, correlation, "lifecycle.fail_stale")
     }
 
     fn fenced_mutate(&self, request: FencedMutationRequest) -> Result<()> {

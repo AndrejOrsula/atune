@@ -43,7 +43,9 @@ pub mod outbox_page;
 pub(crate) mod trial_state;
 
 pub use failover::{FailedOver, FailoverPolicy, fail_over_stale};
-pub use finalization::{FinalizationAcquireRequest, FinalizationObservation, FinalizationToken};
+pub use finalization::{
+    FinalizationAcquireRequest, FinalizationHold, FinalizationObservation, FinalizationToken,
+};
 pub use history::append_terminal_trial;
 pub use import_batch::{
     AtomicImportStorage, ImportBatch, ImportBatchResult, ImportOutcome, ImportStudy, ImportTrial,

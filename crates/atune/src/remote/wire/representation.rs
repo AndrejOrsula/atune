@@ -1,6 +1,6 @@
 use atune_core::id::{StudyId, TrialId};
 use atune_core::storage::{Cursor, StudyCreateOutcome, StudyLoadOutcome, SyncPage};
-use atune_core::trial::{FrozenTrial, TrialDelta};
+use atune_core::trial::{FrozenTrial, Intermediate, TrialDelta};
 use serde::de::{self, Visitor};
 use serde::ser::{SerializeSeq, SerializeTuple};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -11,6 +11,7 @@ use super::{
     DEFAULT_PAGE_BYTES, DEFAULT_PAGE_INTERMEDIATES, DEFAULT_PAGE_TRIALS, MAX_FRAME_BYTES,
     PageToken, Payload,
 };
+use core::fmt::Formatter;
 use core::{fmt, mem};
 
 /// The floor a byte budget is clamped to, so a hostile or clumsy peer cannot
@@ -69,7 +70,7 @@ impl<'de> Deserialize<'de> for WireF64 {
         impl Visitor<'_> for AnyFloat {
             type Value = WireF64;
 
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
                 formatter.write_str(r#"a number, or "NaN", "Infinity" or "-Infinity""#)
             }
 
@@ -228,21 +229,27 @@ impl Serialize for WireValuesRef<'_> {
     }
 }
 
-/// Exact JSON size of a full trial representation, measured without cloning
-/// its report history.
-pub(crate) fn encoded_len_frozen_trial(trial: &FrozenTrial) -> io::Result<usize> {
-    let head = FrozenTrialRepr::from_trial_head(trial);
-    let mut bytes = encoded_len(&head)?;
-    for (index, (step, values)) in trial.intermediates.iter().enumerate() {
+/// Exact JSON size of the elements of an intermediates array, with the commas
+/// between them and without its brackets (the head's empty array counts those).
+fn encoded_len_intermediates(intermediates: &[Intermediate]) -> io::Result<usize> {
+    let mut bytes: usize = 0;
+    for (index, report) in intermediates.iter().enumerate() {
         bytes = bytes.saturating_add(encoded_len(&IntermediateRef {
-            step: *step,
-            values,
+            step: report.step,
+            values: &report.values,
         })?);
         if index != 0 {
             bytes = bytes.saturating_add(1);
         }
     }
     Ok(bytes)
+}
+
+/// Exact JSON size of a full trial representation, measured without cloning
+/// its report history.
+pub(crate) fn encoded_len_frozen_trial(trial: &FrozenTrial) -> io::Result<usize> {
+    let head = FrozenTrialRepr::from_trial_head(trial);
+    Ok(encoded_len(&head)?.saturating_add(encoded_len_intermediates(&trial.intermediates)?))
 }
 
 /// Exact JSON size of one full sync delta representation, measured without
@@ -252,17 +259,7 @@ pub(crate) fn encoded_len_trial_delta(delta: &TrialDelta) -> io::Result<usize> {
         seq: delta.seq,
         trial: FrozenTrialRepr::from_trial_head(&delta.trial),
     };
-    let mut bytes = encoded_len(&head)?;
-    for (index, (step, values)) in delta.trial.intermediates.iter().enumerate() {
-        bytes = bytes.saturating_add(encoded_len(&IntermediateRef {
-            step: *step,
-            values,
-        })?);
-        if index != 0 {
-            bytes = bytes.saturating_add(1);
-        }
-    }
-    Ok(bytes)
+    Ok(encoded_len(&head)?.saturating_add(encoded_len_intermediates(&delta.trial.intermediates)?))
 }
 
 /// Exact JSON size of a vector of full sync delta representations, measured
@@ -407,12 +404,12 @@ pub(crate) fn chunk_trial_with_work(
         .saturating_add(limit.intermediates())
         .min(trial.intermediates.len());
     let mut window = Vec::with_capacity(end.saturating_sub(start));
-    for (step, values) in &trial.intermediates[start..end] {
+    for report in &trial.intermediates[start..end] {
         work.report_rows_scanned = work.report_rows_scanned.saturating_add(1);
         // One separator per entry, so the accounting never undershoots.
         let entry_bytes = encoded_len(&IntermediateRef {
-            step: *step,
-            values,
+            step: report.step,
+            values: &report.values,
         })?
         .saturating_add(1);
         work.encoded_components = work.encoded_components.saturating_add(1);
@@ -428,7 +425,7 @@ pub(crate) fn chunk_trial_with_work(
         }
         used = used.saturating_add(entry_bytes);
         work.report_rows_cloned = work.report_rows_cloned.saturating_add(1);
-        window.push((*step, WireF64::wrap_all(values)));
+        window.push((report.step, WireF64::wrap_all(&report.values)));
     }
     repr.intermediates = window;
 

@@ -6,9 +6,9 @@ use crate::direction::Direction;
 #[cfg(all(feature = "system", not(target_family = "wasm")))]
 use crate::error::Result;
 use crate::id::StudyId;
-use crate::storage::{Cursor, Storage};
+use crate::storage::{Cursor, Storage, SyncPage};
 use crate::study::StudyView;
-use crate::trial::{TrialDelta, TrialState};
+use crate::trial::{Intermediate, TrialDelta, TrialState};
 #[cfg(all(feature = "system", not(target_family = "wasm")))]
 use std::thread;
 
@@ -20,10 +20,20 @@ use std::thread;
 /// the way, and returns the new cursor.
 fn fold(check: &str, storage: &dyn Storage, study: StudyId, view: &mut StudyView) -> Cursor {
     let before = view.cursor();
-    let (deltas, cursor) = support::expect_ok(
+    let SyncPage {
+        deltas,
+        cursor,
+        more,
+    } = support::expect_ok(
         check,
         "sync must succeed for an existing study",
         storage.sync(study, before),
+    );
+    support::expect_true(
+        check,
+        "unbounded sync is never truncated",
+        !more,
+        "sync returned more=true",
     );
 
     // Starting from the cursor makes one comparison do both jobs: the first
@@ -158,7 +168,7 @@ fn check_sync_pages_after_cursor(check: &str, storage: &dyn Storage, study: Stud
     let active: Vec<_> = (0..5)
         .map(|_| support::new_trial(check, storage, study))
         .collect();
-    let (_, before) = support::expect_ok(
+    let SyncPage { cursor: before, .. } = support::expect_ok(
         check,
         "sync before updates",
         storage.sync(study, Cursor::BEGIN),
@@ -177,11 +187,16 @@ fn check_sync_pages_after_cursor(check: &str, storage: &dyn Storage, study: Stud
             storage.report(active[index], 1, &[0.25]),
         );
     }
-    let (full, head) = support::expect_ok(
+    let SyncPage {
+        deltas: full,
+        cursor: head,
+        more,
+    } = support::expect_ok(
         check,
         "full after updates",
         storage.sync(study, Cursor::BEGIN),
     );
+    support::expect_true(check, "full sync is complete", !more, "more=true");
     let expected: Vec<_> = full
         .iter()
         .filter(|delta| delta.seq > before.get())
@@ -243,18 +258,21 @@ pub fn check_sync_at_head_is_empty_and_idempotent(new_storage: &dyn Fn() -> Box<
     let study = support::single_objective(CHECK, storage.as_ref(), "head");
     support::new_trial(CHECK, storage.as_ref(), study);
 
-    let (_, head) = support::expect_ok(
+    let SyncPage { cursor: head, .. } = support::expect_ok(
         CHECK,
         "sync must succeed",
         storage.sync(study, Cursor::BEGIN),
     );
     for round in 0..3 {
-        let (deltas, cursor) =
-            support::expect_ok(CHECK, "sync must succeed", storage.sync(study, head));
+        let SyncPage {
+            deltas,
+            cursor,
+            more,
+        } = support::expect_ok(CHECK, "sync must succeed", storage.sync(study, head));
         support::expect_true(
             CHECK,
             "a sync at the head returns nothing",
-            deltas.is_empty(),
+            deltas.is_empty() && !more,
             &format!("round {round}: {} deltas", deltas.len()),
         );
         support::expect_true(
@@ -291,7 +309,7 @@ pub fn check_refused_writes_leave_sync_at_the_head(new_storage: &dyn Fn() -> Box
     );
     let finished = support::trial_in(CHECK, storage, study, TrialState::Complete);
     let waiting = support::new_trial(CHECK, storage, study);
-    let (_, head) = support::expect_ok(
+    let SyncPage { cursor: head, .. } = support::expect_ok(
         CHECK,
         "sync must succeed",
         storage.sync(study, Cursor::BEGIN),
@@ -360,12 +378,15 @@ pub fn check_refused_writes_leave_sync_at_the_head(new_storage: &dyn Fn() -> Box
             !refusal(),
             &format!("{what} was accepted"),
         );
-        let (deltas, cursor) =
-            support::expect_ok(CHECK, "sync must succeed", storage.sync(study, head));
+        let SyncPage {
+            deltas,
+            cursor,
+            more,
+        } = support::expect_ok(CHECK, "sync must succeed", storage.sync(study, head));
         support::expect_true(
             CHECK,
             "a refused or lost write leaves no delta for a sync at the head",
-            deltas.is_empty(),
+            deltas.is_empty() && !more,
             &format!("after {what}: {deltas:?}"),
         );
         support::expect_true(
@@ -386,7 +407,11 @@ pub fn check_sync_tolerates_a_cursor_from_the_future(new_storage: &dyn Fn() -> B
     support::new_trial(CHECK, storage.as_ref(), study);
 
     for far in [Cursor::new(u64::MAX), Cursor::new(u64::MAX / 2)] {
-        let (deltas, cursor) = support::expect_ok(
+        let SyncPage {
+            deltas,
+            cursor,
+            more,
+        } = support::expect_ok(
             CHECK,
             "a cursor beyond the study's head must not be an error",
             storage.sync(study, far),
@@ -394,7 +419,7 @@ pub fn check_sync_tolerates_a_cursor_from_the_future(new_storage: &dyn Fn() -> B
         support::expect_true(
             CHECK,
             "nothing is strictly after a cursor from the future",
-            deltas.is_empty(),
+            deltas.is_empty() && !more,
             &format!("{} deltas after {far}", deltas.len()),
         );
         support::expect_true(
@@ -415,7 +440,7 @@ pub fn check_sync_coalesces_latest_snapshot_per_changed_trial(
     let storage = new_storage();
     let study = support::single_objective(CHECK, storage.as_ref(), "coalesced-deltas");
 
-    let (_, cursor) = support::expect_ok(
+    let SyncPage { cursor, .. } = support::expect_ok(
         CHECK,
         "sync must succeed",
         storage.sync(study, Cursor::BEGIN),
@@ -448,11 +473,15 @@ pub fn check_sync_coalesces_latest_snapshot_per_changed_trial(
         storage.heartbeat(first, 100),
     );
 
-    let (deltas, next) = support::expect_ok(CHECK, "coalesced sync", storage.sync(study, cursor));
+    let SyncPage {
+        deltas,
+        cursor: next,
+        more,
+    } = support::expect_ok(CHECK, "coalesced sync", storage.sync(study, cursor));
     support::expect_true(
         CHECK,
         "many unseen mutations coalesce to one complete snapshot per changed trial",
-        deltas.len() == 2,
+        deltas.len() == 2 && !more,
         &format!("expected 2 changed trials, got {deltas:?}"),
     );
     support::expect_true(
@@ -468,7 +497,7 @@ pub fn check_sync_coalesces_latest_snapshot_per_changed_trial(
         "the coalesced snapshot contains every accepted write",
         latest_first.is_some_and(|delta| {
             delta.trial.params.contains("lr")
-                && delta.trial.intermediates == vec![(1, vec![0.5])]
+                && delta.trial.intermediates == [Intermediate::from((1, vec![0.5]))]
                 && delta.trial.values == Some(vec![0.5])
                 && delta.trial.error.as_deref() == Some("note")
                 && delta.trial.heartbeat_millis == Some(100)
@@ -482,11 +511,15 @@ pub fn check_sync_coalesces_latest_snapshot_per_changed_trial(
         &format!("{cursor} -> {next}, {deltas:?}"),
     );
 
-    let (empty, same) = support::expect_ok(CHECK, "head sync", storage.sync(study, next));
+    let SyncPage {
+        deltas: empty,
+        cursor: same,
+        more,
+    } = support::expect_ok(CHECK, "head sync", storage.sync(study, next));
     support::expect_true(
         CHECK,
         "repeating at the returned cursor is empty and idempotent",
-        empty.is_empty() && same == next,
+        empty.is_empty() && !more && same == next,
         &format!("{empty:?}, {next} -> {same}"),
     );
 }
@@ -606,11 +639,15 @@ pub fn check_sync_limited_pages_fold_to_one_full_sync(new_storage: &dyn Fn() -> 
         );
     }
 
-    let (full, head) = support::expect_ok(CHECK, "full sync", storage.sync(study, Cursor::BEGIN));
+    let SyncPage {
+        deltas: full,
+        cursor: head,
+        more,
+    } = support::expect_ok(CHECK, "full sync", storage.sync(study, Cursor::BEGIN));
     support::expect_true(
         CHECK,
         "the unbounded feed has one snapshot per trial",
-        full.len() == TRIALS,
+        full.len() == TRIALS && !more,
         &format!("expected {TRIALS}, got {}", full.len()),
     );
 
@@ -696,11 +733,13 @@ pub fn check_sync_head_is_the_full_sync_cursor(new_storage: &dyn Fn() -> Box<dyn
     let study = support::single_objective(CHECK, storage.as_ref(), "sync-head");
     let agrees = |stage: &str| {
         let head = support::expect_ok(CHECK, "sync_head must succeed", storage.sync_head(study));
-        let (_, full) = support::expect_ok(CHECK, "full sync", storage.sync(study, Cursor::BEGIN));
+        let SyncPage {
+            cursor: full, more, ..
+        } = support::expect_ok(CHECK, "full sync", storage.sync(study, Cursor::BEGIN));
         support::expect_true(
             CHECK,
             "sync_head equals the cursor of a full sync",
-            head == full,
+            head == full && !more,
             &format!("{stage}: sync_head {head}, full sync {full}"),
         );
     };

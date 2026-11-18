@@ -11,7 +11,7 @@
 )]
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
-use super::{Gp, GpEi, MAX_PENDING};
+use super::{Gp, GpEi, HyperFit, MAX_PENDING, Posterior};
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::pareto;
 use atune_core::sampler::{Qmc, Sampler};
@@ -132,7 +132,7 @@ fn inert_opt_in_settings_reproduce_the_default_output() {
         );
     }
     // The median-heuristic source is honored on the opt-in path too.
-    let heuristic = base.with_hyperparameter_fit(super::HyperFit::MedianHeuristic);
+    let heuristic = base.with_hyperparameter_fit(HyperFit::MedianHeuristic);
     assert_eq!(
         heuristic
             .clone()
@@ -189,7 +189,7 @@ fn feasibility_probability_matches_the_posterior() {
     let values: Vec<f64> = inputs.iter().map(|x| x[0] - 0.5).collect();
     let gp = Gp::try_new(&inputs, &values).unwrap();
     for x in [0.05, 0.3, 0.49, 0.62, 0.95] {
-        let (mean, variance) = gp.posterior(&[x]);
+        let Posterior { mean, variance } = gp.posterior(&[x]);
         let sigma = variance.sqrt();
         let p = gp.log_prob_below(&[x], 0.0).exp();
         let z = -mean / sigma;
@@ -278,8 +278,14 @@ fn kriging_believer_lowers_the_acquisition_at_a_pending_point() {
     assert_eq!(believer.n_observed(), 4);
     assert_eq!(believer.n_train(), 5);
     assert_eq!(believer.lengthscale(), gp.lengthscale());
-    let (mean_before, var_before) = gp.posterior(&pending[0]);
-    let (mean_after, var_after) = believer.posterior(&pending[0]);
+    let Posterior {
+        mean: mean_before,
+        variance: var_before,
+    } = gp.posterior(&pending[0]);
+    let Posterior {
+        mean: mean_after,
+        variance: var_after,
+    } = believer.posterior(&pending[0]);
     assert!((mean_after - mean_before).abs() < 1e-3);
     assert!(var_after < 1e-2 * var_before, "{var_after} vs {var_before}");
     let before = gp.log_ei(&pending[0], Direction::Minimize);
@@ -307,7 +313,7 @@ fn a_running_sibling_moves_the_proposal() {
     // so a sibling there is genuinely new information.
     let base = GpEi::new()
         .with_candidates(256)
-        .with_hyperparameter_fit(super::HyperFit::MedianHeuristic);
+        .with_hyperparameter_fit(HyperFit::MedianHeuristic);
     let first = base.sample_relative(&view, &meta(42, 21), &space).unwrap();
     assert!(
         view.completed().all(|t| t.params != first),
@@ -352,12 +358,12 @@ fn hamming_kernel_treats_categories_as_equidistant() {
     // Three categories at unit centres 1/6, 1/2, 5/6.
     let inputs = vec![vec![1.0 / 6.0], vec![0.5], vec![5.0 / 6.0]];
     let gp = Gp::try_new_with_map(&inputs, &[0.0, 1.0, 2.0], &[true], false).unwrap();
-    let variance = |x: f64| gp.posterior(&[x]).1;
+    let variance = |x: f64| gp.posterior(&[x]).variance;
     assert!(variance(0.5) < variance(0.3));
     assert!((variance(0.3) - variance(0.95)).abs() < 1e-12);
     // The Euclidean kernel would make 0.3 closer to the data than 0.95.
     let euclid = Gp::try_new_with_map(&inputs, &[0.0, 1.0, 2.0], &[false], false).unwrap();
-    assert!((euclid.posterior(&[0.3]).1 - euclid.posterior(&[0.95]).1).abs() > 1e-6);
+    assert!((euclid.posterior(&[0.3]).variance - euclid.posterior(&[0.95]).variance).abs() > 1e-6);
     let _ = Gp::try_new_with_map(&inputs, &[0.0, 1.0, 2.0], &[true, false], false).unwrap_err();
 }
 

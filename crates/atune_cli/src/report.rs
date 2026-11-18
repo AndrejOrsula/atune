@@ -361,20 +361,16 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use atune::id::{TrialId, WorkerId};
-    use atune::space::{Distribution, ParamValue};
+    use atune::id::{StudyId, TrialId, WorkerId};
     use atune::storage::{
         Cursor, FinalizationIntent, MemStorage, OutboxEffectKey, OutboxKey, OutboxPhase,
-        OutboxRecord, Scope, SnapshotConsistency, SnapshotRequest, Storage, StorageSnapshot,
-        TerminalOutcome, TrialLifecycleStorage,
+        OutboxRecord, ParamWrite, Scope, SnapshotConsistency, SnapshotRequest, StateBlob, Storage,
+        StorageSnapshot, SyncPage, TerminalOutcome, TrialLifecycleStorage,
     };
     use atune::study::{Direction, Study, StudyConfig};
     use atune::trial::{FrozenTrial, TrialRecord, TrialState, TrialTemplate};
 
     use super::human_output;
-    use atune::id::StudyId;
-    use atune::storage::StateBlob;
-    use atune::trial::TrialDelta;
 
     #[test]
     fn human_report_appends_best_effort_and_pending_status() {
@@ -478,11 +474,7 @@ mod tests {
             self.inner.try_transition(trial, from, to)
         }
 
-        fn write_params(
-            &self,
-            trial: TrialId,
-            batch: &[(String, Distribution, ParamValue)],
-        ) -> atune::Result<()> {
+        fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> atune::Result<()> {
             self.inner.write_params(trial, batch)
         }
 
@@ -506,7 +498,7 @@ mod tests {
             self.inner.put_state(scope, blob)
         }
 
-        fn get_state(&self, scope: Scope) -> atune::Result<Option<StateBlob>> {
+        fn get_state(&self, scope: &Scope) -> atune::Result<Option<StateBlob>> {
             self.inner.get_state(scope)
         }
 
@@ -519,7 +511,7 @@ mod tests {
             self.inner.trial_lifecycle()
         }
 
-        fn sync(&self, study: StudyId, cursor: Cursor) -> atune::Result<(Vec<TrialDelta>, Cursor)> {
+        fn sync(&self, study: StudyId, cursor: Cursor) -> atune::Result<SyncPage> {
             self.inner.sync(study, cursor)
         }
 

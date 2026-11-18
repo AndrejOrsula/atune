@@ -3,7 +3,7 @@
 //! record the **exact** set of trials it pauses and the exact set it resumes.
 //!
 //! This is the `FreezeThaw` gate. Where
-//! [`scheduler_bench`](crate::scheduler_bench) records what a *pruner* pruned,
+//! [`scheduler_bench`] records what a *pruner* pruned,
 //! this records what the freeze-thaw scheduler **froze and thawed** — because
 //! [`FreezeThaw`](atune_core::scheduler::FreezeThaw) is the first scheduler
 //! that emits [`Decision::Pause`] and [`Command::ResumeTrial`], and the whole
@@ -27,9 +27,8 @@
 //! paused and resumed sets — is reproducible
 //! (`docs/concepts/determinism.md`).
 
-use crate::scheduler_bench::curve_at;
-use crate::synthetic;
 use crate::synthetic::LabeledCurve;
+use crate::{scheduler_bench, synthetic};
 use atune_core::clock::ManualClock;
 use atune_core::id::TrialId;
 use atune_core::objective::{Outcome, TrialCtx};
@@ -38,7 +37,7 @@ use atune_core::storage::StateBlob;
 use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
 use atune_core::{Error, Result};
-use std::fmt;
+use std::fmt::{self, Debug, Formatter};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The decisions a [`RecordingScheduler`] observed, keyed by trial id.
@@ -62,8 +61,8 @@ pub struct RecordingScheduler {
     log: Mutex<DecisionLog>,
 }
 
-impl fmt::Debug for RecordingScheduler {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for RecordingScheduler {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("RecordingScheduler")
             .field("log", &self.log)
             .finish_non_exhaustive()
@@ -93,6 +92,18 @@ impl RecordingScheduler {
             .lock()
             .map_err(|_| Error::Scheduler("recording scheduler log mutex poisoned".into()))
     }
+
+    /// Appends every [`Command::ResumeTrial`] target in `commands` to the
+    /// recorded resume log.
+    fn record_resume_commands(&self, commands: &[Command]) -> Result<()> {
+        for command in commands {
+            match command {
+                Command::ResumeTrial(target) => self.lock()?.resumes.push(*target),
+                _ => return Err(Error::Unsupported("unsupported scheduler command".into())),
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Scheduler for RecordingScheduler {
@@ -117,12 +128,7 @@ impl Scheduler for RecordingScheduler {
 
     fn on_trial_end(&self, study: &StudyView, trial: &FrozenTrial) -> Result<Vec<Command>> {
         let commands = self.inner.on_trial_end(study, trial)?;
-        for command in &commands {
-            match command {
-                Command::ResumeTrial(target) => self.lock()?.resumes.push(*target),
-                _ => return Err(Error::Unsupported("unsupported scheduler command".into())),
-            }
-        }
+        self.record_resume_commands(&commands)?;
         Ok(commands)
     }
 
@@ -132,12 +138,7 @@ impl Scheduler for RecordingScheduler {
         // freed slot (rather than on a terminal completion) would go unseen and
         // the oracle would under-count the thawed set.
         let commands = self.inner.resume_candidates(study)?;
-        for command in &commands {
-            match command {
-                Command::ResumeTrial(target) => self.lock()?.resumes.push(*target),
-                _ => return Err(Error::Unsupported("unsupported scheduler command".into())),
-            }
-        }
+        self.record_resume_commands(&commands)?;
         Ok(commands)
     }
 
@@ -270,60 +271,12 @@ pub fn run(
         .budget(Budget::new_with_trials(count))
         .create(config)?;
 
-    study.optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
-        let number = ctx.meta().number.get();
-        let curve = &curve_at(curves, number)?.curve;
-        let trial_seed = synthetic::noise_seed(seed, number);
-        let id = ctx.meta().id.get();
-        // Continue from the checkpoint a resume handed us, so a thawed trial
-        // advances rather than replays (`docs/extending/objective-and-executor.md`).
-        let start = ctx.parent_step().unwrap_or(0);
-        for step in (start + 1)..=final_step {
-            ctx.record_checkpoint(step, format!("ckpt/{id}/{step}"))?;
-            // `?` propagates a pause (`Error::TrialPaused`), which the loop turns
-            // into a `Paused` trial — the whole mechanism under test.
-            ctx.report(step, &[curve.value_at(step, trial_seed)])?;
-        }
-        Ok(curve.value_at(final_step, trial_seed).into())
-    })?;
+    study.optimize(|ctx: &mut TrialCtx<'_>| run_curve(ctx, curves, final_step, seed))?;
 
     let view = study.view()?;
     let log = recording.log()?;
 
-    let mut outcomes = Vec::with_capacity(curves.len());
-    let mut total_steps = 0_u64;
-    for trial in view.all() {
-        let number = trial.number.get();
-        let steps_consumed = trial
-            .intermediates
-            .iter()
-            .map(|(step, _)| *step)
-            .max()
-            .unwrap_or(0);
-        let paused_at: Vec<u64> = log
-            .pauses
-            .iter()
-            .filter(|(id, _)| *id == trial.id)
-            .map(|(_, step)| *step)
-            .collect();
-        let resumed = log.resumes.contains(&trial.id);
-        let label = curve_at(curves, number).map_or_else(|_| String::new(), |c| c.label.clone());
-        let latest_checkpoint_step = study
-            .trial_checkpoints(trial.id)?
-            .and_then(|checkpoints| checkpoints.latest().map(|(step, _)| step));
-        total_steps = total_steps.saturating_add(steps_consumed);
-        outcomes.push(TrialOutcome {
-            number,
-            id: trial.id,
-            label,
-            state: trial.state,
-            value: trial.single_objective_value(),
-            steps_consumed,
-            paused_at,
-            resumed,
-            latest_checkpoint_step,
-        });
-    }
+    let (outcomes, total_steps) = collect_outcomes(&study, &view, &log, curves)?;
 
     let best = study.best_trial()?;
     Ok(FreezeThawReport {
@@ -335,13 +288,97 @@ pub fn run(
     })
 }
 
+/// Runs one trial along its synthetic learning curve, checkpointing each step.
+fn run_curve(
+    ctx: &mut TrialCtx<'_>,
+    curves: &[LabeledCurve],
+    final_step: u64,
+    seed: u64,
+) -> Result<Outcome> {
+    let number = ctx.meta().number.get();
+    let curve = &scheduler_bench::curve_at(curves, number)?.curve;
+    let trial_seed = synthetic::noise_seed(seed, number);
+    let id = ctx.meta().id.get();
+    // Continue from the checkpoint a resume handed us, so a thawed trial
+    // advances rather than replays (`docs/extending/objective-and-executor.md`).
+    let start = ctx.parent_step().unwrap_or(0);
+    for step in (start + 1)..=final_step {
+        ctx.record_checkpoint(step, format!("ckpt/{id}/{step}"))?;
+        // `?` propagates a pause (`Error::TrialPaused`), which the loop turns
+        // into a `Paused` trial — the whole mechanism under test.
+        ctx.report(step, &[curve.value_at(step, trial_seed)])?;
+    }
+    Ok(curve.value_at(final_step, trial_seed).into())
+}
+
+/// Collects every trial's outcome and the total steps the study consumed.
+fn collect_outcomes(
+    study: &Study,
+    view: &StudyView,
+    log: &DecisionLog,
+    curves: &[LabeledCurve],
+) -> Result<(Vec<TrialOutcome>, u64)> {
+    let mut outcomes = Vec::with_capacity(curves.len());
+    let mut total_steps = 0_u64;
+    for trial in view.all() {
+        let (outcome, steps_consumed) = collect_trial_outcome(study, trial, log, curves)?;
+        total_steps = total_steps.saturating_add(steps_consumed);
+        outcomes.push(outcome);
+    }
+    Ok((outcomes, total_steps))
+}
+
+/// Collects one trial's outcome and the steps it consumed.
+fn collect_trial_outcome(
+    study: &Study,
+    trial: &FrozenTrial,
+    log: &DecisionLog,
+    curves: &[LabeledCurve],
+) -> Result<(TrialOutcome, u64)> {
+    let number = trial.number.get();
+    let steps_consumed = trial
+        .intermediates
+        .iter()
+        .map(|intermediate| intermediate.step)
+        .max()
+        .unwrap_or(0);
+    let paused_at: Vec<u64> = log
+        .pauses
+        .iter()
+        .filter(|(id, _)| *id == trial.id)
+        .map(|(_, step)| *step)
+        .collect();
+    let resumed = log.resumes.contains(&trial.id);
+    let label = scheduler_bench::curve_at(curves, number)
+        .map_or_else(|_| String::new(), |c| c.label.clone());
+    let latest_checkpoint_step = study
+        .trial_checkpoints(trial.id)?
+        .and_then(|checkpoints| checkpoints.latest().map(|checkpoint| checkpoint.step));
+    Ok((
+        TrialOutcome {
+            number,
+            id: trial.id,
+            label,
+            state: trial.state,
+            value: trial.single_objective_value(),
+            steps_consumed,
+            paused_at,
+            resumed,
+            latest_checkpoint_step,
+        },
+        steps_consumed,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
 
     use crate::synthetic::{LabeledCurve, LearningCurve};
-    use atune_core::scheduler::{FreezeThaw, NopScheduler};
-    use atune_core::study::Direction;
-    use std::sync::Arc;
+    use atune_core::Result;
+    use atune_core::scheduler::{Decision, FreezeThaw, NopScheduler, Scheduler};
+    use atune_core::study::{Direction, StudyView};
+    use atune_core::trial::TrialMeta;
+    use std::sync::{Arc, Mutex};
     use std::thread;
 
     /// With the no-op scheduler nothing is frozen: every trial completes and
@@ -349,8 +386,8 @@ mod tests {
     #[test]
     fn nop_scheduler_freezes_nothing() {
         let curves = vec![
-            LabeledCurve::new("a", LearningCurve::new_with_saturating(0.6, 2.0)),
-            LabeledCurve::new("b", LearningCurve::new_with_saturating(0.9, 0.5)),
+            LabeledCurve::new("a".to_owned(), LearningCurve::new_with_saturating(0.6, 2.0)),
+            LabeledCurve::new("b".to_owned(), LearningCurve::new_with_saturating(0.9, 0.5)),
         ];
         let report = super::run(
             Arc::new(NopScheduler::new()),
@@ -369,14 +406,58 @@ mod tests {
     #[test]
     fn a_run_is_reproducible() {
         let curves = vec![
-            LabeledCurve::new("win", LearningCurve::new_with_saturating(0.95, 0.9)),
-            LabeledCurve::new("dec", LearningCurve::new_with_deceptive(0.6)),
-            LabeledCurve::new("dec", LearningCurve::new_with_deceptive(0.6)),
+            LabeledCurve::new(
+                "win".to_owned(),
+                LearningCurve::new_with_saturating(0.95, 0.9),
+            ),
+            LabeledCurve::new("dec".to_owned(), LearningCurve::new_with_deceptive(0.6)),
+            LabeledCurve::new("dec".to_owned(), LearningCurve::new_with_deceptive(0.6)),
         ];
         let ft = || Arc::new(FreezeThaw::try_new(1).unwrap());
         let once = super::run(ft(), &curves, Direction::Maximize, 8, 7).unwrap();
         let twice = super::run(ft(), &curves, Direction::Maximize, 8, 7).unwrap();
         assert_eq!(once, twice);
+    }
+
+    /// Records every `(trial number, step)` it is shown and always continues.
+    #[derive(Default)]
+    struct StepLog(Mutex<Vec<(u64, u64)>>);
+
+    impl Scheduler for StepLog {
+        fn on_report(
+            &self,
+            _study: &StudyView,
+            trial: &TrialMeta,
+            step: u64,
+            _values: &[f64],
+        ) -> Result<Decision> {
+            self.0
+                .lock()
+                .expect("step log mutex")
+                .push((trial.number.get(), step));
+            Ok(Decision::Continue)
+        }
+    }
+
+    /// A fresh trial reports each step from 1 to the final step exactly once:
+    /// step 0 is the untrained start, never a report.
+    #[test]
+    fn a_fresh_trial_reports_steps_one_through_final() {
+        let curves = vec![LabeledCurve::new(
+            "a".to_owned(),
+            LearningCurve::new_with_saturating(0.6, 2.0),
+        )];
+        let log = Arc::new(StepLog::default());
+        super::run(
+            Arc::<StepLog>::clone(&log),
+            &curves,
+            Direction::Maximize,
+            3,
+            0,
+        )
+        .unwrap();
+        let steps = log.0.lock().expect("step log mutex").clone();
+        assert_eq!(steps, [(0, 1), (0, 2), (0, 3)]);
     }
 
     #[test]

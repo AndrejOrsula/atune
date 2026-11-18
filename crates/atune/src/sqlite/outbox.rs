@@ -324,6 +324,129 @@ pub(super) fn outbox_page_horizon<C: Deref<Target = Connection>>(
     Ok(cursor.horizon())
 }
 
+/// Ends a bounded page that has more records after its last item.
+fn continued_page(
+    items: Vec<OutboxPageItem>,
+    horizon: u64,
+    missing_cursor: &str,
+) -> Result<OutboxPage> {
+    let cursor = items
+        .last()
+        .map(|item| item.cursor)
+        .ok_or_else(|| Error::Storage(missing_cursor.to_owned()))?;
+    Ok(OutboxPage::new(
+        items,
+        Some(cursor),
+        horizon,
+        /* more */ true,
+    ))
+}
+
+/// Rejects a selected candidate that breaks the page's ordering or terminal
+/// invariants.
+fn check_page_candidate(
+    candidate: &OutboxPageCandidate,
+    horizon: u64,
+    after: Option<(u64, OutboxKey)>,
+) -> Result<()> {
+    if candidate.terminal_seq > horizon {
+        return Err(Error::Conflict(format!(
+            "sqlite outbox page candidate {}:{} is beyond history horizon {horizon}",
+            candidate.key.trial_id(),
+            candidate.key.epoch()
+        )));
+    }
+    if after.is_some_and(|after| (candidate.terminal_seq, candidate.key) <= after) {
+        return Err(Error::Conflict(
+            "sqlite outbox page selector returned a non-progressing candidate".into(),
+        ));
+    }
+    if !candidate.state.is_finished() {
+        return Err(Error::Conflict(format!(
+            "sqlite outbox {}:{} belongs to nonterminal trial {}",
+            candidate.key.trial_id(),
+            candidate.key.epoch(),
+            candidate.key.trial_id()
+        )));
+    }
+    Ok(())
+}
+
+/// What the page does with the next candidate under its record and byte bounds.
+enum PageStep {
+    /// The page ends before the candidate; the text reports a missing cursor.
+    End(&'static str),
+    /// The candidate fits; the page then holds this many encoded bytes.
+    Admit(usize),
+}
+
+/// The page built so far, as the next candidate sees it.
+struct PageState {
+    /// The page's fixed history horizon.
+    horizon: u64,
+    /// The position and key of the last listed record, if any.
+    after: Option<(u64, OutboxKey)>,
+    /// How many records the page holds.
+    len: usize,
+    /// How many encoded bytes the page holds.
+    encoded_bytes: usize,
+}
+
+/// Checks the next candidate, then applies the page's record and byte bounds.
+fn page_step(
+    request: &OutboxPageRequest,
+    page: &PageState,
+    candidate: &OutboxPageCandidate,
+) -> Result<PageStep> {
+    check_page_candidate(candidate, page.horizon, page.after)?;
+    let (page_len, encoded_bytes) = (page.len, page.encoded_bytes);
+    if page_len >= request.max_records() {
+        return Ok(PageStep::End(
+            "sqlite outbox page reached its record bound without a cursor",
+        ));
+    }
+    let max_bytes = request.max_bytes();
+    let encoded = outbox_candidate_encoded_len(candidate)?;
+    if encoded > max_bytes {
+        if page_len == 0 {
+            return Err(Error::ResourceLimit {
+                resource: "outbox record bytes".into(),
+                limit: max_bytes,
+            });
+        }
+        return Ok(PageStep::End(
+            "sqlite outbox oversized candidate lost its predecessor",
+        ));
+    }
+    if encoded > max_bytes - encoded_bytes {
+        return Ok(PageStep::End(
+            "sqlite outbox page byte bound stopped before its first record",
+        ));
+    }
+    // The bound above keeps the sum within `max_bytes`, so it cannot overflow.
+    Ok(PageStep::Admit(encoded_bytes + encoded))
+}
+
+/// Loads a listed candidate's record and checks it against its terminal trial.
+fn page_record<C: Deref<Target = Connection>>(
+    tx: &C,
+    candidate: &OutboxPageCandidate,
+) -> Result<OutboxRecord> {
+    let record = outbox_record(tx, candidate.key)?.ok_or_else(|| {
+        Error::Storage(format!(
+            "sqlite: outbox {:?} disappeared during bounded listing",
+            candidate.key
+        ))
+    })?;
+    core_lifecycle::validate_outbox_terminal(
+        "sqlite outbox",
+        candidate.key,
+        &record,
+        candidate.state,
+    )?;
+    Ok(record)
+}
+
 /// Reads one bounded `SQLite` outbox page inside one read transaction.
 pub(super) fn list_outbox_page_tx<C: Deref<Target = Connection>>(
     tx: &C,
@@ -340,87 +463,21 @@ pub(super) fn list_outbox_page_tx<C: Deref<Target = Connection>>(
     loop {
         let Some(candidate) = next_outbox_page_candidate(tx, request.study(), horizon, after)?
         else {
-            return Ok(OutboxPage::new(items, None, horizon, false));
+            return Ok(OutboxPage::new(items, None, horizon, /* more */ false));
         };
-        if candidate.terminal_seq > horizon {
-            return Err(Error::Conflict(format!(
-                "sqlite outbox page candidate {}:{} is beyond history horizon {horizon}",
-                candidate.key.trial_id(),
-                candidate.key.epoch()
-            )));
-        }
-        if after.is_some_and(|after| (candidate.terminal_seq, candidate.key) <= after) {
-            return Err(Error::Conflict(
-                "sqlite outbox page selector returned a non-progressing candidate".into(),
-            ));
-        }
-        if !candidate.state.is_finished() {
-            return Err(Error::Conflict(format!(
-                "sqlite outbox {}:{} belongs to nonterminal trial {}",
-                candidate.key.trial_id(),
-                candidate.key.epoch(),
-                candidate.key.trial_id()
-            )));
-        }
-
-        if items.len() >= request.max_records() {
-            let cursor = items
-                .last()
-                .map(|item: &OutboxPageItem| item.cursor)
-                .ok_or_else(|| {
-                    Error::Storage(
-                        "sqlite outbox page reached its record bound without a cursor".into(),
-                    )
-                })?;
-            return Ok(OutboxPage::new(items, Some(cursor), horizon, true));
-        }
-
-        let encoded = outbox_candidate_encoded_len(&candidate)?;
-        if encoded > request.max_bytes() {
-            if items.is_empty() {
-                return Err(Error::ResourceLimit {
-                    resource: "outbox record bytes".into(),
-                    limit: request.max_bytes(),
-                });
+        let page = PageState {
+            horizon,
+            after,
+            len: items.len(),
+            encoded_bytes,
+        };
+        encoded_bytes = match page_step(request, &page, &candidate)? {
+            PageStep::End(missing_cursor) => {
+                return continued_page(items, horizon, missing_cursor);
             }
-            let cursor = items
-                .last()
-                .map(|item: &OutboxPageItem| item.cursor)
-                .ok_or_else(|| {
-                    Error::Storage("sqlite outbox oversized candidate lost its predecessor".into())
-                })?;
-            return Ok(OutboxPage::new(items, Some(cursor), horizon, true));
-        }
-        if encoded > request.max_bytes() - encoded_bytes {
-            let cursor = items
-                .last()
-                .map(|item: &OutboxPageItem| item.cursor)
-                .ok_or_else(|| {
-                    Error::Storage(
-                        "sqlite outbox page byte bound stopped before its first record".into(),
-                    )
-                })?;
-            return Ok(OutboxPage::new(items, Some(cursor), horizon, true));
-        }
-
-        let record = outbox_record(tx, candidate.key)?.ok_or_else(|| {
-            Error::Storage(format!(
-                "sqlite: outbox {:?} disappeared during bounded listing",
-                candidate.key
-            ))
-        })?;
-        core_lifecycle::validate_outbox_terminal(
-            "sqlite outbox",
-            candidate.key,
-            &record,
-            candidate.state,
-        )?;
-        encoded_bytes = encoded_bytes
-            .checked_add(encoded)
-            .ok_or_else(|| Error::ResourceLimit {
-                resource: "outbox page bytes".into(),
-                limit: request.max_bytes(),
-            })?;
+            PageStep::Admit(total) => total,
+        };
+        let record = page_record(tx, &candidate)?;
         let cursor = OutboxCursor::new(
             request.study(),
             horizon,
@@ -540,4 +597,41 @@ pub(super) fn find_effect(
                 key.effect_id()
             ))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OutboxPageCandidate, check_page_candidate};
+    use atune_core::error::Error;
+    use atune_core::id::{TrialId, WorkerId};
+    use atune_core::storage::OutboxKey;
+    use atune_core::trial::TrialState;
+
+    fn candidate(terminal_seq: u64, key: OutboxKey) -> OutboxPageCandidate {
+        OutboxPageCandidate {
+            key,
+            terminal_seq,
+            state: TrialState::Complete,
+            phase: String::new(),
+            terminal_bytes: 0,
+            intent_bytes: 0,
+            completed_effects_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn a_candidate_repeating_the_cursor_is_a_non_progressing_conflict() {
+        let key = OutboxKey::new(TrialId::new(3), WorkerId::new(1), 0);
+        let repeated = check_page_candidate(&candidate(5, key), 9, Some((5, key)));
+        assert!(
+            matches!(&repeated, Err(Error::Conflict(message)) if message.contains("non-progressing")),
+            "a candidate equal to the cursor must not progress: {repeated:?}"
+        );
+        let next = OutboxKey::new(TrialId::new(4), WorkerId::new(1), 0);
+        let progressing = check_page_candidate(&candidate(5, next), 9, Some((5, key)));
+        assert!(
+            progressing.is_ok(),
+            "a later key at the same sequence progresses: {progressing:?}"
+        );
+    }
 }

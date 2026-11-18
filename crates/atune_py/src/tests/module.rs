@@ -1,6 +1,6 @@
 //! The extension module itself: submodule imports and stub registries.
 
-use pyo3::prelude::*;
+use pyo3::prelude::{PyAnyMethods, Python};
 
 use super::support;
 
@@ -303,14 +303,14 @@ accepted = [type(atune.schedulers.Wilcoxon(alpha=a)).__name__ for a in (0.05, 0.
 /// other error, `Backpressure` included, stays a plain `AtuneError`.
 #[test]
 fn retryable_and_uncertain_errors_raise_their_own_classes() {
-    use crate::errors::{AtuneError, OutcomeUncertainError, RetryableError, err_to_py};
+    use crate::errors::{self, AtuneError, OutcomeUncertainError, RetryableError};
     use atune_facade::Error;
 
     crate::init_python();
     Python::attach(|py| {
         for error in [Error::LostRace, Error::LeaseLost] {
             let message = error.to_string();
-            let raised = err_to_py(error);
+            let raised = errors::err_to_py(error);
             assert!(raised.is_instance_of::<RetryableError>(py), "{message}");
             assert!(raised.is_instance_of::<AtuneError>(py), "{message}");
             assert!(
@@ -319,7 +319,7 @@ fn retryable_and_uncertain_errors_raise_their_own_classes() {
             );
             assert_eq!(raised.value(py).to_string(), message);
         }
-        let uncertain = err_to_py(Error::OutcomeUncertain(
+        let uncertain = errors::err_to_py(Error::OutcomeUncertain(
             "commit reported an I/O error".into(),
         ));
         assert!(uncertain.is_instance_of::<OutcomeUncertainError>(py));
@@ -335,7 +335,7 @@ fn retryable_and_uncertain_errors_raise_their_own_classes() {
             Error::Storage("disk full".into()),
         ] {
             let message = error.to_string();
-            let raised = err_to_py(error);
+            let raised = errors::err_to_py(error);
             assert!(raised.is_instance_of::<AtuneError>(py), "{message}");
             assert!(!raised.is_instance_of::<RetryableError>(py), "{message}");
             assert!(

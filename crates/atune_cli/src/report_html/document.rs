@@ -9,9 +9,11 @@ use atune::study::StudyView;
 use atune::trial::{FrozenTrial, TrialState};
 
 use super::chart;
+use super::chart::Marks;
 use crate::common;
 use crate::summary::{self, StudySummary};
 use atune::diagnose::Unchecked;
+use atune::importance::ParamImportance;
 use atune::{diagnose, importance};
 
 /// Renders a study summary as one self-contained HTML document.
@@ -265,7 +267,7 @@ fn push_history(out: &mut String, summary: &StudySummary) {
         .map(|&(number, value)| (number as f64, value))
         .collect();
     out.push_str("<div class=\"chartwrap\">\n");
-    out.push_str(&chart::chart_svg(&points, chart::Marks::Line));
+    out.push_str(&chart::chart_svg(&points, Marks::Line));
     out.push_str("</div>\n");
     out.push_str("<p class=\"caption\">x: trial number · y: best objective so far</p>\n");
 }
@@ -291,7 +293,7 @@ fn push_parameters(out: &mut String, summary: &StudySummary) {
             continue;
         }
         out.push_str("<div class=\"chartwrap\">\n");
-        out.push_str(&chart::chart_svg(&points, chart::Marks::Points));
+        out.push_str(&chart::chart_svg(&points, Marks::Points));
         out.push_str("</div>\n");
         let _ = writeln!(
             out,
@@ -361,7 +363,11 @@ fn push_importance(out: &mut String, summary: &StudySummary) {
         return;
     }
     out.push_str("<div class=\"tablewrap\"><table>\n<thead><tr><th>parameter</th><th>importance</th></tr></thead>\n<tbody>\n");
-    for (name, value) in &importances {
+    for ParamImportance {
+        name,
+        importance: value,
+    } in &importances
+    {
         let _ = writeln!(
             out,
             "<tr><td><code>{}</code></td><td><code>{}</code></td></tr>",
@@ -378,7 +384,7 @@ fn push_importance(out: &mut String, summary: &StudySummary) {
 
 /// The normalized PED-ANOVA importances for objective 0, computed from a
 /// [`StudyView`] rebuilt out of the summary's trials.
-fn importance_of(summary: &StudySummary) -> atune::Result<Vec<(String, f64)>> {
+fn importance_of(summary: &StudySummary) -> atune::Result<Vec<ParamImportance>> {
     // The study id is irrelevant to the computation (importance reads only the
     // trials and directions), so any id serves; the CLI's one-study-per-file
     // convention numbers it zero.
@@ -635,11 +641,11 @@ mod tests {
             .split("<tr>")
             .filter_map(|row| {
                 let cells: Vec<&str> = row.split("<code>").skip(1).collect();
-                if cells.len() != 2 {
+                let &[name, value] = cells.as_slice() else {
                     return None;
-                }
+                };
                 let cell = |raw: &str| raw.split_once("</code>").expect("cell").0.to_owned();
-                Some((cell(cells[0]), cell(cells[1])))
+                Some((cell(name), cell(value)))
             })
             .collect()
     }
@@ -777,18 +783,23 @@ mod tests {
         );
 
         let rows = importance_rows(&html);
-        assert_eq!(rows.len(), 2, "one row per parameter, and no more");
+        let [row_zero, row_one] = rows.as_slice() else {
+            panic!(
+                "one row per parameter, and no more (expected length 2, got {})",
+                rows.len()
+            );
+        };
         // The first column holds the parameter *name*, the second its *value*:
         // if the two `<td>`s were swapped, the name cell would be numeric and
         // the value cell would be `lr`/`units`, failing both checks below.
-        assert_eq!(rows[0].0, "lr", "the dominant parameter is named first");
-        assert_eq!(rows[1].0, "units", "the noise parameter is named second");
+        assert_eq!(row_zero.0, "lr", "the dominant parameter is named first");
+        assert_eq!(row_one.0, "units", "the noise parameter is named second");
         assert_eq!(
-            rows[0].1, "0.9941",
+            row_zero.1, "0.9941",
             "lr's importance, rounded to four decimals"
         );
         assert_eq!(
-            rows[1].1, "0.0059",
+            row_one.1, "0.0059",
             "units' importance, rounded to four decimals"
         );
 

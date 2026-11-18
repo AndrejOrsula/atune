@@ -20,7 +20,7 @@ use std::collections::HashSet;
 
 use atune_core::space::{CatChoiceValue, CatChoices, Distribution, ParamValue};
 use atune_core::study::Direction;
-use atune_core::trial::{FrozenTrial, TrialState};
+use atune_core::trial::{FrozenTrial, Intermediate, TrialState};
 use serde_json::Value;
 
 use super::json::Json;
@@ -161,11 +161,11 @@ pub(crate) fn exported_params(
 /// 0's curve is kept (Optuna has no multi-objective intermediate values), and a
 /// step with no value is skipped.
 pub(crate) fn exported_intermediates(
-    intermediates: &[(u64, Vec<f64>)],
+    intermediates: &[Intermediate],
 ) -> impl Iterator<Item = (u64, f64)> + '_ {
     intermediates
         .iter()
-        .filter_map(|(step, values)| values.first().map(|first| (*step, *first)))
+        .filter_map(|Intermediate { step, values }| values.first().map(|first| (*step, *first)))
 }
 
 /// The Optuna distribution JSON *string* for an atune distribution.

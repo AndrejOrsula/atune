@@ -365,15 +365,17 @@ fn a_fan_round_trips_through_a_state_blob_with_non_finite_values() {
     ]);
     let blob = StateBlob::encode(super::FAN_BLOB_KIND, super::FAN_BLOB_VERSION, &fan).unwrap();
     let back: ReplicateFan = blob.decode().unwrap();
-    assert_eq!(back.tune.len(), 2);
-    assert!(back.tune[0].values[1].is_nan(), "NaN survived the blob");
-    assert_eq!(back.tune[1].values[0], f64::INFINITY);
-    assert_eq!(back.tune[1].values[1], f64::NEG_INFINITY);
-    assert!(back.tune[1].intermediates[1].1[0].is_nan());
+    let [first, second] = back.tune.as_slice() else {
+        panic!("expected two replicate results");
+    };
+    assert!(first.values[1].is_nan(), "NaN survived the blob");
+    assert_eq!(second.values[0], f64::INFINITY);
+    assert_eq!(second.values[1], f64::NEG_INFINITY);
+    assert!(second.intermediates[1].1[0].is_nan());
     // Per-replicate constraints ride the same blob and are omitted entirely
     // when a replicate recorded none.
-    assert_eq!(back.tune[0].constraints, [] as [f64; 0]);
-    assert_eq!(back.tune[1].constraints, vec![-1.5, 0.25]);
+    assert_eq!(first.constraints, [] as [f64; 0]);
+    assert_eq!(second.constraints, vec![-1.5, 0.25]);
 }
 
 #[test]

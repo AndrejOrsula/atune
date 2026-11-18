@@ -191,7 +191,7 @@ pub fn run(
         let steps_consumed = trial
             .intermediates
             .iter()
-            .map(|(step, _)| *step)
+            .map(|intermediate| intermediate.step)
             .max()
             .unwrap_or(0);
         let (label, would_be_final) = curve_at(curves, number).map_or_else(
@@ -210,7 +210,10 @@ pub fn run(
             label,
             pruned,
             pruned_at_step: if pruned {
-                trial.intermediates.last().map(|(step, _)| *step)
+                trial
+                    .intermediates
+                    .last()
+                    .map(|intermediate| intermediate.step)
             } else {
                 None
             },
@@ -255,11 +258,11 @@ mod tests {
     fn nop_scheduler_prunes_nothing_and_spends_the_full_budget() {
         let curves = vec![
             LabeledCurve::new(
-                "a",
+                "a".to_owned(),
                 LearningCurve::new_with_table([(1, 10.0), (3, 20.0), (9, 30.0)]),
             ),
             LabeledCurve::new(
-                "b",
+                "b".to_owned(),
                 LearningCurve::new_with_table([(1, 40.0), (3, 50.0), (9, 60.0)]),
             ),
         ];

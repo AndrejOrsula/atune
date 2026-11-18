@@ -1,6 +1,6 @@
 //! Study and live-trial accessors exposed to Python.
 
-use pyo3::prelude::*;
+use pyo3::prelude::{PyAnyMethods, Python};
 
 use super::support;
 

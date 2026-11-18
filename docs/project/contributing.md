@@ -104,8 +104,9 @@ The Rust workflow also runs these checks, which are not numbered local gates:
   `--target aarch64-apple-darwin`: default features, so the `system` platform
   `cfg` paths, tests included, compile and lint clean for Windows and macOS
   (neither crate enables `sqlite` by default)
-- `cargo audit --deny warnings --ignore RUSTSEC-2024-0436`, over every package
-  in `Cargo.lock` (`cargo deny` sees only its configured targets), with the
+- `cargo audit --deny warnings --ignore RUSTSEC-2024-0436 --ignore RUSTSEC-2026-0542`,
+  over every package in `Cargo.lock` (`cargo deny` sees only its configured
+  targets; the ignores are `deny.toml`'s reviewed advisories), with the
   pinned `cargo-audit` in the workflow's `CARGO_AUDIT`
 - `pip-audit --no-deps --disable-pip -r <view>` over every committed Python
   lock except the CPython 3.10 callback lock, once for the slice each CI

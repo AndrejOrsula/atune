@@ -11,6 +11,7 @@ use super::{
     TrialId, WireF64, WorkerId, paging_handlers,
 };
 use crate::remote::wire;
+use crate::remote::wire::LifecycleResponseEnvelope;
 
 #[expect(
     clippy::too_many_lines,
@@ -88,7 +89,7 @@ pub(super) fn execute_with_capabilities(
             backend.put_state(scope, blob)?;
             Payload::Unit
         }
-        Request::GetState { scope } => Payload::State(backend.get_state(scope)?),
+        Request::GetState { scope } => Payload::State(backend.get_state(&scope)?),
         Request::Sync {
             study,
             cursor,
@@ -196,7 +197,7 @@ fn execute_atomic_import(
 pub(super) fn execute_lifecycle(
     backend: &dyn Storage,
     envelope: LifecycleRequestEnvelope,
-) -> Result<wire::LifecycleResponseEnvelope> {
+) -> Result<LifecycleResponseEnvelope> {
     let capabilities = NegotiatedCapabilities {
         lifecycle_v1: true,
         outbox_pages: true,
@@ -216,7 +217,7 @@ pub(super) fn execute_lifecycle_with_capabilities(
     backend: &dyn Storage,
     capabilities: NegotiatedCapabilities,
     envelope: LifecycleRequestEnvelope,
-) -> Result<wire::LifecycleResponseEnvelope> {
+) -> Result<LifecycleResponseEnvelope> {
     let LifecycleRequestEnvelope::LifecycleV1(request) = &envelope;
     if request.request.requires_finalization_ownership() && !capabilities.finalization_ownership_v1
     {
@@ -426,7 +427,7 @@ pub(super) fn execute_lifecycle_with_capabilities(
             }
         }
     };
-    Ok(wire::LifecycleResponseEnvelope::LifecycleV1(response))
+    Ok(LifecycleResponseEnvelope::LifecycleV1(response))
 }
 
 // =========================================================================

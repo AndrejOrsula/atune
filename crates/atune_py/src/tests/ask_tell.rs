@@ -1,6 +1,6 @@
 //! Manual `ask`/`tell`: terminal states, parked-trial ownership and liveness.
 
-use pyo3::prelude::*;
+use pyo3::prelude::{PyAnyMethods, Python};
 
 use super::support;
 

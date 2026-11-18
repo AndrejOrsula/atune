@@ -14,6 +14,7 @@
 
 use core::f64::consts;
 use core::fmt;
+use core::fmt::{Display, Formatter};
 use core::str::FromStr;
 use std::error;
 
@@ -62,8 +63,8 @@ pub struct ParseError {
     pub message: String,
 }
 
-impl fmt::Display for ParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for ParseError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "column {}: {}", self.column, self.message)
     }
 }
@@ -372,10 +373,10 @@ impl Parser {
         token
     }
 
-    fn error<T>(&self, message: impl Into<String>) -> Result<T, ParseError> {
+    fn error<T>(&self, message: String) -> Result<T, ParseError> {
         Err(ParseError {
             column: self.column(),
-            message: message.into(),
+            message,
         })
     }
 
@@ -389,7 +390,7 @@ impl Parser {
         self.stack = self.stack + pushes - pops;
         self.max_stack = self.max_stack.max(self.stack);
         if self.max_stack > MAX_STACK {
-            return self.error("the formula is too complex");
+            return self.error("the formula is too complex".to_owned());
         }
         self.ops.push(op);
         Ok(())
@@ -604,7 +605,7 @@ impl Formula {
             max_stack: 0,
         };
         if parser.peek() == &Token::End {
-            return parser.error("the formula is empty");
+            return parser.error("the formula is empty".to_owned());
         }
         parser.expression()?;
         if parser.peek() != &Token::End {

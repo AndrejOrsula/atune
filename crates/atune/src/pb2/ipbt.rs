@@ -87,7 +87,7 @@
 //! restart (initial generation 0). Trial-level adaptation waits for fixed slots.
 //!
 //! ```
-//! use atune::pb2::Ipbt;
+//! use atune::pb2::{Feasibility, Ipbt};
 //! use atune::{Distribution, ParamSpec, SpaceSchema};
 //! let space = SpaceSchema::try_new([ParamSpec::try_new("lr", Distribution::try_new_with_log_float(1e-5, 1e-2)?)?])?;
 //! let mut controller = Ipbt::builder(space, 8, 10.0, 1.0).seed(7).build()?;
@@ -95,7 +95,7 @@
 //!     for slot in round.slots {
 //!         if round.evaluate_start { controller.report_start(slot, 0.0)?; }
 //!         // Host trains its learner for round.step using controller.params(slot).
-//!         controller.report(slot, controller.clock() + round.step, true)?;
+//!         controller.report(slot, controller.clock() + round.step, Feasibility::Feasible)?;
 //!     }
 //!     for action in controller.decide()? { let _ = action; /* apply to learners */ }
 //! }

@@ -59,10 +59,12 @@ mod tests {
             ("dropout".to_owned(), 0.0),
         ];
         let bars = importance_bars(&importances);
-        assert_eq!(bars.len(), 3);
-        assert_eq!(bars[0].frac, 1.0, "the most important bar is full width");
-        assert_eq!(bars[1].frac, 0.5);
-        assert_eq!(bars[2].frac, 0.0);
+        let [first, second, third] = bars.as_slice() else {
+            panic!("expected three importance bars");
+        };
+        assert_eq!(first.frac, 1.0, "the most important bar is full width");
+        assert_eq!(second.frac, 0.5);
+        assert_eq!(third.frac, 0.0);
     }
 
     #[test]

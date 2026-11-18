@@ -53,8 +53,8 @@ impl Study {
     /// Reads the durable seam state.
     pub(super) fn read_seam_baseline(&self) -> Result<SeamBaseline> {
         Ok(SeamBaseline {
-            sampler: self.storage.get_state(Scope::Sampler(self.id))?,
-            scheduler: self.storage.get_state(Scope::Scheduler(self.id))?,
+            sampler: self.storage.get_state(&Scope::Sampler(self.id))?,
+            scheduler: self.storage.get_state(&Scope::Scheduler(self.id))?,
         })
     }
 

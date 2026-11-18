@@ -7,7 +7,7 @@ use atune_facade::atune_core::study::{StudyCreateOutcome, StudyLoadOutcome, Stud
 use atune_facade::seed_protocol::{Aggregate, Pairing, SeedProtocol};
 use atune_facade::storage::{JournalOptions, Storage};
 use atune_facade::study::StudyConfig;
-use pyo3::prelude::*;
+use pyo3::prelude::{Bound, PyErr, PyRef, PyResult, Python, pyfunction};
 use pyo3::types::{PyAny, PyDict};
 
 use crate::errors::AtuneError;
@@ -18,7 +18,7 @@ use crate::{convert, errors, history};
 use atune_facade::id::StudyId;
 use atune_facade::scheduler::NopScheduler;
 use atune_facade::study::ResourceUnit;
-use atune_facade::{sampler, scheduler};
+use atune_facade::{Budget, Random, sampler, scheduler};
 
 /// Creates a study.
 ///
@@ -250,7 +250,7 @@ pub(crate) fn create_study(
         .storage(Arc::clone(&backend))
         .sampler(Arc::clone(&sampler))
         .scheduler(Arc::clone(&scheduler))
-        .budget(atune_facade::Budget::new())
+        .budget(Budget::new())
         .parallelism(1)
         .load(id)
         .map_err(errors::err_to_py)?;
@@ -444,7 +444,7 @@ fn load_resolved(
         .storage(Arc::clone(&backend))
         .sampler(Arc::clone(&sampler))
         .scheduler(Arc::clone(&scheduler))
-        .budget(atune_facade::Budget::new())
+        .budget(Budget::new())
         .parallelism(1)
         .load(id)
         .map_err(errors::err_to_py)?;
@@ -483,7 +483,7 @@ fn one_spelling<T>(
 fn sampler_or_default(handle: Option<&Bound<'_, Sampler>>) -> Arc<dyn sampler::Sampler> {
     match handle {
         Some(handle) => handle.borrow().inner(),
-        None => Arc::new(atune_facade::Random::new()),
+        None => Arc::new(Random::new()),
     }
 }
 

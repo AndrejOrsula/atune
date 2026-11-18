@@ -9,6 +9,7 @@ use crate::output::OutputPlan;
 
 use super::super::{ExportTrial, mapping};
 use super::{encoding, schema};
+use rusqlite::{Statement, Transaction};
 use std::path::PathBuf;
 
 /// The single study's id in the RDB (Optuna ids are 1-based).
@@ -72,7 +73,7 @@ pub(super) fn write_rdb_with_provenance(
 }
 
 /// One `study_directions` row per objective, direction stored as its enum name.
-fn write_directions(tx: &rusqlite::Transaction<'_>, config: &StudyConfig) -> Result<()> {
+fn write_directions(tx: &Transaction<'_>, config: &StudyConfig) -> Result<()> {
     let mut stmt = tx
         .prepare(
             "INSERT INTO study_directions \
@@ -94,7 +95,7 @@ fn write_directions(tx: &rusqlite::Transaction<'_>, config: &StudyConfig) -> Res
 
 /// The study-level `atune:` provenance, flattened exactly as the journal does.
 fn write_study_user_attrs(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Transaction<'_>,
     config: &StudyConfig,
     user_attrs: &UserAttrs,
 ) -> Result<()> {
@@ -124,7 +125,7 @@ fn write_study_user_attrs(
 /// system attrs). The child-row ids are 1-based running counters across the
 /// whole study.
 fn write_trials(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Transaction<'_>,
     config: &StudyConfig,
     trials: &[ExportTrial<'_>],
 ) -> Result<()> {
@@ -137,12 +138,12 @@ fn write_trials(
 
 /// One child table's prepared insert and the last 1-based id it allocated.
 struct ChildRows<'tx> {
-    stmt: rusqlite::Statement<'tx>,
+    stmt: Statement<'tx>,
     last_id: i64,
 }
 
 impl<'tx> ChildRows<'tx> {
-    fn prepare(tx: &'tx rusqlite::Transaction<'_>, insert: &str, what: &str) -> Result<Self> {
+    fn prepare(tx: &'tx Transaction<'_>, insert: &str, what: &str) -> Result<Self> {
         let stmt = tx.prepare(insert).map_err(|err| sql(what, &err))?;
         Ok(Self { stmt, last_id: 0 })
     }
@@ -157,7 +158,7 @@ impl<'tx> ChildRows<'tx> {
 /// The six per-trial inserts, prepared once and reused across trials; they
 /// borrow `tx` immutably and are dropped before the commit.
 struct TrialRows<'tx> {
-    trials: rusqlite::Statement<'tx>,
+    trials: Statement<'tx>,
     params: ChildRows<'tx>,
     values: ChildRows<'tx>,
     intermediates: ChildRows<'tx>,
@@ -166,7 +167,7 @@ struct TrialRows<'tx> {
 }
 
 impl<'tx> TrialRows<'tx> {
-    fn prepare(tx: &'tx rusqlite::Transaction<'_>) -> Result<Self> {
+    fn prepare(tx: &'tx Transaction<'_>) -> Result<Self> {
         Ok(Self {
             trials: tx
                 .prepare(

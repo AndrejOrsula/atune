@@ -1,4 +1,4 @@
-//! Categorical schema/value preservation across every storage backend.
+//! Categorical schemas and values round-trip through each storage backend.
 
 #![expect(
     clippy::expect_used,
@@ -11,7 +11,7 @@ use atune_core::id::{StudyId, TrialId};
 use atune_core::space::{
     CatChoiceValue, CatChoices, Distribution, ParamSpec, ParamValue, SpaceSchema,
 };
-use atune_core::storage::{Cursor, MemStorage, Storage};
+use atune_core::storage::{Cursor, MemStorage, ParamWrite, Storage};
 use atune_core::study::StudyConfig;
 use atune_core::trial::FrozenTrial;
 
@@ -64,11 +64,11 @@ fn populate(storage: &dyn Storage, name: &str) -> MatrixFixture {
         storage
             .write_params(
                 trial.id,
-                &[(
-                    PARAMETER.to_owned(),
-                    distribution.clone(),
-                    ParamValue::Cat(index),
-                )],
+                &[ParamWrite {
+                    name: PARAMETER.to_owned(),
+                    distribution: distribution.clone(),
+                    value: ParamValue::Cat(index),
+                }],
             )
             .expect("write categorical parameter");
         trials.push(trial.id);
@@ -102,10 +102,11 @@ fn assert_matrix(storage: &dyn Storage, fixture: &MatrixFixture) {
         assert_trial(&frozen, &fixture.choices, index);
     }
 
-    let (deltas, _) = storage.sync(fixture.study, Cursor::BEGIN).unwrap();
+    let page = storage.sync(fixture.study, Cursor::BEGIN).unwrap();
     for (index, trial) in fixture.trials.iter().copied().enumerate() {
         let index = u32::try_from(index).unwrap();
-        let delta = deltas
+        let delta = page
+            .deltas
             .iter()
             .find(|delta| delta.trial.id == trial)
             .unwrap_or_else(|| panic!("sync omitted categorical trial {trial}"));
@@ -240,11 +241,11 @@ fn legacy_untagged_string_fixture_remains_storage_compatible() {
     storage
         .write_params(
             trial.id,
-            &[(
-                PARAMETER.to_owned(),
-                distribution.clone(),
-                ParamValue::Cat(1),
-            )],
+            &[ParamWrite {
+                name: PARAMETER.to_owned(),
+                distribution: distribution.clone(),
+                value: ParamValue::Cat(1),
+            }],
         )
         .unwrap();
     let frozen = storage.get_trial(trial.id).unwrap();

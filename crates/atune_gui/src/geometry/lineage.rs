@@ -61,7 +61,7 @@ pub(crate) fn lineage_tree(entries: &[LineageEntry]) -> LineageTree {
     }
     let mut per_level_next: BTreeMap<usize, usize> = BTreeMap::new();
 
-    let nodes = entries
+    let nodes: Vec<LineageNode> = entries
         .iter()
         .zip(&depths)
         .map(|(entry, &depth)| {
@@ -78,7 +78,7 @@ pub(crate) fn lineage_tree(entries: &[LineageEntry]) -> LineageTree {
         })
         .collect();
 
-    let edges = parents
+    let edges: Vec<(usize, usize)> = parents
         .iter()
         .enumerate()
         .filter_map(|(child, parent)| parent.map(|parent| (parent, child)))

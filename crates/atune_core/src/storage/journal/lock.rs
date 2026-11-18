@@ -80,6 +80,7 @@ use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -617,8 +618,8 @@ fn start_renewer(
         .spawn(move || {
             loop {
                 match wake.recv_timeout(interval) {
-                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                    Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
                         // Only proof ends renewal. A transient storage fault is
                         // retried next interval, so it cannot leave a healthy
                         // holder to be broken as stale.
@@ -1108,7 +1109,7 @@ fn read_legacy_owner(path: &Path) -> Option<Owner> {
 /// planted by an older process/test. Legacy locks are never auto-reclaimed.
 #[cfg(not(unix))]
 fn read_legacy_owner(path: &Path) -> Option<Owner> {
-    Owner::decode(&std::fs::read_to_string(path).ok()?)
+    Owner::decode(&fs::read_to_string(path).ok()?)
 }
 
 /// Removes the source path that a generation could use for an atomic publish.
@@ -1256,6 +1257,7 @@ mod tests {
     use crate::error;
     use crate::id::WorkerId;
     use crate::telemetry::{METRICS_TARGET, tests};
+    use std::fmt::Debug;
     use std::fs::File;
     #[cfg(unix)]
     use std::fs::Permissions;
@@ -1264,15 +1266,15 @@ mod tests {
     use std::path::Path;
     use std::sync::{Arc, Mutex, atomic, mpsc};
     use std::time::{Duration, Instant};
-    use std::{fmt, fs, process, thread};
+    use std::{fs, process, thread};
     use tracing::field::{Field, Visit};
     use tracing::span::{Attributes, Record};
-    use tracing::{span, subscriber};
+    use tracing::{Subscriber, span, subscriber};
 
     #[derive(Debug)]
     struct PanicSubscriber;
 
-    impl tracing::Subscriber for PanicSubscriber {
+    impl Subscriber for PanicSubscriber {
         fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
             true
         }
@@ -1301,7 +1303,7 @@ mod tests {
     }
 
     impl Visit for CapturedOutcome {
-        fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
+        fn record_debug(&mut self, _field: &Field, _value: &dyn Debug) {}
 
         fn record_str(&mut self, field: &Field, value: &str) {
             match field.name() {
@@ -1317,7 +1319,7 @@ mod tests {
         events: Arc<Mutex<Vec<CapturedOutcome>>>,
     }
 
-    impl tracing::Subscriber for OutcomeCapture {
+    impl Subscriber for OutcomeCapture {
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
             metadata.target() == METRICS_TARGET
         }
@@ -1592,8 +1594,8 @@ mod tests {
         // nonce-specific claim and non-recursive directory release must not
         // touch the successor.
         drop(old);
-        assert!(super::read_owner(&path).is_some());
-        assert_eq!(super::read_owner(&path).unwrap().worker, WorkerId::new(2));
+        let owner = super::read_owner(&path).expect("the successor still owns the lock");
+        assert_eq!(owner.worker, WorkerId::new(2));
         drop(successor);
     }
 

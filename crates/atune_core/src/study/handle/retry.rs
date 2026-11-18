@@ -1,9 +1,18 @@
 use super::types::ReplacementRecord;
 use super::{
-    PendingReplacement, Queued, REPLACEMENT_STATE, RETRY_STATE, ReplacementSpec, Result,
-    RetryRecord, StartTrial, Study, TerminalOutcome, TrialCtx, TrialId, TrialReservation,
-    TrialState, TrialTemplate,
+    PendingReplacement, Queued, REPLACEMENT_STATE, ReplacementSpec, Result, RetryRecord,
+    StartTrial, Study, TerminalOutcome, TrialCtx, TrialId, TrialReservation, TrialState,
+    TrialStateSpec, TrialTemplate,
 };
+
+/// The `kind` of the state blob a retried trial carries.
+const RETRY_BLOB_KIND: &str = "atune.retry";
+
+/// The schema version of [`RETRY_BLOB_KIND`].
+const RETRY_BLOB_VERSION: u32 = 1;
+
+pub(super) const RETRY_STATE: TrialStateSpec =
+    TrialStateSpec::new(RETRY_BLOB_KIND, RETRY_BLOB_VERSION, true);
 
 impl Study {
     /// What a trial records about being a retry, if it is one.

@@ -11,7 +11,9 @@
 use super::super::niching::{
     self, associate, das_dennis, das_dennis_count, default_reference_points, niche_select,
 };
-use super::{DEFAULT_DIVIDING_PARAMETER, Individual, MAX_REFERENCE_POINTS, Nsga3, Nsga3State};
+use super::{
+    DEFAULT_DIVIDING_PARAMETER, Individual, MAX_REFERENCE_POINTS, Nsga3, Nsga3State, Params,
+};
 use crate::error::Error;
 use crate::id::{StudyId, TrialId, TrialNumber};
 use crate::sampler::genetic::FitnessCache;
@@ -848,7 +850,7 @@ fn the_fitness_cache_reuses_an_unchanged_elite_and_recomputes_a_closed_generatio
         ..Nsga3State::default()
     };
     let space = unit_space(1);
-    let params = super::Params::new();
+    let params = Params::new();
     let directions = [Minimize, Minimize];
     let cache = FitnessCache::default();
     let mut seed = 0_u64;

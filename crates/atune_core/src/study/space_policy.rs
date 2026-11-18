@@ -84,7 +84,7 @@ pub(crate) fn write(storage: &dyn Storage, study: StudyId, name: &str, open: &Op
 /// [`Error::Incompatible`] for a foreign kind or a future version;
 /// [`Error::Storage`] for an undecodable payload or a backend fault.
 pub(crate) fn read(storage: &dyn Storage, study: StudyId, name: &str) -> Result<Option<Open>> {
-    let Some(blob) = storage.get_state(scope(study, name))? else {
+    let Some(blob) = storage.get_state(&scope(study, name))? else {
         return Ok(None);
     };
     decode(name, blob).map(Some)

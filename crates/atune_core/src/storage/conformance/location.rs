@@ -17,10 +17,10 @@
 use super::support;
 use crate::attrs::UserAttrs;
 use crate::id::{StudyId, TrialId};
-use crate::storage::{Cursor, Scope, StateBlob, Storage, StudyCreateOutcome};
+use crate::storage::{Cursor, Scope, StateBlob, Storage, StudyCreateOutcome, SyncPage};
 use crate::study::StudyLocator;
 use crate::study_data::StudyConfig;
-use crate::trial::{FrozenTrial, TrialState};
+use crate::trial::{FrozenTrial, Intermediate, TrialState};
 
 /// Everything one handle can observe of a study — configuration, user
 /// attributes, the named trials, the full sync feed and the named state
@@ -55,7 +55,7 @@ fn observe(
             )
         })
         .collect();
-    let (deltas, _) = support::expect_ok(
+    let SyncPage { deltas, .. } = support::expect_ok(
         check,
         "a handle on the location must sync the study from the beginning",
         storage.sync(study, Cursor::BEGIN),
@@ -68,7 +68,7 @@ fn observe(
             let blob = support::expect_ok(
                 check,
                 "a handle on the location must read every state scope",
-                storage.get_state(scope.clone()),
+                storage.get_state(scope),
             );
             (scope, blob)
         })
@@ -433,16 +433,15 @@ pub fn check_two_handles_see_each_others_commits(
         "write_params must accept a valid batch",
         one.write_params(first, &[support::float_param("x", 0.0, 1.0, 0.5)]),
     );
-    let (deltas, head) =
-        support::expect_ok(CHECK, "sync must succeed", two.sync(study, Cursor::BEGIN));
-    let fed = deltas.iter().find(|delta| delta.trial.id == first);
+    let page = support::expect_ok(CHECK, "sync must succeed", two.sync(study, Cursor::BEGIN));
+    let fed = page.deltas.iter().find(|delta| delta.trial.id == first);
     support::expect_true(
         CHECK,
         "a second handle's sync feeds the first handle's transition and parameters",
         fed.is_some_and(|delta| {
             delta.trial.state == TrialState::Running && delta.trial.params.get("x").is_some()
         }),
-        &format!("{deltas:?}"),
+        &format!("{:?}", page.deltas),
     );
     support::expect_incompatible(
         CHECK,
@@ -463,13 +462,13 @@ pub fn check_two_handles_see_each_others_commits(
     );
 
     support::expect_ok(CHECK, "report must succeed", one.report(first, 1, &[0.25]));
-    let (later, _) = support::expect_ok(CHECK, "sync must succeed", two.sync(study, head));
+    let later = support::expect_ok(CHECK, "sync must succeed", two.sync(study, page.cursor)).deltas;
     support::expect_true(
         CHECK,
         "an incremental sync on the second handle returns the first handle's later report",
         later.len() == 1
             && later[0].trial.id == first
-            && later[0].trial.intermediates == [(1, vec![0.25])],
+            && later[0].trial.intermediates == [Intermediate::from((1, vec![0.25]))],
         &format!("{later:?}"),
     );
 
@@ -482,7 +481,7 @@ pub fn check_two_handles_see_each_others_commits(
     let read = support::expect_ok(
         CHECK,
         "get_state must succeed",
-        two.get_state(Scope::Sampler(study)),
+        two.get_state(&Scope::Sampler(study)),
     );
     support::expect_true(
         CHECK,

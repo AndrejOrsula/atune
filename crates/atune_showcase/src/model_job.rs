@@ -2,7 +2,7 @@
 
 use crate::belief::{Belief, ModelMap, Prediction};
 use crate::heatmap::Field;
-use core::fmt;
+use core::fmt::Debug;
 
 /// The run generation, completed trial count, and map a model describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -45,7 +45,7 @@ pub fn fit(
         return None;
     }
     let belief = Belief::new_with_training_data(inputs, targets)?;
-    let values = (0..size)
+    let values: Vec<f64> = (0..size)
         .flat_map(|row| Field::row(size, row, |unit| belief.sample(map, unit)))
         .collect();
     let raster = ModelRaster {
@@ -83,6 +83,24 @@ pub enum ModelRequest {
     },
 }
 
+impl ModelRequest {
+    /// A fit of `targets` at the unit-square points `flat` lists as `x, y`
+    /// pairs, or `None` unless `flat` holds one finite point per target.
+    #[must_use]
+    pub fn fit_from_flat(key: ModelKey, flat: &[f64], targets: Vec<f64>) -> Option<Self> {
+        if flat.len() != targets.len() * 2 || flat.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let (points, _) = flat.as_chunks::<2>();
+        let inputs: Vec<Vec<f64>> = points.iter().map(|point| point.to_vec()).collect();
+        Some(Self::Fit {
+            key,
+            inputs,
+            targets,
+        })
+    }
+}
+
 /// A service result, tagged so stale models and pointer readings are ignored.
 #[derive(Debug)]
 pub enum ModelReply {
@@ -106,7 +124,7 @@ pub enum ModelReply {
 
 /// Optional off-thread executor. Errors permanently select the inline path.
 /// Implementations wake the canvas when a reply or failure arrives.
-pub trait ModelService: fmt::Debug {
+pub trait ModelService: Debug {
     /// Sends one request. An error means the service is unavailable.
     ///
     /// # Errors
@@ -118,4 +136,50 @@ pub trait ModelService: fmt::Debug {
     /// # Errors
     /// Returns an error if the service has failed.
     fn poll(&mut self) -> Result<Vec<ModelReply>, String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ModelKey, ModelRequest};
+    use crate::belief::ModelMap;
+
+    const KEY: ModelKey = ModelKey {
+        generation: 3,
+        completed: 2,
+        map: ModelMap::Mean,
+    };
+
+    /// Flat coordinates pair up into one unit-square point per target.
+    #[test]
+    fn a_fit_pairs_flat_coordinates_into_points() {
+        let request = ModelRequest::fit_from_flat(KEY, &[0.1, 0.2, 0.3, 0.4], vec![1.0, 2.0]);
+        let Some(ModelRequest::Fit {
+            key,
+            inputs,
+            targets,
+        }) = request
+        else {
+            panic!("expected a fit request, got {request:?}");
+        };
+        assert_eq!(key, KEY);
+        assert_eq!(inputs, [vec![0.1, 0.2], vec![0.3, 0.4]]);
+        assert_eq!(targets, [1.0, 2.0]);
+    }
+
+    /// A fit whose coordinates do not give each target exactly one point, or
+    /// that holds a non-finite coordinate, is refused.
+    #[test]
+    fn a_malformed_fit_is_refused() {
+        for (flat, targets) in [
+            (vec![0.1, 0.2, 0.3], vec![1.0, 2.0]),
+            (vec![0.1, 0.2, 0.3, 0.4], vec![1.0]),
+            (vec![0.1, f64::NAN], vec![1.0]),
+            (vec![f64::INFINITY, 0.2], vec![1.0]),
+        ] {
+            assert!(
+                ModelRequest::fit_from_flat(KEY, &flat, targets.clone()).is_none(),
+                "{flat:?} for {targets:?}"
+            );
+        }
+    }
 }

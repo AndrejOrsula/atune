@@ -7,7 +7,7 @@ fn replay_eviction_emits_a_closed_bounded_event() {
     subscriber::with_default(capture, || {
         for sequence in 1..=3 {
             let operation = LifecycleOperationId::new(sequence, 1);
-            let super::ReplayDecision::Execute(owner) = coordinator
+            let ReplayDecision::Execute(owner) = coordinator
                 .decide(
                     operation,
                     sequence.to_be_bytes().to_vec(),
@@ -25,8 +25,9 @@ fn replay_eviction_emits_a_closed_bounded_event() {
         .iter()
         .filter(|event| event.get("event").map(String::as_str) == Some("replay_eviction"))
         .collect();
-    assert_eq!(evictions.len(), 2);
-    let eviction = evictions[0];
+    let [eviction, _] = evictions.as_slice() else {
+        panic!("expected exactly two replay evictions");
+    };
     assert_eq!(
         eviction.get("reason").map(String::as_str),
         Some("completed_ledger_bound")
@@ -69,9 +70,11 @@ fn replay_eviction_emits_a_closed_bounded_event() {
                 .and_then(|value| value.parse::<u64>().ok())
         })
         .collect();
-    assert_eq!(metric_operations.len(), 2);
+    let [first, second] = metric_operations.as_slice() else {
+        panic!("expected exactly two metric operations");
+    };
     assert_ne!(
-        metric_operations[0], metric_operations[1],
+        first, second,
         "same sequence in different client namespaces must not share telemetry"
     );
 }
@@ -79,8 +82,8 @@ fn replay_eviction_emits_a_closed_bounded_event() {
 #[derive(Debug)]
 struct PanicOnReplayDiagnostic;
 
-impl tracing::Subscriber for PanicOnReplayDiagnostic {
-    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+impl Subscriber for PanicOnReplayDiagnostic {
+    fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
         true
     }
 
@@ -113,7 +116,7 @@ fn replay_diagnostic_panic_cannot_replace_published_outcome() {
         )
         .expect("healthy coordinator")
     {
-        super::ReplayDecision::Execute(owner) => owner,
+        ReplayDecision::Execute(owner) => owner,
         other => panic!("first owner admission failed: {other:?}"),
     };
     ReplayCoordinator::finish(first, WireResult::Ok(Payload::Bool(false)));
@@ -123,7 +126,7 @@ fn replay_diagnostic_panic_cannot_replace_published_outcome() {
         .decide(operation, b"second".to_vec(), LifecycleAttempt::Initial)
         .expect("healthy coordinator")
     {
-        super::ReplayDecision::Execute(owner) => owner,
+        ReplayDecision::Execute(owner) => owner,
         other => panic!("second owner admission failed: {other:?}"),
     };
     let response = WireResult::Ok(Payload::Bool(true));
@@ -141,7 +144,7 @@ fn replay_diagnostic_panic_cannot_replace_published_outcome() {
         coordinator
             .decide(operation, b"second".to_vec(), LifecycleAttempt::Replay)
             .expect("healthy coordinator"),
-        super::ReplayDecision::Return(cached)
+        ReplayDecision::Return(cached)
             if serde_json::to_string(cached.as_ref()).expect("cached outcome encodes")
                 == serde_json::to_string(&response).expect("published outcome encodes")
     ));
@@ -227,11 +230,13 @@ fn socket_handlers_emit_replay_eviction_after_the_second_lifecycle_call() {
             event.get("metric").map(String::as_str) == Some(Metric::RemoteReplayEviction.name())
         })
         .collect();
-    assert_eq!(metrics.len(), 1);
-    assert_eq!(metrics[0].get("outcome").map(String::as_str), Some("ok"));
-    assert_eq!(metrics[0].get("value").map(String::as_str), Some("1"));
+    let [metric] = metrics.as_slice() else {
+        panic!("expected exactly one metric");
+    };
+    assert_eq!(metric.get("outcome").map(String::as_str), Some("ok"));
+    assert_eq!(metric.get("value").map(String::as_str), Some("1"));
     assert_eq!(
-        metrics[0].get("operation"),
+        metric.get("operation"),
         evictions[0].get("operation"),
         "the handler event and closed metric must share the namespaced operation"
     );
@@ -406,12 +411,12 @@ fn same_operation_waits_once_while_a_different_operation_executes() {
         .decide(first, request, LifecycleAttempt::Initial)
         .expect("healthy coordinator")
     {
-        super::ReplayDecision::Execute(owner) => owner,
+        ReplayDecision::Execute(owner) => owner,
         other => panic!("first operation must execute, got {other:?}"),
     };
     // Take the waiter branch before completing the owner. The returned
     // handle then blocks independently while an unrelated operation runs.
-    let super::ReplayDecision::Wait {
+    let ReplayDecision::Wait {
         inflight: waiting,
         shutdown,
         permit,
@@ -437,7 +442,7 @@ fn same_operation_waits_once_while_a_different_operation_executes() {
         )
         .expect("healthy coordinator")
     {
-        super::ReplayDecision::Execute(owner) => owner,
+        ReplayDecision::Execute(owner) => owner,
         decision => panic!("different operation must not wait, got {decision:?}"),
     };
     let response = WireResult::Ok(Payload::Bool(true));
@@ -452,13 +457,13 @@ fn same_operation_waits_once_while_a_different_operation_executes() {
 
 #[derive(Debug)]
 struct PanicLifecycle {
-    entered: Mutex<Option<mpsc::Sender<()>>>,
-    release: Mutex<mpsc::Receiver<()>>,
+    entered: Mutex<Option<Sender<()>>>,
+    release: Mutex<Receiver<()>>,
     calls: AtomicUsize,
 }
 
 impl PanicLifecycle {
-    fn new(entered: mpsc::Sender<()>, release: mpsc::Receiver<()>) -> Self {
+    fn new(entered: Sender<()>, release: Receiver<()>) -> Self {
         Self {
             entered: Mutex::new(Some(entered)),
             release: Mutex::new(release),
@@ -524,7 +529,7 @@ struct PanicStorage {
 }
 
 impl PanicStorage {
-    fn new(entered: mpsc::Sender<()>, release: mpsc::Receiver<()>) -> Self {
+    fn new(entered: Sender<()>, release: Receiver<()>) -> Self {
         Self {
             inner: MemStorage::new(),
             lifecycle: PanicLifecycle::new(entered, release),
@@ -549,11 +554,7 @@ impl Storage for PanicStorage {
         self.inner.try_transition(trial, from, to)
     }
 
-    fn write_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
         self.inner.write_params(trial, batch)
     }
 
@@ -577,11 +578,11 @@ impl Storage for PanicStorage {
         self.inner.put_state(scope, blob)
     }
 
-    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+    fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
         self.inner.get_state(scope)
     }
 
-    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
         self.inner.sync(study, cursor)
     }
 
@@ -673,7 +674,7 @@ fn a_panicking_lifecycle_wakes_waiters_without_reexecuting_or_deadlocking() {
     assert!(matches!(
         different_result,
         WireResult::Ok(Payload::Lifecycle(LifecycleResponseEnvelope::LifecycleV1(
-            LifecycleV1Response::Reservation(wire::LifecycleReservationOutcomeRepr::Exhausted)
+            LifecycleV1Response::Reservation(LifecycleReservationOutcomeRepr::Exhausted)
         )))
     ));
 
@@ -1067,7 +1068,7 @@ fn replay_cache_bytes_and_page_sessions_stay_bounded_and_expire() {
         Err(Error::Storage(message)) if message.contains("expired or was evicted")
     ));
     assert!(matches!(
-        sessions.borrow(super::PageToken::new(43, second.sequence)),
+        sessions.borrow(PageToken::new(43, second.sequence)),
         Err(Error::Storage(message)) if message.contains("another server incarnation")
     ));
     sessions
@@ -1217,11 +1218,11 @@ fn duplicate_waiter_timeout_is_ambiguous_and_releases_its_permit() {
         .decide(operation, b"request".to_vec(), LifecycleAttempt::Initial)
         .expect("healthy coordinator")
     {
-        super::ReplayDecision::Execute(owner) => owner,
+        ReplayDecision::Execute(owner) => owner,
         other => panic!("owner admission failed: {other:?}"),
     };
     let started = Instant::now();
-    let super::ReplayDecision::Wait {
+    let ReplayDecision::Wait {
         inflight,
         shutdown,
         permit,
@@ -1266,10 +1267,10 @@ fn an_unrepresentable_waiter_timeout_waits_for_the_owner() {
         .decide(operation, b"request".to_vec(), LifecycleAttempt::Initial)
         .expect("healthy coordinator")
     {
-        super::ReplayDecision::Execute(owner) => owner,
+        ReplayDecision::Execute(owner) => owner,
         other => panic!("owner admission failed: {other:?}"),
     };
-    let super::ReplayDecision::Wait {
+    let ReplayDecision::Wait {
         inflight,
         shutdown,
         permit,
@@ -1315,10 +1316,10 @@ fn owner_drop_wakes_waiters_and_same_operation_never_reexecutes() {
         .decide(operation, b"request".to_vec(), LifecycleAttempt::Initial)
         .expect("healthy coordinator")
     {
-        super::ReplayDecision::Execute(owner) => owner,
+        ReplayDecision::Execute(owner) => owner,
         other => panic!("owner admission failed: {other:?}"),
     };
-    let super::ReplayDecision::Wait {
+    let ReplayDecision::Wait {
         inflight,
         shutdown,
         permit,
@@ -1347,7 +1348,7 @@ fn owner_drop_wakes_waiters_and_same_operation_never_reexecutes() {
         .expect("healthy coordinator");
     assert!(matches!(
         replay,
-        super::ReplayDecision::Return(response)
+        ReplayDecision::Return(response)
             if matches!(response.as_ref(), WireResult::Err(WireError::Storage(message))
                 if message.starts_with("remote outcome uncertain; it may have committed"))
     ));
@@ -1365,7 +1366,7 @@ fn lifecycle_owner_and_waiter_admission_are_backpressured_separately() {
         .decide(first, b"first".to_vec(), LifecycleAttempt::Initial)
         .expect("healthy coordinator")
     {
-        super::ReplayDecision::Execute(owner) => owner,
+        ReplayDecision::Execute(owner) => owner,
         other => panic!("first owner admission failed: {other:?}"),
     };
     let second = coordinator
@@ -1377,11 +1378,11 @@ fn lifecycle_owner_and_waiter_admission_are_backpressured_separately() {
         .expect("healthy coordinator");
     assert!(matches!(
         second,
-        super::ReplayDecision::Return(response)
+        ReplayDecision::Return(response)
             if matches!(response.as_ref(), WireResult::Err(WireError::Storage(message))
                 if message.starts_with("remote backpressure:"))
     ));
-    let super::ReplayDecision::Wait {
+    let ReplayDecision::Wait {
         inflight,
         shutdown: _,
         permit,
@@ -1396,7 +1397,7 @@ fn lifecycle_owner_and_waiter_admission_are_backpressured_separately() {
         .expect("healthy coordinator");
     assert!(matches!(
         second_waiter,
-        super::ReplayDecision::Return(response)
+        ReplayDecision::Return(response)
             if matches!(response.as_ref(), WireResult::Err(WireError::Storage(message))
                 if message.starts_with("remote backpressure:"))
     ));
@@ -1414,7 +1415,7 @@ fn a_replay_miss_is_unavailable_and_never_becomes_a_new_execution() {
         .decide(operation, request.clone(), LifecycleAttempt::Initial)
         .expect("healthy coordinator")
     {
-        super::ReplayDecision::Execute(owner) => owner,
+        ReplayDecision::Execute(owner) => owner,
         other => panic!("initial operation must execute, got {other:?}"),
     };
     ReplayCoordinator::finish(owner, WireResult::Ok(Payload::Unit));
@@ -1428,7 +1429,7 @@ fn a_replay_miss_is_unavailable_and_never_becomes_a_new_execution() {
         .decide(other_operation, other_request, LifecycleAttempt::Initial)
         .expect("healthy coordinator")
     {
-        super::ReplayDecision::Execute(owner) => owner,
+        ReplayDecision::Execute(owner) => owner,
         other => panic!("second operation must execute, got {other:?}"),
     };
     ReplayCoordinator::finish(other_owner, WireResult::Ok(Payload::Unit));
@@ -1438,7 +1439,7 @@ fn a_replay_miss_is_unavailable_and_never_becomes_a_new_execution() {
         .expect("healthy coordinator");
     assert!(matches!(
         replay,
-        super::ReplayDecision::Return(response)
+        ReplayDecision::Return(response)
             if matches!(response.as_ref(), WireResult::Err(WireError::ReplayUnavailable(_)))
     ));
 }
@@ -1504,11 +1505,11 @@ fn an_evicted_replay_does_not_reexecute_the_lifecycle_backend() {
         replay,
         WireResult::Err(WireError::ReplayUnavailable(_))
     ));
-    let (deltas, _) = backend
+    let page = backend
         .sync(study, Cursor::BEGIN)
         .expect("the backend remains readable");
     assert_eq!(
-        deltas.len(),
+        page.deltas.len(),
         1,
         "a replay miss must never create a duplicate"
     );
@@ -1551,10 +1552,10 @@ fn poisoned_replay_state_returns_outcome_uncertain_and_owner_drop_still_wakes_wa
         .decide(operation, b"request".to_vec(), LifecycleAttempt::Initial)
         .expect("healthy coordinator")
     {
-        super::ReplayDecision::Execute(owner) => owner,
+        ReplayDecision::Execute(owner) => owner,
         other => panic!("owner admission failed: {other:?}"),
     };
-    let super::ReplayDecision::Wait {
+    let ReplayDecision::Wait {
         inflight,
         shutdown,
         permit,
@@ -1601,10 +1602,10 @@ fn poisoned_replay_shutdown_signal_releases_duration_max_waiter() {
         .decide(operation, b"request".to_vec(), LifecycleAttempt::Initial)
         .expect("healthy coordinator")
     {
-        super::ReplayDecision::Execute(owner) => owner,
+        ReplayDecision::Execute(owner) => owner,
         other => panic!("owner admission failed: {other:?}"),
     };
-    let super::ReplayDecision::Wait {
+    let ReplayDecision::Wait {
         inflight,
         shutdown,
         permit,

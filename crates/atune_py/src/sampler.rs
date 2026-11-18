@@ -27,7 +27,7 @@
 
 use std::sync::Arc;
 
-use pyo3::prelude::*;
+use pyo3::prelude::{Bound, PyAnyMethods, PyDictMethods, PyResult, pyclass, pyfunction, pymethods};
 use pyo3::types::PyDict;
 
 use crate::errors::{self, AtuneError};
@@ -196,9 +196,9 @@ pub(crate) fn grid(search_space: &Bound<'_, PyDict>) -> PyResult<Sampler> {
                 "Grid search space entry `{name}` must be a sequence of choices"
             ))
         })?;
-        let typed = choices
+        let typed: Vec<_> = choices
             .map(|choice| convert::categorical_choice(&choice?))
-            .collect::<PyResult<Vec<_>>>()?;
+            .collect::<PyResult<_>>()?;
         if typed.is_empty() {
             return Err(AtuneError::new_err(format!(
                 "Grid search space entry `{name}` has no choices to enumerate"
@@ -703,11 +703,11 @@ pub(crate) fn auto(
     gp_cost_budget: Option<u64>,
 ) -> PyResult<Sampler> {
     let space = history::space_from_py(search_space)?;
-    let directions = directions
+    let directions: Vec<_> = directions
         .unwrap_or_else(|| vec!["minimize".to_owned()])
         .iter()
         .map(|direction| convert::direction_from_str(direction))
-        .collect::<PyResult<Vec<_>>>()?;
+        .collect::<PyResult<_>>()?;
     if directions.is_empty() {
         return Err(AtuneError::new_err("directions must not be empty"));
     }

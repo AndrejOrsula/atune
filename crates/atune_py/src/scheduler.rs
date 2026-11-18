@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use pyo3::prelude::*;
+use pyo3::prelude::{PyResult, pyclass, pyfunction, pymethods};
 
 use crate::errors::{self, AtuneError};
 use atune_facade::pb2::MAX_CANDIDATES;

@@ -176,11 +176,8 @@ pub struct LabeledCurve {
 impl LabeledCurve {
     /// Tags `curve` with `label`.
     #[must_use]
-    pub fn new(label: impl Into<String>, curve: LearningCurve) -> Self {
-        Self {
-            label: label.into(),
-            curve,
-        }
+    pub fn new(label: String, curve: LearningCurve) -> Self {
+        Self { label, curve }
     }
 
     /// `count` copies of `curve`, all tagged `label` — an easy way to build a
@@ -188,7 +185,7 @@ impl LabeledCurve {
     #[must_use]
     pub fn repeated(label: &str, curve: &LearningCurve, count: usize) -> Vec<Self> {
         (0..count)
-            .map(|_| Self::new(label, curve.clone()))
+            .map(|_| Self::new(label.to_owned(), curve.clone()))
             .collect()
     }
 }

@@ -6,13 +6,14 @@ use atune_gui::StudyObservation;
 use super::{Pace, Session};
 use crate::controller::{Controller, RunConfig, SamplerChoice, SchedulerChoice, TrialOrigin};
 use crate::problem::Problem;
+use egui::{FullOutput, RawInput, Shape, Theme};
 
 /// The observation a fresh session would build of `session`'s controller now.
 fn rebuilt(session: &Session) -> Option<StudyObservation> {
     let config = session.controller.config();
     session.controller.snapshot().map(|snapshot| {
         StudyObservation::new(
-            config.problem.name(),
+            config.problem.name().to_owned(),
             format!(
                 "{} · {} · seed {}",
                 config.sampler.label(),
@@ -125,12 +126,12 @@ fn a_reset_observes_the_new_run_from_scratch() {
 
 /// Each filled circle the chart panel paints, as its radius and whether it
 /// lies inside `area`.
-fn circles(output: &egui::FullOutput, area: egui::Rect) -> Vec<(f32, bool)> {
+fn circles(output: &FullOutput, area: egui::Rect) -> Vec<(f32, bool)> {
     output
         .shapes
         .iter()
         .filter_map(|clipped| match &clipped.shape {
-            egui::Shape::Circle(circle) => Some((circle.radius, area.contains(circle.center))),
+            Shape::Circle(circle) => Some((circle.radius, area.contains(circle.center))),
             _ => None,
         })
         .collect()
@@ -157,8 +158,8 @@ fn the_values_chart_paints_the_observed_study() {
 
         let ctx = egui::Context::default();
         let area = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(480.0, 320.0));
-        let output = crate::run_headless(&ctx, egui::RawInput::default(), |ui| {
-            let shown = session.show_chart(ui, area, super::session::palette(true));
+        let output = crate::run_headless(&ctx, RawInput::default(), |ui| {
+            let shown = session.show_chart(ui, area, super::session::palette(Theme::Dark));
             assert_eq!(shown, Some(area));
         });
         let circles = circles(&output, area);
@@ -172,7 +173,7 @@ fn the_values_chart_paints_the_observed_study() {
         let lines = output
             .shapes
             .iter()
-            .filter(|clipped| matches!(clipped.shape, egui::Shape::Path(_)))
+            .filter(|clipped| matches!(clipped.shape, Shape::Path(_)))
             .count();
         if sampler.has_cost() {
             let front = view.pareto_front().len();

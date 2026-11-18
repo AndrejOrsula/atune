@@ -20,7 +20,7 @@ use std::sync::mpsc;
 #[cfg(test)]
 use std::thread;
 #[cfg(test)]
-use std::time;
+use std::time::Duration;
 
 /// Handshakes contain only version and capability metadata; keep unauthenticated
 /// peers from making the server buffer a general request-sized frame.
@@ -421,11 +421,11 @@ fn oversized_pre_auth_frame_is_rejected_before_the_handshake_deadline() {
     peer.write_all(&vec![b'x'; MAX_HANDSHAKE_FRAME_BYTES + 1])
         .expect("send more than the pre-auth cap without a newline");
     let (accepted, elapsed) = received
-        .recv_timeout(HANDSHAKE_TIMEOUT + time::Duration::from_secs(2))
+        .recv_timeout(HANDSHAKE_TIMEOUT + Duration::from_secs(2))
         .expect("oversized pre-auth frame is rejected");
     assert!(!accepted, "an oversized hello cannot negotiate");
     assert!(
-        elapsed < time::Duration::from_secs(1),
+        elapsed < Duration::from_secs(1),
         "oversized hello was not rejected promptly: {elapsed:?}"
     );
     drop(peer);

@@ -174,7 +174,11 @@ mod tests {
         let mut pruned = 0;
         for trial in trials {
             let x = x(trial)?;
-            let reported: Vec<u64> = trial.intermediates.iter().map(|(step, _)| *step).collect();
+            let reported: Vec<u64> = trial
+                .intermediates
+                .iter()
+                .map(|intermediate| intermediate.step)
+                .collect();
             if pruned_when(x) {
                 pruned += 1;
                 assert_eq!(trial.state, TrialState::Pruned, "x = {x} is past the bound");
@@ -185,7 +189,7 @@ mod tests {
                     trial.objective_value(),
                     trial
                         .last_intermediate()
-                        .map(|(_, values)| values.as_slice()),
+                        .map(|intermediate| intermediate.values.as_slice()),
                     "a pruned trial keeps its last report as its value"
                 );
             } else {

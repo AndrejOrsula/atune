@@ -85,9 +85,10 @@ use atune_core::storage::{
     TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
 };
 use atune_core::study::StudyView;
-use atune_core::trial::FrozenTrial;
+use atune_core::trial::{FrozenTrial, Intermediate};
 use core::result;
 use std::collections::BTreeSet;
+use std::fmt::{Display, Formatter};
 use std::{error, fmt};
 
 /// The outcome counters for one warm-start transfer.
@@ -177,8 +178,8 @@ impl TransferError {
     }
 }
 
-impl fmt::Display for TransferError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for TransferError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let report = self.report;
         write!(
             f,
@@ -227,7 +228,7 @@ const TRANSFER_HEARTBEAT_MILLIS: u64 = 0;
 #[derive(Debug)]
 struct StagedTrial {
     params: Vec<ParamWrite>,
-    intermediates: Vec<(u64, Vec<f64>)>,
+    intermediates: Vec<Intermediate>,
     values: Vec<f64>,
 }
 
@@ -325,10 +326,10 @@ pub fn seed_study_detailed(
         prior_cfg.directions().to_vec(),
         prior_cfg.space().cloned(),
     );
-    let (deltas, cursor) = prior
+    let page = prior
         .sync(prior_study, Cursor::BEGIN)
         .map_err(TransferError::unstarted)?;
-    view.apply(deltas, cursor)
+    view.apply(page.deltas, page.cursor)
         .map_err(TransferError::unstarted)?;
 
     // The destination's objective arity: a prior whose objective vector is a
@@ -497,7 +498,7 @@ fn stage_trial(trial: &FrozenTrial, into_arity: usize) -> Result<StagedTrial> {
     // Storage reports are keyed by step. Reject malformed duplicate source
     // entries before reserve; accepting them would silently change the curve.
     let mut seen_steps = BTreeSet::new();
-    for (step, _) in &trial.intermediates {
+    for Intermediate { step, .. } in &trial.intermediates {
         if !seen_steps.insert(*step) {
             return Err(incompatible(
                 "<intermediates>",
@@ -555,7 +556,7 @@ fn seed_one(
         Err(error) => return abort_reservation(lifecycle, reservation, error),
     };
 
-    for (step, values) in staged.intermediates {
+    for Intermediate { step, values } in staged.intermediates {
         if let Err(error) = lifecycle.fenced_mutate(FencedMutationRequest::new(
             token,
             FencedMutation::Report { step, values },
@@ -629,11 +630,12 @@ mod tests {
     use atune_core::storage::{
         AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FencedMutation,
         FencedMutationRequest, FinalizationIntent, LeaseObservation, MemStorage, OutboxKey,
-        RenewRequest, ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage,
-        TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+        ParamWrite, RenewRequest, ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob,
+        Storage, SyncPage, TerminalOutcome, TerminalRequest, TrialLifecycleStorage,
+        TrialOwnerToken,
     };
     use atune_core::study::{Direction, Study, StudyConfig, StudyView};
-    use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+    use atune_core::trial::{FrozenTrial, Intermediate, TrialRecord, TrialState, TrialTemplate};
 
     /// Builds a prior study with `values` completed trials, each carrying one
     /// float parameter `x` (drawn from `[0, 1]`) and one objective value.
@@ -645,7 +647,14 @@ mod tests {
         for (x, y) in points {
             let id = storage.create_trial(study, None).unwrap().id;
             storage
-                .write_params(id, &[("x".to_owned(), dist.clone(), ParamValue::F64(*x))])
+                .write_params(
+                    id,
+                    &[ParamWrite {
+                        name: "x".to_owned(),
+                        distribution: dist.clone(),
+                        value: ParamValue::F64(*x),
+                    }],
+                )
                 .unwrap();
             storage.set_values(id, &[*y]).unwrap();
             assert!(
@@ -669,7 +678,14 @@ mod tests {
         let dist = Distribution::try_new_with_float_options(0.0, 1.0, Scale::Linear, None).unwrap();
         let id = storage.create_trial(study, None).unwrap().id;
         storage
-            .write_params(id, &[("x".to_owned(), dist, ParamValue::F64(0.4))])
+            .write_params(
+                id,
+                &[ParamWrite {
+                    name: "x".to_owned(),
+                    distribution: dist,
+                    value: ParamValue::F64(0.4),
+                }],
+            )
             .unwrap();
         storage.report(id, 1, &[0.9]).unwrap();
         storage.report(id, 2, &[0.5]).unwrap();
@@ -698,8 +714,8 @@ mod tests {
     fn view_of(storage: &dyn Storage, id: StudyId) -> StudyView {
         let cfg = storage.study_config(id).unwrap();
         let mut view = StudyView::new(id, cfg.directions().to_vec(), cfg.space().cloned());
-        let (deltas, cursor) = storage.sync(id, Cursor::BEGIN).unwrap();
-        view.apply(deltas, cursor).unwrap();
+        let page = storage.sync(id, Cursor::BEGIN).unwrap();
+        view.apply(page.deltas, page.cursor).unwrap();
         view
     }
 
@@ -707,7 +723,7 @@ mod tests {
         storage
             .sync(study, Cursor::BEGIN)
             .unwrap()
-            .0
+            .deltas
             .into_iter()
             .map(|delta| delta.trial.state)
             .collect()
@@ -788,11 +804,7 @@ mod tests {
             self.inner.try_transition(trial, from, to)
         }
 
-        fn write_params(
-            &self,
-            trial: TrialId,
-            batch: &[(String, Distribution, ParamValue)],
-        ) -> Result<()> {
+        fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
             self.inner.write_params(trial, batch)
         }
 
@@ -816,7 +828,7 @@ mod tests {
             self.inner.put_state(scope, blob)
         }
 
-        fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+        fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
             self.inner.get_state(scope)
         }
 
@@ -824,7 +836,7 @@ mod tests {
             Some(self)
         }
 
-        fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+        fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
             self.inner.sync(study, cursor)
         }
 
@@ -1128,7 +1140,11 @@ mod tests {
         clash_storage
             .write_params(
                 clash_trial,
-                &[("x".to_owned(), int_dist, ParamValue::I64(3))],
+                &[ParamWrite {
+                    name: "x".to_owned(),
+                    distribution: int_dist,
+                    value: ParamValue::I64(3),
+                }],
             )
             .unwrap();
         clash_storage.set_values(clash_trial, &[2.0]).unwrap();
@@ -1172,7 +1188,14 @@ mod tests {
             Distribution::try_new_with_float_options(0.0, 1.0, Scale::Linear, None).unwrap();
         let id = prior_storage.create_trial(prior, None).unwrap().id;
         prior_storage
-            .write_params(id, &[("x".to_owned(), float_dist, ParamValue::F64(0.4))])
+            .write_params(
+                id,
+                &[ParamWrite {
+                    name: "x".to_owned(),
+                    distribution: float_dist,
+                    value: ParamValue::F64(0.4),
+                }],
+            )
             .unwrap();
         // Report a two-point curve (the seed_one order: report before the final
         // value and the terminal transition).
@@ -1196,7 +1219,16 @@ mod tests {
         let seeded = view.completed().next().expect("one seeded trial");
         assert_eq!(
             seeded.intermediates,
-            vec![(1, vec![0.9]), (2, vec![0.5])],
+            vec![
+                Intermediate {
+                    step: 1,
+                    values: vec![0.9]
+                },
+                Intermediate {
+                    step: 2,
+                    values: vec![0.5]
+                }
+            ],
             "the (step, value) curve survives the transfer"
         );
     }

@@ -6,6 +6,9 @@ use std::path::Path;
 use tempfile::NamedTempFile;
 
 use crate::error::{Error, Result};
+use imp::PlatformAccess;
+#[cfg(all(test, windows))]
+use std::ffi::OsString;
 #[cfg(all(test, target_os = "linux"))]
 use std::io;
 
@@ -22,7 +25,7 @@ mod imp;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct AccessMetadata {
     permissions: Permissions,
-    platform: imp::PlatformAccess,
+    platform: PlatformAccess,
 }
 
 pub(super) fn capture(path: &Path, metadata: &Metadata) -> Result<AccessMetadata> {
@@ -70,7 +73,7 @@ pub(super) fn capture_linux_acl(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 #[cfg(all(test, windows))]
-pub(super) fn windows_file_access_descriptor(file: &fs::File) -> Result<std::ffi::OsString> {
+pub(super) fn windows_file_access_descriptor(file: &fs::File) -> Result<OsString> {
     imp::file_access_descriptor(file)
 }
 #[cfg(all(test, windows))]

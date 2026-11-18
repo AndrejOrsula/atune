@@ -235,7 +235,7 @@ mod tests {
     use super::{AshaPruner, Decision, Scheduler};
     use crate::direction::Direction;
     use crate::id::{StudyId, TrialId, TrialNumber};
-    use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+    use crate::trial::{FrozenTrial, Intermediate, TrialMeta, TrialState};
     use crate::view::StudyView;
 
     const STUDY: StudyId = StudyId::new(1);
@@ -252,7 +252,13 @@ mod tests {
             0,
         );
         trial.state = TrialState::Complete;
-        trial.intermediates = curve.iter().map(|&(s, v)| (s, vec![v])).collect();
+        trial.intermediates = curve
+            .iter()
+            .map(|&(s, v)| Intermediate {
+                step: s,
+                values: vec![v],
+            })
+            .collect();
         trial
     }
 
@@ -358,7 +364,10 @@ mod tests {
         let mut v = StudyView::new(STUDY, vec![Direction::Minimize, Direction::Maximize], None);
         for n in 0..5 {
             let mut t = occupant(n, &[(3, 0.0)]);
-            t.intermediates = vec![(3, vec![9.0, 9.0])];
+            t.intermediates = vec![Intermediate {
+                step: 3,
+                values: vec![9.0, 9.0],
+            }];
             v.upsert(t);
         }
         assert_eq!(
@@ -386,9 +395,11 @@ mod tests {
         v.upsert(occupant(0, &[(1, 0.5), (3, 0.4), (9, 0.3)]));
         v.upsert(occupant(1, &[(1, 0.7), (3, 0.6)]));
         let table = asha.rung_table(&v);
-        assert_eq!(table.rungs.len(), 3);
-        assert_eq!(table.rungs[0].values, [0.5, 0.7]);
-        assert_eq!(table.rungs[2].values, [0.3]);
+        let [first, _, third] = table.rungs.as_slice() else {
+            panic!("expected three rungs");
+        };
+        assert_eq!(first.values, [0.5, 0.7]);
+        assert_eq!(third.values, [0.3]);
     }
 
     // ---- end to end through the real study loop ---------------------------

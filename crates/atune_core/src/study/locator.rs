@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 use crate::storage::{Storage, StudyCatalog, StudyCreateOutcome, StudyLoadOutcome, StudySummary};
 use crate::study::StudyConfig;
 use core::fmt;
+use core::fmt::{Debug, Formatter};
 
 /// Resolves study identity through a storage backend's optional catalog.
 ///
@@ -21,8 +22,8 @@ pub struct StudyLocator<'storage> {
     storage: &'storage dyn Storage,
 }
 
-impl fmt::Debug for StudyLocator<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for StudyLocator<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("StudyLocator").finish_non_exhaustive()
     }
 }

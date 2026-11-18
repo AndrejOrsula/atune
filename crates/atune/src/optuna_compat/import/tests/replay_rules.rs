@@ -185,7 +185,7 @@ fn n103_an_intermediate_value_after_a_finish_is_ignored() {
     assert_eq!(report.trials, 1);
     let trial = storage.get_trial(TrialId::new(0)).unwrap();
     assert_eq!(trial.state, TrialState::Pruned);
-    assert_eq!(trial.intermediates, vec![(0, vec![0.5])]);
+    assert_eq!(trial.intermediates, vec![Intermediate { step: 0, values: vec![0.5] }]);
 }
 
 #[test]
@@ -213,7 +213,7 @@ fn n103_params_and_attrs_after_a_finish_are_ignored() {
     assert!(trial.user_attrs.is_empty(), "{:?}", trial.user_attrs);
     assert!(
         storage
-            .get_state(pareto::constraint_scope(
+            .get_state(&pareto::constraint_scope(
                 StudyId::new(0),
                 TrialId::new(0),
             ))
@@ -281,7 +281,7 @@ fn import_two_settings(
     holder: &str,
     new: &str,
     internal: f64,
-) -> Result<(MemStorage, super::ImportReport)> {
+) -> Result<(MemStorage, ImportReport)> {
     let mut text = String::from(r#"{"op_code":0,"study_name":"s","directions":[1]}"#);
     text.push('\n');
     for (trial, distribution) in [holder, new].into_iter().enumerate() {

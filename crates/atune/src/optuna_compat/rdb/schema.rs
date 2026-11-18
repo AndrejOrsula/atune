@@ -4,6 +4,7 @@ use atune_core::error::Result;
 use rusqlite::params;
 
 use super::writer;
+use rusqlite::Transaction;
 
 /// Optuna 5.0.0's `version_info.schema_version` (read off its own output).
 const OPTUNA_SCHEMA_VERSION: i64 = 12;
@@ -136,7 +137,7 @@ CREATE INDEX ix_trials_study_id ON trials (study_id);
 "#;
 
 /// Creates the schema in `tx` and stamps the versions Optuna reads back.
-pub(super) fn create(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+pub(super) fn create(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(SCHEMA)
         .map_err(|err| writer::sql("creating the schema", &err))?;
 

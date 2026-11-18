@@ -30,8 +30,7 @@ use crate::storage::{
     TrialLifecycleStorage,
 };
 use crate::study::{Study, StudyConfig, StudyView};
-use crate::telemetry::OperationId;
-use crate::telemetry::tests::capture_metrics;
+use crate::telemetry::{OperationId, tests};
 use crate::test_support::TempDir;
 use crate::trial::{FrozenTrial, TrialMeta, TrialTemplate};
 use std::cell::Cell;
@@ -302,7 +301,7 @@ fn phases(storage: &JournalStorage, keys: &[OutboxKey]) -> Vec<OutboxPhase> {
 }
 
 /// What the durable state of the seam at `scope` says its callback saw.
-fn witnessed(storage: &JournalStorage, scope: Scope) -> Seen {
+fn witnessed(storage: &JournalStorage, scope: &Scope) -> Seen {
     storage
         .get_state(scope)
         .expect("state read")
@@ -314,7 +313,7 @@ fn witnessed(storage: &JournalStorage, scope: Scope) -> Seen {
 /// The outcome and value of every outbox-lag measurement `drain` records,
 /// in order.
 fn lags(drain: impl FnOnce()) -> Vec<(String, String)> {
-    capture_metrics(drain)
+    tests::capture_metrics(drain)
         .iter()
         .filter(|event| event.values.first().map(String::as_str) == Some("outbox_lag"))
         .map(|event| (event.values[1].clone(), event.values[2].clone()))
@@ -349,8 +348,8 @@ fn draining_a_backlog_publishes_once_per_group_not_per_phase() {
     // counted them.
     assert_eq!(lagged, lag_rows("ok", 5, BACKLOG));
     let seen = seen_with(0..8, BACKLOG);
-    assert_eq!(witnessed(&storage, Scope::Sampler(study.id())), seen);
-    assert_eq!(witnessed(&storage, Scope::Scheduler(study.id())), seen);
+    assert_eq!(witnessed(&storage, &Scope::Sampler(study.id())), seen);
+    assert_eq!(witnessed(&storage, &Scope::Scheduler(study.id())), seen);
     // Claim acquisition, one group, claim release.
     assert_eq!(
         published, 3,
@@ -366,7 +365,7 @@ fn a_backlog_past_one_group_publishes_one_more_group() {
     study.recover_finalizations().expect("drain the backlog");
     assert_eq!(take_carried(), 4, "acquisition, two groups, release");
     assert_eq!(phases(&storage, &keys), vec![OutboxPhase::Done; 65]);
-    let seen = witnessed(&storage, Scope::Sampler(study.id()));
+    let seen = witnessed(&storage, &Scope::Sampler(study.id()));
     assert_eq!(
         seen.iter().map(|(number, _)| *number).collect::<Vec<_>>(),
         (0..65).collect::<Vec<u64>>()
@@ -387,8 +386,8 @@ fn a_record_with_effects_ends_its_group_before_the_next_callbacks() {
     assert_eq!(take_carried(), 6);
     assert_eq!(phases(&storage, &keys), vec![OutboxPhase::Done; 3]);
     let seen = [seen_with(0..2, 3), seen_with([2], 4)].concat();
-    assert_eq!(witnessed(&storage, Scope::Sampler(study.id())), seen);
-    assert_eq!(witnessed(&storage, Scope::Scheduler(study.id())), seen);
+    assert_eq!(witnessed(&storage, &Scope::Sampler(study.id())), seen);
+    assert_eq!(witnessed(&storage, &Scope::Scheduler(study.id())), seen);
 }
 
 /// A record whose replacement its limit refuses stays at `Effects` after
@@ -424,19 +423,19 @@ fn a_callback_failing_in_a_group_commits_what_ran_before_it() {
     ];
     assert_eq!(phases(&storage, &keys), expected);
     assert_eq!(
-        witnessed(&storage, Scope::Sampler(study.id())),
+        witnessed(&storage, &Scope::Sampler(study.id())),
         seen_with(0..2, 3)
     );
     assert_eq!(
-        witnessed(&storage, Scope::Scheduler(study.id())),
+        witnessed(&storage, &Scope::Scheduler(study.id())),
         seen_with([0], 3)
     );
 
     study.recover_finalizations().expect("resume the drain");
     assert_eq!(phases(&storage, &keys), vec![OutboxPhase::Done; 3]);
     let seen = seen_with(0..3, 3);
-    assert_eq!(witnessed(&storage, Scope::Sampler(study.id())), seen);
-    assert_eq!(witnessed(&storage, Scope::Scheduler(study.id())), seen);
+    assert_eq!(witnessed(&storage, &Scope::Sampler(study.id())), seen);
+    assert_eq!(witnessed(&storage, &Scope::Scheduler(study.id())), seen);
 }
 
 /// A record a previous drainer left past its callbacks, at `Scheduler` or
@@ -471,7 +470,7 @@ fn a_record_past_its_callbacks_finishes_without_running_them() {
     assert_eq!(take_carried(), 7);
     assert_eq!(
         storage
-            .get_state(Scope::Scheduler(study.id()))
+            .get_state(&Scope::Scheduler(study.id()))
             .expect("state read"),
         None,
         "no trial-end callback ran"
@@ -505,8 +504,8 @@ fn a_seam_failing_to_restore_its_baseline_leaves_the_handle_usable() {
         study.recover_finalizations().expect("resume the drain");
         assert_eq!(phases(&storage, &keys), vec![OutboxPhase::Done; 2]);
         let seen = seen_with(0..2, 2);
-        assert_eq!(witnessed(&storage, Scope::Sampler(study.id())), seen);
-        assert_eq!(witnessed(&storage, Scope::Scheduler(study.id())), seen);
+        assert_eq!(witnessed(&storage, &Scope::Sampler(study.id())), seen);
+        assert_eq!(witnessed(&storage, &Scope::Scheduler(study.id())), seen);
     }
 }
 
@@ -548,8 +547,8 @@ fn a_group_publishes_once_what_single_calls_publish_one_by_one() {
     let study = keys[0].trial_id();
     let study = grouped.get_trial(study).expect("trial").study;
     assert_eq!(
-        grouped.get_state(Scope::Sampler(study)).expect("state"),
-        single.get_state(Scope::Sampler(study)).expect("state"),
+        grouped.get_state(&Scope::Sampler(study)).expect("state"),
+        single.get_state(&Scope::Sampler(study)).expect("state"),
     );
 }
 
@@ -640,7 +639,7 @@ fn grouped_under(
     let logical = usize::try_from(super::test_support::logical_len(&path)).expect("bytes fit");
     let storage = JournalStorage::try_new_with_options(&path, limits(ops, logical))
         .expect("reopen with a cap");
-    let requests = keys
+    let requests: Vec<OutboxAdvanceRequest> = keys
         .iter()
         .zip(1..)
         .flat_map(|(key, state)| every_phase(*key, state))

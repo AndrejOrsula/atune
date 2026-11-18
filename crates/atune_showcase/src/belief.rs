@@ -15,7 +15,7 @@
 //!   mean, step size and covariance
 //!   ([`Controller::cmaes_distribution`]).
 
-use atune::gp::{Gp, MAX_TRAIN};
+use atune::gp::{Gp, MAX_TRAIN, Posterior};
 use atune::{Direction, ParamValue};
 
 use crate::controller::{Controller, SamplerChoice, SchedulerChoice, SearchDistribution};
@@ -175,7 +175,7 @@ impl Belief {
     /// the function's units.
     #[must_use]
     pub fn predict(&self, unit: [f64; 2]) -> Prediction {
-        let (mean, variance) = self.gp.posterior(&unit);
+        let Posterior { mean, variance } = self.gp.posterior(&unit);
         Prediction {
             mean,
             deviation: variance.max(0.0).sqrt(),

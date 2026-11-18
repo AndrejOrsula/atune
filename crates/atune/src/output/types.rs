@@ -4,7 +4,7 @@ use std::sync::Arc;
 use same_file::Handle;
 use tempfile::NamedTempFile;
 
-use super::access;
+use super::access::AccessMetadata;
 
 /// A complete, preflighted set of output destinations.
 ///
@@ -73,7 +73,7 @@ pub(super) enum DestinationState {
     Missing,
     Existing {
         identity: FileIdentity,
-        access: access::AccessMetadata,
+        access: AccessMetadata,
     },
 }
 

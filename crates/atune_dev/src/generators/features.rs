@@ -21,7 +21,8 @@ use crate::generated_doc::GeneratedDoc;
 use crate::{generated_doc, markdown};
 use std::fmt::Write as _;
 use std::fs;
-use toml_edit::{DocumentMut, Item, Table};
+use std::path::Path;
+use toml_edit::{DocumentMut, Item, RawString, Table};
 
 /// This generator's name, for fail-closed error messages.
 const GENERATOR: &str = "features";
@@ -56,7 +57,7 @@ impl GeneratedDoc for FeatureMatrix {
 /// Writes one crate's section.
 fn render_manifest(out: &mut String, manifest: &str) -> Result<()> {
     let source = fs::read_to_string(generated_doc::repo_root().join(manifest))
-        .map_err(|source| Error::io(manifest, source))?;
+        .map_err(|source| Error::io(Path::new(manifest), source))?;
     let document: DocumentMut = source.parse().map_err(|error| {
         Error::unclassifiable(GENERATOR, format!("{manifest} is not valid TOML: {error}"))
     })?;
@@ -259,7 +260,7 @@ fn description(features: &Table, feature: &str, manifest: &str) -> Result<String
     let prefix = features
         .key(feature)
         .and_then(|key| key.leaf_decor().prefix())
-        .and_then(toml_edit::RawString::as_str)
+        .and_then(RawString::as_str)
         .unwrap_or_default();
 
     let mut block: Vec<&str> = Vec::new();

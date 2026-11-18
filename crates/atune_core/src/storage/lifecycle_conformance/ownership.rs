@@ -36,7 +36,7 @@ pub fn check_budget_concurrency(new_storage: &dyn Fn() -> Box<dyn Storage>) {
             clippy::needless_collect,
             reason = "the collect starts every worker thread before the first join; iterating lazily would run them one at a time"
         )]
-        let handles = (0..WORKERS)
+        let handles: Vec<_> = (0..WORKERS)
             .map(|_| {
                 let storage = Arc::clone(&storage);
                 let barrier = Arc::clone(&barrier);
@@ -50,7 +50,7 @@ pub fn check_budget_concurrency(new_storage: &dyn Fn() -> Box<dyn Storage>) {
                         .expect("contended reservation")
                 })
             })
-            .collect::<Vec<_>>();
+            .collect();
         handles
             .into_iter()
             .map(|handle| handle.join().expect("reservation worker"))
@@ -58,15 +58,15 @@ pub fn check_budget_concurrency(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     };
 
     #[cfg(not(all(feature = "system", not(target_family = "wasm"))))]
-    let outcomes = (0..7)
+    let outcomes: Vec<_> = (0..7)
         .map(|_| {
             support::lifecycle(&*storage)
                 .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(7)))
                 .expect("reservation")
         })
-        .collect::<Vec<_>>();
+        .collect();
 
-    let mut numbers = outcomes
+    let mut numbers: Vec<_> = outcomes
         .iter()
         .filter_map(|outcome| match outcome {
             ReservationOutcome::Created(reservation) => Some(
@@ -78,7 +78,7 @@ pub fn check_budget_concurrency(new_storage: &dyn Fn() -> Box<dyn Storage>) {
             ),
             ReservationOutcome::Exhausted => None,
         })
-        .collect::<Vec<_>>();
+        .collect();
     numbers.sort_unstable();
     assert_eq!(
         numbers,
@@ -120,7 +120,7 @@ pub fn check_claim_and_heartbeat(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     let before = storage
         .sync(study, Cursor::BEGIN)
         .expect("sync before claim")
-        .1;
+        .cursor;
     let scope = checkpoint::checkpoint_scope(study, reservation.trial_id());
     let params = vec![ParamWrite {
         name: "lr".into(),
@@ -162,7 +162,7 @@ pub fn check_claim_and_heartbeat(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         "claim persists the supplied parameters"
     );
     assert_eq!(
-        storage.get_state(scope).expect("state read").unwrap().data,
+        storage.get_state(&scope).expect("state read").unwrap().data,
         serde_json::json!("p"),
         "claim persists the supplied checkpoint state"
     );
@@ -189,7 +189,10 @@ pub fn check_claim_and_heartbeat(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         1,
         "claim starts the heartbeat sequence at one"
     );
-    let (_, after) = storage.sync(study, before).expect("sync after claim");
+    let after = storage
+        .sync(study, before)
+        .expect("sync after claim")
+        .cursor;
     assert_eq!(after.get(), before.get() + 1, "claim emits one delta");
 }
 
@@ -237,7 +240,12 @@ pub fn check_batched_renewal(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         ])
         .expect("the batch as a whole succeeds");
 
-    assert_eq!(results.len(), 5, "one answer per request");
+    let [_, stale, _, _, paused_result] = results.as_slice() else {
+        panic!(
+            "one answer per request (expected length 5, got {})",
+            results.len()
+        );
+    };
     let renewed = |index: usize| {
         results[index]
             .as_ref()
@@ -263,9 +271,9 @@ pub fn check_batched_renewal(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         (Some(32), 3),
         "a repeated trial renews again after its first request"
     );
-    assert!(matches!(results[1], Err(Error::LeaseLost)), "a stale epoch");
+    assert!(matches!(stale, Err(Error::LeaseLost)), "a stale epoch");
     assert!(
-        matches!(results[4], Err(Error::LeaseLost)),
+        matches!(paused_result, Err(Error::LeaseLost)),
         "a paused owner"
     );
     for (index, token) in [(3, live), (2, other)] {
@@ -333,10 +341,15 @@ pub fn check_raw_mutators_reject_lifecycle_records(new_storage: &dyn Fn() -> Box
     let study = support::make_study(&*storage, "lifecycle-raw", &[Direction::Minimize]);
     let reservation = support::make_reservation(&*storage, study, Some(1));
     let trial = reservation.trial_id();
-    let distribution = Distribution::try_new_with_float(0.0, 1.0).expect("distribution");
-    let (_, cursor) = storage
+    let param = ParamWrite {
+        name: "x".into(),
+        distribution: Distribution::try_new_with_float(0.0, 1.0).expect("distribution"),
+        value: ParamValue::F64(0.5),
+    };
+    let cursor = storage
         .sync(study, Cursor::BEGIN)
-        .expect("raw bypass cursor");
+        .expect("raw bypass cursor")
+        .cursor;
     let before = storage.get_trial(trial).expect("raw bypass baseline");
 
     assert!(
@@ -348,7 +361,7 @@ pub fn check_raw_mutators_reject_lifecycle_records(new_storage: &dyn Fn() -> Box
     );
     assert!(
         matches!(
-            storage.write_params(trial, &[("x".into(), distribution, ParamValue::F64(0.5))],),
+            storage.write_params(trial, &[param]),
             Err(Error::Unsupported(_))
         ),
         "raw parameter writes cannot bypass lease ownership"
@@ -409,19 +422,19 @@ pub fn check_raw_mutators_reject_lifecycle_records(new_storage: &dyn Fn() -> Box
     );
     assert!(
         storage
-            .get_state(Scope::Trial(trial))
+            .get_state(&Scope::Trial(trial))
             .expect("raw state read")
             .is_none(),
         "raw mutation cannot create trial state"
     );
-    let (deltas, after) = storage.sync(study, cursor).expect("raw sync");
+    let page = storage.sync(study, cursor).expect("raw sync");
     assert_eq!(
-        deltas,
+        page.deltas,
         [] as [TrialDelta; 0],
         "rejected raw mutations emit no deltas"
     );
     assert_eq!(
-        after, cursor,
+        page.cursor, cursor,
         "rejected raw mutations do not advance the cursor"
     );
 }
@@ -535,9 +548,10 @@ pub fn check_stale_token_rejection(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         second.epoch() > first.epoch(),
         "reclaim fences the previous ownership epoch"
     );
-    let (_, before_state_cursor) = storage
+    let before_state_cursor = storage
         .sync(study, Cursor::BEGIN)
-        .expect("before state cursor");
+        .expect("before state cursor")
+        .cursor;
     let trial_scope = Scope::Trial(reservation.trial_id());
     let live_fan = StateBlob::new(
         seed_protocol::FAN_BLOB_KIND,
@@ -575,9 +589,10 @@ pub fn check_stale_token_rejection(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         ),
         "lifecycle identity attributes are immutable"
     );
-    let (state_deltas, _) = storage
+    let state_deltas = storage
         .sync(study, before_state_cursor)
-        .expect("state mutation delta");
+        .expect("state mutation delta")
+        .deltas;
     assert_eq!(
         state_deltas.len(),
         1,
@@ -658,35 +673,35 @@ pub fn check_stale_token_rejection(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     }
     assert_eq!(
         storage
-            .get_state(trial_scope)
+            .get_state(&trial_scope)
             .expect("fan state after stale writes"),
         Some(live_fan),
         "a stale epoch cannot replace the durable fan"
     );
     assert!(
         storage
-            .get_state(checkpoint::checkpoint_scope(study, reservation.trial_id(),))
+            .get_state(&checkpoint::checkpoint_scope(study, reservation.trial_id()))
             .expect("checkpoint after stale write")
             .is_none(),
         "stale writes cannot create checkpoint state"
     );
     assert!(
         storage
-            .get_state(storage::replacement_scope(study, reservation.trial_id(),))
+            .get_state(&storage::replacement_scope(study, reservation.trial_id()))
             .expect("replacement after stale write")
             .is_none(),
         "stale writes cannot create replacement state"
     );
     assert!(
         storage
-            .get_state(Scope::Sampler(study))
+            .get_state(&Scope::Sampler(study))
             .expect("sampler state")
             .is_none(),
         "stale writes cannot create sampler state"
     );
     assert!(
         storage
-            .get_state(Scope::Scheduler(study))
+            .get_state(&Scope::Scheduler(study))
             .expect("scheduler state")
             .is_none(),
         "stale writes cannot create scheduler state"
@@ -778,7 +793,7 @@ pub fn check_constraint_arity(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         ))
         .expect("first exact-arity constraint write");
     assert_eq!(
-        storage.get_state(first_scope.clone()).expect("first state"),
+        storage.get_state(&first_scope).expect("first state"),
         Some(first_blob),
         "constraint writes persist their canonical blob"
     );
@@ -820,7 +835,7 @@ pub fn check_constraint_arity(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     );
     assert!(
         storage
-            .get_state(second_scope)
+            .get_state(&second_scope)
             .expect("rejected state read")
             .is_none(),
         "arity rejection must not partially write trial state"
@@ -907,7 +922,7 @@ pub fn check_pause_with_state_atomicity(new_storage: &dyn Fn() -> Box<dyn Storag
     );
     assert_eq!(
         storage
-            .get_state(Scope::Sampler(study))
+            .get_state(&Scope::Sampler(study))
             .expect("sampler state")
             .expect("sampler blob"),
         sampler,
@@ -915,7 +930,7 @@ pub fn check_pause_with_state_atomicity(new_storage: &dyn Fn() -> Box<dyn Storag
     );
     assert_eq!(
         storage
-            .get_state(Scope::Scheduler(study))
+            .get_state(&Scope::Scheduler(study))
             .expect("scheduler state")
             .expect("scheduler blob"),
         scheduler,
@@ -954,14 +969,14 @@ pub fn check_pause_with_state_atomicity(new_storage: &dyn Fn() -> Box<dyn Storag
     );
     assert_eq!(
         storage
-            .get_state(Scope::Sampler(study))
+            .get_state(&Scope::Sampler(study))
             .expect("stale sampler read"),
         Some(sampler),
         "rejected stale pause preserves sampler state"
     );
     assert_eq!(
         storage
-            .get_state(Scope::Scheduler(study))
+            .get_state(&Scope::Scheduler(study))
             .expect("stale scheduler read"),
         Some(scheduler),
         "rejected stale pause preserves scheduler state"

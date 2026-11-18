@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::id::StudyId;
 use crate::storage::outbox::{OutboxKey, OutboxRecord};
 use core::fmt;
+use core::fmt::{Debug, Formatter};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -259,8 +260,8 @@ pub(crate) struct BorrowedOutboxRecord<'record> {
     pub(crate) record: &'record OutboxRecord,
 }
 
-impl fmt::Debug for BorrowedOutboxRecord<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for BorrowedOutboxRecord<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("BorrowedOutboxRecord")
             .field("terminal_seq", &self.terminal_seq)
             .field("key", &self.key)
@@ -351,7 +352,7 @@ fn materialize_page(
     let mut candidates = selected.into_iter();
     for _ in 0..request.max_records() {
         let Some((position, record)) = candidates.next() else {
-            return Ok(OutboxPage::new(items, None, horizon, false));
+            return Ok(OutboxPage::new(items, None, horizon, /* more */ false));
         };
         let encoded = match encoded_len_limited(record, request.max_bytes())? {
             EncodedLength::Fits(bytes) => bytes,
@@ -373,7 +374,7 @@ fn materialize_page(
                     cursor.0,
                     cursor.1,
                 ));
-                return Ok(OutboxPage::new(items, next, horizon, true));
+                return Ok(OutboxPage::new(items, next, horizon, /* more */ true));
             }
         };
         if encoded > request.max_bytes() - encoded_bytes {
@@ -391,7 +392,7 @@ fn materialize_page(
                 cursor.0,
                 cursor.1,
             ));
-            return Ok(OutboxPage::new(items, next, horizon, true));
+            return Ok(OutboxPage::new(items, next, horizon, /* more */ true));
         }
         encoded_bytes = encoded_bytes
             .checked_add(encoded)
@@ -411,9 +412,9 @@ fn materialize_page(
     };
     let next = Some(OutboxCursor::new(request.study(), horizon, last.0, last.1));
     if candidates.next().is_some() {
-        Ok(OutboxPage::new(items, next, horizon, true))
+        Ok(OutboxPage::new(items, next, horizon, /* more */ true))
     } else {
-        Ok(OutboxPage::new(items, None, horizon, false))
+        Ok(OutboxPage::new(items, None, horizon, /* more */ false))
     }
 }
 
@@ -536,7 +537,7 @@ mod tests {
     #[test]
     fn bounded_selector_visits_each_candidate_once_and_sorts_a_reverse_input() {
         let study = StudyId::new(1);
-        let records = (1..=16_u64)
+        let records: Vec<_> = (1..=16_u64)
             .map(|position| {
                 let key = OutboxKey::new(TrialId::new(position), WorkerId::new(1), 1);
                 OutboxRecord {
@@ -547,7 +548,7 @@ mod tests {
                     completed_effects: Vec::new(),
                 }
             })
-            .collect::<Vec<_>>();
+            .collect();
         let visits = Cell::new(0_usize);
         let candidates = records.iter().rev().map(|record| {
             visits.set(visits.get() + 1);

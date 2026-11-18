@@ -22,7 +22,7 @@ impl ParamSpec {
     /// [`Error::InvalidSpace`] if the name is empty or the distribution is
     /// malformed.
     pub fn try_new(name: impl Into<String>, distribution: Distribution) -> Result<Self> {
-        let name = name.into();
+        let name: String = name.into();
         if name.is_empty() {
             return Err(Error::InvalidSpace(
                 "a parameter name cannot be empty".into(),

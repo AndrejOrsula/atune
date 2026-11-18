@@ -3,10 +3,10 @@
 use crate::objective::TrialCtx;
 use crate::study::{Budget, Study, StudyConfig};
 use crate::telemetry::tests;
-use std::fmt;
+use std::fmt::Debug;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Record};
-use tracing::{span, subscriber};
+use tracing::{Subscriber, span, subscriber};
 
 /// A whole optimize run emits the lifecycle measurements, with honest outcomes.
 ///
@@ -30,7 +30,7 @@ fn an_optimize_run_records_its_claim_and_outbox_measurements() {
     }
 
     impl Visit for Row {
-        fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
+        fn record_debug(&mut self, _field: &Field, _value: &dyn Debug) {}
 
         fn record_str(&mut self, field: &Field, value: &str) {
             match field.name() {
@@ -41,7 +41,7 @@ fn an_optimize_run_records_its_claim_and_outbox_measurements() {
         }
     }
 
-    impl tracing::Subscriber for Seen {
+    impl Subscriber for Seen {
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
             metadata.target() == METRICS_TARGET
         }

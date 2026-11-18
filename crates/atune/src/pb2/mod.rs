@@ -102,11 +102,13 @@
 //! # Ok::<(), atune_core::Error>(())
 //! ```
 
+mod feasibility;
 pub mod gp;
 pub mod inrun;
 pub mod ipbt;
 pub mod kernel;
 
+pub use feasibility::Feasibility;
 pub use gp::TvGp;
 pub use inrun::{Exploit, Explore, InRunPopulation, InRunPopulationBuilder, LineageEntry};
 pub use ipbt::{Action, Best, Ipbt, IpbtBuilder, Round};
@@ -117,3 +119,12 @@ pub use scheduler::{
     DEFAULT_BOTTOM_FRACTION, DEFAULT_CANDIDATES, DEFAULT_REFINEMENT_ROUNDS, DEFAULT_TOP_FRACTION,
     MAX_CANDIDATES, MAX_OBSERVATIONS, MIN_OBSERVATIONS, Pb2,
 };
+
+/// `theta` with the start-fitness coordinate appended, if any.
+fn with_start(theta: &[f64], start: Option<f64>) -> Vec<f64> {
+    let mut input = theta.to_vec();
+    if let Some(start) = start {
+        input.push(start);
+    }
+    input
+}

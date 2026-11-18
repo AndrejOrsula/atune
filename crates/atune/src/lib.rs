@@ -496,17 +496,18 @@ pub mod storage {
         AbandonRequest, AtomicImportStorage, ClaimRequest, ClaimTarget, Cursor,
         DEFAULT_OUTBOX_PAGE_MAX_BYTES, DEFAULT_OUTBOX_PAGE_MAX_RECORDS, FailStaleRequest,
         FailedOver, FailoverPolicy, FencedMutation, FencedMutationRequest,
-        FinalizationAcquireRequest, FinalizationAdvanceRequest, FinalizationIntent,
-        FinalizationObservation, FinalizationPhase, FinalizationToken, FinalizedStateRequest,
-        ImportBatch, ImportBatchResult, ImportOutcome, ImportStudy, ImportTrial,
-        ImportTrialOutcome, LeaseObservation, MemStorage, OutboxAdvanceRequest, OutboxCursor,
-        OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey, OutboxKey,
-        OutboxPage, OutboxPageItem, OutboxPageRequest, OutboxPhase, OutboxRecord, ParamWrite,
-        RenewRequest, ReplacementOutcome, ReplacementRestart, ReplacementSpec, ReservationOutcome,
-        ReserveAndCreateRequest, ReserveOutcome, Scope, SnapshotConsistency, SnapshotRequest,
-        StateBlob, Storage, StorageSnapshot, StudyCatalog, StudyCreateOutcome, StudyLoadOutcome,
-        StudySummary, TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
-        TrialReservation, append_terminal_trial, apply_import_batch, fail_over_stale, finalization,
+        FinalizationAcquireRequest, FinalizationAdvanceRequest, FinalizationHold,
+        FinalizationIntent, FinalizationObservation, FinalizationPhase, FinalizationToken,
+        FinalizedStateRequest, ImportBatch, ImportBatchResult, ImportOutcome, ImportStudy,
+        ImportTrial, ImportTrialOutcome, LeaseObservation, MemStorage, OutboxAdvanceRequest,
+        OutboxCursor, OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey,
+        OutboxKey, OutboxPage, OutboxPageItem, OutboxPageRequest, OutboxPhase, OutboxRecord,
+        ParamWrite, RenewRequest, ReplacementOutcome, ReplacementRestart, ReplacementSpec,
+        ReservationOutcome, ReserveAndCreateRequest, ReserveOutcome, Scope, SnapshotConsistency,
+        SnapshotRequest, StateBlob, Storage, StorageSnapshot, StudyCatalog, StudyCreateOutcome,
+        StudyLoadOutcome, StudySummary, SyncPage, TerminalOutcome, TerminalRequest,
+        TrialLifecycleStorage, TrialOwnerToken, TrialReservation, append_terminal_trial,
+        apply_import_batch, fail_over_stale, finalization,
     };
     /// The flagship single-file, resume-by-replay backend (needs `system`).
     #[cfg(feature = "system")]
@@ -543,7 +544,8 @@ pub mod exec {
 /// [`Study::trial_checkpoints`](study::Study::trial_checkpoints).
 pub mod checkpoint {
     pub use atune_core::checkpoint::{
-        CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION, TrialCheckpoints, checkpoint_scope,
+        CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION, CheckpointRef, TrialCheckpoints,
+        checkpoint_scope,
     };
 }
 
@@ -564,7 +566,7 @@ pub mod study {
 /// The trial life cycle, its snapshots and its deltas.
 pub mod trial {
     pub use atune_core::trial::{
-        FrozenTrial, TrialDelta, TrialMeta, TrialRecord, TrialState, TrialTemplate,
+        FrozenTrial, Intermediate, TrialDelta, TrialMeta, TrialRecord, TrialState, TrialTemplate,
     };
 }
 

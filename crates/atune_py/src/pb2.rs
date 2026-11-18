@@ -1,8 +1,10 @@
 //! Storage-free population controllers; learner state stays with the Python host.
 
-use atune_facade::pb2::{self, Action, Best, Explore};
+use atune_facade::pb2::{self, Action, Best, Explore, Feasibility};
 use atune_facade::space::Assignment;
-use pyo3::prelude::*;
+use pyo3::prelude::{
+    Bound, PyAnyMethods, PyDictMethods, PyErr, PyResult, Python, pyclass, pymethods,
+};
 use pyo3::types::{PyBytes, PyDict};
 
 use crate::errors::{self, AtuneError};
@@ -139,7 +141,12 @@ impl InRunPopulation {
         feasible: bool,
     ) -> PyResult<()> {
         self.inner
-            .report(member, progress, fitness, feasible)
+            .report(
+                member,
+                progress,
+                fitness,
+                Feasibility::from_feasible(feasible),
+            )
             .map_err(errors::err_to_py)
     }
 
@@ -290,7 +297,7 @@ impl Ipbt {
     #[pyo3(signature = (slot, fitness, feasible=true))]
     fn report(&mut self, slot: usize, fitness: f64, feasible: bool) -> PyResult<()> {
         self.inner
-            .report(slot, fitness, feasible)
+            .report(slot, fitness, Feasibility::from_feasible(feasible))
             .map_err(errors::err_to_py)
     }
 

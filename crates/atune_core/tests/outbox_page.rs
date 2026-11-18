@@ -72,35 +72,34 @@ fn page(storage: &MemStorage, request: OutboxPageRequest) -> OutboxPage {
 fn pages_use_terminal_sequence_order_and_fold_with_a_stateless_cursor() {
     let storage = MemStorage::new();
     let study = study(&storage, "outbox-page-order");
-    let reservations = (0..3)
-        .map(|_| reservation(&storage, study))
-        .collect::<Vec<_>>();
-    let tokens = reservations
+    let reservations: Vec<_> = (0..3).map(|_| reservation(&storage, study)).collect();
+    let tokens: Vec<_> = reservations
         .into_iter()
         .enumerate()
         .map(|(worker, reservation)| claim(&storage, reservation, worker as u64))
-        .collect::<Vec<_>>();
+        .collect();
 
     // Terminal sequence order intentionally differs from storage-global trial
     // id order: the last trial finishes first.
-    let mut expected = tokens
+    let mut expected: Vec<_> = tokens
         .into_iter()
         .rev()
         .map(|token| terminal(&storage, token, token.trial_id().get() as f64))
-        .collect::<Vec<_>>();
+        .collect();
     let first = page(
         &storage,
         OutboxPageRequest::new(study, 1, DEFAULT_OUTBOX_PAGE_MAX_BYTES),
     );
-    assert_eq!(first.items.len(), 1);
+    let [first_item] = first.items.as_slice() else {
+        panic!(
+            "expected `first.items` to have length 1, got {}",
+            first.items.len()
+        );
+    };
     assert!(first.more);
-    assert_eq!(first.items[0].record.key, expected[0]);
+    assert_eq!(first_item.record.key, expected[0]);
 
-    let mut seen = first
-        .items
-        .iter()
-        .map(|item| item.record.clone())
-        .collect::<Vec<_>>();
+    let mut seen: Vec<_> = first.items.iter().map(|item| item.record.clone()).collect();
     let mut cursor = first.next;
     while let Some(next) = cursor {
         let next_page = page(
@@ -276,14 +275,14 @@ fn oversized_candidate_after_admitted_items_returns_progress_cursor() {
         1.0,
     );
 
-    let fixed = (0..2_000_u32)
+    let fixed: Assignment = (0..2_000_u32)
         .map(|index| {
             (
                 format!("parameter-{index}"),
                 ParamValue::I64(i64::from(index)),
             )
         })
-        .collect::<Assignment>();
+        .collect();
     let large_intent =
         FinalizationIntent::new().with_effect(OutboxEffectIntent::new_with_replacement(
             1,

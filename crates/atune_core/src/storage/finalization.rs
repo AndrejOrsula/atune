@@ -84,6 +84,24 @@ impl FinalizationToken {
     }
 }
 
+/// Whether a study's finalization claim is held, for
+/// [`FinalizationObservation::new`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FinalizationHold {
+    /// A finalizer holds the claim.
+    Held,
+    /// No finalizer holds the claim.
+    Vacant,
+}
+
+impl FinalizationHold {
+    /// [`Held`](Self::Held) when `held`, else [`Vacant`](Self::Vacant).
+    #[must_use]
+    pub const fn from_held(held: bool) -> Self {
+        if held { Self::Held } else { Self::Vacant }
+    }
+}
+
 /// A read-only snapshot of one study's finalization claim.
 ///
 /// `held == false` is a vacant claim.  A nonzero fence still means the
@@ -101,12 +119,17 @@ impl FinalizationObservation {
     /// Constructs an observation from durable claim fields.
     #[doc(hidden)]
     #[must_use]
-    pub const fn new(study: StudyId, fence: u64, heartbeat_seq: u64, held: bool) -> Self {
+    pub const fn new(
+        study: StudyId,
+        fence: u64,
+        heartbeat_seq: u64,
+        hold: FinalizationHold,
+    ) -> Self {
         Self {
             study,
             fence,
             heartbeat_seq,
-            held,
+            held: matches!(hold, FinalizationHold::Held),
         }
     }
 
@@ -264,7 +287,12 @@ impl FinalizationState {
     }
 
     fn observation(self, study: StudyId) -> FinalizationObservation {
-        FinalizationObservation::new(study, self.fence, self.heartbeat_seq, self.held)
+        FinalizationObservation::new(
+            study,
+            self.fence,
+            self.heartbeat_seq,
+            FinalizationHold::from_held(self.held),
+        )
     }
 
     fn blob(self) -> StateBlob {
@@ -557,10 +585,31 @@ mod tests {
     }
 
     #[test]
+    fn observation_serde_keeps_held_as_a_bool() {
+        let held = FinalizationObservation::new(study(), 3, 5, FinalizationHold::Held);
+        let vacant = FinalizationObservation::new(study(), 3, 4, FinalizationHold::Vacant);
+        assert!(held.held(), "a held claim reports held");
+        assert!(!vacant.held(), "a vacant claim reports not held");
+        let golden = r#"{"study":7,"fence":3,"heartbeat_seq":5,"held":true}"#;
+        assert_eq!(serde_json::to_string(&held).unwrap(), golden);
+        assert_eq!(
+            serde_json::from_str::<FinalizationObservation>(golden).unwrap(),
+            held
+        );
+        assert_eq!(
+            serde_json::to_string(&vacant).unwrap(),
+            r#"{"study":7,"fence":3,"heartbeat_seq":4,"held":false}"#
+        );
+    }
+
+    #[test]
     fn absent_state_is_vacant_and_first_acquire_activates() {
         let study = study();
         let vacant = read_finalization_observation(study, None).expect("vacant observation");
-        assert_eq!(vacant, FinalizationObservation::new(study, 0, 0, false));
+        assert_eq!(
+            vacant,
+            FinalizationObservation::new(study, 0, 0, FinalizationHold::Vacant)
+        );
         let (blob, token) = plan_finalization_acquire(None, FinalizationAcquireRequest::new(study))
             .expect("first acquire");
         assert_eq!(token, FinalizationToken::new(study, 1));
@@ -623,14 +672,14 @@ mod tests {
         assert!(
             validate_finalization_observation(
                 current,
-                FinalizationObservation::new(study, 3, 5, true)
+                FinalizationObservation::new(study, 3, 5, FinalizationHold::Held)
             )
             .is_err()
         );
         assert!(
             validate_finalization_observation(
                 current,
-                FinalizationObservation::new(study, 3, 4, false)
+                FinalizationObservation::new(study, 3, 4, FinalizationHold::Vacant)
             )
             .is_err()
         );
@@ -642,11 +691,14 @@ mod tests {
         let (held, token) =
             plan_finalization_acquire(None, FinalizationAcquireRequest::new(study)).unwrap();
         let (renewed, observation) = plan_finalization_renew(Some(&held), token).unwrap();
-        assert_eq!(observation, FinalizationObservation::new(study, 1, 1, true));
+        assert_eq!(
+            observation,
+            FinalizationObservation::new(study, 1, 1, FinalizationHold::Held)
+        );
         let (released, ()) = plan_finalization_release(Some(&renewed), token).unwrap();
         assert_eq!(
             read_finalization_observation(study, Some(&released)).unwrap(),
-            FinalizationObservation::new(study, 1, 1, false)
+            FinalizationObservation::new(study, 1, 1, FinalizationHold::Vacant)
         );
         assert!(
             validate_guarded_access(
@@ -708,7 +760,7 @@ mod tests {
         let observed = read_finalization_observation(study, Some(&decoded)).unwrap();
         assert_eq!(
             observed,
-            FinalizationObservation::new(study, token.fence(), 0, true)
+            FinalizationObservation::new(study, token.fence(), 0, FinalizationHold::Held)
         );
         let request = FinalizationAcquireRequest::new(study).with_stale_observation(observed);
         let round_trip: FinalizationAcquireRequest =

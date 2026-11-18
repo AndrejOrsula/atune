@@ -41,7 +41,7 @@ use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialState};
 use rand::RngExt;
 
-use atune::importance;
+use atune::importance::{self, ParamImportance};
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::seed;
 
@@ -79,13 +79,13 @@ fn view_of(trials: Vec<FrozenTrial>) -> StudyView {
 }
 
 /// The top-ranked parameter name of a ranking.
-fn top(ranking: &[(String, f64)]) -> &str {
-    ranking.first().map(|(name, _)| name.as_str()).unwrap()
+fn top(ranking: &[ParamImportance]) -> &str {
+    ranking.first().map(|entry| entry.name.as_str()).unwrap()
 }
 
 /// Prints both importance vectors side by side, so the value divergence between
 /// the two estimators is on the record even though only the ranking is asserted.
-fn report(case: &str, ped: &[(String, f64)], forest: &[(String, f64)]) {
+fn report(case: &str, ped: &[ParamImportance], forest: &[ParamImportance]) {
     eprintln!("[{case}] PED-ANOVA : {ped:?}");
     eprintln!("[{case}] fANOVA    : {forest:?}");
 }
@@ -96,14 +96,14 @@ fn report(case: &str, ped: &[(String, f64)], forest: &[(String, f64)]) {
 /// first and its importance is at least `5×` the runner-up's. The `5×` margin is
 /// far below both estimators' measured gaps (PED-ANOVA ~300×, forest ~115× in
 /// the numeric case), so it is a robust dominance claim, not a tuned threshold.
-fn assert_dominant(kind: &str, ranking: &[(String, f64)], expected: &str) {
+fn assert_dominant(kind: &str, ranking: &[ParamImportance], expected: &str) {
     assert_eq!(
         top(ranking),
         expected,
         "{kind}: `{expected}` must rank first"
     );
     assert!(
-        ranking[0].1 >= 5.0 * ranking[1].1,
+        ranking[0].importance >= 5.0 * ranking[1].importance,
         "{kind}: `{expected}` must dominate (got {ranking:?})"
     );
 }
@@ -147,7 +147,7 @@ fn fanova_and_ped_anova_agree_the_dominant_numeric_ranks_first() {
     // Both estimators rank the dominant parameter first and decisively...
     assert_dominant("PED-ANOVA", &ped, "x1");
     assert_dominant("forest-fANOVA", &forest, "x1");
-    // ...and agree on it — the ranking-agreement claim.
+    // ...and agree on it, as required by the ranking-agreement check.
     assert_eq!(
         top(&ped),
         top(&forest),

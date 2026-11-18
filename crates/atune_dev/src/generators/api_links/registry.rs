@@ -4,6 +4,8 @@ use crate::error::{Error, Result};
 use crate::generated_doc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::path::Path;
+use toml_edit::DocumentMut;
 
 /// The workspace's crate directory, one manifest per subdirectory.
 const CRATES_DIR: &str = "crates";
@@ -15,13 +17,24 @@ const CRATES_DIR: &str = "crates";
 /// when this generator was written: it named four `publish = false` crates, and
 /// there were six.
 pub(super) fn workspace_crates() -> Result<BTreeMap<String, bool>> {
+    let mut crates = BTreeMap::new();
+    for child in crate_directories()? {
+        let (name, published) = read_crate_manifest(&child)?;
+        crates.insert(name, published);
+    }
+    Ok(crates)
+}
+
+/// The sorted subdirectories of the workspace crate directory.
+fn crate_directories() -> Result<Vec<String>> {
     let directory = generated_doc::repo_root().join(CRATES_DIR);
     let mut directories: Vec<String> = Vec::new();
-    for entry in fs::read_dir(&directory).map_err(|io| Error::io(CRATES_DIR, io))? {
-        let entry = entry.map_err(|io| Error::io(CRATES_DIR, io))?;
+    let entries = fs::read_dir(&directory).map_err(|io| Error::io(Path::new(CRATES_DIR), io))?;
+    for entry in entries {
+        let entry = entry.map_err(|io| Error::io(Path::new(CRATES_DIR), io))?;
         if entry
             .file_type()
-            .map_err(|io| Error::io(CRATES_DIR, io))?
+            .map_err(|io| Error::io(Path::new(CRATES_DIR), io))?
             .is_dir()
         {
             directories.push(entry.file_name().to_string_lossy().into_owned());
@@ -30,36 +43,36 @@ pub(super) fn workspace_crates() -> Result<BTreeMap<String, bool>> {
     // `read_dir` yields in filesystem order, which is neither sorted nor stable
     // across machines, and `--mode check` is a byte comparison.
     directories.sort();
+    Ok(directories)
+}
 
-    let mut crates = BTreeMap::new();
-    for child in directories {
-        let manifest = format!("{CRATES_DIR}/{child}/Cargo.toml");
-        let text = fs::read_to_string(generated_doc::repo_root().join(&manifest))
-            .map_err(|io| Error::io(&manifest, io))?;
-        let document: toml_edit::DocumentMut = text.parse().map_err(|error| {
-            super::unclassifiable(format!("{manifest} is not valid TOML: {error}"))
-        })?;
-        let package = document
-            .get("package")
-            .and_then(toml_edit::Item::as_table_like)
-            .ok_or_else(|| super::unclassifiable(format!("{manifest} has no `[package]` table")))?;
-        let name = package
-            .get("name")
-            .and_then(|item| item.as_str())
-            .ok_or_else(|| super::unclassifiable(format!("{manifest} has no `package.name`")))?
-            .to_owned();
-        let published = match package.get("publish") {
-            None => true,
-            Some(item) => item.as_bool().ok_or_else(|| {
-                super::unclassifiable(format!(
-                    "{manifest}: `publish` is not a boolean, so this generator cannot tell whether \
-                     `{name}` reaches docs.rs; teach it the registry-list form before shipping it"
-                ))
-            })?,
-        };
-        crates.insert(name, published);
-    }
-    Ok(crates)
+/// Read a package name and its crates.io publication setting from one manifest.
+fn read_crate_manifest(child: &str) -> Result<(String, bool)> {
+    let manifest = format!("{CRATES_DIR}/{child}/Cargo.toml");
+    let text = fs::read_to_string(generated_doc::repo_root().join(&manifest))
+        .map_err(|io| Error::io(Path::new(&manifest), io))?;
+    let document: DocumentMut = text
+        .parse()
+        .map_err(|error| super::unclassifiable(format!("{manifest} is not valid TOML: {error}")))?;
+    let package = document
+        .get("package")
+        .and_then(toml_edit::Item::as_table_like)
+        .ok_or_else(|| super::unclassifiable(format!("{manifest} has no `[package]` table")))?;
+    let name = package
+        .get("name")
+        .and_then(|item| item.as_str())
+        .ok_or_else(|| super::unclassifiable(format!("{manifest} has no `package.name`")))?
+        .to_owned();
+    let published = match package.get("publish") {
+        None => true,
+        Some(item) => item.as_bool().ok_or_else(|| {
+            super::unclassifiable(format!(
+                "{manifest}: `publish` is not a boolean, so this generator cannot tell whether \
+                 `{name}` reaches docs.rs; teach it the registry-list form before shipping it"
+            ))
+        })?,
+    };
+    Ok((name, published))
 }
 
 /// Every crate whose rustdoc tree is its own, and therefore has a root page.
@@ -84,8 +97,8 @@ pub(super) fn crates_with_own_tree(crates: &BTreeMap<String, bool>) -> Result<BT
             continue;
         };
         let text = fs::read_to_string(generated_doc::repo_root().join(&manifest))
-            .map_err(|io| Error::io(&manifest, io))?;
-        let document: toml_edit::DocumentMut = text.parse().map_err(|error| {
+            .map_err(|io| Error::io(Path::new(&manifest), io))?;
+        let document: DocumentMut = text.parse().map_err(|error| {
             super::unclassifiable(format!("{manifest} is not valid TOML: {error}"))
         })?;
         let lib_name = document
@@ -104,14 +117,15 @@ pub(super) fn crates_with_own_tree(crates: &BTreeMap<String, bool>) -> Result<BT
 /// The manifest that declares a package of this name.
 fn manifest_of(package: &str) -> Result<Option<String>> {
     let directory = generated_doc::repo_root().join(CRATES_DIR);
-    for entry in fs::read_dir(&directory).map_err(|io| Error::io(CRATES_DIR, io))? {
-        let entry = entry.map_err(|io| Error::io(CRATES_DIR, io))?;
+    let entries = fs::read_dir(&directory).map_err(|io| Error::io(Path::new(CRATES_DIR), io))?;
+    for entry in entries {
+        let entry = entry.map_err(|io| Error::io(Path::new(CRATES_DIR), io))?;
         let child = entry.file_name().to_string_lossy().into_owned();
         let manifest = format!("{CRATES_DIR}/{child}/Cargo.toml");
         let Ok(text) = fs::read_to_string(generated_doc::repo_root().join(&manifest)) else {
             continue;
         };
-        let Ok(document) = text.parse::<toml_edit::DocumentMut>() else {
+        let Ok(document) = text.parse::<DocumentMut>() else {
             continue;
         };
         let name = document

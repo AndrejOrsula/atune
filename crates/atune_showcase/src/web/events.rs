@@ -4,19 +4,22 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use js_sys::{Math, Reflect};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
-use web_sys::Document;
+use web_sys::{Document, console};
 
 use super::{Dom, RANDOM_SEED_LIMIT, Shared};
 use crate::app::{Pace, Session};
 use crate::belief::ModelMap;
 use crate::chart::ChartKind;
 use crate::controller::{
-    MIN_BUDGET, PauseReason, RunConfig, SamplerChoice, SchedulerChoice, Status, clamp_budget,
+    self, MIN_BUDGET, PauseReason, RunConfig, SamplerChoice, SchedulerChoice, Status,
 };
 use crate::landscape::{BrushKind, BrushSize, Landscape};
 use crate::problem::Problem;
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{EventTarget, HtmlAnchorElement, KeyboardEvent, VisibilityState};
 
 pub(super) fn wire_controls(
     document: &Document,
@@ -42,7 +45,7 @@ pub(super) fn wire_controls(
     listen(&dom.borrow().step, "click", step)?;
     let reset = act(Box::new(|session| {
         if let Err(error) = session.controller.reset() {
-            web_sys::console::error_1(&format!("reset failed: {error}").into());
+            console::error_1(&format!("reset failed: {error}").into());
         }
     }));
     listen(&dom.borrow().reset, "click", reset)?;
@@ -77,7 +80,7 @@ pub(super) fn wire_controls(
                 return;
             };
             if let Err(error) = session.controller.reconfigure(problem, sampler, scheduler) {
-                web_sys::console::error_1(&format!("switching the run failed: {error}").into());
+                console::error_1(&format!("switching the run failed: {error}").into());
             }
         }));
         listen(&select, "change", reconfigure)?;
@@ -89,7 +92,7 @@ pub(super) fn wire_controls(
 
     let hidden_document = document.clone();
     let hidden = act(Box::new(move |session| {
-        if hidden_document.visibility_state() == web_sys::VisibilityState::Hidden {
+        if hidden_document.visibility_state() == VisibilityState::Hidden {
             session.controller.pause(PauseReason::Hidden);
         }
     }));
@@ -108,7 +111,7 @@ fn wire_run(
     let act = |action: Box<dyn Fn(&mut Session)>| handler(dom, session, egui_ctx, action);
     let restart = |session: &mut Session, config: RunConfig| {
         if let Err(error) = session.controller.apply(config) {
-            web_sys::console::error_1(&format!("restarting the run failed: {error}").into());
+            console::error_1(&format!("restarting the run failed: {error}").into());
         }
     };
 
@@ -118,7 +121,7 @@ fn wire_run(
         let text = budget_input.value();
         let message = match text.trim().parse::<u64>() {
             Ok(trials) => {
-                let clamped = clamp_budget(trials);
+                let clamped = controller::clamp_budget(trials);
                 if clamped != current.budget {
                     restart(session, current.with_budget(trials));
                 }
@@ -166,7 +169,7 @@ fn wire_run(
             clippy::cast_sign_loss,
             reason = "Math.random() is in [0, 1), so the product is a whole number below the limit"
         )]
-        let seed = (js_sys::Math::random() * RANDOM_SEED_LIMIT).floor() as u64;
+        let seed = (Math::random() * RANDOM_SEED_LIMIT).floor() as u64;
         let current = session.controller.config().clone();
         restart(session, current.with_seed(seed));
         random_input.set_value(&session.controller.config().seed.to_string());
@@ -230,15 +233,15 @@ fn wire_share(dom: &Shared<Dom>) -> Result<(), String> {
         }
         drop(dom_ref);
         let url = link
-            .dyn_ref::<web_sys::HtmlAnchorElement>()
-            .map(web_sys::HtmlAnchorElement::href)
+            .dyn_ref::<HtmlAnchorElement>()
+            .map(HtmlAnchorElement::href)
             .unwrap_or_default();
         let status = status.clone();
         let Some(navigator) = web_sys::window().map(|window| window.navigator()) else {
             return;
         };
         // `navigator.clipboard` is missing outside secure contexts.
-        let has_clipboard = js_sys::Reflect::get(&navigator, &"clipboard".into())
+        let has_clipboard = Reflect::get(&navigator, &"clipboard".into())
             .is_ok_and(|clipboard| !clipboard.is_undefined());
         if !has_clipboard {
             status.set_text_content(Some(
@@ -248,7 +251,7 @@ fn wire_share(dom: &Shared<Dom>) -> Result<(), String> {
         }
         let promise = navigator.clipboard().write_text(&url);
         wasm_bindgen_futures::spawn_local(async move {
-            let text = match wasm_bindgen_futures::JsFuture::from(promise).await {
+            let text = match JsFuture::from(promise).await {
                 Ok(_) => "Link copied.",
                 Err(_) => "The browser refused the clipboard; copy the link instead.",
             };
@@ -301,7 +304,7 @@ fn wire_custom(
         match Landscape::parse(&formula.value()) {
             Ok(landscape) => {
                 if let Err(error) = session.set_custom(landscape) {
-                    web_sys::console::error_1(&format!("switching the run failed: {error}").into());
+                    console::error_1(&format!("switching the run failed: {error}").into());
                 }
             }
             Err(message) => session.refuse(message),
@@ -312,7 +315,7 @@ fn wire_custom(
     listen(&dom.borrow().apply, "click", move || on_click())?;
     // Ctrl+Enter (or Cmd+Enter) in the field applies too.
     let on_key = Closure::<dyn Fn(web_sys::Event)>::new(move |event: web_sys::Event| {
-        if let Some(key) = event.dyn_ref::<web_sys::KeyboardEvent>()
+        if let Some(key) = event.dyn_ref::<KeyboardEvent>()
             && key.key() == "Enter"
             && (key.ctrl_key() || key.meta_key())
         {
@@ -340,11 +343,7 @@ fn wire_custom(
     listen(&dom.borrow().brush_size, "change", size)
 }
 
-fn listen(
-    target: &web_sys::EventTarget,
-    event: &str,
-    handler: impl Fn() + 'static,
-) -> Result<(), String> {
+fn listen(target: &EventTarget, event: &str, handler: impl Fn() + 'static) -> Result<(), String> {
     let closure = Closure::<dyn Fn()>::new(handler);
     target
         .add_event_listener_with_callback(event, closure.as_ref().unchecked_ref())

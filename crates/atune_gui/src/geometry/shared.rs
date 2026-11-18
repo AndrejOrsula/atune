@@ -88,7 +88,8 @@ pub(crate) fn bounds(values: impl Iterator<Item = f64>) -> (f64, f64) {
     let mut seen = false;
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
-    for value in values.filter(|v| v.is_finite()) {
+    let finite = values.filter(|v| v.is_finite());
+    for value in finite {
         seen = true;
         lo = lo.min(value);
         hi = hi.max(value);

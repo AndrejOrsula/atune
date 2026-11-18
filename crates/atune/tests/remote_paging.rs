@@ -30,14 +30,15 @@ use atune::remote::ServeConfig;
 use atune::storage::RemoteStorage;
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, WorkerId};
-use atune_core::space::{Distribution, ParamValue};
 use atune_core::storage::{
-    ClaimRequest, ClaimTarget, Cursor, MemStorage, RenewRequest, ReservationOutcome,
+    ClaimRequest, ClaimTarget, Cursor, MemStorage, ParamWrite, RenewRequest, ReservationOutcome,
     ReserveAndCreateRequest, Scope, SnapshotConsistency, SnapshotRequest, StateBlob, Storage,
     StorageSnapshot, SyncPage, TrialLifecycleStorage,
 };
 use atune_core::study::StudyConfig;
-use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use atune_core::trial::{
+    FrozenTrial, Intermediate, TrialDelta, TrialRecord, TrialState, TrialTemplate,
+};
 use std::collections::BTreeMap;
 use std::io;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -354,21 +355,23 @@ fn a_trial_larger_than_the_frame_cap_is_reconstructed_exactly_by_a_fresh_client(
         expected.intermediates.len(),
         "every intermediate must survive the walk"
     );
-    for (index, (got, want)) in reconstructed
+    let intermediate_pairs = reconstructed
         .intermediates
         .iter()
-        .zip(&expected.intermediates)
-        .enumerate()
-    {
+        .zip(&expected.intermediates);
+    for (index, (got, want)) in intermediate_pairs.enumerate() {
         // Order and exact values, not just multiset equality: a walk that
         // reassembled its windows out of order would still pass a set
         // comparison.
-        assert_eq!(got.0, want.0, "step mismatch at intermediate {index}");
+        assert_eq!(got.step, want.step, "step mismatch at intermediate {index}");
         assert_eq!(
-            got.0, index as u64,
+            got.step, index as u64,
             "intermediates must arrive in report order"
         );
-        assert_eq!(got.1, want.1, "values mismatch at intermediate {index}");
+        assert_eq!(
+            got.values, want.values,
+            "values mismatch at intermediate {index}"
+        );
     }
     assert_eq!(
         reconstructed, expected,
@@ -417,10 +420,10 @@ fn a_sync_page_carrying_an_over_budget_trial_reconstructs_it_completely() {
     );
 
     let remote = RemoteStorage::try_new_embedded(shared(&backend)).unwrap();
-    let (deltas, cursor) = remote.sync(study, Cursor::BEGIN).unwrap();
+    let page = remote.sync(study, Cursor::BEGIN).unwrap();
 
     let mut folded = BTreeMap::new();
-    fold(&mut folded, deltas);
+    fold(&mut folded, page.deltas);
     assert_eq!(folded.len(), 2, "both trials must arrive");
     assert_eq!(
         folded[&big].1, expected_big,
@@ -430,10 +433,13 @@ fn a_sync_page_carrying_an_over_budget_trial_reconstructs_it_completely() {
 
     // The cursor a caller keeps must cover everything the fold contains, or the
     // next `sync` would replay work that was already handed over.
-    let (again, again_cursor) = remote.sync(study, cursor).unwrap();
-    assert!(again.is_empty(), "nothing changed, so nothing is owed");
+    let again = remote.sync(study, page.cursor).unwrap();
+    assert!(
+        again.deltas.is_empty(),
+        "nothing changed, so nothing is owed"
+    );
     assert_eq!(
-        again_cursor, cursor,
+        again.cursor, page.cursor,
         "a quiet store must not move the cursor"
     );
 
@@ -486,9 +492,10 @@ fn pagination_under_concurrent_writes_keeps_one_pinned_revision() {
     });
 
     let remote = RemoteStorage::try_new_embedded(shared(&backend)).unwrap();
-    let (initial, initial_cursor) = backend.sync(study, Cursor::BEGIN).unwrap();
+    let initial = backend.sync(study, Cursor::BEGIN).unwrap();
+    let initial_cursor = initial.cursor;
     let mut initial_trials = BTreeMap::new();
-    fold(&mut initial_trials, initial);
+    fold(&mut initial_trials, initial.deltas);
     let mut folded: BTreeMap<TrialId, (u64, FrozenTrial)> = BTreeMap::new();
     let mut sightings: BTreeMap<TrialId, usize> = BTreeMap::new();
     let mut cursor = Cursor::BEGIN;
@@ -554,13 +561,13 @@ fn pagination_under_concurrent_writes_keeps_one_pinned_revision() {
             "trial {id} folded from pages differs from the pinned revision"
         );
     }
-    let (tail, tail_cursor) = remote.sync(study, cursor).unwrap();
+    let tail = remote.sync(study, cursor).unwrap();
     assert_eq!(
-        tail.len(),
+        tail.deltas.len(),
         MUTATIONS,
         "later writes belong to the next cursor"
     );
-    assert!(tail_cursor > cursor);
+    assert!(tail.cursor > cursor);
 }
 
 /// A trial overwritten after the server's first bounded backend read is
@@ -614,11 +621,11 @@ fn a_trial_mutated_after_snapshot_is_not_mixed_into_later_pages() {
     });
     let remote = RemoteStorage::try_new_embedded(hooked).unwrap();
 
-    let (deltas, _) = remote.sync(study, Cursor::BEGIN).unwrap();
+    let page = remote.sync(study, Cursor::BEGIN).unwrap();
     writer.join().unwrap();
 
     let mut seen: BTreeMap<TrialId, u64> = BTreeMap::new();
-    for delta in &deltas {
+    for delta in &page.deltas {
         assert!(
             seen.insert(delta.trial.id, delta.seq).is_none(),
             "trial {} was returned twice; the client did not de-duplicate",
@@ -630,7 +637,8 @@ fn a_trial_mutated_after_snapshot_is_not_mixed_into_later_pages() {
         TRIALS,
         "every trial must be present exactly once after the fold"
     );
-    let latest = deltas
+    let latest = page
+        .deltas
         .iter()
         .find(|delta| delta.trial.id == victim)
         .expect("the victim trial must be in the feed");
@@ -639,8 +647,16 @@ fn a_trial_mutated_after_snapshot_is_not_mixed_into_later_pages() {
         "the pinned snapshot must not mix the post-snapshot step overwrite"
     );
     let overwritten = inner.get_trial(victim).unwrap();
-    assert_eq!(overwritten.intermediates.len(), 1);
-    assert_eq!(overwritten.intermediates[0], (0, vec![-1.0]));
+    let [intermediate] = overwritten.intermediates.as_slice() else {
+        panic!("expected exactly one intermediate");
+    };
+    assert_eq!(
+        *intermediate,
+        Intermediate {
+            step: 0,
+            values: vec![-1.0]
+        }
+    );
     assert_ne!(
         overwritten, expected,
         "the scheduled writer must commit a later overwritten revision"
@@ -682,7 +698,10 @@ fn get_trial_overwrite_between_pages_never_mixes_revisions() {
     assert_eq!(reconstructed.intermediates[0], expected.intermediates[0]);
     assert_eq!(
         backend.get_trial(trial).unwrap().intermediates[0],
-        (0, vec![-99.0])
+        Intermediate {
+            step: 0,
+            values: vec![-99.0]
+        }
     );
 }
 
@@ -770,11 +789,7 @@ impl Storage for HookedBackend {
     fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
         self.inner.try_transition(trial, from, to)
     }
-    fn write_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
         self.inner.write_params(trial, batch)
     }
     fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
@@ -792,7 +807,7 @@ impl Storage for HookedBackend {
     fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
         self.inner.put_state(scope, blob)
     }
-    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+    fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
         self.inner.get_state(scope)
     }
     fn read_snapshot(&self, request: &SnapshotRequest) -> Result<StorageSnapshot> {
@@ -818,7 +833,7 @@ impl Storage for HookedBackend {
     fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
         self.inner.trial_lifecycle()
     }
-    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
         self.inner.sync(study, cursor)
     }
     fn sync_head(&self, study: StudyId) -> Result<Cursor> {
@@ -936,9 +951,12 @@ fn a_pinned_snapshot_keeps_pending_outbox_before_a_between_page_refresh() {
     release_tx.send(()).unwrap();
 
     let snapshot = reader.join().expect("the snapshot reader joined").unwrap();
-    assert_eq!(snapshot.outboxes().len(), 1);
+    let outboxes = snapshot.outboxes();
+    let [outbox_record] = outboxes else {
+        panic!("expected exactly one outbox");
+    };
     assert_eq!(
-        snapshot.outboxes()[0].phase,
+        outbox_record.phase,
         OutboxPhase::Initial,
         "the pinned snapshot must retain the pre-refresh outbox phase"
     );
@@ -1012,12 +1030,16 @@ fn a_blocked_data_page_does_not_block_lifecycle_control_traffic() {
     assert_eq!(observation.trial_id(), trial);
 
     release_tx.send(()).unwrap();
-    let (deltas, cursor) = data.join().expect("data request thread joined").unwrap();
+    let page = data.join().expect("data request thread joined").unwrap();
     // The renewal landed after the walk pinned its read epoch, so the
     // trial arrives in the next sync rather than this one.
-    let (tail, _) = remote.sync(study, cursor).unwrap();
-    assert_eq!(deltas.len() + tail.len(), 1);
-    assert_eq!(tail.len(), 1, "the renewed trial is past the walk's epoch");
+    let tail = remote.sync(study, page.cursor).unwrap();
+    assert_eq!(page.deltas.len() + tail.deltas.len(), 1);
+    assert_eq!(
+        tail.deltas.len(),
+        1,
+        "the renewed trial is past the walk's epoch"
+    );
 }
 
 /// The public cursor-only continuation API cannot identify two equal walks by
@@ -1179,12 +1201,12 @@ fn a_client_that_reconnects_mid_walk_resumes_from_its_cursor_and_folds_to_the_sa
 
     // A third, entirely fresh client reads the whole feed in one go.
     let third = RemoteStorage::try_new(addr).unwrap();
-    let (all, all_cursor) = third.sync(study, Cursor::BEGIN).unwrap();
+    let all = third.sync(study, Cursor::BEGIN).unwrap();
     let mut reference = BTreeMap::new();
-    fold(&mut reference, all);
+    fold(&mut reference, all.deltas);
 
     assert_eq!(
-        cursor, all_cursor,
+        cursor, all.cursor,
         "resumed and uninterrupted cursors agree"
     );
     assert_eq!(
@@ -1322,7 +1344,7 @@ fn handshake_only_server(response: &'static [u8]) -> (SocketAddr, JoinHandle<()>
 }
 
 // ---------------------------------------------------------------------------
-// 5. Bounded backend reads
+// 5. bounded backend reads
 // ---------------------------------------------------------------------------
 
 /// Delegates to a `MemStorage` and records how the server reads the sync feed:
@@ -1365,11 +1387,7 @@ impl Storage for BoundedReads {
     fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
         self.inner.try_transition(trial, from, to)
     }
-    fn write_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
         self.inner.write_params(trial, batch)
     }
     fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
@@ -1387,16 +1405,16 @@ impl Storage for BoundedReads {
     fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
         self.inner.put_state(scope, blob)
     }
-    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+    fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
         self.inner.get_state(scope)
     }
     fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
         self.inner.trial_lifecycle()
     }
-    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
         self.unbounded_syncs.fetch_add(1, atomic::Ordering::SeqCst);
         let feed = self.inner.sync(study, cursor)?;
-        self.record(feed.0.len());
+        self.record(feed.deltas.len());
         Ok(feed)
     }
     fn sync_head(&self, study: StudyId) -> Result<Cursor> {
@@ -1451,16 +1469,16 @@ fn a_paged_sync_walk_reads_the_backend_one_bounded_page_at_a_time() {
     for index in 0..TRIALS {
         dense_trial(&inner, study, 2, 2, 0x7000 + index as u64);
     }
-    let (full, head) = inner.sync(study, Cursor::BEGIN).unwrap();
+    let full = inner.sync(study, Cursor::BEGIN).unwrap();
     let backend = Arc::new(BoundedReads::new(&inner));
     let remote = RemoteStorage::try_new_embedded(Arc::clone(&backend) as Arc<dyn Storage>).unwrap();
 
     let (paged, cursor) = walk(&remote, study, PAGE);
-    assert_eq!(cursor, head);
-    assert_eq!(paged, full, "the paged walk folds to one full sync");
+    assert_eq!(cursor, full.cursor);
+    assert_eq!(paged, full.deltas, "the paged walk folds to one full sync");
     // The client's own `sync` walks the default page shape through the same
     // server path.
-    assert_eq!(remote.sync(study, Cursor::BEGIN).unwrap(), (full, head));
+    assert_eq!(remote.sync(study, Cursor::BEGIN).unwrap(), full);
 
     assert_eq!(
         backend.unbounded_syncs.load(atomic::Ordering::SeqCst),
@@ -1493,7 +1511,7 @@ fn a_trial_rewritten_after_page_one_moves_to_the_next_sync() {
     let trials: Vec<TrialId> = (0..TRIALS)
         .map(|index| dense_trial(&inner, study, 1, 1, 0x7100 + index as u64))
         .collect();
-    let (_, epoch) = inner.sync(study, Cursor::BEGIN).unwrap();
+    let epoch = inner.sync(study, Cursor::BEGIN).unwrap().cursor;
     let served = trials[0];
     let unreached = trials[TRIALS - 1];
     let backend = Arc::new(BoundedReads::new(&inner));
@@ -1518,15 +1536,15 @@ fn a_trial_rewritten_after_page_one_moves_to_the_next_sync() {
         "page one's state is kept"
     );
 
-    let (tail, tail_cursor) = remote.sync(study, cursor).unwrap();
-    let tail_ids: Vec<TrialId> = tail.iter().map(|delta| delta.trial.id).collect();
+    let tail = remote.sync(study, cursor).unwrap();
+    let tail_ids: Vec<TrialId> = tail.deltas.iter().map(|delta| delta.trial.id).collect();
     assert_eq!(tail_ids, vec![served, unreached]);
     let mut folded = BTreeMap::new();
     fold(&mut folded, walked);
-    fold(&mut folded, tail);
+    fold(&mut folded, tail.deltas);
     let mut whole = BTreeMap::new();
-    let (full, full_cursor) = inner.sync(study, Cursor::BEGIN).unwrap();
-    fold(&mut whole, full);
-    assert_eq!(tail_cursor, full_cursor);
+    let full = inner.sync(study, Cursor::BEGIN).unwrap();
+    fold(&mut whole, full.deltas);
+    assert_eq!(tail.cursor, full.cursor);
     assert_eq!(folded, whole, "walk plus tail folds to a full re-read");
 }

@@ -8,11 +8,12 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use std::cell::Cell;
+use std::fmt::Display;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::{fmt, fs, io, process};
+use std::{fs, io, process};
 
 pub(super) const METADATA_BYTES: usize = 2048;
 const MAGIC: &str = "atune.extent/6";
@@ -82,7 +83,7 @@ pub(super) struct DataWriter {
     introduced: bool,
 }
 
-pub(super) fn corrupt(detail: impl fmt::Display) -> Error {
+pub(super) fn corrupt(detail: impl Display) -> Error {
     Error::Storage(format!("journal v6: {detail}"))
 }
 

@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 use atune_facade::objective::TrialCtx;
 use atune_facade::space::{Distribution, ParamValue, ValueKind};
 use numpy::PyArray1;
-use pyo3::prelude::*;
+use pyo3::prelude::{
+    Bound, PyAnyMethods, PyDictMethods, PyErr, PyListMethods, PyResult, PyTupleMethods,
+    PyTypeMethods, Python,
+};
 use pyo3::types::{PyAny, PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use serde_json::{Map, Value};
 
@@ -155,19 +158,19 @@ fn json_from_py_at(value: &Bound<'_, PyAny>, path: &str, depth: usize) -> PyResu
         return Ok(Value::String(string.extract()?));
     }
     if let Ok(list) = value.cast::<PyList>() {
-        let values = list
+        let values: Vec<_> = list
             .iter()
             .enumerate()
             .map(|(index, item)| json_from_py_at(&item, &format!("{path}[{index}]"), depth + 1))
-            .collect::<PyResult<Vec<_>>>()?;
+            .collect::<PyResult<_>>()?;
         return Ok(Value::Array(values));
     }
     if let Ok(tuple) = value.cast::<PyTuple>() {
-        let values = tuple
+        let values: Vec<_> = tuple
             .iter()
             .enumerate()
             .map(|(index, item)| json_from_py_at(&item, &format!("{path}[{index}]"), depth + 1))
-            .collect::<PyResult<Vec<_>>>()?;
+            .collect::<PyResult<_>>()?;
         return Ok(Value::Array(values));
     }
     if let Ok(dict) = value.cast::<PyDict>() {

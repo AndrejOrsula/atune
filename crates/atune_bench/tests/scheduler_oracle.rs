@@ -67,11 +67,11 @@ fn steps5(values: [f64; 5]) -> LearningCurve {
 #[test]
 fn asha_prunes_the_dominated_early_and_the_deceptive_late_and_keeps_the_winner() {
     let scenario = vec![
-        LabeledCurve::new("anchor", rungs(85.0, 86.0, 87.0)),
-        LabeledCurve::new("winner", rungs(70.0, 80.0, 99.0)),
-        LabeledCurve::new("deceptive", rungs(95.0, 50.0, 50.0)),
-        LabeledCurve::new("dominated", rungs(10.0, 20.0, 30.0)),
-        LabeledCurve::new("dominated", rungs(10.0, 20.0, 30.0)),
+        LabeledCurve::new("anchor".to_owned(), rungs(85.0, 86.0, 87.0)),
+        LabeledCurve::new("winner".to_owned(), rungs(70.0, 80.0, 99.0)),
+        LabeledCurve::new("deceptive".to_owned(), rungs(95.0, 50.0, 50.0)),
+        LabeledCurve::new("dominated".to_owned(), rungs(10.0, 20.0, 30.0)),
+        LabeledCurve::new("dominated".to_owned(), rungs(10.0, 20.0, 30.0)),
     ];
     let report = scheduler_bench::run(
         Arc::new(AshaPruner::try_new(1, 27, 3).unwrap()),
@@ -140,15 +140,15 @@ fn asha_prunes_the_dominated_early_and_the_deceptive_late_and_keeps_the_winner()
 fn median_keeps_the_slow_starter_prunes_the_dominated_and_cannot_catch_the_deceptive() {
     let mut scenario = LabeledCurve::repeated("baseline", &steps5([50.0; 5]), 5);
     scenario.push(LabeledCurve::new(
-        "winner",
+        "winner".to_owned(),
         steps5([55.0, 60.0, 70.0, 85.0, 99.0]),
     ));
     scenario.push(LabeledCurve::new(
-        "deceptive",
+        "deceptive".to_owned(),
         steps5([90.0, 80.0, 65.0, 55.0, 52.0]),
     ));
-    scenario.push(LabeledCurve::new("dominated", steps5([30.0; 5])));
-    scenario.push(LabeledCurve::new("dominated", steps5([30.0; 5])));
+    scenario.push(LabeledCurve::new("dominated".to_owned(), steps5([30.0; 5])));
+    scenario.push(LabeledCurve::new("dominated".to_owned(), steps5([30.0; 5])));
 
     let report = scheduler_bench::run(
         Arc::new(MedianPruner::new().with_startup_trials(5)),
@@ -209,9 +209,12 @@ fn asha_catches_the_deceptive_plateau_at_a_later_rung() {
     // Six strong late bloomers arrive first and fill the rungs; the deceptive
     // curve arrives last, best at rung 1 but collapsed by rung 3.
     let mut scenario: Vec<LabeledCurve> = (0..6)
-        .map(|_| LabeledCurve::new("late-bloomer", rungs(60.0, 75.0, 95.0)))
+        .map(|_| LabeledCurve::new("late-bloomer".to_owned(), rungs(60.0, 75.0, 95.0)))
         .collect();
-    scenario.push(LabeledCurve::new("deceptive", rungs(95.0, 40.0, 40.0)));
+    scenario.push(LabeledCurve::new(
+        "deceptive".to_owned(),
+        rungs(95.0, 40.0, 40.0),
+    ));
 
     let report = scheduler_bench::run(
         Arc::new(AshaPruner::try_new(1, 27, 3).unwrap()),
@@ -252,7 +255,7 @@ fn asha_catches_the_deceptive_plateau_at_a_later_rung() {
 #[test]
 fn pruning_saves_budget_without_regressing_the_best() {
     let mut scenario = LabeledCurve::repeated("good", &steps5([80.0; 5]), 4);
-    scenario.push(LabeledCurve::new("winner", steps5([99.0; 5])));
+    scenario.push(LabeledCurve::new("winner".to_owned(), steps5([99.0; 5])));
     scenario.extend(LabeledCurve::repeated("dominated", &steps5([20.0; 5]), 25));
 
     let baseline = scheduler_bench::run(
@@ -350,11 +353,11 @@ fn variance_aware_median_ignores_the_noise_a_plain_percentile_prunes() {
 #[test]
 fn scheduling_is_deterministic_same_seed_same_pruned_set() {
     let scenario = vec![
-        LabeledCurve::new("anchor", rungs(85.0, 86.0, 87.0)),
-        LabeledCurve::new("winner", rungs(70.0, 80.0, 99.0)),
-        LabeledCurve::new("deceptive", rungs(95.0, 50.0, 50.0)),
-        LabeledCurve::new("dominated", rungs(10.0, 20.0, 30.0)),
-        LabeledCurve::new("dominated", rungs(10.0, 20.0, 30.0)),
+        LabeledCurve::new("anchor".to_owned(), rungs(85.0, 86.0, 87.0)),
+        LabeledCurve::new("winner".to_owned(), rungs(70.0, 80.0, 99.0)),
+        LabeledCurve::new("deceptive".to_owned(), rungs(95.0, 50.0, 50.0)),
+        LabeledCurve::new("dominated".to_owned(), rungs(10.0, 20.0, 30.0)),
+        LabeledCurve::new("dominated".to_owned(), rungs(10.0, 20.0, 30.0)),
     ];
     let schedulers: Vec<(&str, SchedulerFactory)> = vec![
         (
@@ -390,13 +393,13 @@ fn scheduling_is_deterministic_same_seed_same_pruned_set() {
 #[test]
 fn a_pruned_trials_objective_is_its_last_intermediate_value_end_to_end() {
     let scenario = vec![
-        LabeledCurve::new("anchor", rungs(85.0, 86.0, 87.0)),
-        LabeledCurve::new("winner", rungs(70.0, 80.0, 99.0)),
+        LabeledCurve::new("anchor".to_owned(), rungs(85.0, 86.0, 87.0)),
+        LabeledCurve::new("winner".to_owned(), rungs(70.0, 80.0, 99.0)),
         // A curve that reports a DISTINCT value at each rung, so "last
         // intermediate" is unambiguous: it is caught at rung 3, where it reported
         // 44 — not its rung-1 value 96, and not the 42 it never reached at rung 9.
-        LabeledCurve::new("faller", rungs(96.0, 44.0, 42.0)),
-        LabeledCurve::new("dominated", rungs(10.0, 20.0, 30.0)),
+        LabeledCurve::new("faller".to_owned(), rungs(96.0, 44.0, 42.0)),
+        LabeledCurve::new("dominated".to_owned(), rungs(10.0, 20.0, 30.0)),
     ];
     let report = scheduler_bench::run(
         Arc::new(AshaPruner::try_new(1, 27, 3).unwrap()),
@@ -425,7 +428,10 @@ fn a_pruned_trials_objective_is_its_last_intermediate_value_end_to_end() {
 /// never regresses the best, deterministically.
 #[test]
 fn hyperband_prunes_deterministically_and_saves_budget() {
-    let mut scenario = vec![LabeledCurve::new("winner", rungs(70.0, 85.0, 99.0))];
+    let mut scenario = vec![LabeledCurve::new(
+        "winner".to_owned(),
+        rungs(70.0, 85.0, 99.0),
+    )];
     scenario.extend(LabeledCurve::repeated(
         "dominated",
         &rungs(5.0, 6.0, 7.0),
@@ -472,11 +478,14 @@ fn wilcoxon_prunes_a_consistently_worse_trial_but_not_an_equal_one() {
     };
     let scenario = vec![
         // The incumbent: eight sub-evaluations at 0.0 (a perfect minimizer).
-        LabeledCurve::new("incumbent", per_step([0.0; 8])),
+        LabeledCurve::new("incumbent".to_owned(), per_step([0.0; 8])),
         // Consistently worse across the eight paired sub-evaluations.
-        LabeledCurve::new("worse", per_step([0.5, 0.7, 0.2, 0.9, 0.3, 0.1, 0.4, 0.8])),
+        LabeledCurve::new(
+            "worse".to_owned(),
+            per_step([0.5, 0.7, 0.2, 0.9, 0.3, 0.1, 0.4, 0.8]),
+        ),
         // Statistically identical to the incumbent.
-        LabeledCurve::new("equal", per_step([0.0; 8])),
+        LabeledCurve::new("equal".to_owned(), per_step([0.0; 8])),
     ];
     let report = scheduler_bench::run(
         Arc::new(WilcoxonPruner::new().with_min_pairs(5)),
@@ -552,8 +561,8 @@ fn patient_suppresses_early_prunes_that_a_bare_pruner_would_make() {
 #[test]
 fn steps_consumed_per_scheduler_is_pinned() {
     let mut scenario = vec![
-        LabeledCurve::new("winner", rungs(70.0, 85.0, 99.0)),
-        LabeledCurve::new("anchor", rungs(80.0, 82.0, 84.0)),
+        LabeledCurve::new("winner".to_owned(), rungs(70.0, 85.0, 99.0)),
+        LabeledCurve::new("anchor".to_owned(), rungs(80.0, 82.0, 84.0)),
     ];
     scenario.extend(LabeledCurve::repeated(
         "dominated",
@@ -590,9 +599,9 @@ const ASHA_TOTAL_STEPS: u64 = 24;
 #[test]
 fn report_accessors_agree_with_the_outcomes() {
     let scenario = vec![
-        LabeledCurve::new("winner", rungs(70.0, 80.0, 99.0)),
-        LabeledCurve::new("dominated", rungs(10.0, 20.0, 30.0)),
-        LabeledCurve::new("dominated", rungs(10.0, 20.0, 30.0)),
+        LabeledCurve::new("winner".to_owned(), rungs(70.0, 80.0, 99.0)),
+        LabeledCurve::new("dominated".to_owned(), rungs(10.0, 20.0, 30.0)),
+        LabeledCurve::new("dominated".to_owned(), rungs(10.0, 20.0, 30.0)),
     ];
     let report: BenchReport = scheduler_bench::run(
         Arc::new(AshaPruner::try_new(1, 27, 3).unwrap()),

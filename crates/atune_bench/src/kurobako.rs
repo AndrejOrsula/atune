@@ -217,6 +217,7 @@ use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSc
 use atune_core::study::{Budget, Direction, StudyView};
 use atune_core::trial::TrialState;
 use core::fmt;
+use core::fmt::{Debug, Formatter};
 use serde::de::Deserializer;
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
@@ -813,10 +814,10 @@ impl Adapter {
 }
 
 /// Builds an [`ErrorReply`](SolverMessage::ErrorReply).
-fn error(kind: ErrorKind, message: impl Into<String>) -> SolverMessage {
+fn error(kind: ErrorKind, message: String) -> SolverMessage {
     SolverMessage::ErrorReply {
         kind,
-        message: Some(message.into()),
+        message: Some(message),
     }
 }
 
@@ -861,8 +862,8 @@ struct Session {
     substituted: bool,
 }
 
-impl fmt::Debug for Session {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for Session {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
             .field("schema", &self.schema)
             .field("seed", &self.seed)
@@ -1406,7 +1407,7 @@ mod tests {
             }
             assert_eq!(trial.next_step, Some(1));
 
-            let objective = trial.params.0.iter().map(|v| v * v).sum::<f64>();
+            let objective: f64 = trial.params.0.iter().map(|v| v * v).sum();
             let tell = adapter
                 .handle(SolverMessage::TellCall {
                     solver_id: 0,
@@ -1938,12 +1939,7 @@ mod tests {
             let SolverMessage::AskReply { trial, .. } = reply else {
                 panic!("trial {id}: expected ASK_REPLY, got {reply:?}");
             };
-            let objective = trial
-                .params
-                .0
-                .iter()
-                .map(|v| (v - 0.7).powi(2))
-                .sum::<f64>();
+            let objective: f64 = trial.params.0.iter().map(|v| (v - 0.7).powi(2)).sum();
             let tell = adapter
                 .handle(SolverMessage::TellCall {
                     solver_id: 0,

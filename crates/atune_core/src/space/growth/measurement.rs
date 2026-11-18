@@ -6,9 +6,7 @@
 
 use crate::direction::Direction;
 use crate::error::{Error, Result};
-use crate::pareto::{
-    Point, constraint_front_indices, crowding_distance, pareto_front_indices, quality_cmp,
-};
+use crate::pareto::{self, Point};
 use crate::space::{Distribution, ParamValue};
 use crate::trial::FrozenTrial;
 use crate::view::StudyView;
@@ -129,7 +127,7 @@ pub fn top_set(view: &StudyView) -> Vec<&FrozenTrial> {
                 .iter()
                 .map(|trial| trial.constraints.as_slice())
                 .collect();
-            let preferred = constraint_front_indices(&constraints)
+            let preferred: Vec<&FrozenTrial> = pareto::constraint_front_indices(&constraints)
                 .into_iter()
                 .filter_map(|index| candidates.get(index).copied())
                 .collect();
@@ -152,7 +150,7 @@ fn best_quartile(mut candidates: Vec<&FrozenTrial>, direction: Direction) -> Vec
     candidates.sort_by(|a, b| {
         let a_values = a.objective_value().unwrap_or(&[]);
         let b_values = b.objective_value().unwrap_or(&[]);
-        quality_cmp(
+        pareto::quality_cmp(
             Point::new(a_values, a.declared_constraints().unwrap_or(&[])),
             a.number.get(),
             Point::new(b_values, b.declared_constraints().unwrap_or(&[])),
@@ -211,7 +209,7 @@ fn pareto_capped<'a>(
         .iter()
         .map(|trial| Point::new(trial.objective_value().unwrap_or(&[]), &trial.constraints))
         .collect();
-    let front = pareto_front_indices(&points, directions);
+    let front = pareto::pareto_front_indices(&points, directions);
     if front.len() <= MAX_TOP_SET {
         return front
             .into_iter()
@@ -219,7 +217,7 @@ fn pareto_capped<'a>(
             .collect();
     }
 
-    let distance = crowding_distance(&points, &front, directions.len());
+    let distance = pareto::crowding_distance(&points, &front, directions.len());
     let mut order: Vec<usize> = (0..front.len()).collect();
     order.sort_by(|&a, &b| {
         let left = distance.get(a).copied().unwrap_or(0.0);

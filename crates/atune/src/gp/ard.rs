@@ -519,7 +519,7 @@ mod tests {
         // Standardize as the GP does.
         let mean = targets.iter().sum::<f64>() / 40.0;
         let std = (targets.iter().map(|t| (t - mean) * (t - mean)).sum::<f64>() / 40.0).sqrt();
-        let targets = targets.iter().map(|t| (t - mean) / std).collect();
+        let targets: Vec<f64> = targets.iter().map(|t| (t - mean) / std).collect();
         (inputs, targets)
     }
 

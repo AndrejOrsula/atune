@@ -5,16 +5,17 @@ use syn::{DeriveInput, Expr};
 use crate::parse::{
     self, AroundPlan, FieldPlan, FixedSource, IntConv, PlanKind, SidesSpec, SpreadPlan,
 };
+use syn::Ident;
 
 /// Expands the derive, or returns a spanned error to be rendered as
 /// [`compile_error!`].
 pub(super) fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let krate = parse::crate_path(input)?;
     let fields = parse::named_fields(input)?;
-    let plans = fields
+    let plans: Vec<_> = fields
         .iter()
         .map(FieldPlan::parse)
-        .collect::<syn::Result<Vec<_>>>()?;
+        .collect::<syn::Result<_>>()?;
 
     let ident = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
@@ -396,7 +397,7 @@ fn decode_match(name: &str, kind: &str, value_arm: &TokenStream2) -> TokenStream
 }
 
 /// Builds the `encode`-side value-to-index expression for a categorical field.
-fn cat_encode_index(ident: &syn::Ident, values: &[Expr]) -> TokenStream2 {
+fn cat_encode_index(ident: &Ident, values: &[Expr]) -> TokenStream2 {
     if values.len() == 1 {
         // The field can only hold the single choice, so its index is `0`.
         return quote! { 0u32 };

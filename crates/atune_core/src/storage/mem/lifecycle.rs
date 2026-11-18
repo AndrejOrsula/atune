@@ -24,7 +24,7 @@ use crate::storage::{
     TrialReservation, outbox, outbox_page,
 };
 use crate::telemetry::OperationId;
-use crate::trial::{FrozenTrial, TrialState, TrialTemplate};
+use crate::trial::{FrozenTrial, Intermediate, TrialState, TrialTemplate};
 use std::collections::BTreeMap;
 
 fn canonical_state_scope(scope: &Scope) -> Option<StudyId> {
@@ -81,11 +81,11 @@ fn apply_fenced_mutation(
             if let Some(slot) = updated
                 .intermediates
                 .iter_mut()
-                .find(|(existing, _)| *existing == step)
+                .find(|existing| existing.step == step)
             {
-                slot.1 = values;
+                slot.values = values;
             } else {
-                updated.intermediates.push((step, values));
+                updated.intermediates.push(Intermediate { step, values });
             }
             false
         }

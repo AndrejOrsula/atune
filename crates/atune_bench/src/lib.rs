@@ -199,7 +199,7 @@ pub use cmaes_bench::{
 };
 pub use crowdless_nsga2::CrowdlessNsga2;
 pub use dehb_bench::{
-    DeKnobs, MfReport, MultiFidelity, run_dehb, run_full_fidelity, run_on_ladder,
+    DeKnobs, MultiFidelity, MultiFidelityReport, run_dehb, run_full_fidelity, run_on_ladder,
 };
 pub use fanova_bench::{FOREST_SEED, fanova_ranking};
 pub use harness::optimize;

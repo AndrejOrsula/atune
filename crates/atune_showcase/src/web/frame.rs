@@ -2,27 +2,32 @@
 
 use std::time::Duration;
 
+use js_sys::Reflect;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{Document, HtmlCanvasElement};
 
 use super::{Dom, Shared};
 use crate::app::Session;
+use eframe::App;
+use egui::{CentralPanel, Theme, Ui};
+use js_sys::{Date, Function};
+use web_sys::{HtmlElement, KeyboardEvent, Window};
 
 /// The demo kit's scheme: `window.demoTheme()` from `theme.js`, or `None`
 /// when the script is missing, which leaves egui on the system's.
-fn kit_theme() -> Option<egui::Theme> {
+fn kit_theme() -> Option<Theme> {
     let window = web_sys::window()?;
-    let scheme = js_sys::Reflect::get(&window, &"demoTheme".into())
+    let scheme = Reflect::get(&window, &"demoTheme".into())
         .ok()?
-        .dyn_into::<js_sys::Function>()
+        .dyn_into::<Function>()
         .ok()?
         .call0(&window)
         .ok()?
         .as_string()?;
     match scheme.as_str() {
-        "dark" => Some(egui::Theme::Dark),
-        "light" => Some(egui::Theme::Light),
+        "dark" => Some(Theme::Dark),
+        "light" => Some(Theme::Light),
         _ => None,
     }
 }
@@ -57,15 +62,12 @@ pub(super) fn follow_kit_theme(ctx: &egui::Context) {
 /// DOM element), so the canvas leaves the tab order and Tab always moves focus
 /// on: no keyboard trap. (`index.html` disables eframe's hidden text input as
 /// it is inserted.)
-pub(super) fn release_keyboard(
-    window: &web_sys::Window,
-    canvas: &HtmlCanvasElement,
-) -> Result<(), String> {
+pub(super) fn release_keyboard(window: &Window, canvas: &HtmlCanvasElement) -> Result<(), String> {
     canvas.set_tab_index(-1);
     let canvas = canvas.clone();
     let on_key = Closure::<dyn Fn(web_sys::Event)>::new(move |event: web_sys::Event| {
         let tab = event
-            .dyn_ref::<web_sys::KeyboardEvent>()
+            .dyn_ref::<KeyboardEvent>()
             .is_some_and(|key| key.key() == "Tab");
         let on_canvas = event
             .target()
@@ -96,7 +98,7 @@ pub(super) fn release_focus(document: &Document, canvas: &HtmlCanvasElement) {
             .parent_element()
             .is_some_and(|parent| parent.tag_name() == "BODY");
     if (is_canvas || is_agent)
-        && let Ok(element) = active.dyn_into::<web_sys::HtmlElement>()
+        && let Ok(element) = active.dyn_into::<HtmlElement>()
     {
         let _ = element.blur();
     }
@@ -104,7 +106,7 @@ pub(super) fn release_focus(document: &Document, canvas: &HtmlCanvasElement) {
 
 /// The browser's wall clock in seconds, for the frame's time slices.
 fn clock() -> f64 {
-    js_sys::Date::now() / 1000.0
+    Date::now() / 1000.0
 }
 
 pub(super) struct ShowcaseApp {
@@ -112,12 +114,12 @@ pub(super) struct ShowcaseApp {
     pub(super) dom: Shared<Dom>,
 }
 
-impl eframe::App for ShowcaseApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl App for ShowcaseApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let now = ui.input(|input| input.time);
         let mut session = self.session.borrow_mut();
         let wait = session.advance_timed(now, &clock);
-        let busy = egui::CentralPanel::default()
+        let busy = CentralPanel::default()
             .show(ui, |ui| session.show_timed(ui, &clock))
             .inner;
         if let Some(wait) = wait {

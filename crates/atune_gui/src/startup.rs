@@ -2,10 +2,13 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::data::StudyData;
-use crate::{app, demo, selection};
+use crate::selection::{Selection, ViewKind};
+use crate::{app, demo};
+use egui::Theme;
 use egui::style::ScrollAnimation;
 #[cfg(not(target_arch = "wasm32"))]
 use std::env;
+#[cfg(not(target_arch = "wasm32"))]
 use std::error;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -18,16 +21,16 @@ fn native_frame_is_painted(completed_frames: u64) -> bool {
     completed_frames > 0
 }
 
-fn readiness_trial(selection: &selection::Selection) -> String {
+fn readiness_trial(selection: &Selection) -> String {
     match selection.view {
-        selection::ViewKind::Bands => selection.band_trial.to_string(),
+        ViewKind::Bands => selection.band_trial.to_string(),
         _ => "-".to_owned(),
     }
 }
 
-fn readiness_param(selection: &selection::Selection) -> String {
+fn readiness_param(selection: &Selection) -> String {
     match selection.view {
-        selection::ViewKind::Slice | selection::ViewKind::Growth => selection.parameter.clone(),
+        ViewKind::Slice | ViewKind::Growth => selection.parameter.clone(),
         _ => "-".to_owned(),
     }
 }
@@ -67,9 +70,9 @@ fn configure_context(ctx: &egui::Context, visual_capture: bool) {
     if !visual_capture {
         return;
     }
-    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_theme(Theme::Dark);
     ctx.set_pixels_per_point(1.0);
-    ctx.style_mut_of(egui::Theme::Dark, |style| {
+    ctx.style_mut_of(Theme::Dark, |style| {
         style.animation_time = 0.0;
         style.scroll_animation = ScrollAnimation::none();
     });
@@ -96,7 +99,7 @@ fn keep_widget_look(ctx: &egui::Context) {
         widgets.active.corner_radius = CornerRadius::same(2);
         widgets.open.corner_radius = CornerRadius::same(2);
     });
-    ctx.style_mut_of(egui::Theme::Dark, |style| {
+    ctx.style_mut_of(Theme::Dark, |style| {
         let widgets = &mut style.visuals.widgets;
         widgets.inactive.weak_bg_fill = Color32::from_gray(60);
         widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_gray(180));
@@ -122,7 +125,7 @@ fn keep_widget_look(ctx: &egui::Context) {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_native(spec: Option<&str>) -> Result<(), Box<dyn error::Error>> {
     let studies = studies_for_spec(spec)?;
-    let selection = selection::Selection::from_native_env(&studies)
+    let selection = Selection::from_native_env(&studies)
         .map_err(|error| Box::new(error) as Box<dyn error::Error>)?
         .unwrap_or_default();
     let visual_capture = visual_capture_requested();
@@ -149,7 +152,7 @@ pub fn run_native(spec: Option<&str>) -> Result<(), Box<dyn error::Error>> {
             let selected_study = selection.study;
             let selected_trial = readiness_trial(&selection);
             let selected_param = readiness_param(&selection);
-            let app = if selection == selection::Selection::default() {
+            let app = if selection == Selection::default() {
                 app::GuiApp::new(studies)
             } else {
                 app::GuiApp::new_with_selection(studies, selection)
@@ -260,6 +263,8 @@ mod tests {
 pub fn start_gallery() {
     use eframe::wasm_bindgen::JsCast as _;
     use eframe::wasm_bindgen::closure::Closure;
+    use eframe::web;
+    use web_sys::console;
 
     console_error_panic_hook::set_once();
     // eframe emits renderer failures through `log`. Install its browser
@@ -278,17 +283,17 @@ pub fn start_gallery() {
             .dyn_into::<web_sys::HtmlCanvasElement>()
             .expect("#egui_canvas is not a canvas");
 
-        let location = eframe::web::web_location();
+        let location = web::web_location();
         let studies = demo::demo_studies();
         let visual_capture = location
             .query_map
             .keys()
             .any(|key| matches!(key.as_str(), "view" | "study" | "trial" | "param"));
-        let selection = match selection::Selection::from_map(&location.query_map, &studies) {
+        let selection = match Selection::from_map(&location.query_map, &studies) {
             Ok(selection) => selection.unwrap_or_default(),
             Err(error) => {
                 let message = format!("invalid atune_gui selection: {error}");
-                web_sys::console::error_1(&message.clone().into());
+                console::error_1(&message.as_str().into());
                 // A malformed view/study/argument route is a rejected browser
                 // input. Do not start a different (history) view and make the
                 // requested URL look successful; leave a machine-readable
@@ -356,12 +361,13 @@ pub fn start_gallery() {
 #[cfg(test)]
 mod widget_look_tests {
     use super::configure_context;
+    use egui::{Theme, Visuals};
 
     #[test]
     fn both_themes_keep_the_pre_0_37_widget_metrics() {
         let ctx = egui::Context::default();
         configure_context(&ctx, false);
-        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+        for theme in [Theme::Dark, Theme::Light] {
             let style = ctx.style_of(theme);
             assert_eq!(
                 style.spacing.button_padding,
@@ -377,15 +383,15 @@ mod widget_look_tests {
             assert_eq!(widgets.inactive.corner_radius, egui::CornerRadius::same(2));
             assert_eq!(widgets.hovered.corner_radius, egui::CornerRadius::same(3));
         }
-        let dark = ctx.style_of(egui::Theme::Dark);
+        let dark = ctx.style_of(Theme::Dark);
         assert_eq!(
             dark.visuals.widgets.inactive.weak_bg_fill,
             egui::Color32::from_gray(60)
         );
-        let light = ctx.style_of(egui::Theme::Light);
+        let light = ctx.style_of(Theme::Light);
         assert_eq!(
             light.visuals.widgets.inactive.weak_bg_fill,
-            egui::Visuals::light().widgets.inactive.weak_bg_fill,
+            Visuals::light().widgets.inactive.weak_bg_fill,
             "the light theme's fills did not change"
         );
     }

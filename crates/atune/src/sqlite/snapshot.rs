@@ -58,20 +58,20 @@ pub(super) fn snapshot_states<C: Deref<Target = Connection>>(
     scopes: impl IntoIterator<Item = Scope>,
     mut observe: impl FnMut(SnapshotStatement),
 ) -> Result<BTreeMap<Scope, StateBlob>> {
-    let requested = scopes
+    let requested: Vec<_> = scopes
         .into_iter()
         .map(|scope| {
             let (kind, owner, name) = encode::scope_key(&scope);
             let name = name.to_owned();
             (scope, kind, owner, name)
         })
-        .collect::<Vec<_>>();
-    let requested_by_key = requested
+        .collect();
+    let requested_by_key: BTreeMap<_, _> = requested
         .iter()
         .map(|(scope, kind, owner, name)| {
             (((*kind).to_owned(), *owner, name.clone()), scope.clone())
         })
-        .collect::<BTreeMap<_, _>>();
+        .collect();
 
     let mut states = BTreeMap::new();
     for chunk in requested.chunks(SNAPSHOT_STATE_SCOPES_PER_QUERY) {
@@ -84,7 +84,7 @@ pub(super) fn snapshot_states<C: Deref<Target = Connection>>(
              WHERE (scope, owner, name) IN ({placeholders})
              ORDER BY scope ASC, owner ASC, name ASC"
         );
-        let bindings = chunk
+        let bindings: Vec<_> = chunk
             .iter()
             .flat_map(|(_, kind, owner, name)| {
                 [
@@ -93,7 +93,7 @@ pub(super) fn snapshot_states<C: Deref<Target = Connection>>(
                     types::Value::Text(name.clone()),
                 ]
             })
-            .collect::<Vec<_>>();
+            .collect();
         let mut statement = tx
             .prepare(&query)
             .map_err(|err| encode::sql("preparing snapshot state batch", &err))?;
@@ -202,7 +202,7 @@ where
     let cursor = Cursor::new(head.max(request.cursor().get()));
 
     let mut scopes = request.concrete_scopes(&deltas);
-    let named_prefixes = request.named_prefixes().collect::<Vec<_>>();
+    let named_prefixes: Vec<_> = request.named_prefixes().collect();
     if !named_prefixes.is_empty() {
         let names = {
             let mut statement = tx

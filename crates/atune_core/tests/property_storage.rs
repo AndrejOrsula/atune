@@ -40,10 +40,12 @@
 use atune_core::error::Error;
 use atune_core::id::{StudyId, TrialId};
 use atune_core::space::{Distribution, ParamValue};
-use atune_core::storage::{Cursor, MemStorage, Scope, StateBlob, Storage};
+use atune_core::storage::{Cursor, MemStorage, ParamWrite, Scope, StateBlob, Storage, SyncPage};
 use atune_core::study::{Direction, StudyConfig};
 use atune_core::trial::{FrozenTrial, TrialState};
-use proptest::prelude::*;
+use proptest::prelude::{
+    Just, ProptestConfig, Strategy, any, prop, prop_assert, prop_assert_eq, prop_oneof, proptest,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 // =========================================================================
@@ -168,10 +170,10 @@ enum ParamShape {
 /// and the gate would never fire.
 const PARAMS: [&str; 4] = ["lr", "wd", "units", "opt"];
 
-fn param_entry(param: u8, raw: u8, shape: ParamShape) -> (String, Distribution, ParamValue) {
+fn param_entry(param: u8, raw: u8, shape: ParamShape) -> ParamWrite {
     let name = PARAMS[usize::from(param) % PARAMS.len()].to_owned();
     let unit = f64::from(raw) / 255.0;
-    let (dist, value) = match (usize::from(param) % PARAMS.len(), shape) {
+    let (distribution, value) = match (usize::from(param) % PARAMS.len(), shape) {
         // `Incompatible` deliberately contradicts the name's recorded *kind*.
         // Whichever name it lands on, an `Int` where a `Float`/`Cat` was
         // recorded (and a `Float` where the `Int` was) is a kind clash. The
@@ -221,7 +223,11 @@ fn param_entry(param: u8, raw: u8, shape: ParamShape) -> (String, Distribution, 
         ),
         _ => unreachable!("PARAMS has four entries and ParamShape three variants"),
     };
-    (name, dist, value)
+    ParamWrite {
+        name,
+        distribution,
+        value,
+    }
 }
 
 /// The op mix.
@@ -584,7 +590,7 @@ fn canon(trial: &FrozenTrial) -> String {
 fn whole_world(storage: &dyn Storage, studies: &[(StudyId, usize)]) -> BTreeMap<u64, String> {
     let mut world = BTreeMap::new();
     for (study, _) in studies {
-        let (deltas, _) = storage
+        let SyncPage { deltas, .. } = storage
             .sync(*study, Cursor::BEGIN)
             .expect("sync of an existing study must succeed");
         for delta in deltas {
@@ -631,7 +637,7 @@ proptest! {
 
         let mut seen = 0_usize;
         for (study, _) in &harness.studies {
-            let (deltas, _) = storage.sync(*study, Cursor::BEGIN)?;
+            let SyncPage { deltas, .. } = storage.sync(*study, Cursor::BEGIN)?;
             for delta in deltas {
                 let point = storage.get_trial(delta.trial.id)?;
                 prop_assert_eq!(
@@ -684,7 +690,11 @@ proptest! {
             harness.apply(op);
             for (study, _) in harness.studies.clone() {
                 let cursor = *cursors.entry(study.get()).or_insert(Cursor::BEGIN);
-                let (deltas, next) = storage.sync(study, cursor)?;
+                let SyncPage {
+                    deltas,
+                    cursor: next,
+                    ..
+                } = storage.sync(study, cursor)?;
 
                 prop_assert!(
                     next >= cursor,
@@ -784,7 +794,7 @@ proptest! {
 
         let mut all_ids: BTreeSet<u64> = BTreeSet::new();
         for (study, _) in &harness.studies {
-            let (deltas, _) = storage.sync(*study, Cursor::BEGIN)?;
+            let SyncPage { deltas, .. } = storage.sync(*study, Cursor::BEGIN)?;
             let mut numbers: Vec<u64> = deltas.iter().map(|d| d.trial.number.get()).collect();
             numbers.sort_unstable();
             let expected: Vec<u64> = (0..numbers.len() as u64).collect();

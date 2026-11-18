@@ -1,13 +1,14 @@
+use super::bandit::MabcEngine;
+use super::pbt::PbtEngine;
 use super::{
-    MAX_WINDOW, Mabc, ONLINE_BLOB_KIND, ONLINE_BLOB_VERSION, Policy, ROUND_CALLBACK_STREAM, bandit,
-    pbt,
+    MAX_WINDOW, Mabc, ONLINE_BLOB_KIND, ONLINE_BLOB_VERSION, Policy, ROUND_CALLBACK_STREAM,
 };
 use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::seed;
 use crate::seed::Stream;
 use crate::storage::StateBlob;
-use core::iter::Copied;
+use core::iter::{Copied, Zip};
 use core::{iter, slice};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
@@ -15,8 +16,8 @@ use serde::{Deserialize, Serialize};
 /// The engine behind an [`OnlineTuner`]: the concrete per-cluster state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) enum Engine {
-    Mabc(bandit::MabcEngine),
-    PbtLite(pbt::PbtEngine),
+    Mabc(MabcEngine),
+    PbtLite(PbtEngine),
 }
 
 impl Engine {
@@ -105,7 +106,7 @@ impl<'choices> Choice<'choices> {
 
 impl<'choices> IntoIterator for &Choice<'choices> {
     type Item = (&'choices str, f64);
-    type IntoIter = iter::Zip<
+    type IntoIter = Zip<
         iter::Map<slice::Iter<'choices, String>, fn(&'choices String) -> &'choices str>,
         Copied<slice::Iter<'choices, f64>>,
     >;
@@ -261,13 +262,13 @@ impl OnlineTuner {
     /// (`/engine/PbtLite/period_sum`, `/engine/PbtLite/prev_mean`) until the
     /// next period closes. Once it has aged out, a snapshot succeeds again.
     pub fn snapshot(&self) -> Result<StateBlob> {
-        let state = OnlineState {
+        let state = OnlineStateView {
             direction: self.direction,
             rounds: self.rounds,
             seed: self.seed,
             flush_interval: self.flush_interval,
-            names: self.names.clone(),
-            engine: self.engine.clone(),
+            names: &self.names,
+            engine: &self.engine,
         };
         StateBlob::encode(ONLINE_BLOB_KIND, ONLINE_BLOB_VERSION, &state)
     }
@@ -331,6 +332,19 @@ pub(super) struct OnlineState {
     pub(super) flush_interval: Option<u64>,
     pub(super) names: Vec<String>,
     pub(super) engine: Engine,
+}
+
+/// [`OnlineState`] as [`OnlineTuner::snapshot`] encodes it: the same fields in
+/// the same order, borrowed so a snapshot does not deep-copy the engine. Both
+/// serialize to the same bytes.
+#[derive(Debug, Serialize)]
+struct OnlineStateView<'state> {
+    direction: Direction,
+    rounds: u64,
+    seed: u64,
+    flush_interval: Option<u64>,
+    names: &'state [String],
+    engine: &'state Engine,
 }
 
 /// A builder for an [`OnlineTuner`].
@@ -439,11 +453,7 @@ impl OnlineTunerBuilder {
                             .into(),
                     ));
                 }
-                Engine::Mabc(bandit::MabcEngine::new(
-                    &self.values,
-                    mabc.window,
-                    mabc.exploration,
-                ))
+                Engine::Mabc(MabcEngine::new(&self.values, mabc.window, mabc.exploration))
             }
             Policy::PbtLite(pbt) => {
                 if pbt.period == 0 {
@@ -475,12 +485,7 @@ impl OnlineTunerBuilder {
                         )));
                     }
                 }
-                Engine::PbtLite(pbt::PbtEngine::new(
-                    &self.values,
-                    pbt.period,
-                    pbt.up,
-                    pbt.down,
-                ))
+                Engine::PbtLite(PbtEngine::new(&self.values, pbt.period, pbt.up, pbt.down))
             }
         };
 

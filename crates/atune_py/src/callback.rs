@@ -1,7 +1,9 @@
 //! Trial-count stopping on the existing callback seam.
 
 use atune_facade::trial::TrialState;
-use pyo3::prelude::*;
+use pyo3::prelude::{
+    Bound, Py, PyAny, PyAnyMethods, PyDictMethods, PyResult, Python, pyfunction, wrap_pyfunction,
+};
 use pyo3::types::PyDict;
 
 use crate::convert;

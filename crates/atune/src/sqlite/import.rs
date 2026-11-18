@@ -3,17 +3,15 @@ use atune_core::id::StudyId;
 use atune_core::storage::{
     AbandonRequest, AtomicImportStorage, ClaimRequest, Cursor, FailStaleRequest,
     FencedMutationRequest, FinalizationIntent, ImportBatch, ImportBatchResult, LeaseObservation,
-    OutboxAdvanceRequest, OutboxKey, OutboxPhase, RenewRequest, ReservationOutcome,
-    ReserveAndCreateRequest, Scope, StateBlob, Storage, TerminalRequest, TrialLifecycleStorage,
-    TrialOwnerToken,
+    OutboxAdvanceRequest, OutboxKey, OutboxPhase, ParamWrite, RenewRequest, ReservationOutcome,
+    ReserveAndCreateRequest, Scope, StateBlob, Storage, SyncPage, TerminalRequest,
+    TrialLifecycleStorage, TrialOwnerToken,
 };
-use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use atune_core::trial::{FrozenTrial, TrialRecord, TrialState, TrialTemplate};
 use rusqlite::{Connection, Savepoint};
 use std::sync::{Mutex, MutexGuard};
 
-use super::{
-    Distribution, ParamValue, SqliteStorage, StudyConfig, TrialId, capability, encode, lifecycle,
-};
+use super::{SqliteStorage, StudyConfig, TrialId, capability, encode, lifecycle};
 use atune_core::storage;
 
 impl SqliteStorage {
@@ -176,11 +174,7 @@ impl Storage for SqliteImportView<'_, '_> {
         import_view_unsupported("trial transitions")
     }
 
-    fn write_params(
-        &self,
-        _trial: TrialId,
-        _batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, _trial: TrialId, _batch: &[ParamWrite]) -> Result<()> {
         import_view_unsupported("raw parameter writes")
     }
 
@@ -204,7 +198,7 @@ impl Storage for SqliteImportView<'_, '_> {
         import_view_unsupported("raw state writes")
     }
 
-    fn get_state(&self, _scope: Scope) -> Result<Option<StateBlob>> {
+    fn get_state(&self, _scope: &Scope) -> Result<Option<StateBlob>> {
         import_view_unsupported("state reads")
     }
 
@@ -212,7 +206,7 @@ impl Storage for SqliteImportView<'_, '_> {
         Some(self)
     }
 
-    fn sync(&self, _study: StudyId, _cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, _study: StudyId, _cursor: Cursor) -> Result<SyncPage> {
         import_view_unsupported("study synchronization")
     }
 

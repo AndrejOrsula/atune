@@ -111,7 +111,8 @@ use std::collections::BTreeMap;
 pub struct Random;
 
 impl Random {
-    /// Creates the sampler.
+    /// Creates the sampler. It holds no state, so every value draws the same
+    /// samples for the same trial seeds as [`Random::default`].
     #[must_use]
     pub const fn new() -> Self {
         Self

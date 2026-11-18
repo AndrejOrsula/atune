@@ -10,6 +10,7 @@ use core::result;
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserializer, de};
 use std::fmt;
+use std::fmt::Formatter;
 use std::io::{self, BufRead, Read, Write};
 
 /// The default maximum encoded bytes in one JSONL header or operation line.
@@ -320,7 +321,7 @@ struct CollectionVisitor<'counter> {
 impl<'de> Visitor<'de> for CollectionVisitor<'_> {
     type Value = ();
 
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str("any JSON value")
     }
 

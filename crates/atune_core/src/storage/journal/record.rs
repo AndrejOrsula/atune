@@ -33,6 +33,7 @@ use std::collections::BTreeMap;
 use super::admission::{self, JournalLimits};
 use super::state::StateRepr;
 use crate::storage::TerminalOutcome;
+use core::fmt::Formatter;
 use core::{fmt, result, str};
 
 /// The newest journal format version this build understands.
@@ -155,7 +156,7 @@ impl<'de> Deserialize<'de> for JsonF64 {
         impl Visitor<'_> for AnyFloat {
             type Value = JsonF64;
 
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
                 formatter.write_str(r#"a number, or "NaN", "Infinity" or "-Infinity""#)
             }
 

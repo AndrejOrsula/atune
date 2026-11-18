@@ -71,12 +71,10 @@ fn page(storage: &SqliteStorage, request: OutboxPageRequest) -> OutboxPage {
 fn pages_follow_terminal_sequence_and_hold_a_horizon() {
     let storage = SqliteStorage::try_new_in_memory().expect("in-memory storage");
     let study = study(&storage, "sqlite-outbox-page-order");
-    let reservations = (0..3)
-        .map(|_| reservation(&storage, study))
-        .collect::<Vec<_>>();
+    let reservations: Vec<_> = (0..3).map(|_| reservation(&storage, study)).collect();
 
     // Trial ids are allocated in creation order, but terminal order is not.
-    let keys = reservations
+    let keys: Vec<_> = reservations
         .into_iter()
         .rev()
         .enumerate()
@@ -87,15 +85,17 @@ fn pages_follow_terminal_sequence_and_hold_a_horizon() {
                 worker as f64,
             )
         })
-        .collect::<Vec<_>>();
+        .collect();
 
     let first = page(
         &storage,
         OutboxPageRequest::new(study, 1, DEFAULT_OUTBOX_PAGE_MAX_BYTES),
     );
-    assert_eq!(first.items.len(), 1);
+    let [first_item] = first.items.as_slice() else {
+        panic!("expected exactly one page item");
+    };
     assert!(first.more);
-    assert_eq!(first.items[0].record.key, keys[0]);
+    assert_eq!(first_item.record.key, keys[0]);
     let cursor = first.next.expect("continuation after first record");
 
     // The payload is read at page time, so a phase update between pages is
@@ -342,9 +342,11 @@ fn done_phase_and_completed_effects_survive_page_reads() {
         &storage,
         OutboxPageRequest::new(study, 1, DEFAULT_OUTBOX_PAGE_MAX_BYTES),
     );
-    assert_eq!(result.items.len(), 1);
-    assert_eq!(result.items[0].record.phase, OutboxPhase::Done);
-    assert_eq!(result.items[0].record.completed_effects, vec![effect_key]);
+    let [item] = result.items.as_slice() else {
+        panic!("expected exactly one page item");
+    };
+    assert_eq!(item.record.phase, OutboxPhase::Done);
+    assert_eq!(item.record.completed_effects, vec![effect_key]);
 }
 
 #[test]
@@ -433,4 +435,30 @@ fn pages_reopen_with_the_same_horizon_and_payload() {
     assert!(!result.more);
     assert_eq!(cursor.key(), first_key);
     drop(reopened);
+}
+
+#[test]
+fn advancing_a_missing_outbox_names_the_outbox_or_the_trial() {
+    let storage = SqliteStorage::try_new_in_memory().expect("in-memory storage");
+    let study = study(&storage, "missing-outbox");
+    let token = claim(&storage, reservation(&storage, study), 1);
+    let lifecycle = storage.trial_lifecycle().expect("lifecycle capability");
+
+    // A live claim has no outbox until its terminal write; at the current
+    // epoch that is a missing outbox, not a lost lease.
+    let key = OutboxKey::from_token(token);
+    let missing = lifecycle.advance_outbox(OutboxAdvanceRequest::new(key, OutboxPhase::Initial));
+    let expected = format!("outbox {}:{}:{}", key.trial_id(), key.worker(), key.epoch());
+    assert!(
+        matches!(&missing, Err(Error::NotFound(message)) if *message == expected),
+        "a current-epoch key without an outbox reports the outbox: {missing:?}"
+    );
+
+    let unknown = OutboxKey::new(TrialId::new(9_999), WorkerId::new(1), 0);
+    let no_trial =
+        lifecycle.advance_outbox(OutboxAdvanceRequest::new(unknown, OutboxPhase::Initial));
+    assert!(
+        matches!(&no_trial, Err(Error::NotFound(message)) if *message == TrialId::new(9_999).to_string()),
+        "an unknown trial reports the trial: {no_trial:?}"
+    );
 }

@@ -26,10 +26,10 @@ use crate::storage::outbox::REPLACEMENT_STATE;
 use crate::storage::trial_state::TrialStateSpec;
 use crate::storage::{
     AbandonRequest, ClaimRequest, ClaimTarget, FencedMutation, FinalizationAcquireRequest,
-    FinalizationIntent, FinalizedStateRequest, OutboxAdvanceRequest, OutboxEffect,
-    OutboxEffectCompletion, OutboxEffectIntent, OutboxKey, OutboxPhase, ReplacementOutcome,
-    ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest, Scope, Storage, TerminalOutcome,
-    TerminalRequest, TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
+    FinalizationIntent, OutboxAdvanceRequest, OutboxEffect, OutboxEffectCompletion,
+    OutboxEffectIntent, OutboxKey, OutboxPhase, ReplacementOutcome, ReplacementSpec,
+    ReservationOutcome, ReserveAndCreateRequest, Scope, Storage, TerminalOutcome, TerminalRequest,
+    TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
 };
 use crate::study::finalization::{Finalization, FinalizationLease, FinalizationRuntime};
 use crate::study::observer::{StudyEvent, StudyObserver};
@@ -52,6 +52,7 @@ mod lease;
 mod optimize;
 mod outbox_group;
 mod outbox_walk;
+mod pending;
 mod queries;
 mod reevaluation;
 mod retry;
@@ -65,50 +66,11 @@ use fidelity::CachedView;
 #[cfg(test)]
 pub(in crate::study) use fidelity::fidelity_used;
 use growth::GrowthCache;
+use pending::{PendingReplacement, Queued, StartTrial};
+use retry::RETRY_STATE;
 pub use study::Study;
 pub(crate) use study::{CheckpointOrigin, CheckpointReference};
 pub use types::{FinalReport, ReevalEntry, RetryPolicy, RetryRecord};
-
-/// One entry of the template queue: what to fix, its attempt, and the failure
-/// that produced it when it is a retry.
-#[derive(Clone)]
-struct Queued {
-    template: TrialTemplate,
-    attempt: u32,
-    retry_of: Option<TrialId>,
-}
-
-/// One durable replacement reservation reconstructed from an outbox effect.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct PendingReplacement {
-    reservation: TrialReservation,
-    attempt: u32,
-    retry_of: Option<TrialId>,
-    /// The donor and mode of a restart replacement.
-    restart: Option<ReplacementRestart>,
-}
-
-/// Internal result of storage-authoritative trial reservation.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the context is returned immediately; boxing would add allocation to every ask"
-)]
-enum StartTrial<'runtime> {
-    /// The durable budget allowed and the atomic claim completed.
-    Started(TrialCtx<'runtime>),
-    /// Another process consumed the last durable trial slot.
-    BudgetExhausted,
-    /// A durable replacement reservation was already claimed or retired.
-    ReplacementUnavailable,
-}
-
-/// The `kind` of the state blob a retried trial carries.
-const RETRY_BLOB_KIND: &str = "atune.retry";
-
-/// The schema version of [`RETRY_BLOB_KIND`].
-const RETRY_BLOB_VERSION: u32 = 1;
-
-const RETRY_STATE: TrialStateSpec = TrialStateSpec::new(RETRY_BLOB_KIND, RETRY_BLOB_VERSION, true);
 
 #[cfg(test)]
 #[path = "handle/carryover_tests.rs"]

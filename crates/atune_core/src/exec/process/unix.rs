@@ -3,8 +3,7 @@
 
 use super::wait::Reader;
 use rustix::fd::AsFd;
-use rustix::process;
-use rustix::process::{Pid, Signal};
+use rustix::process::{self, Pid, Signal};
 use std::io::{self, Read};
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command};
@@ -50,12 +49,12 @@ where
 /// stops. `poll` is retried on `EINTR`; see
 /// [`retry_interrupted`](super::wait::retry_interrupted).
 fn wait_readable(pipe: &impl AsFd, cancel: &UnixStream) -> io::Result<bool> {
-    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::event::{self, PollFd, PollFlags};
 
     let events = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
     loop {
         let mut fds = [PollFd::new(pipe, events), PollFd::new(cancel, events)];
-        super::wait::retry_interrupted(|| poll(&mut fds, None).map_err(io::Error::from))?;
+        super::wait::retry_interrupted(|| event::poll(&mut fds, None).map_err(io::Error::from))?;
         if fds[1].revents().intersects(events) {
             return Ok(false);
         }
@@ -110,7 +109,7 @@ pub(super) fn kill_process_group(child: &Child, own_process_group: bool) {
 /// the pid stays reserved until the explicit reap after the group is gone. It
 /// is a safe `rustix` wrapper; no `unsafe` is involved.
 pub(super) fn has_exited(child: &mut Child) -> io::Result<bool> {
-    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    use rustix::process::{Pid, WaitId, WaitIdOptions};
 
     let Ok(raw) = i32::try_from(child.id()) else {
         // Unreachable for a live child's pid; fall back to the reaping poll
@@ -124,14 +123,14 @@ pub(super) fn has_exited(child: &mut Child) -> io::Result<bool> {
     // A signal handled while the call runs is not an answer; ask again. See
     // `retry_interrupted`.
     let status = super::wait::retry_interrupted(|| {
-        waitid(WaitId::Pid(pid), options).map_err(io::Error::from)
+        process::waitid(WaitId::Pid(pid), options).map_err(io::Error::from)
     })?;
     Ok(status.is_some())
 }
 
 /// Blocks until `child` exits, **without reaping it**. See [`has_exited`].
 pub(super) fn await_exit(child: &mut Child) -> io::Result<()> {
-    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    use rustix::process::{Pid, WaitId, WaitIdOptions};
 
     let Ok(raw) = i32::try_from(child.id()) else {
         child.wait()?;
@@ -144,7 +143,9 @@ pub(super) fn await_exit(child: &mut Child) -> io::Result<()> {
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
     // Restarted by the kernel only under `SA_RESTART`, which a handler need
     // not have set; see `retry_interrupted`.
-    super::wait::retry_interrupted(|| waitid(WaitId::Pid(pid), options).map_err(io::Error::from))?;
+    super::wait::retry_interrupted(|| {
+        process::waitid(WaitId::Pid(pid), options).map_err(io::Error::from)
+    })?;
     Ok(())
 }
 

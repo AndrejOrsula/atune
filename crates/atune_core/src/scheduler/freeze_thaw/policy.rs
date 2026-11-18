@@ -6,7 +6,7 @@ use crate::error::Result;
 use crate::id::TrialId;
 use crate::scheduler::rung;
 use crate::storage::StateBlob;
-use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+use crate::trial::{FrozenTrial, Intermediate, TrialMeta, TrialState};
 use crate::view::StudyView;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -645,6 +645,6 @@ fn curve_from_intermediates(trial: &FrozenTrial, obj: usize) -> Vec<(u64, f64)> 
     trial
         .intermediates
         .iter()
-        .filter_map(|(step, values)| values.get(obj).map(|&value| (*step, value)))
+        .filter_map(|Intermediate { step, values }| values.get(obj).map(|&value| (*step, value)))
         .collect()
 }

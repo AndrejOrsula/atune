@@ -19,7 +19,7 @@ use crate::study::{
 };
 #[cfg(feature = "system")]
 use crate::test_support::TempDir;
-use crate::trial::{FrozenTrial, TrialMeta, TrialState, TrialTemplate};
+use crate::trial::{FrozenTrial, Intermediate, TrialMeta, TrialState, TrialTemplate};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -210,9 +210,11 @@ fn a_shrink_perturb_restart_inherits_the_checkpoint() {
         Some(8)
     );
     let recipe = study.recipe(child.id).unwrap();
-    assert_eq!(recipe.segments.len(), 2);
+    let [_, restart_segment] = recipe.segments.as_slice() else {
+        panic!("expected two recipe segments");
+    };
     assert_eq!(
-        recipe.segments[1]
+        restart_segment
             .event
             .as_ref()
             .map(|event| event.kind.as_str()),
@@ -235,7 +237,13 @@ fn the_fidelity_charge_subtracts_each_fork_base() {
             0,
         );
         trial.state = state;
-        trial.intermediates = steps.iter().map(|step| (*step, vec![1.0])).collect();
+        trial.intermediates = steps
+            .iter()
+            .map(|step| Intermediate {
+                step: *step,
+                values: vec![1.0],
+            })
+            .collect();
         view.upsert(trial);
     };
     add(0, TrialState::Complete, &[4, 8, 16]); // parent, continued past its fork
@@ -483,9 +491,11 @@ fn the_checkpoint_estimand_evaluates_the_latest_checkpoint_without_training() {
             reference: "ckpt/0/8".into()
         }
     );
-    assert_eq!(record.replicates.len(), 2);
+    let [first_replicate, _] = record.replicates.as_slice() else {
+        panic!("expected two replicates");
+    };
     assert!(
-        record.replicates[0]
+        first_replicate
             .intermediates
             .iter()
             .any(|(step, _)| *step == 108),
@@ -594,7 +604,8 @@ fn the_recipe_estimand_replays_the_schedule_from_its_first_configuration() {
     assert_eq!(seen.len(), 4);
     let recipe = study.recipe(child).unwrap();
     assert_eq!(recipe.segments.len(), 2);
-    for replay in seen.iter().filter(|replay| replay.number == 1) {
+    let first_trial_replays = seen.iter().filter(|replay| replay.number == 1);
+    for replay in first_trial_replays {
         assert_eq!(replay.evaluation, Some(Evaluation::Recipe));
         assert_eq!(replay.recipe.as_ref(), Some(&recipe));
         assert_eq!((replay.checkpoint.as_ref(), replay.step), (None, None));
@@ -874,6 +885,8 @@ fn the_resource_ledger_reports_charge_lineage_age_and_evaluations() {
 
 /// The number of the single entry of a one-candidate report.
 fn report_number(report: &FinalReport) -> u64 {
-    assert_eq!(report.entries.len(), 1);
-    report.entries[0].number.get()
+    let [entry] = report.entries.as_slice() else {
+        panic!("expected one report entry");
+    };
+    entry.number.get()
 }

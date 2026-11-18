@@ -1,7 +1,7 @@
 //! Command-line configuration for the multi-objective measurement suite.
 
 use atune_bench::nsga2_bench::{MoProblem, MoSearcher, POPULATION};
-use core::fmt;
+use core::fmt::Display;
 use core::str::FromStr;
 use std::thread;
 
@@ -95,7 +95,7 @@ fn list(raw: &str, flag: &str) -> Result<Vec<String>, String> {
 fn positive<T>(raw: &str, flag: &str) -> Result<T, String>
 where
     T: FromStr + PartialEq + From<u8>,
-    T::Err: fmt::Display,
+    T::Err: Display,
 {
     match raw.parse::<T>() {
         Ok(value) if value == T::from(0) => Err(format!("{flag} must be at least 1\n{USAGE}")),
@@ -143,10 +143,10 @@ pub(super) fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Con
         }
     }
 
-    let problems = list(&problems, "--problems")?
+    let problems: Vec<_> = list(&problems, "--problems")?
         .iter()
         .map(|spec| problem(spec))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<_, _>>()?;
     let mut parsed_arms = Vec::new();
     for label in list(&arms, "--arms")? {
         let arm = MoSearcher::from_label(&label)

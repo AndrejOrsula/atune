@@ -52,7 +52,6 @@
 use std::cell::Cell;
 #[cfg(unix)]
 use std::fs::File;
-#[cfg(unix)]
 use std::io;
 use std::path::Path;
 
@@ -106,7 +105,7 @@ pub(super) fn sync_containing_dir(path: &Path) -> io::Result<()> {
     clippy::unnecessary_wraps,
     reason = "the signature is the Unix one, which can fail"
 )]
-pub(super) fn sync_containing_dir(_path: &Path) -> std::io::Result<()> {
+pub(super) fn sync_containing_dir(_path: &Path) -> io::Result<()> {
     #[cfg(test)]
     note_test_sync();
     Ok(())

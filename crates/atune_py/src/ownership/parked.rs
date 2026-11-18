@@ -9,11 +9,12 @@ use atune_facade::atune_core::telemetry::{OperationId, Outcome as TelemetryOutco
 use atune_facade::id::TrialId;
 use atune_facade::objective::TrialCtx;
 use atune_facade::storage::{TerminalOutcome, TrialOwnerToken};
-use pyo3::prelude::*;
+use pyo3::prelude::PyResult;
 use serde_json::Value;
 
 use super::CLEANUP_TARGET;
 use crate::errors;
+use atune_facade::Study;
 use std::mem;
 
 /// The core handle used by a dropped Python owner to finish its durable trial.
@@ -24,7 +25,7 @@ use std::mem;
 /// need to access the borrowed `TrialCtx` from the finalizing thread.
 #[derive(Debug)]
 struct OwnerFinalizer {
-    study: Arc<atune_facade::Study>,
+    study: Arc<Study>,
 }
 
 impl OwnerFinalizer {
@@ -259,10 +260,7 @@ impl ParkedTrial {
     }
 
     /// Takes ownership of a context while retaining the core study it borrows.
-    pub(crate) fn try_new(
-        ctx: TrialCtx<'_>,
-        study: Arc<atune_facade::Study>,
-    ) -> atune_facade::Result<Arc<Self>> {
+    pub(crate) fn try_new(ctx: TrialCtx<'_>, study: Arc<Study>) -> atune_facade::Result<Arc<Self>> {
         let token = ctx.handoff_token()?;
         let ctx = Box::new(super::borrowed_ctx::erase_ctx_lifetime(ctx));
         Ok(Arc::new(Self {
@@ -435,7 +433,7 @@ impl Drop for ParkedTrial {
 
 /// Reads one trial's durable JSON attrs through the study view.
 pub(crate) fn trial_user_attrs(
-    study: &atune_facade::Study,
+    study: &Study,
     id: TrialId,
 ) -> atune_facade::Result<BTreeMap<String, Value>> {
     study

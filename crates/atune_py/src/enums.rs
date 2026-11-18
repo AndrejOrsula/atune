@@ -60,7 +60,9 @@
 
 use atune_facade::study::Direction;
 use atune_facade::trial::TrialState;
-use pyo3::prelude::*;
+use pyo3::prelude::{
+    Bound, Py, PyAny, PyAnyMethods, PyDictMethods, PyListMethods, PyResult, Python,
+};
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PyString};
 

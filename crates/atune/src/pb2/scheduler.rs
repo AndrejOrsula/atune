@@ -3,15 +3,14 @@ use crate::gp::linalg;
 use crate::{gp, sampler_utils};
 use atune_core::error::{Error, Result};
 use atune_core::id::TrialId;
-use atune_core::scheduler::shared::{occupies_population, quantile_count, value_at_step};
 use atune_core::scheduler::{
     Decision, FanReportMode, PopulationDecision, PopulationReport, PopulationReportMode,
-    RestartMode, Scheduler, SchedulerState, TieBreak,
+    RestartMode, Scheduler, SchedulerState, TieBreak, shared,
 };
 use atune_core::seed::Stream;
 use atune_core::space::{Assignment, Distribution, ParamValue};
 use atune_core::study::{Direction, StudyView};
-use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
+use atune_core::trial::{FrozenTrial, Intermediate, TrialMeta, TrialState};
 use atune_core::{scheduler as core_scheduler, seed};
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
@@ -102,7 +101,7 @@ pub(super) fn oriented(value: f64, direction: Direction) -> f64 {
 
 /// The last `(step, value)` a trial reported for objective `obj`, if any.
 fn last_report(trial: &FrozenTrial, obj: usize) -> Option<(u64, f64)> {
-    let (step, values) = trial.intermediates.last()?;
+    let Intermediate { step, values } = trial.intermediates.last()?;
     values.get(obj).map(|v| (*step, *v))
 }
 
@@ -724,13 +723,13 @@ impl Pb2 {
         // The population that reached this interval (mirrors `Pbt::decide`).
         let members: Vec<(&FrozenTrial, f64)> = view
             .all()
-            .filter(|trial| trial.id != reporter.id && occupies_population(trial.state))
-            .filter_map(|trial| value_at_step(trial, step, self.obj).map(|v| (trial, v)))
+            .filter(|trial| trial.id != reporter.id && shared::occupies_population(trial.state))
+            .filter_map(|trial| shared::value_at_step(trial, step, self.obj).map(|v| (trial, v)))
             .collect();
 
         let n = members.len() + 1; // + the reporter
-        let n_bottom = quantile_count(self.bottom_fraction, n);
-        let n_top = quantile_count(self.top_fraction, n);
+        let n_bottom = shared::quantile_count(self.bottom_fraction, n);
+        let n_top = shared::quantile_count(self.top_fraction, n);
         if n_bottom == 0 || n_top == 0 {
             return Decision::Continue;
         }
@@ -1124,24 +1123,30 @@ impl Pb2 {
         let times: Vec<f64> = observations.iter().map(|o| time(o.time)).collect();
         let inputs: Vec<Vec<f64>> = observations
             .iter()
-            .map(|o| with_start(&o.theta, self.start_fitness.then(|| scale(o.start))))
+            .map(|o| super::with_start(&o.theta, self.start_fitness.then(|| scale(o.start))))
             .collect();
         let targets: Vec<f64> = observations.iter().map(|o| o.y).collect();
         let gp = fits.fit(self.estimated_noise, &times, &inputs, &targets)?;
 
         let pending: Vec<Vec<f64>> = pending_thetas(view, parent, axes, self.obj)
             .into_iter()
-            .map(|theta| with_start(&theta, query_start))
+            .map(|theta| super::with_start(&theta, query_start))
             .chain(taken.iter().map(|t| {
                 let own = t.start.map(scale).or(query_start);
-                with_start(&t.theta, own.filter(|_| self.start_fitness))
+                super::with_start(&t.theta, own.filter(|_| self.start_fitness))
             }))
             .collect();
         let padded = gp.with_pending(query_time, &pending);
         let variance = padded.as_ref().unwrap_or(gp);
         let beta = self.beta.unwrap_or_else(|| auto_beta(observations.len()));
-        let acquisition =
-            |theta: &[f64]| gp.ucb(variance, query_time, &with_start(theta, query_start), beta);
+        let acquisition = |theta: &[f64]| {
+            gp.ucb(
+                variance,
+                query_time,
+                &super::with_start(theta, query_start),
+                beta,
+            )
+        };
         Some(self.rank_by(acquisition, parent_theta, bounds, rng))
     }
 
@@ -1424,7 +1429,7 @@ fn collect_observations(
     let by_id: HashMap<TrialId, &FrozenTrial> = view.all().map(|t| (t.id, t)).collect();
     let mut observations = Vec::new();
     for child in view.all() {
-        if !occupies_population(child.state) {
+        if !shared::occupies_population(child.state) {
             continue;
         }
         let Some(parent_id) = child.parent else {
@@ -1494,12 +1499,12 @@ fn keep_newest(observations: &mut Vec<Observation>) {
 fn fork_anchor(parent: &FrozenTrial, child: &FrozenTrial, obj: usize) -> Option<(u64, f64)> {
     let last = last_report(parent, obj)?;
     match child.intermediates.first() {
-        Some(&(first, _)) if last.0 >= first => parent
+        Some(&Intermediate { step: first, .. }) if last.0 >= first => parent
             .intermediates
             .iter()
             .rev()
-            .filter(|(step, _)| *step < first)
-            .find_map(|(step, values)| values.get(obj).map(|v| (*step, *v)))
+            .filter(|Intermediate { step, .. }| *step < first)
+            .find_map(|Intermediate { step, values }| values.get(obj).map(|v| (*step, *v)))
             .or(Some(last)),
         _ => Some(last),
     }
@@ -1524,7 +1529,7 @@ fn collect_segments(
     let by_id: HashMap<TrialId, &FrozenTrial> = view.all().map(|t| (t.id, t)).collect();
     let mut observations = Vec::new();
     for trial in view.all() {
-        if !occupies_population(trial.state) {
+        if !shared::occupies_population(trial.state) {
             continue;
         }
         let Some(theta) = theta_of(trial, axes) else {
@@ -1533,8 +1538,8 @@ fn collect_segments(
         let boundary: Vec<(u64, f64)> = trial
             .intermediates
             .iter()
-            .filter(|(step, _)| *step > 0 && step.is_multiple_of(interval))
-            .filter_map(|(step, values)| values.get(obj).map(|v| (*step, *v)))
+            .filter(|Intermediate { step, .. }| *step > 0 && step.is_multiple_of(interval))
+            .filter_map(|Intermediate { step, values }| values.get(obj).map(|v| (*step, *v)))
             .collect();
         let anchor = if skip_fork_anchor {
             None
@@ -1545,7 +1550,7 @@ fn collect_segments(
                 .zip(boundary.first())
                 .and_then(|(parent, &(first, _))| {
                     let at = first.checked_sub(interval).filter(|at| *at > 0)?;
-                    value_at_step(parent, at, obj).map(|v| (at, v))
+                    shared::value_at_step(parent, at, obj).map(|v| (at, v))
                 })
         };
         let mut previous = anchor;
@@ -1604,15 +1609,6 @@ fn snapped_theta(
                 .unwrap_or(u)
         })
         .collect()
-}
-
-/// `theta` with the start-fitness coordinate appended, if any.
-fn with_start(theta: &[f64], start: Option<f64>) -> Vec<f64> {
-    let mut input = theta.to_vec();
-    if let Some(start) = start {
-        input.push(start);
-    }
-    input
 }
 
 /// PB2's warmup move inside `bounds`: each axis shifted by

@@ -4,9 +4,10 @@
 use crate::error::Result;
 use crate::rust_source::{self, SourceFile};
 use core::result;
+use proc_macro2::TokenTree;
 use std::collections::{BTreeMap, BTreeSet};
 use syn::punctuated::Punctuated;
-use syn::{Attribute, Item, ItemUse, Meta, UseTree};
+use syn::{Attribute, Item, ItemMod, ItemUse, Meta, UseTree, Visibility};
 
 /// The facade, whose re-export lists are the Rust half of the map.
 const FACADE: &str = "crates/atune/src";
@@ -344,7 +345,7 @@ impl Walk<'_> {
     }
 
     /// Records a `pub mod`, then walks it — inline bodies here, files via the queue.
-    fn submodule(&mut self, reference: &str, key: &str, doc_dir: &str, module: &syn::ItemMod) {
+    fn submodule(&mut self, reference: &str, key: &str, doc_dir: &str, module: &ItemMod) {
         if !is_public(&module.vis)
             || rust_source::is_test_gated(&module.attrs)
             || is_doc_hidden(&module.attrs)
@@ -669,8 +670,8 @@ fn disambiguate(collected: BTreeMap<String, BTreeSet<(Kind, String)>>) -> BTreeM
 }
 
 /// Is this visibility a bare `pub`?
-fn is_public(vis: &syn::Visibility) -> bool {
-    matches!(vis, syn::Visibility::Public(_))
+fn is_public(vis: &Visibility) -> bool {
+    matches!(vis, Visibility::Public(_))
 }
 
 /// Flattens one `pub use` into its leaf names, keeping the path each came from.
@@ -1245,7 +1246,7 @@ fn macro_declared(items: &[&Item]) -> Vec<(String, Kind)> {
             .clone()
             .into_iter()
             .filter_map(|token| match token {
-                proc_macro2::TokenTree::Ident(ident) => Some(ident.to_string()),
+                TokenTree::Ident(ident) => Some(ident.to_string()),
                 _ => None,
             })
             .collect();
@@ -1265,10 +1266,10 @@ fn expansion_kind(tokens: proc_macro2::TokenStream) -> Option<Kind> {
     let mut expect_expansion = false;
     for token in tokens {
         match token {
-            proc_macro2::TokenTree::Punct(punct) if punct.as_char() == '>' => {
+            TokenTree::Punct(punct) if punct.as_char() == '>' => {
                 expect_expansion = true;
             }
-            proc_macro2::TokenTree::Group(group) if expect_expansion => {
+            TokenTree::Group(group) if expect_expansion => {
                 expect_expansion = false;
                 found.extend(top_level_public_kinds(group.stream()));
             }
@@ -1285,21 +1286,19 @@ fn expansion_kind(tokens: proc_macro2::TokenStream) -> Option<Kind> {
 /// The kinds of the `pub <keyword>` declarations at the top level of a token
 /// stream.
 fn top_level_public_kinds(tokens: proc_macro2::TokenStream) -> BTreeSet<Kind> {
-    let flat: Vec<proc_macro2::TokenTree> = tokens.into_iter().collect();
+    let flat: Vec<TokenTree> = tokens.into_iter().collect();
     let mut kinds = BTreeSet::new();
     for window in flat.windows(3) {
         let [first, second, third] = window else {
             continue;
         };
-        let (proc_macro2::TokenTree::Ident(first), proc_macro2::TokenTree::Ident(second)) =
-            (first, second)
-        else {
+        let (TokenTree::Ident(first), TokenTree::Ident(second)) = (first, second) else {
             continue;
         };
         if first != "pub" {
             continue;
         }
-        let third_is_fn = matches!(third, proc_macro2::TokenTree::Ident(ident) if ident == "fn");
+        let third_is_fn = matches!(third, TokenTree::Ident(ident) if ident == "fn");
         let kind = match second.to_string().as_str() {
             "struct" => Kind::Struct,
             "enum" => Kind::Enum,
@@ -1325,13 +1324,13 @@ mod tests {
         CORE, DERIVE, FACADE, Kind, MAX_HOPS, Sources, Walk, crate_root_of, disambiguate,
         module_dir_of, rust_symbols,
     };
-    use crate::generators::api_links::registry::workspace_crates;
+    use crate::generators::api_links::registry;
     use crate::rust_source::{self, SourceFile};
     use std::collections::{BTreeMap, BTreeSet};
 
     /// The Rust half, resolved against the real tree.
     fn rust() -> BTreeMap<String, String> {
-        rust_symbols(&workspace_crates().unwrap()).unwrap()
+        rust_symbols(&registry::workspace_crates().unwrap()).unwrap()
     }
 
     /// The three indexed crates, as the generator itself indexes them.
@@ -1341,7 +1340,10 @@ mod tests {
             .map(|directory| rust_source::walk(super::GENERATOR, directory).unwrap())
             .collect();
         let borrowed: Vec<&[SourceFile]> = groups.iter().map(Vec::as_slice).collect();
-        Sources::index(&borrowed, workspace_crates().unwrap().into_keys().collect())
+        Sources::index(
+            &borrowed,
+            registry::workspace_crates().unwrap().into_keys().collect(),
+        )
     }
 
     fn synthetic_rust(root: &str, extra_files: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -1357,7 +1359,7 @@ mod tests {
         let groups = [files];
         let borrowed: Vec<&[SourceFile]> = groups.iter().map(Vec::as_slice).collect();
         let sources = Sources::index(&borrowed, BTreeSet::from(["fake".to_owned()]));
-        let files = groups[0]
+        let files: BTreeMap<&str, &SourceFile> = groups[0]
             .iter()
             .map(|file| (file.path.as_str(), file))
             .collect();

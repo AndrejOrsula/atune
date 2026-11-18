@@ -1,6 +1,9 @@
 use crate::direction::Direction;
-use crate::error::{Error, Result};
+#[cfg(doc)]
+use crate::error::Error;
+use crate::error::Result;
 use crate::pareto::Point;
+use crate::sampler;
 use crate::sampler::genetic::{self, FitnessCache, Individual, RestoredPopulation};
 use crate::space::SpaceSchema;
 use rand_chacha::ChaCha8Rng;
@@ -71,12 +74,13 @@ impl Nsga3State {
     ///
     /// [`Error::Backpressure`] when the map is full.
     pub(super) fn record_job(&mut self, trial_number: u64, genes: Vec<f64>) -> Result<()> {
-        if self.pending.len() >= MAX_PENDING_JOBS && !self.pending.contains_key(&trial_number) {
-            return Err(Error::Backpressure(format!(
-                "nsga3 already holds {MAX_PENDING_JOBS} in-flight jobs; finish or fail some before \
-                 asking for more"
-            )));
-        }
+        sampler::check_pending_capacity(
+            self.pending.len(),
+            self.pending.contains_key(&trial_number),
+            MAX_PENDING_JOBS,
+            "nsga3",
+            "jobs",
+        )?;
         self.pending.insert(trial_number, genes);
         Ok(())
     }

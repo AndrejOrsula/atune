@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use atune_facade::study::StopHandle;
-use pyo3::prelude::*;
+use pyo3::prelude::{PyErr, PyResult};
 
 use crate::errors::AtuneError;
 

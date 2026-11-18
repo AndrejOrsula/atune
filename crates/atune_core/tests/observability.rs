@@ -26,14 +26,16 @@ fn observer_receives_ordered_committed_lifecycle_events() {
         .unwrap();
 
     let events = events.lock().unwrap();
-    assert_eq!(events.len(), 5);
-    assert!(matches!(events[0], StudyEvent::StudyCreated { .. }));
+    let [created, started, running, completed, finished] = events.as_slice() else {
+        panic!("expected `events` to have length 5, got {}", events.len());
+    };
+    assert!(matches!(created, StudyEvent::StudyCreated { .. }));
     assert!(matches!(
-        events[1],
+        started,
         StudyEvent::OptimizationStarted { parallelism: 1, .. }
     ));
     assert!(matches!(
-        events[2],
+        running,
         StudyEvent::TrialStateChanged {
             from: TrialState::Waiting,
             to: TrialState::Running,
@@ -41,7 +43,7 @@ fn observer_receives_ordered_committed_lifecycle_events() {
         }
     ));
     assert!(matches!(
-        events[3],
+        completed,
         StudyEvent::TrialStateChanged {
             from: TrialState::Running,
             to: TrialState::Complete,
@@ -49,7 +51,7 @@ fn observer_receives_ordered_committed_lifecycle_events() {
         }
     ));
     assert!(matches!(
-        events[4],
+        finished,
         StudyEvent::OptimizationFinished {
             succeeded: true,
             ..

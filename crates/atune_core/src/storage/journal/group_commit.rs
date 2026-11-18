@@ -23,11 +23,14 @@ use crate::error::{Error, Result};
 #[cfg(test)]
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::fmt::{Debug, Formatter};
 #[cfg(test)]
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use std::{fmt, mem};
@@ -128,7 +131,7 @@ struct Request<T, P> {
     record_kept: bool,
     /// The publications that carried this job's records, for its caller.
     #[cfg(test)]
-    carried: Arc<atomic::AtomicUsize>,
+    carried: Arc<AtomicUsize>,
 }
 
 impl<T, P> Job for Request<T, P>
@@ -217,8 +220,8 @@ pub(super) struct Writers {
     queue: Mutex<Queue>,
 }
 
-impl fmt::Debug for Writers {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for Writers {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self.lock() {
             Ok(queue) => f
                 .debug_struct("Writers")
@@ -258,7 +261,7 @@ impl Writers {
         T: Send + 'static,
         P: Fn(&JournalState, u64) -> Result<(Option<Op>, T)> + Send + 'static,
     {
-        let (reply, answers) = channel();
+        let (reply, answers) = mpsc::channel();
         #[cfg(test)]
         let carried = Arc::default();
         let job = Request {
@@ -391,7 +394,7 @@ impl Writers {
 /// Credits the caller's thread, when its call returns, with the
 /// publications that carried its records.
 #[cfg(test)]
-struct Credit(Arc<atomic::AtomicUsize>);
+struct Credit(Arc<AtomicUsize>);
 
 #[cfg(test)]
 impl Drop for Credit {
@@ -447,7 +450,7 @@ mod tests {
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::sync::Arc;
-    use std::sync::mpsc::{Receiver, channel};
+    use std::sync::mpsc::{self, Receiver};
     use std::{mem, thread};
 
     /// A plan that records nothing and answers `value`.
@@ -458,7 +461,7 @@ mod tests {
 
     /// A queued job and its caller's channel.
     fn job() -> Pair {
-        let (reply, answers) = channel();
+        let (reply, answers) = mpsc::channel();
         let plans: VecDeque<Plan> =
             VecDeque::from([(|_: &JournalState, _: u64| Ok((None, 1))) as Plan]);
         let job = Request {

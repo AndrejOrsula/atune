@@ -15,10 +15,10 @@ use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::id::TrialNumber;
 use crate::pareto::Point;
-use crate::sampler::nsga2::variation;
 use crate::sampler::nsga2::variation::GeneKind;
+use crate::sampler::nsga2::{MAX_POPULATION_SIZE, MIN_POPULATION_SIZE, variation};
 use crate::space::{Assignment, Distribution, SpaceSchema};
-use crate::trial::TrialState;
+use crate::trial::{FrozenTrial, TrialState};
 use crate::view::StudyView;
 use core::iter;
 use rand_chacha::ChaCha8Rng;
@@ -141,6 +141,60 @@ pub(super) struct Operators {
     pub(super) swapping_prob: f64,
     /// The per-gene mutation probability, or `None` for the customary `1/d`.
     pub(super) mutation_rate: Option<f64>,
+}
+
+/// Checks that `population_size` lies in
+/// [`MIN_POPULATION_SIZE`]..=[`MAX_POPULATION_SIZE`].
+pub(super) fn validate_population_size(
+    population_size: usize,
+    sampler: &'static str,
+) -> Result<()> {
+    if !(MIN_POPULATION_SIZE..=MAX_POPULATION_SIZE).contains(&population_size) {
+        return Err(Error::InvalidSpace(format!(
+            "{sampler} population size must be in [{MIN_POPULATION_SIZE}, \
+             {MAX_POPULATION_SIZE}], got {population_size}"
+        )));
+    }
+    Ok(())
+}
+
+/// Clones the objective vectors of `elite` in iteration order.
+pub(super) fn elite_values<'a>(elite: impl IntoIterator<Item = &'a Individual>) -> Vec<Vec<f64>> {
+    elite
+        .into_iter()
+        .map(|individual| individual.values.clone())
+        .collect()
+}
+
+/// Validates `trial` against the shared NSGA admission rules and builds its
+/// [`Individual`] paired with `study`'s optimization directions.
+pub(super) fn admissible_individual<'a>(
+    study: &'a StudyView,
+    trial: &FrozenTrial,
+    genes: Vec<f64>,
+) -> Option<(Individual, &'a [Direction])> {
+    let values = trial.objective_value()?;
+    let directions = study.directions();
+    if values.len() != directions.len() || values.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    if trial.constraints.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    // The job was bred against the declared space; a study without one never
+    // records a job in the first place (`sample_relative` returns early).
+    let space = study.space()?;
+    if !evaluated_the_bred_config(space, &trial.params, &genes) {
+        return None;
+    }
+    Some((
+        Individual {
+            genes,
+            values: values.to_vec(),
+            constraints: trial.constraints.clone(),
+        },
+        directions,
+    ))
 }
 
 /// The tournament's `(rank, crowding)` vectors for the last elite they were

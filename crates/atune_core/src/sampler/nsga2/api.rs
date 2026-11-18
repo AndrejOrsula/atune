@@ -1,7 +1,7 @@
 use super::state::{Nsga2State, STATE_KIND, STATE_VERSION};
 use crate::error::{Error, Result};
-use crate::sampler::genetic::{self, FitnessCache, Individual, Operators};
-use crate::sampler::{Random, Sampler, SamplerState};
+use crate::sampler::genetic::{self, FitnessCache, Operators};
+use crate::sampler::{self, Random, Sampler, SamplerState};
 use crate::seed;
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use crate::storage::StateBlob;
@@ -137,12 +137,7 @@ impl Nsga2 {
     /// tournament between and no front to spread along; the upper bound keeps
     /// the persisted state blob bounded.
     pub fn try_new_with_population_size(population_size: usize) -> Result<Self> {
-        if !(MIN_POPULATION_SIZE..=MAX_POPULATION_SIZE).contains(&population_size) {
-            return Err(Error::InvalidSpace(format!(
-                "nsga2 population size must be in [{MIN_POPULATION_SIZE}, \
-                 {MAX_POPULATION_SIZE}], got {population_size}"
-            )));
-        }
+        genetic::validate_population_size(population_size, "nsga2")?;
         Ok(Self::new_with_params(Params {
             population_size,
             ..Params::new()
@@ -172,11 +167,8 @@ impl Nsga2 {
     /// [`DEFAULT_SWAPPING_PROB`]), clamped into `[0, 1]`.
     #[must_use]
     pub fn with_swapping_prob(mut self, probability: f64) -> Self {
-        self.params.swapping_prob = if probability.is_finite() {
-            probability.clamp(0.0, 1.0)
-        } else {
-            DEFAULT_SWAPPING_PROB
-        };
+        self.params.swapping_prob =
+            sampler::clamp_finite_probability(probability, DEFAULT_SWAPPING_PROB);
         self
     }
 
@@ -238,16 +230,9 @@ impl Nsga2 {
     /// evaluated. Useful for a report or a test; not a decision path.
     #[must_use]
     pub fn elite_values(&self) -> Vec<Vec<f64>> {
-        self.state.lock().map_or_else(
-            |_| Vec::new(),
-            |state| {
-                state
-                    .elite
-                    .iter()
-                    .map(|individual| individual.values.clone())
-                    .collect()
-            },
-        )
+        self.state
+            .lock()
+            .map_or_else(|_| Vec::new(), |state| genetic::elite_values(&state.elite))
     }
 
     /// Builds a sampler from validated parameters.
@@ -405,32 +390,10 @@ impl Sampler for Nsga2 {
         let Some(genes) = state.take_job(trial.number.get()) else {
             return Ok(());
         };
-        let Some(values) = trial.objective_value() else {
-            return Ok(());
-        };
-        let directions = study.directions();
-        if values.len() != directions.len() || values.iter().any(|value| !value.is_finite()) {
-            return Ok(());
+        if let Some((individual, directions)) = genetic::admissible_individual(study, trial, genes)
+        {
+            state.admit(individual, directions);
         }
-        if trial.constraints.iter().any(|value| !value.is_finite()) {
-            return Ok(());
-        }
-        // The job was bred against the declared space; a study without one never
-        // records a job in the first place (`sample_relative` returns early).
-        let Some(space) = study.space() else {
-            return Ok(());
-        };
-        if !genetic::evaluated_the_bred_config(space, &trial.params, &genes) {
-            return Ok(());
-        }
-        state.admit(
-            Individual {
-                genes,
-                values: values.to_vec(),
-                constraints: trial.constraints.clone(),
-            },
-            directions,
-        );
         Ok(())
     }
 

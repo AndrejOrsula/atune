@@ -31,7 +31,7 @@
 //! `[0, 1]^d` unit hypercube — follows the reference.
 // Design provenance: the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
 
-use crate::gp::{euclidean_distance, matern52};
+use crate::gp;
 
 /// The largest forgetting factor PB2 admits — its `kernel.py` clamps `ε` here so
 /// the temporal term stays a genuine (not collapsing) decay.
@@ -109,7 +109,7 @@ impl TvKernel {
 
     /// The covariance between augmented points `(t, theta)` and `(t2, theta2)`.
     ///
-    /// `temporal(|t − t2|, ε) · matern52(‖theta − theta2‖, ℓ, σ_f²)`.
+    /// `temporal(|t − t2|, ε) · gp::matern52(‖theta − theta2‖, ℓ, σ_f²)`.
     ///
     /// **Precondition:** `theta` and `theta2` have the same length. The
     /// distance is only defined between equal-width points, so this stays
@@ -117,7 +117,7 @@ impl TvKernel {
     /// constructors refuse ragged training rows before any kernel work. The
     /// precondition is asserted in debug builds; a release build that is handed
     /// a mismatch compares the shorter common prefix
-    /// ([`euclidean_distance`]'s behaviour), which is wrong but never a panic.
+    /// ([`gp::euclidean_distance`]'s behaviour), which is wrong but never a panic.
     #[must_use]
     pub fn eval(&self, t: f64, theta: &[f64], t2: f64, theta2: &[f64]) -> f64 {
         debug_assert_eq!(
@@ -125,8 +125,8 @@ impl TvKernel {
             theta2.len(),
             "the TV kernel compares points of equal width"
         );
-        let spatial = matern52(
-            euclidean_distance(theta, theta2),
+        let spatial = gp::matern52(
+            gp::euclidean_distance(theta, theta2),
             self.lengthscale,
             self.signal_variance,
         );
@@ -142,7 +142,7 @@ impl TvKernel {
 #[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::{MAX_EPSILON, TvKernel, temporal_factor};
-    use crate::gp::matern52;
+    use crate::gp;
 
     fn close(got: f64, want: f64, tol: f64, what: &str) {
         assert!(
@@ -175,10 +175,10 @@ mod tests {
             "temporal(1, 0.1)",
         );
         close(
-            matern52(0.3, 0.3, 1.5),
+            gp::matern52(0.3, 0.3, 1.5),
             0.785_991_163_247_730_465_89,
             1e-12,
-            "matern52(0.3, 0.3, 1.5)",
+            "gp::matern52(0.3, 0.3, 1.5)",
         );
 
         // Golden (a2): a 2-D θ, so the spatial Euclidean distance is exercised.

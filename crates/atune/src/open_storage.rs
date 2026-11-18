@@ -699,12 +699,12 @@ mod tests {
             reader.view().all().next().expect("completed trial").state,
             TrialState::Complete
         );
-        assert_eq!(reader.pending_finalizations().len(), 1);
-        assert_eq!(reader.pending_finalizations()[0].key, key);
-        assert_eq!(
-            reader.pending_finalizations()[0].phase,
-            OutboxPhase::Initial
-        );
+        let pending_finalizations = reader.pending_finalizations();
+        let [pending_finalization] = pending_finalizations else {
+            panic!("expected exactly one pending finalization");
+        };
+        assert_eq!(pending_finalization.key, key);
+        assert_eq!(pending_finalization.phase, OutboxPhase::Initial);
         reader.refresh().expect("refresh active journal");
         assert_eq!(reader.pending_finalizations().len(), 1);
         assert_eq!(
@@ -891,12 +891,12 @@ mod tests {
             reader.view().all().next().expect("completed trial"),
             &before_trial
         );
-        assert_eq!(reader.pending_finalizations().len(), 1);
-        assert_eq!(reader.pending_finalizations()[0].key, key);
-        assert_eq!(
-            reader.pending_finalizations()[0].phase,
-            OutboxPhase::Initial
-        );
+        let pending_finalizations = reader.pending_finalizations();
+        let [pending_finalization] = pending_finalizations else {
+            panic!("expected exactly one pending finalization");
+        };
+        assert_eq!(pending_finalization.key, key);
+        assert_eq!(pending_finalization.phase, OutboxPhase::Initial);
         reader.refresh().expect("refresh active database");
         assert_eq!(reader.pending_finalizations().len(), 1);
         assert_eq!(

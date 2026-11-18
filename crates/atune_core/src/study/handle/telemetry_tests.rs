@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use tracing::span::{Attributes, Record};
-use tracing::{span, subscriber};
+use tracing::{Subscriber, span, subscriber};
 
 /// A study whose events are collected in emission order.
 fn observed(name: &str, trials: u64) -> (Study, Arc<Mutex<Vec<StudyEvent>>>) {
@@ -71,18 +71,22 @@ fn every_event_of_one_trial_lifecycle_carries_the_same_operation_id() {
     };
 
     let first = ids(first_trial);
-    assert_eq!(first.len(), 2, "a trial reports its start and its terminal");
-    assert!(!first[0].is_none(), "an owned lifecycle is correlated");
+    let [first_start, first_terminal] = first.as_slice() else {
+        panic!("a trial reports its start and its terminal");
+    };
+    assert!(!first_start.is_none(), "an owned lifecycle is correlated");
     assert_eq!(
-        first[0], first[1],
+        first_start, first_terminal,
         "the ask that starts a trial and the tell that ends it are one operation"
     );
 
     let second = ids(second_trial);
-    assert_eq!(second.len(), 2);
-    assert_eq!(second[0], second[1]);
+    let [second_start, second_terminal] = second.as_slice() else {
+        panic!("expected start and terminal operations");
+    };
+    assert_eq!(second_start, second_terminal);
     assert_ne!(
-        first[0], second[0],
+        first_start, second_start,
         "two lifecycles are two operations, or the correlation means nothing"
     );
 }
@@ -109,11 +113,13 @@ fn a_resumed_trial_starts_a_new_operation_and_keeps_it_to_its_terminal_event() {
             _ => None,
         })
         .collect();
-    assert_eq!(ids.len(), 4, "start, pause, wake, terminal");
-    assert_eq!(ids[0], ids[1], "the run up to the pause is one operation");
-    assert_eq!(ids[2], ids[3], "the woken run is one operation");
+    let [start, pause, wake, terminal] = ids.as_slice() else {
+        panic!("start, pause, wake, terminal");
+    };
+    assert_eq!(start, pause, "the run up to the pause is one operation");
+    assert_eq!(wake, terminal, "the woken run is one operation");
     assert_ne!(
-        ids[0], ids[2],
+        start, wake,
         "a pause closes the span; the resume opens a new one"
     );
 }
@@ -194,7 +200,7 @@ struct CountingSubscriber {
     asked: Arc<AtomicUsize>,
 }
 
-impl tracing::Subscriber for CountingSubscriber {
+impl Subscriber for CountingSubscriber {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         self.asked.fetch_add(1, Ordering::Relaxed);
         metadata.target() == "atune_core::study"
@@ -231,7 +237,7 @@ fn run(name: &str) -> (usize, Vec<f64>) {
             Ok(x.into())
         })
         .unwrap();
-    let drawn = study
+    let drawn: Vec<f64> = study
         .view()
         .unwrap()
         .all()

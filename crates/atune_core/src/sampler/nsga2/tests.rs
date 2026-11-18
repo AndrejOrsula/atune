@@ -14,7 +14,7 @@
 use super::variation::{self, GeneKind};
 use super::{
     DEFAULT_CROSSOVER_ETA, DEFAULT_MUTATION_ETA, DEFAULT_POPULATION_SIZE, Individual,
-    MAX_POPULATION_SIZE, MIN_POPULATION_SIZE, Nsga2, Nsga2State,
+    MAX_POPULATION_SIZE, MIN_POPULATION_SIZE, Nsga2, Nsga2State, Params,
 };
 use crate::error::Error;
 use crate::id::{StudyId, TrialId, TrialNumber};
@@ -564,7 +564,7 @@ fn breeding_one_child_is_the_hand_worked_composition() {
     };
     let space = unit_square();
     let directions = [Minimize, Minimize];
-    let params = super::Params {
+    let params = Params {
         population_size: 4,
         crossover_eta: DEFAULT_CROSSOVER_ETA,
         mutation_eta: DEFAULT_MUTATION_ETA,
@@ -1646,7 +1646,7 @@ fn the_fitness_cache_reuses_an_unchanged_elite_and_recomputes_a_changed_one() {
         pending: BTreeMap::new(),
     };
     let space = unit_square();
-    let params = super::Params::new();
+    let params = Params::new();
     let cache = FitnessCache::default();
     let mut seed = 0_u64;
     let mut breed_both = |state: &Nsga2State, directions: &[Direction]| {

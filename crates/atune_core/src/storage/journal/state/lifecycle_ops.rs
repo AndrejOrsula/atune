@@ -15,6 +15,7 @@ use super::{
 use crate::storage;
 use crate::storage::lifecycle::{ParamWrite, ReserveAndCreateRequest};
 use crate::storage::{FinalizedStateRequest, finalization, lifecycle};
+use crate::trial::Intermediate;
 
 impl JournalState {
     /// The study of a trial that may still be written to.
@@ -946,11 +947,13 @@ impl JournalState {
                     if let Some(slot) = record
                         .intermediates
                         .iter_mut()
-                        .find(|(existing, _)| existing == step)
+                        .find(|existing| existing.step == *step)
                     {
-                        slot.1 = values;
+                        slot.values = values;
                     } else {
-                        record.intermediates.push((*step, values));
+                        record
+                            .intermediates
+                            .push(Intermediate::from((*step, values)));
                     }
                 })
             }

@@ -45,6 +45,7 @@ use rustix::process::Signal;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env::consts;
+use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Child;
@@ -53,11 +54,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 #[cfg(unix)]
 use std::thread;
-use std::time::Duration;
-use std::{env, fmt, fs, io, process, time};
+use std::time::{Duration, Instant};
+use std::{env, fs, io, process};
 use tracing::field::{Field, Visit};
 use tracing::span::Attributes;
-use tracing::{span, subscriber};
+use tracing::{Subscriber, span, subscriber};
 
 /// The source of the helper child, compiled at test time.
 ///
@@ -284,7 +285,7 @@ impl TestProcessGroup {
     }
 
     fn wait_without_reaping(child: &mut Child) -> io::Result<()> {
-        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+        use rustix::process::{Pid, WaitId, WaitIdOptions};
 
         let Ok(raw) = i32::try_from(child.id()) else {
             child.wait()?;
@@ -296,7 +297,7 @@ impl TestProcessGroup {
         };
         let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
         loop {
-            if waitid(WaitId::Pid(pid), options)?.is_some() {
+            if rustix_process::waitid(WaitId::Pid(pid), options)?.is_some() {
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(5));
@@ -432,11 +433,13 @@ fn template_substitution_places_the_sampled_value_in_argv() {
     exec.run(&study).unwrap();
 
     let trials = sorted_trials(&study);
-    assert_eq!(trials.len(), 1);
-    assert_eq!(trials[0].state, TrialState::Complete);
+    let [trial] = trials.as_slice() else {
+        panic!("expected `trials` to have length 1, got {}", trials.len());
+    };
+    assert_eq!(trial.state, TrialState::Complete);
 
-    let sampled = render_f64(trials[0].params.get("lr").expect("lr was sampled"));
-    let record = read_record(&dir, trials[0].id);
+    let sampled = render_f64(trial.params.get("lr").expect("lr was sampled"));
+    let record = read_record(&dir, trial.id);
     assert!(
         record.args.contains(&format!("--lr={sampled}")),
         "argv {:?} does not carry the substituted --lr={sampled}",
@@ -948,7 +951,7 @@ fn framework_key_collision_is_case_insensitive_on_windows() {
             if message.contains("ATUNE_TRIAL") && message.contains("reserved")
     ));
     assert_eq!(study.trial_count().unwrap(), 0);
-    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+    assert!(fs::read_dir(&dir).unwrap().next().is_none());
 }
 
 #[cfg(windows)]
@@ -976,7 +979,7 @@ fn deadline_export_key_collision_is_case_insensitive_on_windows() {
         Err(atune_core::Error::InvalidSpace(_))
     ));
     assert_eq!(study.trial_count().unwrap(), 0);
-    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+    assert!(fs::read_dir(&dir).unwrap().next().is_none());
 }
 
 /// Restarts the first reporting trial once, in a fixed mode.
@@ -1344,8 +1347,8 @@ fn explicit_parent_group_timeout_leaves_descendants_to_the_trusted_owner() {
     owner.process_group(0);
     let mut owner = TestProcessGroup::new(owner.spawn().unwrap());
 
-    let deadline = time::Instant::now() + Duration::from_secs(5);
-    while !ready.exists() && time::Instant::now() < deadline {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready.exists() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
     let owner_observed_descendant = marker.exists();
@@ -1387,8 +1390,8 @@ fn parent_group_owner_child(dir: &Path) {
         exec::run_capped_in_parent_group(command, Some(Duration::from_millis(100)), 16).unwrap();
     assert!(matches!(result, CappedRun::TimedOut { .. }));
 
-    let deadline = time::Instant::now() + Duration::from_secs(4);
-    while !marker.exists() && time::Instant::now() < deadline {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !marker.exists() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
     assert!(
@@ -1609,7 +1612,7 @@ fn a_timeout_kills_the_child_and_fails_the_trial() {
         .budget(Budget::new_with_trials(1))
         .create(StudyConfig::new("timeout").with_seed(1).with_space(schema))
         .unwrap();
-    let started = time::Instant::now();
+    let started = Instant::now();
     exec.run(&study).unwrap();
     // Half the child's own 30 s: a missed kill cannot pass, and a loaded
     // runner has seconds of headroom over the 200 ms timeout.
@@ -1647,7 +1650,7 @@ fn a_backgrounded_pipe_holder_does_not_stall_the_run() {
         .create(StudyConfig::new("bg").with_seed(1).with_space(schema))
         .unwrap();
 
-    let started = time::Instant::now();
+    let started = Instant::now();
     exec.run(&study).unwrap();
     let elapsed = started.elapsed();
     assert!(
@@ -1695,7 +1698,7 @@ fn a_timeout_kills_a_surviving_descendant_within_a_bounded_margin() {
         )
         .unwrap();
 
-    let started = time::Instant::now();
+    let started = Instant::now();
     exec.run(&study).unwrap();
     let elapsed = started.elapsed();
     // 1 s deadline + a generous drain margin, and nowhere near the 5 s marker
@@ -1911,10 +1914,6 @@ fn a_subprocess_study_resumes_from_its_journal() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Explicit subprocess resource caps and the subprocess-outcome metric.
-// ---------------------------------------------------------------------------
-
 /// One captured event: a metric's two label dimensions and measured value,
 /// plus every field by name (for the executor's own `atune_core::exec` events).
 #[derive(Debug, Clone)]
@@ -1941,7 +1940,7 @@ struct MetricFields {
 }
 
 impl Visit for MetricFields {
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
         self.fields
             .insert(field.name().to_owned(), format!("{value:?}"));
     }
@@ -1957,7 +1956,7 @@ impl Visit for MetricFields {
 #[derive(Debug)]
 struct ThreadLocalMetrics;
 
-impl tracing::Subscriber for ThreadLocalMetrics {
+impl Subscriber for ThreadLocalMetrics {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         metadata.target() == telemetry::METRICS_TARGET || metadata.target() == "atune_core::exec"
     }
@@ -2043,16 +2042,21 @@ fn retained_bytes(name: &str, exec: &Subprocess) -> (usize, usize, String) {
         .into_iter()
         .filter(|event| event.fields.get("event").map(String::as_str) == Some("child_exited"))
         .collect();
-    assert_eq!(exited.len(), 1, "one child, one exit event: {exited:?}");
+    let [exit_event] = exited.as_slice() else {
+        panic!(
+            "one child, one exit event: {exited:?} (expected length 1, got {})",
+            exited.len()
+        );
+    };
     let count = |key: &str| -> usize {
-        exited[0].fields[key]
+        exit_event.fields[key]
             .parse()
             .unwrap_or_else(|err| panic!("{key} is not a count: {err}"))
     };
     (
         count("stdout_bytes"),
         count("stderr_bytes"),
-        exited[0].fields["result_category"].clone(),
+        exit_event.fields["result_category"].clone(),
     )
 }
 
@@ -2139,9 +2143,11 @@ fn an_out_of_range_stderr_limit_is_refused_by_run_and_by_evaluate() {
         let evaluated = study();
         evaluated.optimize_with(&exec).unwrap();
         let trials = sorted_trials(&evaluated);
-        assert_eq!(trials.len(), 1);
-        assert_eq!(trials[0].state, TrialState::Failed);
-        let refused = trials[0].error.as_deref().unwrap_or_default();
+        let [trial] = trials.as_slice() else {
+            panic!("expected `trials` to have length 1, got {}", trials.len());
+        };
+        assert_eq!(trial.state, TrialState::Failed);
+        let refused = trial.error.as_deref().unwrap_or_default();
         assert!(
             refused.contains("invalid search space: the stderr limit must be in"),
             "{bytes}: {refused}"
@@ -2274,6 +2280,11 @@ fn a_program_that_cannot_be_spawned_still_produces_one_failed_measurement() {
         "metric-spawn-failure",
         &Subprocess::try_new(schema, template).unwrap(),
     );
-    assert_eq!(events.len(), 1, "a failed attempt is still measured once");
-    assert_eq!(events[0].outcome, "failed");
+    let [event] = events.as_slice() else {
+        panic!(
+            "a failed attempt is still measured once: {events:?} (expected length 1, got {})",
+            events.len()
+        );
+    };
+    assert_eq!(event.outcome, "failed");
 }

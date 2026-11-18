@@ -12,6 +12,12 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::data::StudyData;
+use crate::geometry::growth::BoundsGeometry;
+use crate::geometry::history::HistoryGeometry;
+use crate::geometry::lineage::LineageTree;
+use crate::geometry::parallel::ParallelCoords;
+use crate::geometry::pareto::ParetoGeometry;
+use crate::geometry::slice::SliceGeometry;
 use crate::geometry::{growth, history, lineage, parallel, pareto, slice};
 use atune_core::study;
 use core::mem;
@@ -22,11 +28,11 @@ pub(crate) struct Derived {
     parameters: OnceLock<Vec<String>>,
     fanned: OnceLock<Vec<u64>>,
     history: OnceLock<Option<History>>,
-    pareto: OnceLock<pareto::ParetoGeometry>,
-    parallel: OnceLock<parallel::ParallelCoords>,
-    lineage: OnceLock<lineage::LineageTree>,
-    slices: Mutex<BTreeMap<String, Arc<Option<slice::SliceGeometry>>>>,
-    bounds: Mutex<BTreeMap<String, Arc<Option<growth::BoundsGeometry>>>>,
+    pareto: OnceLock<ParetoGeometry>,
+    parallel: OnceLock<ParallelCoords>,
+    lineage: OnceLock<LineageTree>,
+    slices: Mutex<BTreeMap<String, Arc<Option<SliceGeometry>>>>,
+    bounds: Mutex<BTreeMap<String, Arc<Option<BoundsGeometry>>>>,
 }
 
 /// The history view's geometry and the number of points it was built from.
@@ -35,7 +41,7 @@ pub(crate) struct History {
     /// Completed trials on the chart.
     pub points: usize,
     /// Their markers and best-so-far line.
-    pub geometry: history::HistoryGeometry,
+    pub geometry: HistoryGeometry,
 }
 
 impl Derived {
@@ -74,26 +80,26 @@ impl Derived {
     }
 
     /// The Pareto view's geometry.
-    pub(crate) fn pareto(&self, data: &StudyData) -> &pareto::ParetoGeometry {
+    pub(crate) fn pareto(&self, data: &StudyData) -> &ParetoGeometry {
         self.pareto
             .get_or_init(|| pareto::pareto_geometry(&data.view))
     }
 
     /// The parallel-coordinates view's axes and lines for objective 0.
-    pub(crate) fn parallel(&self, data: &StudyData) -> &parallel::ParallelCoords {
+    pub(crate) fn parallel(&self, data: &StudyData) -> &ParallelCoords {
         self.parallel
             .get_or_init(|| parallel::parallel_coords(&data.view, 0))
     }
 
     /// The lineage view's tree.
-    pub(crate) fn lineage(&self, data: &StudyData) -> &lineage::LineageTree {
+    pub(crate) fn lineage(&self, data: &StudyData) -> &LineageTree {
         self.lineage
             .get_or_init(|| lineage::lineage_tree(&study::fork_lineage(&data.view)))
     }
 
     /// The slice view's geometry for `param` against objective 0; `None` when
     /// no completed trial set it.
-    pub(crate) fn slice(&self, data: &StudyData, param: &str) -> Arc<Option<slice::SliceGeometry>> {
+    pub(crate) fn slice(&self, data: &StudyData, param: &str) -> Arc<Option<SliceGeometry>> {
         memo(&self.slices, param, || {
             let points = slice::slice_points(&data.view, param, 0);
             (!points.is_empty()).then(|| slice::slice_geometry(&points))
@@ -102,11 +108,7 @@ impl Derived {
 
     /// The bounds-over-time view's geometry for `param`; `None` when no
     /// finished trial recorded a numeric range for it.
-    pub(crate) fn bounds(
-        &self,
-        data: &StudyData,
-        param: &str,
-    ) -> Arc<Option<growth::BoundsGeometry>> {
+    pub(crate) fn bounds(&self, data: &StudyData, param: &str) -> Arc<Option<BoundsGeometry>> {
         memo(&self.bounds, param, || {
             let series = growth::bounds_series(&data.view, param);
             (!series.is_empty()).then(|| growth::bounds_geometry(&series))

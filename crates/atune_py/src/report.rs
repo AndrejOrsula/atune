@@ -15,7 +15,7 @@ use atune_facade::id::TrialNumber;
 use atune_facade::study;
 use atune_facade::study::{FinalReport, LineageEntry};
 use atune_facade::trial::TrialState;
-use pyo3::prelude::*;
+use pyo3::prelude::{Bound, Py, PyAny, PyListMethods, PyResult, Python, pyclass, pymethods};
 use pyo3::types::PyList;
 
 /// One configuration's tune-vs-test comparison, an entry of a [`ReevalReport`].
@@ -238,7 +238,7 @@ impl ResourceLedger {
     pub(crate) fn try_new(py: Python<'_>, ledger: &study::ResourceLedger) -> PyResult<Self> {
         let entries = PyList::empty(py);
         for entry in &ledger.trials {
-            let evaluations = entry
+            let evaluations: BTreeMap<&'static str, usize> = entry
                 .evaluations
                 .iter()
                 .map(|evaluation| (evaluation.stage.name(), evaluation.replicates))

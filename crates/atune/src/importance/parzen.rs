@@ -27,7 +27,7 @@ use atune_core::space::{Distribution, ParamValue};
 // `0.5 * erfc(-z / sqrt(2))` on `libm`'s port of the FreeBSD/SunPro FDLIBM
 // `s_erf.c` that C's `erf`/`erfc`, and so Optuna, reduce to: sub-ULP, which is
 // what lets the numeric goldens match Optuna to floating-point precision.
-use atune_core::special::norm_cdf as phi;
+use atune_core::special;
 use core::f64::consts;
 
 /// The numeric grid resolution, `n_steps` in the paper. Overridden downwards
@@ -351,8 +351,10 @@ fn scott_sigma(mus: &[f64], counts_nz: &[f64], n_total: f64) -> f64 {
 /// / [Phi((n_steps - 0.5 - mu)/s) - Phi((-0.5 - mu)/s)]
 /// ```
 fn discrete_truncnorm(x: f64, mu: f64, sigma: f64, n_steps: f64) -> f64 {
-    let numerator = phi((x + 0.5 - mu) / sigma) - phi((x - 0.5 - mu) / sigma);
-    let denominator = phi((n_steps - 0.5 - mu) / sigma) - phi((-0.5 - mu) / sigma);
+    let numerator =
+        special::norm_cdf((x + 0.5 - mu) / sigma) - special::norm_cdf((x - 0.5 - mu) / sigma);
+    let denominator =
+        special::norm_cdf((n_steps - 0.5 - mu) / sigma) - special::norm_cdf((-0.5 - mu) / sigma);
     numerator / denominator
 }
 

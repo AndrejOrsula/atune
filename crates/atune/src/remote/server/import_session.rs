@@ -1,6 +1,6 @@
 //! Bounded, expiring staging for the optional atomic-import capability.
 
-use crate::remote::wire::{self, AtomicImportToken};
+use crate::remote::wire::{self, AtomicImportToken, ImportTrialV2};
 use atune_core::error::{Error, Result};
 use atune_core::storage::{ImportBatch, ImportOutcome, ImportStudy, ImportTrial};
 use serde::Serialize;
@@ -58,7 +58,7 @@ fn import_chunk_bytes(studies: &[ImportStudy], trials: &[ImportTrial]) -> Result
         .iter()
         .any(|trial| matches!(trial.outcome, ImportOutcome::Pruned(Some(_))))
     {
-        let trials: Vec<_> = trials.iter().map(wire::ImportTrialV2::from).collect();
+        let trials: Vec<_> = trials.iter().map(ImportTrialV2::from).collect();
         wire::encoded_len(&ImportChunkRef {
             studies,
             trials: &trials,

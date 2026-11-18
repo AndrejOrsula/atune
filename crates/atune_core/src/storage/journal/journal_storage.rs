@@ -4,17 +4,17 @@ use super::group_commit::{Job, Queued, Writers};
 use super::lock::FileLock;
 use super::log::Log;
 use super::record::{self, Op, OpRecord};
+use super::snapshot::Snapshot;
 use super::state::JournalState;
 use super::{Durability, FailedOver, JournalOptions, snapshot};
 use crate::attrs::UserAttrs;
 use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, WorkerId};
-use crate::space::{Distribution, ParamValue};
 use crate::storage;
 use crate::storage::lifecycle::{
     AbandonRequest, ClaimRequest, FailStaleRequest, FencedMutationRequest, LeaseObservation,
-    RenewRequest, ReservationOutcome, ReserveAndCreateRequest, TerminalRequest,
+    ParamWrite, RenewRequest, ReservationOutcome, ReserveAndCreateRequest, TerminalRequest,
     TrialLifecycleStorage, TrialOwnerToken,
 };
 use crate::storage::{
@@ -27,7 +27,7 @@ use crate::storage::{
 };
 use crate::study_data::StudyConfig;
 use crate::telemetry::OperationId;
-use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use crate::trial::{FrozenTrial, TrialRecord, TrialState, TrialTemplate};
 #[cfg(test)]
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -392,37 +392,8 @@ impl JournalStorage {
         options: &JournalOptions,
     ) -> Result<Inner> {
         let limits = options.limits();
-        let mut log = Log::try_new_read_only_with_limits(path, limits)?;
-        let mut state = JournalState::default();
-        let mut snapshot_ops = 0;
-
-        if let Some(snapshot) =
-            snapshot::load_with_limits(snapshot_path, log.header_line(), limits)?
-            && log.resume_at(snapshot.ops, snapshot.byte_offset, snapshot.chain_hash)?
-        {
-            snapshot_ops = snapshot.ops;
-            state = JournalState::from_repr_with_limits(snapshot.state, limits)?;
-        }
-
-        if snapshot_ops > 0
-            && let Err(error) = log.catch_up(&mut state)
-        {
-            if matches!(error, Error::ResourceLimit { .. }) {
-                return Err(error);
-            }
-            log = Log::try_new_read_only_with_limits(path, limits)?;
-            state = JournalState::default();
-            snapshot_ops = 0;
-        }
-        if snapshot_ops == 0 {
-            log.catch_up(&mut state)?;
-        }
-
-        Ok(Inner {
-            log,
-            state,
-            snapshot_ops,
-            stale: false,
+        replay_with_log_factory(snapshot_path, options, || {
+            Log::try_new_read_only_with_limits(path, limits)
         })
     }
 
@@ -441,45 +412,8 @@ impl JournalStorage {
         lock: &FileLock,
     ) -> Result<Inner> {
         let limits = options.limits();
-        let mut log =
-            Log::try_new_with_limits(path, options.worker, now, lock, options.durability, limits)?;
-        let mut state = JournalState::default();
-        let mut snapshot_ops = 0;
-
-        if let Some(snapshot) =
-            snapshot::load_with_limits(snapshot_path, log.header_line(), limits)?
-            && log.resume_at(snapshot.ops, snapshot.byte_offset, snapshot.chain_hash)?
-        {
-            snapshot_ops = snapshot.ops;
-            state = JournalState::from_repr_with_limits(snapshot.state, limits)?;
-        }
-
-        if snapshot_ops > 0
-            && let Err(error) = log.catch_up(&mut state)
-        {
-            if matches!(error, Error::ResourceLimit { .. }) {
-                return Err(error);
-            }
-            log = Log::try_new_with_limits(
-                path,
-                options.worker,
-                now,
-                lock,
-                options.durability,
-                limits,
-            )?;
-            state = JournalState::default();
-            snapshot_ops = 0;
-        }
-        if snapshot_ops == 0 {
-            log.catch_up(&mut state)?;
-        }
-
-        Ok(Inner {
-            log,
-            state,
-            snapshot_ops,
-            stale: false,
+        replay_with_log_factory(snapshot_path, options, || {
+            Log::try_new_with_limits(path, options.worker, now, lock, options.durability, limits)
         })
     }
 
@@ -1102,7 +1036,7 @@ impl JournalStorage {
             // it does before publishing that claim.
             inner.log.sync()?;
         }
-        let snapshot = snapshot::Snapshot {
+        let snapshot = Snapshot {
             format: if inner.state.format() > record::DEFAULT_FORMAT_VERSION {
                 snapshot::SNAPSHOT_VERSION
             } else {
@@ -1120,6 +1054,56 @@ impl JournalStorage {
         inner.snapshot_ops = snapshot.ops;
         Ok(())
     }
+}
+
+/// Replays a journal from `snapshot_path` when usable, falling back to a full
+/// replay from the beginning of the log opened by `open_log`.
+fn replay_with_log_factory(
+    snapshot_path: &Path,
+    options: &JournalOptions,
+    mut open_log: impl FnMut() -> Result<Log>,
+) -> Result<Inner> {
+    let mut log = open_log()?;
+    let (mut state, mut snapshot_ops) = resume_from_snapshot(&mut log, snapshot_path, options)?;
+
+    if snapshot_ops > 0
+        && let Err(error) = log.catch_up(&mut state)
+    {
+        if matches!(error, Error::ResourceLimit { .. }) {
+            return Err(error);
+        }
+        log = open_log()?;
+        state = JournalState::default();
+        snapshot_ops = 0;
+    }
+    if snapshot_ops == 0 {
+        log.catch_up(&mut state)?;
+    }
+
+    Ok(Inner {
+        log,
+        state,
+        snapshot_ops,
+        stale: false,
+    })
+}
+
+/// Positions `log` after the snapshot at `snapshot_path` when the snapshot
+/// matches the log, returning its state and op count; otherwise an empty
+/// state at op `0`.
+fn resume_from_snapshot(
+    log: &mut Log,
+    snapshot_path: &Path,
+    options: &JournalOptions,
+) -> Result<(JournalState, u64)> {
+    let limits = options.limits();
+    if let Some(snapshot) = snapshot::load_with_limits(snapshot_path, log.header_line(), limits)?
+        && log.resume_at(snapshot.ops, snapshot.byte_offset, snapshot.chain_hash)?
+    {
+        let state = JournalState::from_repr_with_limits(snapshot.state, limits)?;
+        return Ok((state, snapshot.ops));
+    }
+    Ok((JournalState::default(), 0))
 }
 
 /// `<path><suffix>`, as a sibling file rather than an extension change.
@@ -1232,8 +1216,8 @@ fn create_private_import_directory(path: &Path) -> io::Result<()> {
 /// Creates an exclusive import directory on platforms without Unix mode APIs.
 /// Platform ACL privacy is not established by this helper.
 #[cfg(not(unix))]
-fn create_private_import_directory(path: &Path) -> std::io::Result<()> {
-    std::fs::create_dir(path)
+fn create_private_import_directory(path: &Path) -> io::Result<()> {
+    fs::create_dir(path)
 }
 
 /// Removes only known files from a private import directory, then removes that
@@ -1405,11 +1389,7 @@ impl Storage for JournalStorage {
         })
     }
 
-    fn write_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
         let batch = batch.to_vec();
         self.mutate(move |state, _now| Ok((Some(state.plan_params(trial, &batch)?), ())))
     }
@@ -1466,7 +1446,8 @@ impl Storage for JournalStorage {
         Some(self)
     }
 
-    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+    fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
+        let scope = scope.clone();
         self.read(|state| Ok(state.get_state(&scope)))
     }
 
@@ -1474,7 +1455,7 @@ impl Storage for JournalStorage {
         self.read(|state| state.read_snapshot(request))
     }
 
-    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
         self.read(|state| state.sync(study, cursor))
     }
 

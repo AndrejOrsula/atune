@@ -292,8 +292,10 @@ fn sampler_state_failure_terminalizes_and_keeps_the_full_retry_configuration() {
         .expect("memory lifecycle capability")
         .list_outbox()
         .expect("list pending finalizations");
-    assert_eq!(pending.len(), 1, "failed source retains one retry outbox");
-    assert_eq!(pending[0].phase, OutboxPhase::Initial);
+    let [outbox] = pending.as_slice() else {
+        panic!("failed source retains one retry outbox");
+    };
+    assert_eq!(outbox.phase, OutboxPhase::Initial);
     assert!(
         matches!(
             study.recover_finalizations(),

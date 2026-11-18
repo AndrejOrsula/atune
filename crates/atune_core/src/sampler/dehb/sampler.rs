@@ -2,7 +2,7 @@ use super::de::BoundaryFix;
 use super::state::{DehbState, Job, Schedule, ScheduleCursor, SubPop};
 use crate::direction::Direction;
 use crate::error::{Error, Result};
-use crate::sampler::{Random, Sampler, SamplerState, genetic};
+use crate::sampler::{self, Random, Sampler, SamplerState, genetic};
 use crate::scheduler::DEFAULT_REDUCTION_FACTOR;
 use crate::seed;
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
@@ -153,11 +153,7 @@ impl Dehb {
     /// clamped into `[0, 1]`.
     #[must_use]
     pub fn with_crossover_prob(mut self, cr: f64) -> Self {
-        self.params.cr = if cr.is_finite() {
-            cr.clamp(0.0, 1.0)
-        } else {
-            DEFAULT_CROSSOVER_PROB
-        };
+        self.params.cr = sampler::clamp_finite_probability(cr, DEFAULT_CROSSOVER_PROB);
         self
     }
 
@@ -252,7 +248,7 @@ impl Dehb {
                 let size = self.schedule.pop_size(i);
                 let mut rng =
                     seed::rng_from_seed(seed::seed_for_name(base_seed, &format!("dehb-init-{i}")));
-                let vectors = (0..size)
+                let vectors: Vec<Vec<f64>> = (0..size)
                     .map(|_| super::de::random_unit_vector(&mut rng, dim))
                     .collect();
                 SubPop {

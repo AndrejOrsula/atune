@@ -1,12 +1,13 @@
 //! Creating, reopening and concurrently creating studies through the storage catalog.
 
-use pyo3::prelude::*;
+use pyo3::prelude::{PyAnyMethods, Python};
 
 use super::support;
 use crate::study_factory;
 use atune_facade::atune_core::scheduler::ScriptedSchedulerCapability;
 use atune_facade::atune_core::study::{StudyCreateOutcome, StudyLoadOutcome};
 use atune_facade::storage::{JournalStorage, Storage};
+use atune_facade::{MemStorage, StudyConfig};
 use std::thread;
 
 /// 25. A second `create_study` on a storage that already holds one
@@ -465,26 +466,20 @@ n_occupied = sum("already holds a study" in result for result in results)
 fn binding_catalog_create_is_atomic_across_threads() {
     use std::sync::{Arc, Barrier};
 
-    let storage = Arc::new(atune_facade::MemStorage::new());
+    let storage = Arc::new(MemStorage::new());
     let barrier = Arc::new(Barrier::new(2));
     let results = thread::scope(|scope| {
         let first_storage = Arc::clone(&storage);
         let first_barrier = Arc::clone(&barrier);
         let first = scope.spawn(move || {
             first_barrier.wait();
-            study_factory::create_if_empty(
-                first_storage.as_ref(),
-                atune_facade::StudyConfig::new("race"),
-            )
+            study_factory::create_if_empty(first_storage.as_ref(), StudyConfig::new("race"))
         });
         let second_storage = Arc::clone(&storage);
         let second_barrier = Arc::clone(&barrier);
         let second = scope.spawn(move || {
             second_barrier.wait();
-            study_factory::create_if_empty(
-                second_storage.as_ref(),
-                atune_facade::StudyConfig::new("race"),
-            )
+            study_factory::create_if_empty(second_storage.as_ref(), StudyConfig::new("race"))
         });
         [first.join().unwrap(), second.join().unwrap()]
     });

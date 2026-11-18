@@ -3,44 +3,44 @@ use super::replay::{InFlight, ReplayCache, ReplayEntry};
 use super::{
     Admission, CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER, ClientRole, DEFAULT_MAX_CONNECTIONS,
     DEFAULT_MAX_REPLAY_ENTRIES, EmbeddedServer, ImportSessionCache, LifecycleRequestEnvelope,
-    LifecycleV1Request, LifecycleV1Response, PageSessionCache, PageSessionData, Payload,
-    REQUEST_ID_UNKNOWN, ReplayCoordinator, Request, SEQ_UNKNOWN, ServeConfig, SnapshotRequestRepr,
-    WireError, WireResult, decode_request, dispatch, dispatch_with_replay, execute_lifecycle,
-    handle_connection, page_snapshot, recover_request_id, recover_seq,
+    LifecycleV1Request, LifecycleV1Response, PageSessionCache, PageSessionData, PageToken, Payload,
+    REQUEST_ID_UNKNOWN, ReplayCoordinator, ReplayDecision, Request, SEQ_UNKNOWN, ServeConfig,
+    SnapshotRequestRepr, WireError, WireResult, decode_request, dispatch, dispatch_with_replay,
+    execute_lifecycle, handle_connection, page_snapshot, recover_request_id, recover_seq,
 };
 use crate::remote::wire::{
     ClientHello, LifecycleAttempt, LifecycleOperationId, LifecycleOutboxPhaseRepr,
-    LifecycleResponseEnvelope, LifecycleV1RequestEnvelope, OutboxPagesCapability, PageLimit,
-    RequestEnvelopeRef, ServerHello, WIRE_VERSION,
+    LifecycleReservationOutcomeRepr, LifecycleResponseEnvelope, LifecycleV1RequestEnvelope,
+    OutboxPagesCapability, PageLimit, RequestEnvelopeRef, ServerHello,
+    StorageErrorEscapingCapability, WIRE_VERSION,
 };
 use crate::remote::{RemoteStorage, wire};
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, TrialNumber, WorkerId};
-use atune_core::space::{
-    CatChoiceValue, CatChoices, Distribution, ParamSpec, ParamValue, SpaceSchema,
-};
+use atune_core::space::{CatChoiceValue, CatChoices, Distribution, ParamSpec, SpaceSchema};
 use atune_core::storage::{
     AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FencedMutation,
     FencedMutationRequest, FinalizationIntent, LeaseObservation, MemStorage, OutboxAdvanceRequest,
-    OutboxEffectIntent, OutboxKey, OutboxPhase, RenewRequest, ReplacementSpec, ReservationOutcome,
-    ReserveAndCreateRequest, Scope, StateBlob, Storage, TerminalOutcome, TerminalRequest,
-    TrialLifecycleStorage, TrialOwnerToken,
+    OutboxEffectIntent, OutboxKey, OutboxPhase, ParamWrite, RenewRequest, ReplacementSpec,
+    ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage, SyncPage,
+    TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
 };
 use atune_core::study::StudyConfig;
 use atune_core::telemetry;
 use atune_core::telemetry::{Metric, OperationId};
-use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
-use core::fmt;
+use atune_core::trial::{FrozenTrial, TrialRecord, TrialState, TrialTemplate};
+use core::fmt::Debug;
 use std::collections::BTreeMap;
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, Once, atomic, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Record};
-use tracing::{span, subscriber};
+use tracing::{Metadata, Subscriber, span, subscriber};
 
 /// How long a test waits for a server thread to notice something.
 const SETTLE: Duration = Duration::from_secs(10);
@@ -76,8 +76,10 @@ fn a_trickled_handshake_hits_its_absolute_deadline() {
     server.join().expect("handshake thread joins");
 }
 
-#[test]
-fn handshake_rejects_an_unknown_outbox_page_version() {
+/// Sends `hello` to a capability-aware handshake and asserts the server
+/// refuses it as incompatible in `param`: an unknown optional version must
+/// fail closed.
+fn assert_handshake_refuses(hello: &ClientHello, param: &str) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a loopback listener binds");
     let address = listener.local_addr().expect("the listener has an address");
     let server = thread::spawn(move || {
@@ -90,8 +92,23 @@ fn handshake_rejects_an_unknown_outbox_page_version() {
     });
 
     let mut peer = TcpStream::connect(address).expect("connect to the handshake server");
-    wire::write_frame(
-        &mut peer,
+    wire::write_frame(&mut peer, hello).expect("the hello writes");
+    let mut response = BufReader::new(peer);
+    let bytes = wire::read_frame(&mut response, wire::MAX_FRAME_BYTES)
+        .expect("the typed handshake response reads")
+        .expect("the server sends a handshake response");
+    let refusal: ServerHello = serde_json::from_slice(&bytes).expect("the response decodes");
+    assert!(!refusal.accepted);
+    assert!(matches!(
+        refusal.error,
+        Some(WireError::Incompatible { param: refused, .. }) if refused == param
+    ));
+    server.join().expect("the handshake server joins");
+}
+
+#[test]
+fn handshake_rejects_an_unknown_outbox_page_version() {
+    assert_handshake_refuses(
         &ClientHello {
             atune_wire: WIRE_VERSION,
             lifecycle: None,
@@ -101,19 +118,8 @@ fn handshake_rejects_an_unknown_outbox_page_version() {
             storage_error_escaping: None,
             role: ClientRole::Writer,
         },
-    )
-    .expect("the hello writes");
-    let mut response = BufReader::new(peer);
-    let bytes = wire::read_frame(&mut response, wire::MAX_FRAME_BYTES)
-        .expect("the typed handshake response reads")
-        .expect("the server sends a handshake response");
-    let hello: ServerHello = serde_json::from_slice(&bytes).expect("the response decodes");
-    assert!(!hello.accepted);
-    assert!(matches!(
-        hello.error,
-        Some(WireError::Incompatible { param, .. }) if param == "remote.outbox_pages"
-    ));
-    server.join().expect("the handshake server joins");
+        "remote.outbox_pages",
+    );
 }
 
 #[test]
@@ -154,41 +160,18 @@ fn old_client_does_not_negotiate_new_storage_error_escaping() {
 
 #[test]
 fn handshake_rejects_an_unknown_storage_error_escaping_version() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a loopback listener binds");
-    let address = listener.local_addr().expect("the listener has the address");
-    let server = thread::spawn(move || {
-        let (stream, _) = listener.accept().expect("the peer connects");
-        let mut reader = BufReader::new(stream);
-        assert!(super::handshake_with_capabilities(&mut reader, true, false, 7).is_none());
-    });
-
-    let mut peer = TcpStream::connect(address).expect("connect to the handshake server");
-    wire::write_frame(
-        &mut peer,
+    assert_handshake_refuses(
         &ClientHello {
             atune_wire: WIRE_VERSION,
             lifecycle: None,
             outbox_pages: None,
             atomic_import: None,
             finalization_ownership: None,
-            storage_error_escaping: Some(wire::StorageErrorEscapingCapability {
-                version: u32::MAX,
-            }),
+            storage_error_escaping: Some(StorageErrorEscapingCapability { version: u32::MAX }),
             role: ClientRole::Writer,
         },
-    )
-    .expect("the hello writes");
-    let mut response = BufReader::new(peer);
-    let bytes = wire::read_frame(&mut response, wire::MAX_FRAME_BYTES)
-        .expect("the typed response reads")
-        .expect("the server replies");
-    let hello: ServerHello = serde_json::from_slice(&bytes).expect("the response decodes");
-    assert!(!hello.accepted);
-    assert!(matches!(
-        hello.error,
-        Some(WireError::Incompatible { param, .. }) if param == "remote.storage_error_escaping"
-    ));
-    server.join().expect("handshake thread joins");
+        "remote.storage_error_escaping",
+    );
 }
 
 #[test]
@@ -267,11 +250,7 @@ impl Storage for NoLifecycleStorage {
         unsupported()
     }
 
-    fn write_params(
-        &self,
-        _trial: TrialId,
-        _batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, _trial: TrialId, _batch: &[ParamWrite]) -> Result<()> {
         unsupported()
     }
 
@@ -295,11 +274,11 @@ impl Storage for NoLifecycleStorage {
         unsupported()
     }
 
-    fn get_state(&self, _scope: Scope) -> Result<Option<StateBlob>> {
+    fn get_state(&self, _scope: &Scope) -> Result<Option<StateBlob>> {
         unsupported()
     }
 
-    fn sync(&self, _study: StudyId, _cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, _study: StudyId, _cursor: Cursor) -> Result<SyncPage> {
         unsupported()
     }
 
@@ -488,7 +467,7 @@ impl RemoteEventCapture {
 }
 
 impl Visit for RemoteEventCapture {
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
         self.events
             .lock()
             .expect("the test event capture mutex is not poisoned")
@@ -516,8 +495,8 @@ impl Visit for RemoteEventCapture {
     }
 }
 
-impl tracing::Subscriber for RemoteEventCapture {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+impl Subscriber for RemoteEventCapture {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         metadata.target() == "atune::remote" || metadata.target() == telemetry::METRICS_TARGET
     }
 
@@ -544,8 +523,8 @@ impl tracing::Subscriber for RemoteEventCapture {
 
 fn open_remote_event_gates() {
     struct Permissive;
-    impl tracing::Subscriber for Permissive {
-        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+    impl Subscriber for Permissive {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
             true
         }
 

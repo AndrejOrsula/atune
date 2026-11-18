@@ -52,9 +52,9 @@ use atune_core::space::{Distribution, ParamValue};
 use atune_core::storage::lifecycle::TrialLifecycleStorage;
 use atune_core::storage::{
     ClaimRequest, ClaimTarget, Cursor, Durability, FencedMutation, FencedMutationRequest,
-    FinalizationIntent, JournalOptions, JournalStorage, OutboxEffectIntent, ReplacementSpec,
-    ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage, TerminalOutcome,
-    TerminalRequest,
+    FinalizationIntent, JournalOptions, JournalStorage, OutboxEffectIntent, ParamWrite,
+    ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage,
+    SyncPage, TerminalOutcome, TerminalRequest,
 };
 use atune_core::study::{Direction, StudyConfig};
 use atune_core::trial::{TrialState, TrialTemplate};
@@ -88,7 +88,7 @@ fn options(clock: &Arc<ManualClock>) -> JournalOptions {
 /// and two equal states stringify identically.
 fn canonical(storage: &JournalStorage, study: StudyId) -> String {
     let cfg = storage.study_config(study);
-    let (mut deltas, _) = storage.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage { mut deltas, .. } = storage.sync(study, Cursor::BEGIN).unwrap();
     deltas.sort_by_key(|d| d.trial.number.get());
     let trials: Vec<_> = deltas.into_iter().map(|d| d.trial).collect();
     format!("{cfg:?}||{trials:?}")
@@ -150,7 +150,7 @@ fn build_reference(dir: &TempDir) -> (PathBuf, u64, Vec<Point>) {
         .unwrap();
     let mut points = Vec::new();
     let op = |storage: &JournalStorage, points: &mut Vec<Point>| {
-        let (deltas, _) = storage.sync(study, Cursor::BEGIN).unwrap();
+        let SyncPage { deltas, .. } = storage.sync(study, Cursor::BEGIN).unwrap();
         points.push(Point {
             len: journal_support::logical_len(&path),
             state: canonical(storage, study),
@@ -170,11 +170,11 @@ fn build_reference(dir: &TempDir) -> (PathBuf, u64, Vec<Point>) {
         storage
             .write_params(
                 t,
-                &[(
-                    "lr".to_owned(),
-                    Distribution::try_new_with_float(0.0, 1.0).unwrap(),
-                    ParamValue::F64(f64::from(i) / 8.0),
-                )],
+                &[ParamWrite {
+                    name: "lr".to_owned(),
+                    distribution: Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+                    value: ParamValue::F64(f64::from(i) / 8.0),
+                }],
             )
             .unwrap();
         op(&storage, &mut points);
@@ -266,7 +266,7 @@ fn truncating_at_every_offset_recovers_the_exact_prefix() {
         drop(storage);
 
         let reopened = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
-        let (deltas, _) = reopened.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
+        let SyncPage { deltas, .. } = reopened.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
         assert_eq!(
             deltas.len(),
             points[k - 1].trials + 1,
@@ -586,7 +586,7 @@ fn replay_preserves_arbitrary_named_state_keys() {
     drop(storage);
 
     let reopened = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap();
-    assert_eq!(reopened.get_state(scope).unwrap(), Some(blob));
+    assert_eq!(reopened.get_state(&scope).unwrap(), Some(blob));
 }
 
 #[test]
@@ -974,11 +974,11 @@ fn write_until_killed(path: &str, marker: &str, grace: u64) -> ! {
         storage
             .write_params(
                 trial,
-                &[(
-                    "lr".to_owned(),
-                    Distribution::try_new_with_float(0.0, 1.0).unwrap(),
-                    ParamValue::F64(0.5),
-                )],
+                &[ParamWrite {
+                    name: "lr".to_owned(),
+                    distribution: Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+                    value: ParamValue::F64(0.5),
+                }],
             )
             .expect("params");
         storage.set_values(trial, &[0.5]).expect("values");
@@ -1076,7 +1076,7 @@ fn a_real_sigkill_child_leaves_a_recoverable_journal() {
     .expect("the parent reopens the crashed journal");
 
     let study = StudyId::new(0);
-    let (mut deltas, _) = recovered.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage { mut deltas, .. } = recovered.sync(study, Cursor::BEGIN).unwrap();
     deltas.sort_by_key(|d| d.trial.number.get());
     let count = deltas.len();
     assert!(
@@ -1101,7 +1101,7 @@ fn a_real_sigkill_child_leaves_a_recoverable_journal() {
     drop(recovered);
 
     let reopened = JournalStorage::try_new(&path).unwrap();
-    let (again, _) = reopened.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage { deltas: again, .. } = reopened.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(
         again.len(),
         count + 1,
@@ -1219,7 +1219,14 @@ fn reopened_floats_are_bit_for_bit_identical() {
                 let rec = storage.create_trial(study, None).unwrap();
                 let dist = Distribution::try_new_with_float(-1e9, 1e9).unwrap();
                 storage
-                    .write_params(rec.id, &[("x".to_owned(), dist, ParamValue::F64(v))])
+                    .write_params(
+                        rec.id,
+                        &[ParamWrite {
+                            name: "x".to_owned(),
+                            distribution: dist,
+                            value: ParamValue::F64(v),
+                        }],
+                    )
                     .unwrap();
                 storage
                     .try_transition(rec.id, TrialState::Waiting, TrialState::Running)
@@ -1250,7 +1257,7 @@ fn reopened_floats_are_bit_for_bit_identical() {
         let stored_report = trial
             .intermediates
             .first()
-            .and_then(|(_, v)| v.first().copied())
+            .and_then(|report| report.values.first().copied())
             .unwrap();
         assert_eq!(
             stored_param.to_bits(),

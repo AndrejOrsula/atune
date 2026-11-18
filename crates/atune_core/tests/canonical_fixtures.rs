@@ -121,8 +121,16 @@ fn raw_complete(
         .write_params(
             record.id,
             &[
-                ("x".to_owned(), x_dist.clone(), ParamValue::I64(x)),
-                ("y".to_owned(), y_dist.clone(), ParamValue::I64(y)),
+                ParamWrite {
+                    name: "x".to_owned(),
+                    distribution: x_dist.clone(),
+                    value: ParamValue::I64(x),
+                },
+                ParamWrite {
+                    name: "y".to_owned(),
+                    distribution: y_dist.clone(),
+                    value: ParamValue::I64(y),
+                },
             ],
         )
         .expect("write raw fixture parameters");
@@ -163,8 +171,16 @@ fn raw_malformed(
         .write_params(
             record.id,
             &[
-                ("x".to_owned(), x_dist.clone(), ParamValue::I64(9)),
-                ("y".to_owned(), y_dist.clone(), ParamValue::I64(9)),
+                ParamWrite {
+                    name: "x".to_owned(),
+                    distribution: x_dist.clone(),
+                    value: ParamValue::I64(9),
+                },
+                ParamWrite {
+                    name: "y".to_owned(),
+                    distribution: y_dist.clone(),
+                    value: ParamValue::I64(9),
+                },
             ],
         )
         .expect("write malformed fixture parameters");

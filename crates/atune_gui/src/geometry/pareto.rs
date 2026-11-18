@@ -90,7 +90,7 @@ mod tests {
     use crate::demo;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
     use atune_core::study::{Direction, StudyView};
-    use atune_core::trial::{FrozenTrial, TrialState};
+    use atune_core::trial::{FrozenTrial, Intermediate, TrialState};
 
     fn point(number: u64, a: f64, b: f64) -> FrozenTrial {
         let mut t = FrozenTrial::new(
@@ -169,7 +169,10 @@ mod tests {
         // and whose obj0 (0.5) is below the completed cloud's minimum (1.0).
         let mut pruned = FrozenTrial::new(TrialId::new(3), TrialNumber::new(2), StudyId::new(0), 0);
         pruned.state = TrialState::Pruned;
-        pruned.intermediates = vec![(1, vec![0.5, 3.5])];
+        pruned.intermediates = vec![Intermediate {
+            step: 1,
+            values: vec![0.5, 3.5],
+        }];
         view.upsert(pruned);
 
         let geo = pareto_geometry(&view);

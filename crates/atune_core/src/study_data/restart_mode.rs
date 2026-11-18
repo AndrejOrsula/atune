@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 /// objective applies it.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum RestartMode {
     /// Re-initialize from scratch with the donor's (mutated) configuration and
     /// no checkpoint.

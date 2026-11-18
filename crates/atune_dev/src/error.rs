@@ -6,7 +6,7 @@
 
 use core::result;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The tool's result alias.
 pub type Result<T> = result::Result<T, Error>;
@@ -149,34 +149,28 @@ pub struct ParityMismatch {
 
 impl Error {
     /// Wraps a filesystem error with the path it happened on.
-    pub fn io(path: impl Into<PathBuf>, source: io::Error) -> Self {
+    pub fn io(path: &Path, source: io::Error) -> Self {
         Self::Io {
-            path: path.into(),
+            path: path.to_path_buf(),
             source,
         }
     }
 
     /// Reports an input a generator has no rule for.
-    pub fn unclassifiable(generator: &'static str, detail: impl Into<String>) -> Self {
-        Self::Unclassifiable {
-            generator,
-            detail: detail.into(),
-        }
+    pub fn unclassifiable(generator: &'static str, detail: String) -> Self {
+        Self::Unclassifiable { generator, detail }
     }
 
     /// Reports a manifest that does not describe the examples on disk.
-    pub fn manifest(path: impl Into<PathBuf>, detail: impl Into<String>) -> Self {
+    pub fn manifest(path: &Path, detail: String) -> Self {
         Self::Manifest {
-            path: path.into(),
-            detail: detail.into(),
+            path: path.to_path_buf(),
+            detail,
         }
     }
 
     /// Reports an arm that did not produce a comparable answer.
-    pub fn arm(origin: impl Into<String>, detail: impl Into<String>) -> Self {
-        Self::Arm {
-            origin: origin.into(),
-            detail: detail.into(),
-        }
+    pub fn arm(origin: String, detail: String) -> Self {
+        Self::Arm { origin, detail }
     }
 }

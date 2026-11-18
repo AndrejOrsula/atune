@@ -39,7 +39,7 @@
 )]
 
 use atune::carbs;
-use atune::gp::Gp;
+use atune::gp::{Gp, Posterior};
 use atune::sampler::{Carbs, GpEi, HyperFit, Random, Sampler};
 use atune_bench::{CostProblem, harness};
 use atune_core::id::{StudyId, TrialId, TrialNumber};
@@ -123,7 +123,10 @@ fn baseline_gp_posterior_golden() {
         1e-6,
     )
     .unwrap();
-    let (mean, var) = baseline.posterior(&[1.5]);
+    let Posterior {
+        mean,
+        variance: var,
+    } = baseline.posterior(&[1.5]);
     close(mean, 1.420_641_066_775_470_835, 1e-9, "baseline μ@1.5");
     close(var, 0.251_029_608_320_456_187_07, 1e-9, "baseline σ²@1.5");
 }
@@ -141,7 +144,7 @@ fn baseline_lookup_feeding_ei_golden() {
         1e-6,
     )
     .unwrap();
-    let best_mu = baseline.posterior(&[1.5]).0; // predicted log-cost 1.5
+    let best_mu = baseline.posterior(&[1.5]).mean; // predicted log-cost 1.5
     close(
         carbs::expected_improvement(1.8, 0.4, best_mu, 0.0),
         0.416_091_016_792_769_173_35,
@@ -243,7 +246,7 @@ fn cost_blind() -> Carbs {
 /// The mean over the seed sweep of an arm's capped-best-perf (lower is better).
 fn sweep(problem: &CostProblem, run: impl Fn(u64) -> Vec<(f64, f64)>) -> (f64, Vec<f64>) {
     let values: Vec<f64> = SEEDS
-        .map(|seed| problem.capped_best_perf(&run(seed)))
+        .map(|seed| problem.capped_best_performance(&run(seed)))
         .collect();
     let mean = values.iter().sum::<f64>() / values.len() as f64;
     (mean, values)

@@ -9,13 +9,13 @@ use crate::id::{StudyId, TrialId, TrialNumber, WorkerId};
 use crate::seed_protocol::ReplicateResult;
 use crate::space::Distribution;
 use crate::storage::journal::admission::{self, JournalLimits};
-use crate::storage::journal::record::{self, AssignmentRepr, JsonF64};
+use crate::storage::journal::record::{self, AssignmentRepr, JsonF64, Op, TerminalOutcomeOp};
 use crate::storage::lifecycle::{TerminalOutcome, TrialReservation};
 use crate::storage::{
     OutboxEffect, OutboxEffectKey, OutboxKey, OutboxRecord, Scope, StateBlob, finalization,
 };
 use crate::study_data::StudyConfig;
-use crate::trial::{FrozenTrial, TrialState};
+use crate::trial::{FrozenTrial, Intermediate, TrialState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -39,16 +39,16 @@ impl JournalState {
 
     /// Required version after this op, including raw or valueless pruning
     /// that retains values already written while the trial was running.
-    pub(in crate::storage::journal) fn format_for_op(&self, op: &record::Op) -> u32 {
+    pub(in crate::storage::journal) fn format_for_op(&self, op: &Op) -> u32 {
         let trial = match op {
-            record::Op::Transition {
+            Op::Transition {
                 trial,
                 to: TrialState::Pruned,
                 ..
             }
-            | record::Op::LifecycleTerminal {
+            | Op::LifecycleTerminal {
                 trial,
-                outcome: record::TerminalOutcomeOp::Pruned { .. },
+                outcome: TerminalOutcomeOp::Pruned { .. },
                 ..
             } => Some(trial),
             _ => None,
@@ -553,11 +553,6 @@ impl JournalState {
         Ok(())
     }
 
-    /// Rebuilds a state from a snapshot.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "snapshot conversion mirrors the complete persisted state shape"
-    )]
     /// Rebuilds a state from a snapshot after admitting its decoded
     /// collection cardinalities.
     pub(in crate::storage::journal) fn from_repr_with_limits(
@@ -567,51 +562,14 @@ impl JournalState {
         limits.validate()?;
         validate_snapshot_admission(&repr, limits)?;
         Self::validate_snapshot_repr(&repr)?;
-        let trial_workers = repr
+        let trial_workers: BTreeMap<_, _> = repr
             .trials
             .iter()
             .map(|entry| (entry.id, entry.trial.worker))
-            .collect::<BTreeMap<_, _>>();
-        let mut outboxes = BTreeMap::new();
-        for mut record in repr.outboxes {
-            let key = normalize_snapshot_key(record.key, &trial_workers);
-            record.key = key;
-            record.completed_effects = record
-                .completed_effects
-                .into_iter()
-                .map(|effect| {
-                    let parent = if effect.outbox().trial_id() == key.trial_id()
-                        && effect.outbox().epoch() == key.epoch()
-                    {
-                        key
-                    } else {
-                        normalize_snapshot_key(effect.outbox(), &trial_workers)
-                    };
-                    OutboxEffectKey::new(parent, effect.effect_id())
-                })
-                .collect();
-            outboxes.insert(key, record);
-        }
-        let replacement_effects = repr
-            .replacement_effects
-            .into_iter()
-            .map(|entry| {
-                let parent = outboxes
-                    .values()
-                    .find(|record| {
-                        record.key.trial_id() == entry.effect.outbox().trial_id()
-                            && record.key.epoch() == entry.effect.outbox().epoch()
-                    })
-                    .map_or_else(
-                        || normalize_snapshot_key(entry.effect.outbox(), &trial_workers),
-                        |record| record.key,
-                    );
-                (
-                    OutboxEffectKey::new(parent, entry.effect.effect_id()),
-                    TrialReservation::new(entry.trial),
-                )
-            })
             .collect();
+        let outboxes = normalize_outboxes(repr.outboxes, &trial_workers);
+        let replacement_effects =
+            normalize_replacements(repr.replacement_effects, &outboxes, &trial_workers);
         let mut state = Self {
             studies: repr
                 .studies
@@ -759,6 +717,65 @@ impl EntryBudget {
             _ => Ok(()),
         }
     }
+}
+
+/// Keys each decoded outbox record, and each completed effect it holds, as
+/// the live state does: a key from a pre-worker snapshot gets its trial's
+/// worker back, and an effect of the record's own trial and epoch takes the
+/// record's key.
+fn normalize_outboxes(
+    records: Vec<OutboxRecord>,
+    trial_workers: &BTreeMap<TrialId, Option<WorkerId>>,
+) -> BTreeMap<OutboxKey, OutboxRecord> {
+    let mut outboxes = BTreeMap::new();
+    for mut record in records {
+        let key = normalize_snapshot_key(record.key, trial_workers);
+        record.key = key;
+        record.completed_effects = record
+            .completed_effects
+            .into_iter()
+            .map(|effect| {
+                let parent = if effect.outbox().trial_id() == key.trial_id()
+                    && effect.outbox().epoch() == key.epoch()
+                {
+                    key
+                } else {
+                    normalize_snapshot_key(effect.outbox(), trial_workers)
+                };
+                OutboxEffectKey::new(parent, effect.effect_id())
+            })
+            .collect();
+        outboxes.insert(key, record);
+    }
+    outboxes
+}
+
+/// Keys each decoded replacement under the outbox of its effect's trial and
+/// epoch, or, when no such outbox survives, under its own normalized key.
+fn normalize_replacements(
+    replacements: Vec<ReplacementRepr>,
+    outboxes: &BTreeMap<OutboxKey, OutboxRecord>,
+    trial_workers: &BTreeMap<TrialId, Option<WorkerId>>,
+) -> BTreeMap<OutboxEffectKey, TrialReservation> {
+    replacements
+        .into_iter()
+        .map(|entry| {
+            let parent = outboxes
+                .values()
+                .find(|record| {
+                    record.key.trial_id() == entry.effect.outbox().trial_id()
+                        && record.key.epoch() == entry.effect.outbox().epoch()
+                })
+                .map_or_else(
+                    || normalize_snapshot_key(entry.effect.outbox(), trial_workers),
+                    |record| record.key,
+                );
+            (
+                OutboxEffectKey::new(parent, entry.effect.effect_id()),
+                TrialReservation::new(entry.trial),
+            )
+        })
+        .collect()
 }
 
 /// Restores the worker omitted by a pre-worker outbox snapshot.
@@ -937,7 +954,7 @@ impl From<&FrozenTrial> for TrialRepr {
             intermediates: trial
                 .intermediates
                 .iter()
-                .map(|(step, values)| (*step, JsonF64::wrap_all(values)))
+                .map(|intermediate| (intermediate.step, JsonF64::wrap_all(&intermediate.values)))
                 .collect(),
             created_at_millis: trial.created_at_millis,
             finished_at_millis: trial.finished_at_millis,
@@ -968,7 +985,10 @@ impl From<&TrialRepr> for FrozenTrial {
             intermediates: repr
                 .intermediates
                 .iter()
-                .map(|(step, values)| (*step, JsonF64::unwrap_all(values)))
+                .map(|(step, values)| Intermediate {
+                    step: *step,
+                    values: JsonF64::unwrap_all(values),
+                })
                 .collect(),
             created_at_millis: repr.created_at_millis,
             finished_at_millis: repr.finished_at_millis,

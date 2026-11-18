@@ -3,7 +3,7 @@
 use super::python_stub::{GENERATOR, MODULES, SKIPPED_DUNDERS};
 use crate::error::Result;
 use crate::markdown;
-use pyo3::prelude::*;
+use pyo3::prelude::{Bound, PyAny, PyAnyMethods, PyDictMethods, PyResult, Python};
 use pyo3::types::{PyDict, PyModule, PyString, PyType};
 use std::collections::BTreeMap;
 use std::ffi::CString;

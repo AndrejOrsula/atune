@@ -188,7 +188,8 @@ impl Learner {
 /// trial reports it.
 #[must_use]
 pub fn objective(x: f64, y: f64) -> f64 {
-    train(x, y).1
+    let (_learner, value) = train(x, y);
+    value
 }
 
 /// A fresh run's [`STEPS`] epochs at `(log10 α, log10 ν)`: the final learner

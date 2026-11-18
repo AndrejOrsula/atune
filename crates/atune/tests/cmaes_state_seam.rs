@@ -244,7 +244,7 @@ fn a_v1_study_reopens_only_with_optuna_init_off() {
         study.optimize(objective).unwrap();
         study.id()
     };
-    let saved = storage.get_state(Scope::Sampler(id)).unwrap().unwrap();
+    let saved = storage.get_state(&Scope::Sampler(id)).unwrap().unwrap();
     assert_eq!((saved.kind.as_str(), saved.version), ("cmaes", 1));
 
     let reopen = |sampler: Cmaes| {

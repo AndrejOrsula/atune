@@ -23,7 +23,7 @@
 //!    recipient's new parameters.
 //!
 //! ```
-//! use atune::pb2::{Explore, InRunPopulation};
+//! use atune::pb2::{Explore, Feasibility, InRunPopulation};
 //! use atune::{Distribution, ParamSpec, SpaceSchema};
 //!
 //! let space = SpaceSchema::try_new([ParamSpec::try_new("lr", Distribution::try_new_with_log_float(1e-5, 1e-2)?)?])?;
@@ -33,7 +33,7 @@
 //!         let lr = population.params(member).and_then(|p| p.get("lr")).and_then(|v| v.as_f64());
 //!         // ...train `member` for one interval with `lr`...
 //!         let fitness = -(lr.unwrap_or(1.0).ln() - 3e-4_f64.ln()).abs(); // stand-in
-//!         population.report(member, f64::from(boundary) * 1e3, fitness, true)?;
+//!         population.report(member, f64::from(boundary) * 1e3, fitness, Feasibility::Feasible)?;
 //!     }
 //!     for exploit in population.decide()? {
 //!         // host: copy learner `exploit.donor` into `exploit.recipient`, then
@@ -88,7 +88,8 @@
 //! is measured from the donor's fitness over the interval it trains.
 use super::scheduler::{INITIAL_REFINE_STEP, PERTURB_UNIT_STEP};
 use super::{
-    DEFAULT_CANDIDATES, DEFAULT_REFINEMENT_ROUNDS, MAX_CANDIDATES, MIN_OBSERVATIONS, TvGp,
+    DEFAULT_CANDIDATES, DEFAULT_REFINEMENT_ROUNDS, Feasibility, MAX_CANDIDATES, MIN_OBSERVATIONS,
+    TvGp,
 };
 use crate::gp::linalg;
 use atune_core::error::{Error, Result};
@@ -138,6 +139,7 @@ const DUPLICATE_RETRIES: usize = 16;
 
 /// How an exploit's recipient gets its new parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum Explore {
     /// PBT: each axis of the donor's unit-space `θ` is resampled uniformly with
     /// the resample probability, otherwise shifted by `±0.1` (multiplicative on
@@ -321,7 +323,7 @@ impl InRunPopulation {
         member: usize,
         progress: f64,
         fitness: f64,
-        feasible: bool,
+        feasibility: Feasibility,
     ) -> Result<()> {
         let direction = self.config.direction;
         let Some(state) = self.members.get_mut(member) else {
@@ -362,7 +364,7 @@ impl InRunPopulation {
         }
         state.anchor = Some((progress, value));
         state.fitness = Some(value);
-        state.feasible = feasible;
+        state.feasible = feasibility == Feasibility::Feasible;
         Ok(())
     }
 
@@ -481,14 +483,14 @@ impl InRunPopulation {
     ///
     /// [`Error::Storage`] if the state cannot be serialized.
     pub fn snapshot(&self) -> Result<StateBlob> {
-        let state = Snapshot {
-            axes: self.config.axes.clone(),
+        let state = SnapshotView {
+            axes: &self.config.axes,
             seed: self.config.seed,
             settings: Settings::new(&self.config),
             round: self.round,
-            members: self.members.clone(),
-            observations: self.observations.clone(),
-            staged: self.staged.clone(),
+            members: &self.members,
+            observations: &self.observations,
+            staged: &self.staged,
         };
         StateBlob::encode(INRUN_BLOB_KIND, INRUN_BLOB_VERSION, &state)
     }
@@ -645,7 +647,7 @@ impl InRunPopulation {
         let inputs: Vec<Vec<f64>> = self
             .observations
             .iter()
-            .map(|o| with_start(&o.theta, use_start.then(|| start_scale.unit(o.start))))
+            .map(|o| super::with_start(&o.theta, use_start.then(|| start_scale.unit(o.start))))
             .collect();
         let targets: Vec<f64> = self.observations.iter().map(|o| o.y).collect();
         let gp = TvGp::try_new_with_noise(&times, &inputs, &targets).ok()?;
@@ -743,15 +745,18 @@ impl InRunPopulation {
             .iter()
             .map(|t| {
                 let own = t.start.map(|f| model.start_scale.unit(f)).or(start);
-                with_start(t.theta, own.filter(|_| use_start))
+                super::with_start(t.theta, own.filter(|_| use_start))
             })
             .collect();
         let padded = model.gp.with_pending(query, &pending);
         let variance = padded.as_ref().unwrap_or(&model.gp);
         let acquisition = |theta: &[f64]| {
-            model
-                .gp
-                .ucb(variance, query, &with_start(theta, start), model.beta)
+            model.gp.ucb(
+                variance,
+                query,
+                &super::with_start(theta, start),
+                model.beta,
+            )
         };
         let mut scored: Vec<(f64, Vec<f64>)> = Vec::with_capacity(self.config.candidates + 1);
         scored.push((acquisition(&donor.theta), donor.theta.clone()));
@@ -905,14 +910,6 @@ fn round_as_f64(round: u64) -> f64 {
     f64::from(high).mul_add(4_294_967_296.0, f64::from(low))
 }
 
-fn with_start(theta: &[f64], start: Option<f64>) -> Vec<f64> {
-    let mut input = theta.to_vec();
-    if let Some(start) = start {
-        input.push(start);
-    }
-    input
-}
-
 #[derive(Debug)]
 struct Model {
     gp: TvGp,
@@ -973,6 +970,7 @@ impl Settings {
     }
 }
 
+/// The [`StateBlob`] payload of an [`InRunPopulation`], as decoded.
 #[derive(Debug, Serialize, Deserialize)]
 struct Snapshot {
     axes: Vec<(String, Distribution)>,
@@ -982,6 +980,20 @@ struct Snapshot {
     members: Vec<Member>,
     observations: Vec<Observation>,
     staged: Vec<(usize, Observation)>,
+}
+
+/// The payload as [`InRunPopulation::snapshot`] encodes it: [`Snapshot`]'s
+/// fields in the same order, borrowed from the controller so a checkpoint does
+/// not deep-copy the population. Both serialize to the same bytes.
+#[derive(Debug, Serialize)]
+struct SnapshotView<'state> {
+    axes: &'state [(String, Distribution)],
+    seed: u64,
+    settings: Settings,
+    round: u64,
+    members: &'state [Member],
+    observations: &'state [Observation],
+    staged: &'state [(usize, Observation)],
 }
 
 /// A builder for an [`InRunPopulation`].
@@ -1255,7 +1267,7 @@ impl InRunPopulationBuilder {
     reason = "unit tests compare exact reproduced values"
 )]
 mod tests {
-    use super::{Explore, InRunPopulation};
+    use super::{Explore, Feasibility, InRunPopulation};
     use atune_core::error;
     use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
     use atune_core::storage::StateBlob;
@@ -1294,7 +1306,7 @@ mod tests {
                 let gain = 1.0 - (lr(population, member).log10() + 3.0).abs() / 2.0;
                 *value += gain;
                 population
-                    .report(member, f64::from(round), *value, true)
+                    .report(member, f64::from(round), *value, Feasibility::Feasible)
                     .unwrap();
             }
             let exploits = population.decide().unwrap();
@@ -1378,10 +1390,12 @@ mod tests {
     #[test]
     fn report_rejects_unknown_members_and_decreasing_progress() {
         let mut p = InRunPopulation::builder(space(), 2).build().unwrap();
-        let _ = p.report(2, 1.0, 0.0, true).unwrap_err();
-        p.report(0, 2.0, 0.0, true).unwrap();
-        let _ = p.report(0, 1.0, 0.0, true).unwrap_err();
-        let _ = p.report(0, f64::NAN, 0.0, true).unwrap_err();
+        let _ = p.report(2, 1.0, 0.0, Feasibility::Feasible).unwrap_err();
+        p.report(0, 2.0, 0.0, Feasibility::Feasible).unwrap();
+        let _ = p.report(0, 1.0, 0.0, Feasibility::Feasible).unwrap_err();
+        let _ = p
+            .report(0, f64::NAN, 0.0, Feasibility::Feasible)
+            .unwrap_err();
     }
 
     #[test]
@@ -1391,17 +1405,29 @@ mod tests {
             .build()
             .unwrap();
         for m in 0..4 {
-            p.report(m, 1.0, f64::from(u32::try_from(m).unwrap()), true)
-                .unwrap();
+            p.report(
+                m,
+                1.0,
+                f64::from(u32::try_from(m).unwrap()),
+                Feasibility::Feasible,
+            )
+            .unwrap();
         }
         assert!(p.decide().unwrap().is_empty(), "one report is not ready");
         for m in 0..4 {
-            p.report(m, 2.0, f64::from(u32::try_from(m).unwrap()), true)
-                .unwrap();
+            p.report(
+                m,
+                2.0,
+                f64::from(u32::try_from(m).unwrap()),
+                Feasibility::Feasible,
+            )
+            .unwrap();
         }
         let exploits = p.decide().unwrap();
-        assert_eq!(exploits.len(), 1);
-        assert_eq!((exploits[0].recipient, exploits[0].donor), (0, 3));
+        let [exploit] = exploits.as_slice() else {
+            panic!("expected exactly one exploit");
+        };
+        assert_eq!((exploit.recipient, exploit.donor), (0, 3));
     }
 
     #[test]
@@ -1412,8 +1438,13 @@ mod tests {
             .build()
             .unwrap();
         for m in 0..4 {
-            p.report(m, 1.0, f64::from(u32::try_from(m).unwrap()), true)
-                .unwrap();
+            p.report(
+                m,
+                1.0,
+                f64::from(u32::try_from(m).unwrap()),
+                Feasibility::Feasible,
+            )
+            .unwrap();
         }
         let exploits = p.decide().unwrap();
         assert_eq!((exploits[0].recipient, exploits[0].donor), (3, 0));
@@ -1425,10 +1456,10 @@ mod tests {
             .ready_reports(1)
             .build()
             .unwrap();
-        p.report(0, 1.0, 100.0, false).unwrap(); // best value, but unhealthy
-        p.report(1, 1.0, 1.0, true).unwrap();
-        p.report(2, 1.0, f64::NAN, true).unwrap();
-        p.report(3, 1.0, 2.0, true).unwrap();
+        p.report(0, 1.0, 100.0, Feasibility::Infeasible).unwrap(); // best value, but unhealthy
+        p.report(1, 1.0, 1.0, Feasibility::Feasible).unwrap();
+        p.report(2, 1.0, f64::NAN, Feasibility::Feasible).unwrap();
+        p.report(3, 1.0, 2.0, Feasibility::Feasible).unwrap();
         let exploits = p.decide().unwrap();
         let recipients: Vec<usize> = exploits.iter().map(|e| e.recipient).collect();
         assert!(recipients.contains(&0) && recipients.contains(&2));
@@ -1441,15 +1472,17 @@ mod tests {
             .ready_reports(1)
             .build()
             .unwrap();
-        p.report(0, 5.0, 0.0, true).unwrap();
-        p.report(1, 5.0, 1.0, true).unwrap();
+        p.report(0, 5.0, 0.0, Feasibility::Feasible).unwrap();
+        p.report(1, 5.0, 1.0, Feasibility::Feasible).unwrap();
         let exploits = p.decide().unwrap();
         assert_eq!(exploits.len(), 1);
         let lineage = p.lineage(0).unwrap();
-        assert_eq!(lineage.len(), 2);
-        assert_eq!(lineage[0], p.lineage(1).unwrap()[0]);
-        assert_eq!(lineage[1].progress, 5.0);
-        assert_eq!(&lineage[1].params, p.params(0).unwrap());
+        let [first, second] = lineage else {
+            panic!("expected exactly two lineage entries");
+        };
+        assert_eq!(first, &p.lineage(1).unwrap()[0]);
+        assert_eq!(second.progress, 5.0);
+        assert_eq!(&second.params, p.params(0).unwrap());
         assert_eq!(p.best(), Some(1), "the recipient has no own fitness yet");
     }
 
@@ -1492,8 +1525,8 @@ mod tests {
                 .explore(Explore::Perturb)
                 .build()
                 .unwrap();
-            p.report(0, 10.0, 0.0, true).unwrap();
-            p.report(1, 10.0, 1.0, true).unwrap();
+            p.report(0, 10.0, 0.0, Feasibility::Feasible).unwrap();
+            p.report(1, 10.0, 1.0, Feasibility::Feasible).unwrap();
             let exploits = p.decide().unwrap();
             assert_eq!((exploits[0].recipient, exploits[0].donor), (0, 1));
             let reports = [(0, 5.0), (1, 3.0)];
@@ -1503,7 +1536,8 @@ mod tests {
                 reports.iter().collect()
             };
             for &&(member, fitness) in &order {
-                p.report(member, 20.0, fitness, true).unwrap();
+                p.report(member, 20.0, fitness, Feasibility::Feasible)
+                    .unwrap();
             }
             let trained: Vec<Vec<f64>> = p.members.iter().map(|m| m.theta.clone()).collect();
             p.decide().unwrap();
@@ -1542,8 +1576,13 @@ mod tests {
                 }
                 for &member in &members {
                     fitness[member] += 1.0 - (lr(&p, member).log10() + 3.0).abs() / 2.0;
-                    p.report(member, f64::from(round), fitness[member], true)
-                        .unwrap();
+                    p.report(
+                        member,
+                        f64::from(round),
+                        fitness[member],
+                        Feasibility::Feasible,
+                    )
+                    .unwrap();
                 }
                 let exploits = p.decide().unwrap();
                 for e in &exploits {
@@ -1565,14 +1604,17 @@ mod tests {
                 .ready_reports(1)
                 .build()
                 .unwrap();
-            p.report(0, recipient_progress, 0.0, true).unwrap();
-            p.report(1, donor_progress, 1.0, true).unwrap();
+            p.report(0, recipient_progress, 0.0, Feasibility::Feasible)
+                .unwrap();
+            p.report(1, donor_progress, 1.0, Feasibility::Feasible)
+                .unwrap();
             assert_eq!(p.decide().unwrap()[0].recipient, 0);
             assert_eq!(
                 p.lineage(0).unwrap().last().unwrap().progress,
                 recipient_progress
             );
-            p.report(0, recipient_progress + 10.0, 2.0, true).unwrap();
+            p.report(0, recipient_progress + 10.0, 2.0, Feasibility::Feasible)
+                .unwrap();
             assert_eq!(p.staged[0].1.y, 0.1, "(2 - 1) / 10");
         }
     }
@@ -1691,7 +1733,8 @@ mod tests {
         for round in 1..=10_u32 {
             for member in 0..8 {
                 let fitness = 1.0 - (lr(&p, member).log10() + 3.0).abs();
-                p.report(member, f64::from(round), fitness, true).unwrap();
+                p.report(member, f64::from(round), fitness, Feasibility::Feasible)
+                    .unwrap();
             }
             let donors: Vec<Vec<f64>> = p.members.iter().map(|m| m.theta.clone()).collect();
             for exploit in p.decide().unwrap() {
@@ -1742,8 +1785,8 @@ mod tests {
         assert_eq!(scale.unit(0.0), 0.5);
         assert_eq!(scale.unit(1e308), 1.0);
         let mut p = InRunPopulation::builder(space(), 2).build().unwrap();
-        p.report(0, 0.0, -1e308, true).unwrap();
-        p.report(0, 1e308, 1e308, true).unwrap();
+        p.report(0, 0.0, -1e308, Feasibility::Feasible).unwrap();
+        p.report(0, 1e308, 1e308, Feasibility::Feasible).unwrap();
         assert_eq!(p.staged[0].1.y, 2.0);
     }
 
@@ -1827,8 +1870,13 @@ mod tests {
             for round in 1..=8_u32 {
                 for (member, value) in fitness.iter_mut().enumerate() {
                     *value += 1.0 - (lr(&p, member).log10() + 3.0).abs() / 2.0;
-                    p.report(member, f64::from(round), sign * *value, true)
-                        .unwrap();
+                    p.report(
+                        member,
+                        f64::from(round),
+                        sign * *value,
+                        Feasibility::Feasible,
+                    )
+                    .unwrap();
                 }
                 let decided = p.decide().unwrap();
                 for e in &decided {
@@ -1864,5 +1912,32 @@ mod tests {
             .build()
             .unwrap();
         let _ = wrong.restore(&blob).unwrap_err();
+    }
+
+    /// Pins the snapshot bytes to the encoding of an owned copy of the state,
+    /// so serializing borrowed fields cannot change the persisted blob.
+    #[test]
+    fn snapshot_bytes_match_an_owned_copy_of_the_state() {
+        let mut p = InRunPopulation::builder(space(), 4)
+            .seed(9)
+            .build()
+            .unwrap();
+        drive(&mut p, 4);
+        assert!(
+            !p.observations.is_empty(),
+            "the driven population must have observations to pin"
+        );
+        let owned = super::Snapshot {
+            axes: p.config.axes.clone(),
+            seed: p.config.seed,
+            settings: super::Settings::new(&p.config),
+            round: p.round,
+            members: p.members.clone(),
+            observations: p.observations.clone(),
+            staged: p.staged.clone(),
+        };
+        let expected =
+            StateBlob::encode(super::INRUN_BLOB_KIND, super::INRUN_BLOB_VERSION, &owned).unwrap();
+        assert_eq!(p.snapshot().unwrap(), expected);
     }
 }

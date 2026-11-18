@@ -1296,14 +1296,19 @@ jobs:
       # `cargo deny` checks only the graph its `[graph] targets` reach, so a
       # locked crate behind any other target or cfg is invisible to it: a
       # yanked, vulnerable `tokio` behind an emscripten-only edge passed it
-      # one ignore is the reviewed `paste` advisory `deny.toml` explains.
+      # ignores mirror `deny.toml`'s `[advisories] ignore`, which explains each
+      # reviewed advisory (`paste`, and `humantime` behind the `trycmd`
+      # dev-dependency); change both lists together.
       - name: install the pinned cargo-audit
         run: >-
           bash .github/release/install_pinned_tool.sh
           "$RUNNER_TEMP/atune-ci-tools" cargo-audit "$CARGO_AUDIT"
 
       - name: cargo audit (whole lockfile)
-        run: cargo audit --deny warnings --ignore RUSTSEC-2024-0436
+        run: >-
+          cargo audit --deny warnings
+          --ignore RUSTSEC-2024-0436
+          --ignore RUSTSEC-2026-0542
 
       # Every committed Python lock, audited against PyPI's advisory feed with
       # a pinned pip-audit. `--no-deps` audits exactly the locked versions.

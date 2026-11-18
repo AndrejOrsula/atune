@@ -22,6 +22,7 @@ use crate::generated_doc::GeneratedDoc;
 use crate::{generated_doc, markdown};
 use std::fmt::Write as _;
 use std::fs;
+use std::path::Path;
 use syn::punctuated::Punctuated;
 use syn::{Attribute, Expr, ExprLit, Fields, Item, ItemEnum, Lit, Meta, Token, Variant};
 
@@ -49,7 +50,7 @@ impl GeneratedDoc for ErrorCatalog {
 
     fn render(&self) -> Result<String> {
         let source = fs::read_to_string(generated_doc::repo_root().join(SOURCE))
-            .map_err(|io| Error::io(SOURCE, io))?;
+            .map_err(|io| Error::io(Path::new(SOURCE), io))?;
         let parsed = syn::parse_file(&source).map_err(|error| {
             Error::unclassifiable(GENERATOR, format!("{SOURCE} does not parse: {error}"))
         })?;
@@ -272,7 +273,8 @@ fn reject_conditional(variant: &Variant) -> Result<()> {
 /// gap was invisible; the next one to would have found out on the published page.
 fn documentation(attrs: &[Attribute]) -> Result<Vec<String>> {
     let mut lines: Vec<String> = Vec::new();
-    for attr in attrs.iter().filter(|attr| attr.path().is_ident("doc")) {
+    let doc_attrs = attrs.iter().filter(|attr| attr.path().is_ident("doc"));
+    for attr in doc_attrs {
         let Meta::NameValue(pair) = &attr.meta else {
             continue;
         };
@@ -295,10 +297,11 @@ fn documentation(attrs: &[Attribute]) -> Result<Vec<String>> {
 mod tests {
     use super::{ErrorCatalog, documentation};
     use crate::generated_doc::GeneratedDoc;
+    use syn::ItemStruct;
 
     /// One synthetic item's doc comment, as the page would carry it.
     fn docs_of(source: &str) -> Vec<String> {
-        let item: syn::ItemStruct = syn::parse_str(source).unwrap();
+        let item: ItemStruct = syn::parse_str(source).unwrap();
         documentation(&item.attrs).unwrap()
     }
 
@@ -315,9 +318,11 @@ mod tests {
              /// [`Storage`]: https://docs.rs/atune/latest/atune/trait.Storage.html\n\
              struct X;",
         );
-        assert_eq!(paragraphs.len(), 1, "{paragraphs:?}");
+        let [paragraph] = paragraphs.as_slice() else {
+            panic!("expected one paragraph, got: {paragraphs:?}");
+        };
         assert!(
-            paragraphs[0]
+            paragraph
                 .contains("[`Storage`](https://docs.rs/atune/latest/atune/trait.Storage.html)"),
             "{paragraphs:?}"
         );

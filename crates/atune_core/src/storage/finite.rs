@@ -23,7 +23,7 @@
 //! rendered, into one reusable buffer. The pointer text is built only on a hit.
 
 use core::error;
-use core::fmt::{self, Display, Write as _};
+use core::fmt::{self, Display, Formatter, Write as _};
 use serde::ser::{
     self, Impossible, Serialize, SerializeMap, SerializeSeq, SerializeStruct,
     SerializeStructVariant, SerializeTuple, SerializeTupleStruct, SerializeTupleVariant,
@@ -129,7 +129,7 @@ fn escape_into(pointer: &mut String, token: &str) {
 struct Stop;
 
 impl Display for Stop {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str("the non-finite float probe stopped")
     }
 }

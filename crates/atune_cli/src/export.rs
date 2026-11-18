@@ -12,7 +12,7 @@ use std::path::Path;
 use atune::optuna_compat;
 
 use crate::cli::ExportArgs;
-use crate::common::{self, CliError, CliResult};
+use crate::common::{self, CliError, CliResult, WatchedStdout};
 use crate::summary;
 use atune::output::OutputPlan;
 
@@ -79,7 +79,7 @@ pub(crate) fn export(args: &ExportArgs) -> CliResult<()> {
             // Explicit `-`, or no journal path while no database was requested either:
             // stream the journal to stdout (the historical default).
             (Some(_), _) | (None, false) => {
-                let mut writer = BufWriter::new(common::WatchedStdout::lock());
+                let mut writer = BufWriter::new(WatchedStdout::lock());
                 let streamed = optuna_compat::export_reader(&reader, &mut writer)
                     .map_err(CliError::from)
                     .and_then(|()| writer.flush().map_err(CliError::from));

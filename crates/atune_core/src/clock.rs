@@ -13,7 +13,7 @@
 //! [`SystemClock`] is the production implementation and lives behind the
 //! `system` feature. [`ManualClock`] is always available.
 
-use core::fmt;
+use core::fmt::Debug;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 #[cfg(feature = "system")]
@@ -31,7 +31,7 @@ use std::time::SystemTime;
 /// Monotonicity is expected but not enforced; consumers must tolerate a
 /// backwards step (for instance by saturating the subtraction) rather than
 /// panicking.
-pub trait Clock: Send + Sync + fmt::Debug {
+pub trait Clock: Send + Sync + Debug {
     /// The current time, in milliseconds since this clock's epoch.
     fn now_millis(&self) -> u64;
 }
@@ -64,7 +64,8 @@ pub struct SystemClock;
 
 #[cfg(feature = "system")]
 impl SystemClock {
-    /// Creates a system clock.
+    /// Creates a system clock. It holds no state, so every value reads the same
+    /// clock as [`SystemClock::default`].
     #[must_use]
     pub const fn new() -> Self {
         Self
@@ -115,7 +116,8 @@ impl ManualClock {
         }
     }
 
-    /// Sets the current time.
+    /// Jumps the clock to `millis`, which may be earlier than its current
+    /// reading.
     pub fn set(&self, millis: u64) {
         self.millis.store(millis, Ordering::SeqCst);
     }

@@ -23,7 +23,8 @@ pub(crate) fn tell(args: &TellArgs) -> CliResult<()> {
     let storage = common::open_journal(&path, &args.journal)?;
     let pending = pending_session::resolve_session_identity(&path)?.ok_or_else(|| {
         CliError::usage(
-            "no current trial: run `atune ask` first or inherit its complete owner handoff",
+            "no current trial: run `atune ask` first or inherit its complete owner handoff"
+                .to_owned(),
         )
     })?;
     let session = pending.identity;

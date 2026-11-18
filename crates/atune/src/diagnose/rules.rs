@@ -846,7 +846,12 @@ fn inert(
     let mut per_objective: Vec<BTreeMap<String, f64>> = Vec::with_capacity(directions.len());
     for objective in 0..directions.len() {
         if let Ok(importances) = importance::param_importances(view, objective) {
-            per_objective.push(importances.into_iter().collect());
+            per_objective.push(
+                importances
+                    .into_iter()
+                    .map(|entry| (entry.name, entry.importance))
+                    .collect(),
+            );
         } else {
             failed.push(objective.to_string());
             per_objective.push(BTreeMap::new());

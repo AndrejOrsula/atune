@@ -14,6 +14,7 @@ use crate::clock::ManualClock;
 use crate::clock::SystemClock;
 use crate::storage::{Cursor, MemStorage};
 use crate::study::{StopHandle, runtime};
+use core::fmt::{Debug, Formatter};
 use core::{fmt, mem};
 use std::sync::atomic::AtomicBool;
 
@@ -115,9 +116,9 @@ struct SharedFinalization {
     storage: Arc<dyn Storage>,
 }
 
-impl fmt::Debug for StudyBuilder {
+impl Debug for StudyBuilder {
     /// The knobs; the seam handles are opaque by design.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("StudyBuilder")
             .field("worker", &self.worker)
             .field("budget", &self.budget)
@@ -550,18 +551,18 @@ impl StudyBuilder {
         self.validate_fan_sync(&cfg)?;
         self.validate_target(&cfg)?;
         let mut view = StudyView::new(id, cfg.directions().to_vec(), cfg.space().cloned());
-        let (mut deltas, cursor) = storage.sync(id, Cursor::BEGIN)?;
+        let mut page = storage.sync(id, Cursor::BEGIN)?;
         if self
             .sampler
             .as_ref()
             .is_some_and(|sampler| sampler.reads_constraints())
         {
-            super::queries::attach_finished_constraints(storage.as_ref(), id, &mut deltas)?;
+            super::queries::attach_finished_constraints(storage.as_ref(), id, &mut page.deltas)?;
         }
         // Fold complete snapshots into the warm view. From BEGIN the resolved
         // sync contract yields one latest snapshot per trial, while later
         // cursors may return only the changed subset.
-        view.apply(deltas, cursor)?;
+        view.apply(page.deltas, page.cursor)?;
         let existing = u64::try_from(view.len()).unwrap_or(u64::MAX);
         let study = self.assemble(id, cfg, view, existing);
         study.recover_finalizations_for_load()?;

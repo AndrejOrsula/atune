@@ -13,6 +13,7 @@ use crate::space::{Distribution, ParamValue};
 use crate::trial::{FrozenTrial, TrialState};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
+use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, OnceLock};
 use std::{cmp, fmt, iter, mem, slice};
 
@@ -133,7 +134,7 @@ fn intersect(first: &Intersection, next: &Intersection) -> Intersection {
     match (first, next) {
         (None, other) | (other, None) => other.clone(),
         (Some(first), Some(next)) => {
-            let survives = |name: &String, dist: &Distribution| {
+            let survives = |name: &str, dist: &Distribution| {
                 next.get(name)
                     .is_some_and(|other| dist.is_compatible_with(other))
             };
@@ -455,8 +456,8 @@ impl<'trials> Iterator for Iter<'trials> {
     }
 }
 
-impl fmt::Debug for Trials {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for Trials {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_map().entries(self.iter()).finish()
     }
 }

@@ -27,6 +27,7 @@ use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::storage::{LeaseObservation, RenewRequest, TrialOwnerToken};
 use crate::telemetry::OperationId;
+use core::fmt::{Debug, Formatter};
 use core::{fmt, result};
 #[cfg(test)]
 use std::cell::Cell;
@@ -79,8 +80,8 @@ pub(crate) struct LeaseRenewals {
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
-impl fmt::Debug for LeaseRenewals {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for LeaseRenewals {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let mut debug = f.debug_struct("LeaseRenewals");
         match lock(&self.shared.leases) {
             Some(leases) => {
@@ -425,8 +426,8 @@ pub(crate) struct LeaseRenewal {
     registered: bool,
 }
 
-impl fmt::Debug for LeaseRenewal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for LeaseRenewal {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("LeaseRenewal")
             .field("trial", &self.lease.token.trial_id())
             .field("lost", &self.is_lost())
@@ -513,6 +514,7 @@ mod tests {
     use crate::trial::TrialState;
     use core::result;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::TryRecvError;
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -883,7 +885,7 @@ mod tests {
         while seen.try_recv().is_ok() {}
         assert_eq!(
             seen.try_recv(),
-            Err(mpsc::TryRecvError::Disconnected),
+            Err(TryRecvError::Disconnected),
             "the worker outlived its hub"
         );
     }

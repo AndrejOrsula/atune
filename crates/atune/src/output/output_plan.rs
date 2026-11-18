@@ -1,4 +1,5 @@
-use std::fs::{self, Metadata};
+use std::fs::{self, DirEntry, Metadata};
+use std::io;
 use std::path::{self as std_path, Path, PathBuf};
 use std::sync::Arc;
 
@@ -184,36 +185,64 @@ fn capture_protected(paths: Vec<PathBuf>) -> Result<Vec<ProtectedPath>> {
 
 /// Extents are immutable but an output can be a hard-link alias outside the
 /// data directory. Capture files inside protected directories at preflight.
-fn capture_descendants(directory: &Path, protected: &mut Vec<ProtectedPath>) -> Result<()> {
-    for entry in fs::read_dir(directory).map_err(|error| {
+pub(super) fn capture_descendants(
+    directory: &Path,
+    protected: &mut Vec<ProtectedPath>,
+) -> Result<()> {
+    let entries = fs::read_dir(directory).map_err(|error| {
         Error::Storage(format!(
             "reading protected directory {}: {error}",
             directory.display()
         ))
-    })? {
-        let entry = entry.map_err(|error| {
-            Error::Storage(format!(
-                "reading protected entry {}: {error}",
-                directory.display()
-            ))
-        })?;
-        let path = entry.path();
-        let metadata = fs::symlink_metadata(&path).map_err(|error| {
-            Error::Storage(format!(
-                "reading protected metadata {}: {error}",
-                path.display()
-            ))
-        })?;
-        if metadata.is_dir() {
-            capture_descendants(&path, protected)?;
-        }
-        protected.push(ProtectedPath {
-            identity: Some(path::identity_from_path(&path)?),
-            directory: metadata.is_dir(),
-            path,
-        });
+    })?;
+    capture_entries(directory, entries, protected)
+}
+
+/// Captures each entry yielded while reading a protected directory.
+pub(super) fn capture_entries(
+    directory: &Path,
+    entries: impl IntoIterator<Item = io::Result<DirEntry>>,
+    protected: &mut Vec<ProtectedPath>,
+) -> Result<()> {
+    for entry in entries {
+        capture_entry(directory, entry, protected)?;
     }
     Ok(())
+}
+
+/// Captures one directory entry without following directory symlinks.
+fn capture_entry(
+    directory: &Path,
+    entry: io::Result<DirEntry>,
+    protected: &mut Vec<ProtectedPath>,
+) -> Result<()> {
+    let entry = entry.map_err(|error| {
+        Error::Storage(format!(
+            "reading protected entry {}: {error}",
+            directory.display()
+        ))
+    })?;
+    let path = entry.path();
+    let metadata = protected_metadata(&path)?;
+    if metadata.is_dir() {
+        capture_descendants(&path, protected)?;
+    }
+    protected.push(ProtectedPath {
+        identity: Some(path::identity_from_path(&path)?),
+        directory: metadata.is_dir(),
+        path,
+    });
+    Ok(())
+}
+
+/// Reads metadata for a protected entry without following a symbolic link.
+pub(super) fn protected_metadata(path: &Path) -> Result<Metadata> {
+    fs::symlink_metadata(path).map_err(|error| {
+        Error::Storage(format!(
+            "reading protected metadata {}: {error}",
+            path.display()
+        ))
+    })
 }
 
 impl Destination {

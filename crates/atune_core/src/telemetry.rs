@@ -28,6 +28,7 @@
 //! a return.
 
 use core::fmt;
+use core::fmt::{Display, Formatter};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "system")]
@@ -228,8 +229,8 @@ impl OperationId {
     }
 }
 
-impl fmt::Display for OperationId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for OperationId {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "operation#{}", self.0)
     }
 }
@@ -327,8 +328,8 @@ impl Metric {
     }
 }
 
-impl fmt::Display for Metric {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Metric {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
     }
 }
@@ -372,8 +373,8 @@ impl Outcome {
     }
 }
 
-impl fmt::Display for Outcome {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Outcome {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
     }
 }
@@ -427,7 +428,8 @@ pub(crate) mod tests {
     //! is a visible, deliberate edit rather than a silent break.
 
     use super::{METRICS_TARGET, Metric, OperationId, Outcome};
-    use core::fmt;
+
+    use core::fmt::Debug;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, Once};
     #[cfg(feature = "system")]
@@ -435,7 +437,7 @@ pub(crate) mod tests {
     use std::{mem, thread};
     use tracing::field::{Field, Visit};
     use tracing::span::{Attributes, Record};
-    use tracing::{span, subscriber};
+    use tracing::{Subscriber, span, subscriber};
 
     /// Collects the field names of every event on [`METRICS_TARGET`].
     #[derive(Debug, Default)]
@@ -447,7 +449,7 @@ pub(crate) mod tests {
     }
 
     impl Visit for CapturedEvent {
-        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
             self.fields.push(field.name().to_owned());
             self.values.push(format!("{value:?}"));
         }
@@ -505,7 +507,7 @@ pub(crate) mod tests {
         #[derive(Debug)]
         struct Permissive;
 
-        impl tracing::Subscriber for Permissive {
+        impl Subscriber for Permissive {
             fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
                 true
             }
@@ -531,7 +533,7 @@ pub(crate) mod tests {
         });
     }
 
-    impl tracing::Subscriber for Capture {
+    impl Subscriber for Capture {
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
             metadata.target() == METRICS_TARGET
         }
@@ -563,7 +565,7 @@ pub(crate) mod tests {
         nested_registered: Arc<AtomicBool>,
     }
 
-    impl tracing::Subscriber for ReentrantGaugeSubscriber {
+    impl Subscriber for ReentrantGaugeSubscriber {
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
             metadata.target() == METRICS_TARGET
         }
@@ -599,14 +601,16 @@ pub(crate) mod tests {
             );
         });
 
-        assert_eq!(events.len(), 1, "one call records exactly one event");
+        let [event] = events.as_slice() else {
+            panic!("one call records exactly one event");
+        };
         assert_eq!(
-            events[0].fields,
+            event.fields,
             ["metric", "outcome", "value", "operation"],
             "the metric field set is the exporter's contract and is fixed"
         );
         assert_eq!(
-            events[0].values,
+            event.values,
             ["claim_latency", "contended", "17", "9"],
             "names are rendered, ids and values are rendered raw"
         );
@@ -777,7 +781,7 @@ pub(crate) mod tests {
         #[derive(Debug)]
         struct PanickingSubscriber;
 
-        impl tracing::Subscriber for PanickingSubscriber {
+        impl Subscriber for PanickingSubscriber {
             fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
                 metadata.target() == METRICS_TARGET
             }

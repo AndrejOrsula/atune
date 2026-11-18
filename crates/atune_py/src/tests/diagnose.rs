@@ -2,9 +2,10 @@
 
 use crate::errors::AtuneError;
 use crate::test_support::TempDir;
+use atune_facade::StudyReader;
 use atune_facade::auto_sampler::SamplerChoice;
 use atune_facade::diagnose::Diagnosis;
-use pyo3::prelude::*;
+use pyo3::prelude::{PyAnyMethods, PyDictMethods, Python};
 use pyo3::types::PyDict;
 
 /// Python writes the `diagnose` boundary-pressure fixture to a journal and
@@ -50,7 +51,7 @@ del study
     });
 
     let storage = atune_facade::open_storage_read_only(spec).unwrap();
-    let reader = atune_facade::StudyReader::try_new_with_storage(storage).unwrap();
+    let reader = StudyReader::try_new_with_storage(storage).unwrap();
     for (python, sampler) in [(plain, None), (tpe, Some(SamplerChoice::Tpe))] {
         let rust =
             serde_json::to_value(Diagnosis::compute_snapshot(reader.snapshot(), sampler)).unwrap();
@@ -64,7 +65,7 @@ del study
 /// anything else is an `AtuneError`.
 #[test]
 fn diagnose_sampler_names_follow_the_cli() {
-    use crate::convert::sampler_choice_from_str;
+    use crate::convert;
     for (name, choice) in [
         ("random", SamplerChoice::Random),
         ("tpe", SamplerChoice::Tpe),
@@ -74,11 +75,15 @@ fn diagnose_sampler_names_follow_the_cli() {
         ("gp", SamplerChoice::GpEi),
         ("cmaes", SamplerChoice::Cmaes),
     ] {
-        assert_eq!(sampler_choice_from_str(name).ok(), Some(choice), "{name}");
+        assert_eq!(
+            convert::sampler_choice_from_str(name).ok(),
+            Some(choice),
+            "{name}"
+        );
     }
     crate::init_python();
     Python::attach(|py| {
-        let error = sampler_choice_from_str("Tpe").err();
+        let error = convert::sampler_choice_from_str("Tpe").err();
         assert!(
             error.is_some_and(|error| error.is_instance_of::<AtuneError>(py)),
             "an unknown sampler name is an AtuneError"

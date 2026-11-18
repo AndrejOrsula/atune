@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ptr;
 use std::rc::Rc;
 
 use wasm_bindgen::JsValue;
@@ -11,7 +12,7 @@ use web_sys::{
 };
 
 use super::{Shared, startup};
-use crate::app::{Pace, Session, View};
+use crate::app::{self, Pace, Session, View};
 use crate::controller::{
     Controller, SchedulerChoice, Status, TrialOrigin, TrialOutcome, TrialRecord,
 };
@@ -321,7 +322,7 @@ impl Dom {
         let _ = self.progress.set_attribute("value", &created.to_string());
         let best = controller.best();
         self.stat_best.set_text_content(Some(
-            &best.map_or_else(|| "—".to_owned(), |best| crate::app::compact(best.value)),
+            &best.map_or_else(|| "—".to_owned(), |best| app::compact(best.value)),
         ));
         self.stat_gap_label
             .set_text_content(Some(if problem.is_learner() {
@@ -333,7 +334,7 @@ impl Dom {
             }));
         self.stat_gap.set_text_content(Some(&best.map_or_else(
             || "—".to_owned(),
-            |best| crate::app::compact(best.value - problem.optimum()),
+            |best| app::compact(best.value - problem.optimum()),
         )));
         let records = controller.records();
         let count =
@@ -520,7 +521,7 @@ impl Dom {
             controller
                 .records()
                 .iter()
-                .position(|record| core::ptr::eq(record, best))
+                .position(|record| ptr::eq(record, best))
         });
         if best != self.best_row {
             if let Some(old) = self.best_row.and_then(|index| self.rendered.get(index)) {

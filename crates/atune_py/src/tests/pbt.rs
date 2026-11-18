@@ -1,6 +1,6 @@
 //! The `Pbt` and `Pb2` schedulers: forks, recipes, estimands and validation.
 
-use pyo3::prelude::*;
+use pyo3::prelude::{PyAnyMethods, Python};
 use std::collections::{BTreeMap, HashSet};
 
 use super::support;

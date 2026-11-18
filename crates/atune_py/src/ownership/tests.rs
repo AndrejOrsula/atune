@@ -7,34 +7,37 @@
 const PARKED_CLOSE_CHILD_MODE: &str = "ATUNE_PY_PARKED_CLOSE_CHILD";
 const PARKED_UNWIND_CHILD_MODE: &str = "ATUNE_PY_PARKED_UNWIND_CHILD";
 
-use super::{CLEANUP_TARGET, ParkedTrial, Term, parse_term};
+use super::{BorrowedCtx, CLEANUP_TARGET, ParkedTrial, Term, parse_term};
 use crate::errors;
 use atune_facade::atune_core::scheduler::{Command, Decision, Scheduler};
 use atune_facade::atune_core::study::StudyView;
 use atune_facade::atune_core::telemetry::OperationId;
-use atune_facade::atune_core::trial::{TrialDelta, TrialMeta, TrialRecord, TrialTemplate};
+use atune_facade::atune_core::trial::{TrialMeta, TrialRecord, TrialTemplate};
 use atune_facade::id::{StudyId, TrialId};
 use atune_facade::storage::{
     AbandonRequest, ClaimRequest, Cursor, FailStaleRequest, FencedMutationRequest,
     FinalizationAcquireRequest, FinalizationIntent, FinalizationObservation, FinalizationToken,
     FinalizedStateRequest, LeaseObservation, MemStorage, OutboxAdvanceRequest,
     OutboxEffectCompletion, OutboxEffectKey, OutboxKey, OutboxPage, OutboxPageRequest, OutboxPhase,
-    OutboxRecord, RenewRequest, ReplacementOutcome, ReservationOutcome, ReserveAndCreateRequest,
-    Scope, StateBlob, Storage, StudyCatalog, TerminalRequest, TrialLifecycleStorage,
-    TrialOwnerToken,
+    OutboxRecord, ParamWrite, RenewRequest, ReplacementOutcome, ReservationOutcome,
+    ReserveAndCreateRequest, Scope, StateBlob, Storage, StudyCatalog, SyncPage, TerminalRequest,
+    TrialLifecycleStorage, TrialOwnerToken,
 };
 use atune_facade::trial::{FrozenTrial, TrialState};
-use atune_facade::{Distribution, ParamValue, Result, StudyConfig, UserAttrs};
-use core::{fmt, mem};
+use atune_facade::{Result, Study, StudyConfig, UserAttrs};
+use core::fmt::Debug;
+use core::mem;
+use pyo3::PyResult;
 use pyo3::prelude::Python;
 use pyo3::types::PyFloat;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, mpsc};
-use std::{env, io, process, thread, time};
+use std::time::{Duration, Instant};
+use std::{env, io, process, thread};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Record};
-use tracing::{span, subscriber};
+use tracing::{Subscriber, span, subscriber};
 
 /// Fault selector: the backend behaves exactly like the real thing.
 const FAULT_NONE: u8 = 0;
@@ -99,7 +102,7 @@ struct CapturedEvent {
 }
 
 impl Visit for CapturedEvent {
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
         self.fields.push(field.name().to_owned());
         self.values.push(format!("{value:?}"));
     }
@@ -124,7 +127,7 @@ struct Capture {
     events: Arc<Mutex<Vec<CapturedEvent>>>,
 }
 
-impl tracing::Subscriber for Capture {
+impl Subscriber for Capture {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         metadata.target() == CLEANUP_TARGET
     }
@@ -227,11 +230,7 @@ impl Storage for FailingStorage {
         self.inner.try_transition(trial, from, to)
     }
 
-    fn write_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
         self.inner.write_params(trial, batch)
     }
 
@@ -264,7 +263,7 @@ impl Storage for FailingStorage {
         self.inner.put_state(scope, blob)
     }
 
-    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+    fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
         self.inner.get_state(scope)
     }
 
@@ -276,7 +275,7 @@ impl Storage for FailingStorage {
         self.inner.study_catalog()
     }
 
-    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
         self.inner.sync(study, cursor)
     }
 
@@ -421,7 +420,7 @@ impl TrialLifecycleStorage for FailingStorage {
 fn park_then_drop(fault: &Arc<AtomicU8>, armed: u8) -> Vec<TrialState> {
     let storage = Arc::new(FailingStorage::new(fault));
     let study = Arc::new(
-        atune_facade::Study::builder()
+        Study::builder()
             .storage(storage)
             .create(StudyConfig::new("adp-04"))
             .expect("the study is created against an unbroken backend"),
@@ -478,7 +477,7 @@ fn a_re_entered_context_is_refused_on_both_owner_kinds() {
     crate::init_python();
     let storage = Arc::new(FailingStorage::new(&Arc::new(AtomicU8::new(FAULT_NONE))));
     let study = Arc::new(
-        atune_facade::Study::builder()
+        Study::builder()
             .storage(storage)
             .create(StudyConfig::new("reentrancy"))
             .expect("the study is created against an unbroken backend"),
@@ -490,7 +489,7 @@ fn a_re_entered_context_is_refused_on_both_owner_kinds() {
             .ask()
             .expect("ask succeeds")
             .expect("the default budget yields a trial");
-        let (borrowed, _active) = super::BorrowedCtx::new(&mut ctx);
+        let (borrowed, _active) = BorrowedCtx::new(&mut ctx);
         let outcome = borrowed.with_ctx(|_outer| {
             let inner = borrowed.with_ctx(|_inner| Ok(()));
             Ok(inner)
@@ -585,12 +584,12 @@ fn parked_close_during_with_ctx_is_deferred_through_all_exits() {
             let mut output = Vec::new();
             stderr.read_to_end(&mut output).map(|_| output)
         });
-        let deadline = time::Instant::now() + time::Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(5);
         let status = loop {
             if let Some(status) = child.try_wait().expect("child status is readable") {
                 break status;
             }
-            if time::Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 child.kill().expect("hung regression child is stopped");
                 child.wait().expect("stopped regression child is reaped");
                 let stdout = stdout_reader
@@ -607,7 +606,7 @@ fn parked_close_during_with_ctx_is_deferred_through_all_exits() {
                     String::from_utf8_lossy(&stderr),
                 );
             }
-            thread::sleep(time::Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(10));
         };
         let stdout = stdout_reader
             .join()
@@ -741,7 +740,7 @@ fn parked_close_unwind_child(mode: &str) {
         let fault = Arc::new(AtomicU8::new(FAULT_NONE));
         let storage = Arc::new(FailingStorage::new(&fault));
         let study = Arc::new(
-            atune_facade::Study::builder()
+            Study::builder()
                 .storage(storage)
                 .create(StudyConfig::new("parked-close-unwind"))
                 .expect("study creation succeeds"),
@@ -765,7 +764,7 @@ fn parked_close_unwind_child(mode: &str) {
             observed: observed_by_worker,
         };
         owner
-            .with_ctx(|_| -> pyo3::PyResult<()> {
+            .with_ctx(|_| -> PyResult<()> {
                 if mode_for_worker == "unwind" {
                     owner.close().expect("close intent is recorded");
                     panic!("expected context unwind");
@@ -807,11 +806,11 @@ fn parked_close_unwind_child(mode: &str) {
     );
 }
 
-fn parked_close_fixture() -> (Arc<ParkedTrial>, Arc<atune_facade::Study>, Arc<AtomicU8>) {
+fn parked_close_fixture() -> (Arc<ParkedTrial>, Arc<Study>, Arc<AtomicU8>) {
     let fault = Arc::new(AtomicU8::new(FAULT_NONE));
     let storage = Arc::new(FailingStorage::new(&fault));
     let study = Arc::new(
-        atune_facade::Study::builder()
+        Study::builder()
             .storage(storage)
             .create(StudyConfig::new("parked-close-reentry"))
             .expect("the study is created before the terminalization fault"),
@@ -847,7 +846,7 @@ fn exercise_parked_close(owner: &Arc<ParkedTrial>, mode: &str) -> Vec<CapturedEv
                 .expect("a close request does not change the operation result");
         }
         "error" => {
-            let error: pyo3::PyResult<()> = owner.with_ctx(|_| {
+            let error: PyResult<()> = owner.with_ctx(|_| {
                 owner.close().expect("close is queued");
                 Err(PyRuntimeError::new_err("expected context error"))
             });
@@ -892,7 +891,7 @@ fn exercise_parked_close(owner: &Arc<ParkedTrial>, mode: &str) -> Vec<CapturedEv
                 .expect("successful close drains after the operation releases its borrow");
         }
         "error-control" => {
-            let error: pyo3::PyResult<()> = owner.with_ctx(|_| {
+            let error: PyResult<()> = owner.with_ctx(|_| {
                 Err(PyRuntimeError::new_err(
                     "expected recoverable context error",
                 ))
@@ -909,7 +908,7 @@ fn exercise_parked_close(owner: &Arc<ParkedTrial>, mode: &str) -> Vec<CapturedEv
 
 fn assert_parked_close_result(
     owner: &ParkedTrial,
-    study: &atune_facade::Study,
+    study: &Study,
     mode: &str,
     events: &[CapturedEvent],
 ) {
@@ -935,12 +934,12 @@ fn assert_parked_close_result(
         } else {
             assert_eq!(events.len(), 1, "failed terminalization is attempted once");
         }
-        let states = study
+        let states: Vec<_> = study
             .view()
             .expect("the recovered durable state can be read")
             .all()
             .map(|trial| trial.state)
-            .collect::<Vec<_>>();
+            .collect();
         let expected = if mode == "successful-close" {
             TrialState::Failed
         } else {
@@ -985,7 +984,7 @@ fn parked_close_during_unwind_defers_scheduler_finalization() {
     let (owner_tx, owner_rx) = mpsc::channel();
     let worker = thread::spawn(move || {
         let study = Arc::new(
-            atune_facade::Study::builder()
+            Study::builder()
                 .scheduler(scheduler)
                 .create(StudyConfig::new("parked-unwind-finalization"))
                 .expect("study creation succeeds"),
@@ -999,7 +998,7 @@ fn parked_close_during_unwind_defers_scheduler_finalization() {
         owner_tx
             .send((Arc::clone(&owner), Arc::clone(&study)))
             .expect("test thread receives the owner before unwind");
-        let _ = owner.with_ctx(|_| -> pyo3::PyResult<()> {
+        let _ = owner.with_ctx(|_| -> PyResult<()> {
             owner.close().expect("close intent is recorded");
             panic!("original frame panic");
         });
@@ -1024,12 +1023,12 @@ fn parked_close_during_unwind_defers_scheduler_finalization() {
         owner.with_ctx(|_| Ok(())).is_err(),
         "the unwound frame released its active borrow"
     );
-    let states = study
+    let states: Vec<_> = study
         .view()
         .expect("study view reads durable state")
         .all()
         .map(|trial| trial.state)
-        .collect::<Vec<_>>();
+        .collect();
     assert_eq!(states, vec![TrialState::Running]);
 
     // Let ordinary last-owner Drop finish cleanup after the unwind has ended.
@@ -1057,9 +1056,11 @@ fn a_failed_cleanup_on_drop_emits_exactly_one_event_with_the_contracted_fields()
         park_then_drop(&fault, FAULT_TERMINAL);
     });
 
-    assert_eq!(events.len(), 1, "one failed cleanup records one event");
+    let [event] = events.as_slice() else {
+        panic!("one failed cleanup records one event");
+    };
     assert_eq!(
-        events[0].fields,
+        event.fields,
         [
             "trial",
             "worker",
@@ -1071,25 +1072,25 @@ fn a_failed_cleanup_on_drop_emits_exactly_one_event_with_the_contracted_fields()
         "the cleanup field set is the aggregator's contract and is fixed"
     );
     assert_eq!(
-        events[0].values[2], "0",
+        event.values[2], "0",
         "the operation id is the honest reserved NONE, never a minted one"
     );
     assert_eq!(
-        events[0].values[3], "storage",
+        event.values[3], "storage",
         "a backend failure is reported as its variant, not its message"
     );
     assert_eq!(
-        events[0].values[4], "ok",
+        event.values[4], "ok",
         "the outbox replay is the second boundary and it worked here"
     );
     assert_eq!(
-        events[0].values[5], "none",
+        event.values[5], "none",
         "`none` is what a successful replay leaves in the error slot"
     );
     assert!(
-        events[0].values[0].parse::<u64>().is_ok() && events[0].values[1].parse::<u64>().is_ok(),
+        event.values[0].parse::<u64>().is_ok() && event.values[1].parse::<u64>().is_ok(),
         "the trial and worker join keys are bare integers: {:?}",
-        events[0].values
+        event.values
     );
 }
 
@@ -1100,8 +1101,13 @@ fn a_cleanup_event_never_carries_the_backend_message_that_caused_it() {
         let events = captured(|| {
             park_then_drop(&fault, armed);
         });
-        assert_eq!(events.len(), 1, "fault {armed} records one event");
-        let rendered = format!("{:?}{:?}", events[0].fields, events[0].values);
+        let [event] = events.as_slice() else {
+            panic!(
+                "fault {armed} records one event (expected length 1, got {})",
+                events.len()
+            );
+        };
+        let rendered = format!("{:?}{:?}", event.fields, event.values);
         for fragment in FORBIDDEN_FRAGMENTS {
             assert!(
                 !rendered.contains(fragment),

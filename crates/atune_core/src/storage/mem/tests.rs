@@ -4,7 +4,8 @@ use crate::error::Error;
 use crate::id::{StudyId, TrialId};
 use crate::space::{Assignment, Distribution, ParamValue};
 use crate::storage::{
-    AtomicImportStorage, Cursor, ImportBatch, ImportStudy, Scope, StateBlob, Storage, conformance,
+    AtomicImportStorage, Cursor, ImportBatch, ImportStudy, ParamWrite, Scope, StateBlob, Storage,
+    SyncPage, conformance,
 };
 use crate::study::{Direction, StudyConfig};
 use crate::trial::{TrialDelta, TrialState, TrialTemplate};
@@ -58,7 +59,11 @@ fn indexed_sync_matches_trial_scan_after_every_mutation() {
                     .iter()
                     .filter(|delta| delta.seq > raw_cursor)
                     .collect();
-                let (actual, next) = storage.sync(study, cursor).unwrap();
+                let SyncPage {
+                    deltas: actual,
+                    cursor: next,
+                    ..
+                } = storage.sync(study, cursor).unwrap();
                 assert_eq!(next.get(), head.max(raw_cursor));
                 assert_eq!(actual.len(), scan.len());
                 assert!(
@@ -403,11 +408,11 @@ fn write_params_rejects_values_outside_their_distribution() {
     let err = storage
         .write_params(
             trial.id,
-            &[(
-                "lr".into(),
-                Distribution::try_new_with_float(0.0, 1.0).unwrap(),
-                ParamValue::F64(9.0),
-            )],
+            &[ParamWrite {
+                name: "lr".into(),
+                distribution: Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+                value: ParamValue::F64(9.0),
+            }],
         )
         .unwrap_err();
     assert!(matches!(err, Error::OutOfRange { .. }), "got {err:?}");
@@ -417,11 +422,11 @@ fn write_params_rejects_values_outside_their_distribution() {
     let err = storage
         .write_params(
             trial.id,
-            &[(
-                "lr".into(),
-                Distribution::try_new_with_float(0.0, 1.0).unwrap(),
-                ParamValue::I64(0),
-            )],
+            &[ParamWrite {
+                name: "lr".into(),
+                distribution: Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+                value: ParamValue::I64(0),
+            }],
         )
         .unwrap_err();
     assert!(matches!(err, Error::OutOfRange { .. }), "got {err:?}");
@@ -438,7 +443,14 @@ fn write_params_rejects_a_malformed_distribution() {
         step: None,
     };
     let err = storage
-        .write_params(trial.id, &[("x".into(), malformed, ParamValue::F64(0.5))])
+        .write_params(
+            trial.id,
+            &[ParamWrite {
+                name: "x".into(),
+                distribution: malformed,
+                value: ParamValue::F64(0.5),
+            }],
+        )
         .unwrap_err();
     assert!(matches!(err, Error::InvalidSpace(_)), "got {err:?}");
 }
@@ -452,8 +464,16 @@ fn a_repeated_name_inside_one_batch_uses_the_last_value() {
         .write_params(
             trial.id,
             &[
-                ("lr".into(), dist.clone(), ParamValue::F64(0.1)),
-                ("lr".into(), dist, ParamValue::F64(0.9)),
+                ParamWrite {
+                    name: "lr".into(),
+                    distribution: dist.clone(),
+                    value: ParamValue::F64(0.1),
+                },
+                ParamWrite {
+                    name: "lr".into(),
+                    distribution: dist,
+                    value: ParamValue::F64(0.9),
+                },
             ],
         )
         .unwrap();
@@ -471,16 +491,18 @@ fn the_compatibility_gate_also_fires_inside_one_batch() {
         .write_params(
             trial.id,
             &[
-                (
-                    "opt".into(),
-                    Distribution::try_new_with_categorical_labels(["a", "b"]).unwrap(),
-                    ParamValue::Cat(0),
-                ),
-                (
-                    "opt".into(),
-                    Distribution::try_new_with_categorical_labels(["a", "b", "c"]).unwrap(),
-                    ParamValue::Cat(0),
-                ),
+                ParamWrite {
+                    name: "opt".into(),
+                    distribution: Distribution::try_new_with_categorical_labels(["a", "b"])
+                        .unwrap(),
+                    value: ParamValue::Cat(0),
+                },
+                ParamWrite {
+                    name: "opt".into(),
+                    distribution: Distribution::try_new_with_categorical_labels(["a", "b", "c"])
+                        .unwrap(),
+                    value: ParamValue::Cat(0),
+                },
             ],
         )
         .unwrap_err();
@@ -540,28 +562,32 @@ fn state_is_scoped_to_its_owner_and_survives_unrelated_writes() {
 
     assert!(
         storage
-            .get_state(Scope::Sampler(study))
+            .get_state(&Scope::Sampler(study))
             .unwrap()
             .unwrap()
             .is("tpe", 1)
     );
     assert!(
         storage
-            .get_state(Scope::Scheduler(study))
+            .get_state(&Scope::Scheduler(study))
             .unwrap()
             .is_none(),
         "a sibling scope must not observe it"
     );
 
     // State writes are not trial changes, so they produce no delta.
-    let (_, cursor) = storage.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage { cursor, .. } = storage.sync(study, Cursor::BEGIN).unwrap();
     storage
         .put_state(
             Scope::Study(study),
             StateBlob::new("u", 1, serde_json::json!(0)),
         )
         .unwrap();
-    let (deltas, after) = storage.sync(study, cursor).unwrap();
+    let SyncPage {
+        deltas,
+        cursor: after,
+        ..
+    } = storage.sync(study, cursor).unwrap();
     assert_eq!(deltas, [] as [TrialDelta; 0]);
     assert_eq!(after, cursor);
 }
@@ -588,7 +614,7 @@ fn state_for_an_unknown_owner_is_not_found_on_write_and_none_on_read() {
             .unwrap_err(),
         Error::NotFound(_)
     ));
-    assert!(storage.get_state(Scope::Study(ghost)).unwrap().is_none());
+    assert!(storage.get_state(&Scope::Study(ghost)).unwrap().is_none());
 }
 
 #[test]

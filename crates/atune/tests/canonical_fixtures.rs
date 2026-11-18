@@ -157,11 +157,11 @@ fn importance_and_diagnosis_use_the_same_hydrated_fixture_population() {
         first.snapshot().best_trial().map(|trial| trial.number),
         Some(TrialNumber::new(1))
     );
-    assert_eq!(first.snapshot().pareto_front().len(), 1);
-    assert_eq!(
-        first.snapshot().pareto_front()[0].number,
-        TrialNumber::new(1)
-    );
+    let pareto_front = first.snapshot().pareto_front();
+    let [first_pareto_trial] = pareto_front.as_slice() else {
+        panic!("expected exactly one Pareto trial");
+    };
+    assert_eq!(first_pareto_trial.number, TrialNumber::new(1));
 
     let constraints = storage_a
         .read_snapshot(
@@ -229,14 +229,14 @@ fn importance_and_diagnosis_use_the_same_hydrated_fixture_population() {
     assert_eq!(first_importance, second_importance);
     let mut importance_names: Vec<_> = first_importance
         .iter()
-        .map(|(name, _)| name.as_str())
+        .map(|entry| entry.name.as_str())
         .collect();
     importance_names.sort_unstable();
     assert_eq!(importance_names, vec!["x", "y"]);
     assert!(
         first_importance
             .iter()
-            .all(|(_, value)| value.is_finite() && *value >= 0.0)
+            .all(|entry| entry.importance.is_finite() && entry.importance >= 0.0)
     );
 
     let first_diagnosis = Diagnosis::compute_snapshot(first.snapshot(), None);
@@ -275,12 +275,14 @@ fn reevaluation_writes_only_to_a_copy_and_preserves_canonical_tune_ranking() {
         )
         .expect("reevaluate copied canonical study");
 
-    assert_eq!(report.entries.len(), 1);
-    assert_eq!(report.entries[0].trial, TrialId::new(1));
-    assert_eq!(report.entries[0].number, TrialNumber::new(1));
-    assert_eq!(report.entries[0].tune_value, 0.5);
-    assert_eq!(report.entries[0].test_value, 5.5);
-    assert_eq!(report.entries[0].overfit_gap, 5.0);
+    let [entry] = report.entries.as_slice() else {
+        panic!("expected exactly one report entry");
+    };
+    assert_eq!(entry.trial, TrialId::new(1));
+    assert_eq!(entry.number, TrialNumber::new(1));
+    assert_eq!(entry.tune_value, 0.5);
+    assert_eq!(entry.test_value, 5.5);
+    assert_eq!(entry.overfit_gap, 5.0);
     assert_eq!(report.best, Some(TrialNumber::new(1)));
     assert!(!report.best_changed_under_test());
 

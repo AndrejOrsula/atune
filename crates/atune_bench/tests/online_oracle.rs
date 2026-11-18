@@ -1,4 +1,4 @@
-//! The online-tuner ablation — the honest evaluation.
+//! An evaluation of the online-tuner ablation.
 //!
 //! The in-loop [`OnlineTuner`](atune_core::online::OnlineTuner) exists to solve a
 //! problem a study-loop tuner cannot: a reward whose optimum **moves during a
@@ -35,7 +35,7 @@
 )]
 
 use atune_bench::online_bench;
-use atune_bench::online_bench::N_ROUNDS;
+use atune_bench::online_bench::{N_ROUNDS, StaticBest};
 
 /// The pinned sliding-window length.
 const WINDOW: u32 = 14;
@@ -56,7 +56,10 @@ const N_SEEDS: u64 = 64;
 #[test]
 fn online_tracks_the_drift_and_beats_the_best_fixed_arm_noise_free() {
     let online = online_bench::run_online(WINDOW, C, 0.0, 0);
-    let (static_arm, static_total) = online_bench::run_static_best(0.0, 0);
+    let StaticBest {
+        arm: static_arm,
+        total: static_total,
+    } = online_bench::run_static_best(0.0, 0);
 
     // The hindsight-best fixed arm is a *single* arm; the online tuner uses all
     // three regime optima. This is the adaptivity a fixed choice cannot have.
@@ -86,7 +89,7 @@ fn online_tracks_the_drift_and_beats_the_best_fixed_arm_noise_free() {
 }
 
 /// The quality claim as a distribution, plus the printed ablation table
-/// (the in-repo artifact).
+/// (the table printed by this test).
 ///
 /// Measured over 64 seeds at noise 0.25: online beats static on **64/64** seeds
 /// (worst per-seed margin +3.25); mean totals online 80.12 / static 74.93 /
@@ -117,7 +120,7 @@ fn online_beats_static_over_a_seed_sweep_with_the_table_printed() {
     let n = N_SEEDS as f64;
     let (mean_online, mean_static, mean_pbt) = (sum_online / n, sum_static / n, sum_pbt / n);
 
-    // ---- the ablation table --------------------------------
+    // ---- the ablation table -------------------------------------------------
     println!(
         "\nonline-tuner ablation — non-stationary in-loop tuning \
          ({N_ROUNDS} rounds, 3 drifting regimes; window={WINDOW}, c={C}, noise={NOISE})"

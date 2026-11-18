@@ -159,20 +159,17 @@ fn reader_exposes_pending_finalization_without_recovery_or_file_mutation() {
     assert_eq!(reader.config().name(), "observer");
     assert_eq!(reader.view().len(), 1);
     assert_eq!(reader.consistency(), SnapshotConsistency::Atomic);
-    assert_eq!(reader.pending_finalizations().len(), 1);
-    assert_eq!(reader.pending_finalizations()[0].key, key);
-    assert_eq!(
-        reader.pending_finalizations()[0].phase,
-        OutboxPhase::Initial
-    );
-    assert_eq!(
-        reader.pending_finalizations()[0].intent.effects,
-        [] as [OutboxEffectIntent; 0]
-    );
-    assert_eq!(
-        reader.pending_finalizations()[0].completed_effects,
-        [] as [OutboxEffectKey; 0]
-    );
+    let pending_finalizations = reader.pending_finalizations();
+    let [pending] = pending_finalizations else {
+        panic!(
+            "expected `pending_finalizations` to have length 1, got {}",
+            pending_finalizations.len()
+        );
+    };
+    assert_eq!(pending.key, key);
+    assert_eq!(pending.phase, OutboxPhase::Initial);
+    assert_eq!(pending.intent.effects, [] as [OutboxEffectIntent; 0]);
+    assert_eq!(pending.completed_effects, [] as [OutboxEffectKey; 0]);
     assert_eq!(key.trial_id(), token.trial_id());
     assert_eq!(
         fs::read(&path).expect("read journal after observer"),
@@ -223,8 +220,13 @@ fn reader_exposes_partially_advanced_finalization_and_completed_effects() {
     let read_only = Arc::new(JournalStorage::try_new_read_only(&path).expect("open read-only"));
     let reader = StudyReader::try_new(read_only, study).expect("load observer");
     assert_eq!(reader.view().len(), 2);
-    assert_eq!(reader.pending_finalizations().len(), 1);
-    let pending = &reader.pending_finalizations()[0];
+    let pending_finalizations = reader.pending_finalizations();
+    let [pending] = pending_finalizations else {
+        panic!(
+            "expected `pending_finalizations` to have length 1, got {}",
+            pending_finalizations.len()
+        );
+    };
     assert_eq!(pending.key, key);
     assert_eq!(pending.phase, OutboxPhase::Sampler);
     assert_eq!(pending.completed_effects, vec![completed]);
@@ -351,11 +353,14 @@ fn reader_rejects_malformed_outbox_phase_without_rewriting_bytes() {
         Error::Storage(message) if message.contains("Corrupt")
     ));
     assert_eq!(reader.view().len(), 1);
-    assert_eq!(reader.pending_finalizations().len(), 1);
-    assert_eq!(
-        reader.pending_finalizations()[0].phase,
-        OutboxPhase::Sampler
-    );
+    let pending_finalizations = reader.pending_finalizations();
+    let [pending] = pending_finalizations else {
+        panic!(
+            "expected `pending_finalizations` to have length 1, got {}",
+            pending_finalizations.len()
+        );
+    };
+    assert_eq!(pending.phase, OutboxPhase::Sampler);
     assert_eq!(
         fs::read(&path).expect("read journal after observer"),
         before

@@ -2,7 +2,7 @@
 //! trial interfaces, per-seed sub-results, and user attributes.
 
 use super::support;
-use crate::checkpoint::{CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION};
+use crate::checkpoint::{CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION, TrialCheckpoints};
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, WorkerId};
 use crate::pareto::constraint;
@@ -12,13 +12,13 @@ use crate::seed_protocol::{
 };
 use crate::storage::{
     ClaimRequest, ClaimTarget, Cursor, FencedMutation, FencedMutationRequest,
-    FinalizedStateRequest, Scope, StateBlob, Storage, TrialLifecycleStorage,
+    FinalizedStateRequest, Scope, StateBlob, Storage, SyncPage, TrialLifecycleStorage,
 };
 use crate::study::{RetryPolicy, RetryRecord, Study};
 use crate::study_data::{Budget, StudyConfig};
 use crate::trial::TrialState;
 use crate::{checkpoint, seed_protocol};
-use core::fmt;
+use core::fmt::Debug;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -53,11 +53,7 @@ pub fn check_state_blobs_round_trip_and_overwrite(new_storage: &dyn Fn() -> Box<
         );
     }
     for (index, scope) in scopes.iter().enumerate() {
-        let got = support::expect_ok(
-            CHECK,
-            "get_state must succeed",
-            storage.get_state(scope.clone()),
-        );
+        let got = support::expect_ok(CHECK, "get_state must succeed", storage.get_state(scope));
         let Some(blob) = got else {
             support::fail(
                 CHECK,
@@ -86,7 +82,7 @@ pub fn check_state_blobs_round_trip_and_overwrite(new_storage: &dyn Fn() -> Box<
         "put_state must overwrite an existing blob",
         storage.put_state(scope.clone(), replacement.clone()),
     );
-    let got = support::expect_ok(CHECK, "get_state must succeed", storage.get_state(scope));
+    let got = support::expect_ok(CHECK, "get_state must succeed", storage.get_state(&scope));
     support::expect_true(
         CHECK,
         "put_state replaces the previous blob of that scope",
@@ -96,7 +92,7 @@ pub fn check_state_blobs_round_trip_and_overwrite(new_storage: &dyn Fn() -> Box<
     let neighbour = support::expect_ok(
         CHECK,
         "get_state must succeed",
-        storage.get_state(Scope::Scheduler(study)),
+        storage.get_state(&Scope::Scheduler(study)),
     );
     support::expect_true(
         CHECK,
@@ -162,7 +158,7 @@ pub fn check_trial_side_resources_are_independently_keyed(
         let got = support::expect_ok(
             CHECK,
             "each typed resource must remain readable",
-            storage.get_state(scope.clone()),
+            storage.get_state(scope),
         );
         support::expect_true(
             CHECK,
@@ -185,7 +181,7 @@ pub fn check_trial_side_resources_are_independently_keyed(
     support::expect_true(
         CHECK,
         "the fan key is replaced",
-        support::expect_ok(CHECK, "fan read after overwrite", storage.get_state(fan)).as_ref()
+        support::expect_ok(CHECK, "fan read after overwrite", storage.get_state(&fan)).as_ref()
             == Some(&replacement),
         "the replacement fan was not retained",
     );
@@ -200,7 +196,7 @@ pub fn check_trial_side_resources_are_independently_keyed(
             support::expect_ok(
                 CHECK,
                 "sibling read after fan overwrite",
-                storage.get_state(scope.clone()),
+                storage.get_state(scope),
             )
             .as_ref()
                 == Some(expected),
@@ -264,7 +260,7 @@ fn assert_state_preserved(check: &str, storage: &dyn Storage, scope: &Scope, exp
     let got = support::expect_ok(
         check,
         "an incompatible typed write must leave its canonical bytes unchanged",
-        storage.get_state(scope.clone()),
+        storage.get_state(scope),
     );
     support::expect_true(
         check,
@@ -281,7 +277,7 @@ fn public_reader_rejects_incompatible<T, S, R>(
     scope_of: S,
     read: R,
 ) where
-    T: fmt::Debug,
+    T: Debug,
     S: Fn(StudyId, TrialId) -> Scope,
     R: Fn(&Study, TrialId) -> Result<T>,
 {
@@ -362,8 +358,8 @@ pub fn check_typed_trial_interfaces_preserve_incompatible_state(
             "the public checkpoint reader must return the canonical write",
             checkpoints
                 .as_ref()
-                .and_then(|value| value.latest())
-                .map(|(step, reference)| (step, reference.to_owned()))
+                .and_then(TrialCheckpoints::latest)
+                .map(|checkpoint| (checkpoint.step, checkpoint.reference.to_owned()))
                 == Some((3, "run/checkpoint".to_owned())),
             &format!("{checkpoints:?}"),
         );
@@ -388,8 +384,8 @@ pub fn check_typed_trial_interfaces_preserve_incompatible_state(
                 resumed.trial_checkpoints(trial),
             )
             .as_ref()
-            .and_then(|value| value.latest())
-            .map(|(step, reference)| (step, reference.to_owned()))
+            .and_then(TrialCheckpoints::latest)
+            .map(|checkpoint| (checkpoint.step, checkpoint.reference.to_owned()))
                 == Some((3, "run/checkpoint".to_owned())),
             "checkpoint disappeared after resume",
         );
@@ -1042,7 +1038,7 @@ pub fn check_per_seed_sub_results_round_trip(new_storage: &dyn Fn() -> Box<dyn S
     let got = support::expect_ok(
         CHECK,
         "get_state must return the stored fan blob",
-        storage.get_state(seed_protocol::fan_scope(study, trial)),
+        storage.get_state(&seed_protocol::fan_scope(study, trial)),
     );
     let Some(blob) = got else {
         support::fail(
@@ -1094,7 +1090,7 @@ pub fn check_missing_state_is_none_not_an_error(new_storage: &dyn Fn() -> Box<dy
         let got = support::expect_ok(
             CHECK,
             "get_state of a never-written scope must not be an error",
-            storage.get_state(scope.clone()),
+            storage.get_state(&scope),
         );
         support::expect_true(
             CHECK,
@@ -1151,7 +1147,7 @@ pub fn check_user_attrs_round_trip_and_reserve_atune_prefix(
     );
 
     let trial = support::new_trial(CHECK, storage.as_ref(), study);
-    let (_, cursor) = support::expect_ok(
+    let SyncPage { cursor, .. } = support::expect_ok(
         CHECK,
         "sync before trial attr",
         storage.sync(study, Cursor::BEGIN),
@@ -1174,7 +1170,8 @@ pub fn check_user_attrs_round_trip_and_reserve_atune_prefix(
             && frozen.user_attrs.len() == 1,
         &format!("{:?}", frozen.user_attrs),
     );
-    let (deltas, _) = support::expect_ok(CHECK, "trial attr sync", storage.sync(study, cursor));
+    let SyncPage { deltas, .. } =
+        support::expect_ok(CHECK, "trial attr sync", storage.sync(study, cursor));
     support::expect_true(
         CHECK,
         "the latest synced snapshot includes trial attrs",

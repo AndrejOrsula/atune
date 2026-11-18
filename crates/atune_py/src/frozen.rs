@@ -3,7 +3,9 @@
 use std::collections::hash_map::DefaultHasher;
 
 use atune_facade::space::{Distribution, ParamValue};
-use pyo3::prelude::*;
+use pyo3::prelude::{
+    Bound, PyAnyMethods, PyDictMethods, PyListMethods, PyResult, Python, pyclass, pymethods,
+};
 use pyo3::types::{PyAny, PyDict, PyList};
 
 use crate::errors::AtuneError;
@@ -72,7 +74,7 @@ impl FrozenTrial {
         self.inner
             .intermediates
             .iter()
-            .any(|(_, values)| values.len() > 1)
+            .any(|intermediate| intermediate.values.len() > 1)
     }
 }
 
@@ -230,12 +232,12 @@ impl FrozenTrial {
     fn intermediates<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let multi = self.multi_objective_reports();
         let list = PyList::empty(py);
-        for (step, values) in &self.inner.intermediates {
+        for intermediate in &self.inner.intermediates {
             if multi {
-                list.append((*step, values.clone()))?;
+                list.append((intermediate.step, intermediate.values.clone()))?;
             } else {
-                let value = values.first().copied().unwrap_or(f64::NAN);
-                list.append((*step, value))?;
+                let value = intermediate.values.first().copied().unwrap_or(f64::NAN);
+                list.append((intermediate.step, value))?;
             }
         }
         Ok(list)
@@ -264,11 +266,14 @@ impl FrozenTrial {
     fn intermediate_values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let multi = self.multi_objective_reports();
         let dict = PyDict::new(py);
-        for (step, values) in &self.inner.intermediates {
+        for intermediate in &self.inner.intermediates {
             if multi {
-                dict.set_item(step, values.clone())?;
+                dict.set_item(intermediate.step, intermediate.values.clone())?;
             } else {
-                dict.set_item(step, values.first().copied().unwrap_or(f64::NAN))?;
+                dict.set_item(
+                    intermediate.step,
+                    intermediate.values.first().copied().unwrap_or(f64::NAN),
+                )?;
             }
         }
         Ok(dict)
@@ -281,7 +286,11 @@ impl FrozenTrial {
     /// trial get?" asks.
     #[getter]
     fn last_step(&self) -> Option<u64> {
-        self.inner.intermediates.iter().map(|(step, _)| *step).max()
+        self.inner
+            .intermediates
+            .iter()
+            .map(|intermediate| intermediate.step)
+            .max()
     }
 
     /// When the trial was created, as a timezone-aware UTC `datetime.datetime`.

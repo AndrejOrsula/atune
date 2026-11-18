@@ -45,8 +45,8 @@
 use atune_core::space::{Distribution, ParamValue};
 // `Φ` is the workspace's shared FDLIBM-based one: relative
 // accuracy in the tails, which is what the margin's tail probabilities need.
+use atune_core::special;
 pub(super) use atune_core::special::norm_cdf;
-use atune_core::special::norm_ppf;
 
 /// Bisection steps per threshold. 64 halvings of `[0, 1]` reach `2⁻⁶⁴`, far
 /// below any cell width a validated distribution can have; the loop also stops
@@ -242,5 +242,5 @@ pub(super) fn correct(
 /// finite. `√(χ²₁ quantile at 1 − 2p)`, the reference's spelling, is the same
 /// number.
 pub(super) fn norm_upper_quantile(p: f64) -> f64 {
-    -norm_ppf(p)
+    -special::norm_ppf(p)
 }

@@ -1,5 +1,5 @@
 //! The online-tuner ablation's driver: a synthetic **non-stationary** in-loop
-//! tuning problem, and the three strategies compared on it.
+//! tuning problem and three strategies compared on it.
 //!
 //! The whole point of an in-loop tuner is a reward whose optimum **moves during
 //! training** — a single fixed hyperparameter cannot be right the whole way. So
@@ -149,20 +149,32 @@ pub fn run_online(window: u32, c: f64, noise_amp: f64, seed: u64) -> OnlineRepor
 /// The **best fixed arm in hindsight** and its total reward.
 ///
 /// For each arm, the total reward if that arm were used every round under this
-/// seed's noise; returns the best `(arm_index, total)`. This is the strongest
-/// static baseline — it already knows the single best constant choice.
+/// seed's noise; returns the best arm. This is the strongest static baseline —
+/// it already knows the single best constant choice.
 #[must_use]
-pub fn run_static_best(noise_amp: f64, seed: u64) -> (usize, f64) {
-    let mut best = (0_usize, f64::NEG_INFINITY);
+pub fn run_static_best(noise_amp: f64, seed: u64) -> StaticBest {
+    let mut best = StaticBest {
+        arm: 0,
+        total: f64::NEG_INFINITY,
+    };
     for (arm, &x) in ARMS.iter().enumerate() {
         let total: f64 = (0..N_ROUNDS)
             .map(|round| reward(round, x, noise_amp, seed))
             .sum();
-        if total > best.1 {
-            best = (arm, total);
+        if total > best.total {
+            best = StaticBest { arm, total };
         }
     }
     best
+}
+
+/// The best fixed arm in hindsight, from [`run_static_best`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StaticBest {
+    /// The arm's index into the arm grid.
+    pub arm: usize,
+    /// Its total reward over every round.
+    pub total: f64,
 }
 
 /// Runs the PBT-lite continuous-knob tuner over the drift problem; returns its
@@ -218,7 +230,7 @@ pub fn ablation_row(seed: u64, noise_amp: f64, window: u32, c: f64, period: u32)
     AblationRow {
         seed,
         online: run_online(window, c, noise_amp, seed).total,
-        static_best: run_static_best(noise_amp, seed).1,
+        static_best: run_static_best(noise_amp, seed).total,
         pbt_lite: run_pbt_lite(period, noise_amp, seed),
     }
 }
@@ -273,7 +285,7 @@ mod tests {
     fn static_best_is_the_middle_arm_on_the_symmetric_noise_free_problem() {
         // Arm 1 (x = 0.5) is closest on average to a symmetric drift, so it is the
         // hindsight-best fixed arm; assert the total is finite and it beats arm 0.
-        let (arm, total) = super::run_static_best(0.0, 0);
+        let super::StaticBest { arm, total } = super::run_static_best(0.0, 0);
         assert_eq!(arm, 1, "the middle arm is the best fixed choice");
         assert!(
             total < 90.0,

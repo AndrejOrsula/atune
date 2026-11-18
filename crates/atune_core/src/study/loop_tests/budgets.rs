@@ -13,7 +13,7 @@ use crate::storage::MemStorage;
 #[cfg(feature = "system")]
 use crate::storage::Storage;
 use crate::study::{Budget, Study, StudyConfig};
-use crate::trial::TrialState;
+use crate::trial::{Intermediate, TrialState};
 use std::sync::Arc;
 #[cfg(feature = "system")]
 use std::sync::atomic::Ordering;
@@ -130,7 +130,12 @@ fn the_cooperative_fidelity_budget_overshoots_by_at_most_the_crossing_trial() {
     let view = study.view().unwrap();
     let consumed: u64 = view
         .all()
-        .filter_map(|trial| trial.intermediates.last().map(|(step, _)| *step))
+        .filter_map(|trial| {
+            trial
+                .intermediates
+                .last()
+                .map(|Intermediate { step, .. }| *step)
+        })
         .sum();
 
     assert!(

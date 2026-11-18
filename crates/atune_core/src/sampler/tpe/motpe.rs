@@ -2,7 +2,7 @@
 //! observations, with HSSP choosing the boundary front's survivors. Only the
 //! fronts the split needs are ranked.
 
-use super::model::Obs;
+use super::model::Observation;
 use crate::direction::Direction;
 use crate::error::Result;
 use crate::pareto;
@@ -11,14 +11,14 @@ use std::borrow::Borrow;
 
 /// Splits a multi-objective observation set by nondomination rank, with HSSP
 /// selecting the required observations from the boundary front.
-pub(super) fn split_multi_objective<T: Borrow<Obs>>(
+pub(super) fn split_multi_objective<T: Borrow<Observation>>(
     observations: Vec<T>,
     n_good: usize,
 ) -> Result<(Vec<T>, Vec<T>)> {
     let completed_indices: Vec<usize> = observations
         .iter()
         .enumerate()
-        .filter(|(_, obs)| !Borrow::<Obs>::borrow(*obs).pending)
+        .filter(|(_, obs)| !Borrow::<Observation>::borrow(*obs).pending)
         .map(|(index, _)| index)
         .collect();
     if n_good == 0 {
@@ -79,7 +79,7 @@ pub(super) fn split_multi_objective<T: Borrow<Obs>>(
 
 /// Selects feasible observations by nondomination rank, resolving a partial
 /// boundary front with HSSP in the same stable index order.
-fn select_feasible<T: Borrow<Obs>>(
+fn select_feasible<T: Borrow<Observation>>(
     observations: &[T],
     feasible_indices: &[usize],
     n_feasible_good: usize,
@@ -178,7 +178,7 @@ pub(super) fn leading_ranks(
 }
 
 /// Objective rows of a partial front in the same stable selection order.
-fn front_losses<T: Borrow<Obs>>(
+fn front_losses<T: Borrow<Observation>>(
     observations: &[T],
     feasible_indices: &[usize],
     front: &[usize],

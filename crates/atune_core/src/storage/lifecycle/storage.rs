@@ -97,9 +97,7 @@ pub trait TrialLifecycleStorage: Send + Sync {
         &self,
         _request: FinalizationAcquireRequest,
     ) -> Result<FinalizationToken> {
-        Err(Error::Unsupported(
-            "study finalization ownership acquisition capability".into(),
-        ))
+        unsupported_capability("study finalization ownership acquisition capability")
     }
 
     /// Atomically renews a held study-wide finalization claim.
@@ -159,7 +157,7 @@ pub trait TrialLifecycleStorage: Send + Sync {
 
     /// Renews several running owners in one call, answering each request in
     /// order with exactly what [`renew`](Self::renew) would answer for it
-    /// alone.
+    /// alone, as a separate call to [`renew`](Self::renew) would answer it.
     ///
     /// A study handle renews every live trial lease it holds through one call
     /// per renewal tick. A refusal is per request: a stale token is
@@ -237,9 +235,7 @@ pub trait TrialLifecycleStorage: Send + Sync {
         _request: TerminalRequest,
         _intent: FinalizationIntent,
     ) -> Result<OutboxKey> {
-        Err(Error::Unsupported(
-            "terminal finalization outbox capability".into(),
-        ))
+        unsupported_capability("terminal finalization outbox capability")
     }
 
     /// Commits a terminal result and initial outbox intent under a
@@ -267,9 +263,7 @@ pub trait TrialLifecycleStorage: Send + Sync {
         _request: TerminalRequest,
         _intent: FinalizationIntent,
     ) -> Result<OutboxKey> {
-        Err(Error::Unsupported(
-            "owned terminal finalization outbox capability".into(),
-        ))
+        unsupported_capability("owned terminal finalization outbox capability")
     }
 
     /// Atomically persists callback state and discovered intents while moving
@@ -329,9 +323,7 @@ pub trait TrialLifecycleStorage: Send + Sync {
         _owner: FinalizationToken,
         _request: FencedMutationRequest,
     ) -> Result<()> {
-        Err(Error::Unsupported(
-            "owned finalization mutation capability".into(),
-        ))
+        unsupported_capability("owned finalization mutation capability")
     }
 
     /// Advances one outbox phase under a study-wide finalization owner.
@@ -351,13 +343,11 @@ pub trait TrialLifecycleStorage: Send + Sync {
         _request: OutboxAdvanceRequest,
         _operation: OperationId,
     ) -> Result<OutboxPhase> {
-        Err(Error::Unsupported(
-            "owned finalization outbox advancement capability".into(),
-        ))
+        unsupported_capability("owned finalization outbox advancement capability")
     }
 
     /// Advances a sequence of outbox phases, in order, under one study-wide
-    /// finalization owner (group commit).
+    /// finalization owner during group commit.
     ///
     /// The result is that of calling [`Self::advance_outbox_owned`] once per
     /// request, in order, stopping at the first error: the returned phases
@@ -527,5 +517,109 @@ pub trait TrialLifecycleStorage: Send + Sync {
         _operation: OperationId,
     ) -> Result<()> {
         self.put_finalized_state(request)
+    }
+}
+
+/// Reports that a [`TrialLifecycleStorage`] capability is not implemented by
+/// this backend.
+fn unsupported_capability<T>(capability: &'static str) -> Result<T> {
+    Err(Error::Unsupported(capability.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AbandonRequest, ClaimRequest, Error, FailStaleRequest, FencedMutationRequest,
+        FinalizationAcquireRequest, FinalizationIntent, FinalizationToken, LeaseObservation,
+        OperationId, OutboxAdvanceRequest, OutboxKey, OutboxPhase, RenewRequest,
+        ReservationOutcome, ReserveAndCreateRequest, Result, StudyId, TerminalRequest, TrialId,
+        TrialLifecycleStorage, TrialOwnerToken,
+    };
+    use crate::id::WorkerId;
+    use crate::storage::{FencedMutation, TerminalOutcome};
+
+    struct DefaultLifecycle;
+
+    impl TrialLifecycleStorage for DefaultLifecycle {
+        fn reserve_and_create_if_budget(
+            &self,
+            _request: ReserveAndCreateRequest,
+        ) -> Result<ReservationOutcome> {
+            Err(Error::Unsupported("stub".into()))
+        }
+
+        fn abandon(&self, _request: AbandonRequest) -> Result<bool> {
+            Err(Error::Unsupported("stub".into()))
+        }
+
+        fn observe(&self, _trial: TrialId) -> Result<LeaseObservation> {
+            Err(Error::Unsupported("stub".into()))
+        }
+
+        fn claim(&self, _request: ClaimRequest) -> Result<TrialOwnerToken> {
+            Err(Error::Unsupported("stub".into()))
+        }
+
+        fn renew(&self, _request: RenewRequest) -> Result<LeaseObservation> {
+            Err(Error::Unsupported("stub".into()))
+        }
+
+        fn fail_stale(&self, _request: FailStaleRequest) -> Result<bool> {
+            Err(Error::Unsupported("stub".into()))
+        }
+
+        fn fenced_mutate(&self, _request: FencedMutationRequest) -> Result<()> {
+            Err(Error::Unsupported("stub".into()))
+        }
+
+        fn terminal(&self, _request: TerminalRequest) -> Result<()> {
+            Err(Error::Unsupported("stub".into()))
+        }
+    }
+
+    #[test]
+    fn default_capability_methods_report_unsupported_capability() {
+        let storage = DefaultLifecycle;
+        let study = StudyId::new(1);
+        let trial = TrialId::new(2);
+        let worker = WorkerId::new(3);
+        let owner = FinalizationToken::new(study, 1);
+        let trial_token = TrialOwnerToken::new(trial, worker, 1);
+        let terminal_request =
+            TerminalRequest::new(trial_token, TerminalOutcome::Complete(vec![1.0]));
+        let mutate_request =
+            FencedMutationRequest::new(trial_token, FencedMutation::WriteParams(Vec::new()));
+        let advance_request =
+            OutboxAdvanceRequest::new(OutboxKey::from_token(trial_token), OutboxPhase::Initial);
+
+        assert!(matches!(
+            storage.acquire_finalization(FinalizationAcquireRequest::new(study)),
+            Err(Error::Unsupported(message))
+                if message == "study finalization ownership acquisition capability"
+        ));
+        assert!(matches!(
+            storage.terminal_with_intent(terminal_request.clone(), FinalizationIntent::new()),
+            Err(Error::Unsupported(message))
+                if message == "terminal finalization outbox capability"
+        ));
+        assert!(matches!(
+            storage.terminal_with_intent_owned(
+                owner,
+                terminal_request,
+                FinalizationIntent::new()
+            ),
+            Err(Error::Unsupported(message))
+                if message == "owned terminal finalization outbox capability"
+        ));
+        assert!(matches!(
+            storage.mutate_owned(owner, mutate_request),
+            Err(Error::Unsupported(message))
+                if message == "owned finalization mutation capability"
+        ));
+        assert!(matches!(
+            storage.advance_outbox_owned(owner, advance_request, OperationId::NONE),
+            Err(Error::Unsupported(message))
+                if message == "owned finalization outbox advancement capability"
+        ));
     }
 }

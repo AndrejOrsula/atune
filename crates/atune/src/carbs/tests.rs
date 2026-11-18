@@ -11,7 +11,7 @@
 
 use super::{Carbs, subsample_frontier_origins};
 use crate::gp;
-use crate::gp::Gp;
+use crate::gp::{Gp, Posterior};
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::sampler::{Qmc, Sampler};
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
@@ -152,7 +152,10 @@ fn baseline_gp_posterior_matches_the_reference() {
         1e-6,
     )
     .unwrap();
-    let (mean, var) = baseline.posterior(&[1.5]);
+    let Posterior {
+        mean,
+        variance: var,
+    } = baseline.posterior(&[1.5]);
     close(mean, 1.420_641_066_775_470_835, 1e-9, "baseline μ@1.5");
     close(var, 0.251_029_608_320_456_187_07, 1e-9, "baseline σ²@1.5");
 }
@@ -174,7 +177,7 @@ fn baseline_lookup_feeding_ei_matches_the_reference() {
     )
     .unwrap();
     // A candidate predicted to cost log-cost 1.5 → best_mu = baseline μ@1.5.
-    let best_mu = baseline.posterior(&[1.5]).0;
+    let best_mu = baseline.posterior(&[1.5]).mean;
     // Its performance posterior is N(1.8, 0.4²).
     let ei = super::super::expected_improvement(1.8, 0.4, best_mu, 0.0);
     close(ei, 0.416_091_016_792_769_173_35, 1e-9, "chained EI");

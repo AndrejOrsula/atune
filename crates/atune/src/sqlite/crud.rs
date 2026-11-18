@@ -1,18 +1,19 @@
 //! `SQLite` CRUD and study-catalog trait implementations.
 
 use super::{
-    AtomicImportStorage, Clock, Cursor, Distribution, Error, FinalizationWriteKind, FrozenTrial,
-    OptionalExtension, ParamValue, PathBuf, Result, Scope, SnapshotRequest, SqliteStorage,
-    StateBlob, Storage, StorageSnapshot, StudyCatalog, StudyConfig, StudyCreateOutcome, StudyId,
-    StudyLoadOutcome, StudySummary, SyncPage, TrialDelta, TrialId, TrialLifecycleStorage,
-    TrialNumber, TrialRecord, TrialState, TrialTemplate, UserAttrs, capability, encode, lifecycle,
-    read, snapshot,
+    AtomicImportStorage, Clock, Cursor, Error, FinalizationWriteKind, FrozenTrial,
+    OptionalExtension, PathBuf, Result, Scope, SnapshotRequest, SqliteStorage, StateBlob, Storage,
+    StorageSnapshot, StudyCatalog, StudyConfig, StudyCreateOutcome, StudyId, StudyLoadOutcome,
+    StudySummary, SyncPage, TrialId, TrialLifecycleStorage, TrialNumber, TrialRecord, TrialState,
+    TrialTemplate, UserAttrs, capability, encode, lifecycle, read, snapshot,
 };
 use atune_core::attrs;
-use atune_core::storage::finalization;
+use atune_core::storage::{ParamWrite, finalization};
+use rusqlite::Transaction;
+use serde::de::DeserializeOwned;
 
 /// The study's change sequence, the cursor a full `sync` lands on.
-fn study_head(tx: &rusqlite::Transaction<'_>, study: StudyId) -> Result<u64> {
+fn study_head(tx: &Transaction<'_>, study: StudyId) -> Result<u64> {
     let head: Option<i64> = tx
         .query_row(
             "SELECT seq FROM study WHERE id = ?1",
@@ -22,6 +23,23 @@ fn study_head(tx: &rusqlite::Transaction<'_>, study: StudyId) -> Result<u64> {
         .optional()
         .map_err(|err| encode::sql("reading a study head", &err))?;
     Ok(encode::to_u64(head.ok_or_else(|| encode::no_study(study))?))
+}
+
+/// Reads and decodes a JSON column of the `study` row for `study`.
+fn read_study_json<T: DeserializeOwned>(
+    tx: &Transaction<'_>,
+    study: StudyId,
+    column: &'static str,
+    sql_context: &'static str,
+    json_context: &'static str,
+) -> Result<T> {
+    let query = format!("SELECT {column} FROM study WHERE id = ?1");
+    let raw: String = tx
+        .query_row(&query, [encode::to_i64(study.get())], |row| row.get(0))
+        .optional()
+        .map_err(|err| encode::sql(sql_context, &err))?
+        .ok_or_else(|| encode::no_study(study))?;
+    encode::from_json(json_context, &raw)
 }
 
 impl Storage for SqliteStorage {
@@ -36,31 +54,25 @@ impl Storage for SqliteStorage {
 
     fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
         self.read(|tx| {
-            let raw: String = tx
-                .query_row(
-                    "SELECT config FROM study WHERE id = ?1",
-                    [encode::to_i64(study.get())],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|err| encode::sql("reading a study configuration", &err))?
-                .ok_or_else(|| encode::no_study(study))?;
-            encode::from_json("the study configuration", &raw)
+            read_study_json(
+                tx,
+                study,
+                "config",
+                "reading a study configuration",
+                "the study configuration",
+            )
         })
     }
 
     fn study_user_attrs(&self, study: StudyId) -> Result<UserAttrs> {
         self.read(|tx| {
-            let raw: String = tx
-                .query_row(
-                    "SELECT user_attrs FROM study WHERE id = ?1",
-                    [encode::to_i64(study.get())],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|err| encode::sql("reading study user attributes", &err))?
-                .ok_or_else(|| encode::no_study(study))?;
-            encode::from_json("study user attributes", &raw)
+            read_study_json(
+                tx,
+                study,
+                "user_attrs",
+                "reading study user attributes",
+                "study user attributes",
+            )
         })
     }
 
@@ -72,24 +84,15 @@ impl Storage for SqliteStorage {
     ) -> Result<()> {
         attrs::validate_user_attr_key(key)?;
         self.write(|tx| {
-            let raw: String = tx
-                .query_row(
-                    "SELECT user_attrs FROM study WHERE id = ?1",
-                    [encode::to_i64(study.get())],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|err| encode::sql("reading study user attributes", &err))?
-                .ok_or_else(|| encode::no_study(study))?;
-            let mut attrs: UserAttrs = encode::from_json("study user attributes", &raw)?;
-            attrs.insert(key.to_owned(), value);
-            let encoded = encode::to_json("study user attributes", &attrs)?;
-            tx.execute(
-                "UPDATE study SET user_attrs = ?1 WHERE id = ?2",
-                rusqlite::params![encoded, encode::to_i64(study.get())],
+            capability::put_user_attr_tx(
+                tx,
+                "study",
+                encode::to_i64(study.get()),
+                "study",
+                key,
+                value,
+                || encode::no_study(study),
             )
-            .map_err(|err| encode::sql("writing study user attributes", &err))?;
-            Ok(())
         })
     }
 
@@ -226,11 +229,7 @@ impl Storage for SqliteStorage {
         })
     }
 
-    fn write_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
         self.write(|tx| {
             let lock = capability::lock_trial(tx, trial, "write_params")?;
 
@@ -240,7 +239,7 @@ impl Storage for SqliteStorage {
                 lock.study,
                 batch
                     .iter()
-                    .map(|(name, distribution, value)| (name, distribution, value)),
+                    .map(|write| (&write.name, &write.distribution, &write.value)),
             )?;
 
             // ---- commit -----------------------------------------------------
@@ -250,7 +249,7 @@ impl Storage for SqliteStorage {
                 trial,
                 batch
                     .iter()
-                    .map(|(name, distribution, value)| (name, distribution, value)),
+                    .map(|write| (&write.name, &write.distribution, &write.value)),
             )?;
             capability::touch(tx, trial, &lock)
         })
@@ -384,9 +383,9 @@ impl Storage for SqliteStorage {
         Some(self)
     }
 
-    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+    fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
         self.read(|tx| {
-            let (kind, owner, name) = encode::scope_key(&scope);
+            let (kind, owner, name) = encode::scope_key(scope);
             let found: Option<(String, i64, String)> = tx
                 .query_row(
                     "SELECT kind, version, data FROM state
@@ -415,13 +414,17 @@ impl Storage for SqliteStorage {
         self.read(|tx| snapshot::read_snapshot_tx(tx, request, |_| {}))
     }
 
-    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
         self.read(|tx| {
             let head = study_head(tx, study)?;
             let deltas = read::load_deltas(tx, study, cursor)?;
             // Monotone by contract, and equal to the input exactly when nothing
             // is new — including for a cursor from the future.
-            Ok((deltas, Cursor::new(head.max(cursor.get()))))
+            Ok(SyncPage {
+                deltas,
+                cursor: Cursor::new(head.max(cursor.get())),
+                more: false,
+            })
         })
     }
 

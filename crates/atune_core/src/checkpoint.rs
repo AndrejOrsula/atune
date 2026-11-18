@@ -87,17 +87,33 @@ pub struct TrialCheckpoints {
     pub replicates: BTreeMap<u32, BTreeMap<u64, String>>,
 }
 
+/// One recorded checkpoint, borrowed from [`TrialCheckpoints`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointRef<'checkpoints> {
+    /// The step the checkpoint was recorded at.
+    pub step: u64,
+    /// The opaque reference recorded at that step.
+    pub reference: &'checkpoints str,
+}
+
+impl<'checkpoints> CheckpointRef<'checkpoints> {
+    fn from_entry((step, reference): (&u64, &'checkpoints String)) -> Self {
+        Self {
+            step: *step,
+            reference: reference.as_str(),
+        }
+    }
+}
+
 impl TrialCheckpoints {
-    /// The most advanced checkpoint recorded, as `(step, reference)`.
+    /// The most advanced checkpoint recorded.
     ///
     /// `None` when nothing has been recorded. This is the reference a
     /// [`Fork`](crate::scheduler::Decision::Fork) child or a resumed trial
     /// starts from.
     #[must_use]
-    pub fn latest(&self) -> Option<(u64, &str)> {
-        self.refs
-            .last_key_value()
-            .map(|(step, reference)| (*step, reference.as_str()))
+    pub fn latest(&self) -> Option<CheckpointRef<'_>> {
+        self.refs.last_key_value().map(CheckpointRef::from_entry)
     }
 
     /// The reference recorded at exactly `step`, if any.
@@ -118,23 +134,22 @@ impl TrialCheckpoints {
         self.refs.insert(step, reference.into());
     }
 
-    /// The most advanced checkpoint `replicate` recorded, as
-    /// `(step, reference)`.
+    /// The most advanced checkpoint `replicate` recorded.
     ///
     /// `None` when that replicate recorded nothing; the trial-level
     /// [`latest`](TrialCheckpoints::latest) is then the fallback a resume uses.
     #[must_use]
-    pub fn latest_for(&self, replicate: u32) -> Option<(u64, &str)> {
+    pub fn latest_for(&self, replicate: u32) -> Option<CheckpointRef<'_>> {
         self.replicates
             .get(&replicate)?
             .last_key_value()
-            .map(|(step, reference)| (*step, reference.as_str()))
+            .map(CheckpointRef::from_entry)
     }
 
     /// Records `reference` at `step` for one fan replicate, and at `step` on
     /// the trial level, replacing any reference already at either.
     pub fn record_replicate(&mut self, replicate: u32, step: u64, reference: impl Into<String>) {
-        let reference = reference.into();
+        let reference: String = reference.into();
         self.replicates
             .entry(replicate)
             .or_default()
@@ -146,7 +161,8 @@ impl TrialCheckpoints {
 #[cfg(test)]
 mod tests {
     use super::{
-        CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION, TrialCheckpoints, checkpoint_scope,
+        CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION, CheckpointRef, TrialCheckpoints,
+        checkpoint_scope,
     };
     use crate::id::{StudyId, TrialId};
     use crate::storage::{Scope, StateBlob};
@@ -160,13 +176,25 @@ mod tests {
         checkpoints.record(10, "runs/a");
         checkpoints.record(30, "runs/c");
         checkpoints.record(20, "runs/b");
-        assert_eq!(checkpoints.latest(), Some((30, "runs/c")));
+        assert_eq!(
+            checkpoints.latest(),
+            Some(CheckpointRef {
+                step: 30,
+                reference: "runs/c"
+            })
+        );
         assert_eq!(checkpoints.at(20), Some("runs/b"));
         assert_eq!(checkpoints.at(99), None);
 
         // Re-recording a step replaces it in place.
         checkpoints.record(30, "runs/c2");
-        assert_eq!(checkpoints.latest(), Some((30, "runs/c2")));
+        assert_eq!(
+            checkpoints.latest(),
+            Some(CheckpointRef {
+                step: 30,
+                reference: "runs/c2"
+            })
+        );
         assert_eq!(checkpoints.refs.len(), 3);
     }
 
@@ -176,12 +204,30 @@ mod tests {
         checkpoints.record_replicate(0, 100, "runs/r0-100");
         checkpoints.record_replicate(1, 100, "runs/r1-100");
         checkpoints.record_replicate(0, 200, "runs/r0-200");
-        assert_eq!(checkpoints.latest_for(0), Some((200, "runs/r0-200")));
-        assert_eq!(checkpoints.latest_for(1), Some((100, "runs/r1-100")));
+        assert_eq!(
+            checkpoints.latest_for(0),
+            Some(CheckpointRef {
+                step: 200,
+                reference: "runs/r0-200"
+            })
+        );
+        assert_eq!(
+            checkpoints.latest_for(1),
+            Some(CheckpointRef {
+                step: 100,
+                reference: "runs/r1-100"
+            })
+        );
         assert_eq!(checkpoints.latest_for(2), None);
         // The trial level keeps its meaning: the latest reference per step.
         assert_eq!(checkpoints.at(100), Some("runs/r1-100"));
-        assert_eq!(checkpoints.latest(), Some((200, "runs/r0-200")));
+        assert_eq!(
+            checkpoints.latest(),
+            Some(CheckpointRef {
+                step: 200,
+                reference: "runs/r0-200"
+            })
+        );
     }
 
     #[test]
@@ -192,7 +238,13 @@ mod tests {
             serde_json::json!({ "refs": { "10": "runs/a" } }),
         );
         let back: TrialCheckpoints = blob.decode().unwrap();
-        assert_eq!(back.latest(), Some((10, "runs/a")));
+        assert_eq!(
+            back.latest(),
+            Some(CheckpointRef {
+                step: 10,
+                reference: "runs/a"
+            })
+        );
         assert!(back.replicates.is_empty());
         // A trial that never fanned serializes exactly as before.
         let encoded =

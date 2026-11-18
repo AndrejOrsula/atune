@@ -20,6 +20,7 @@ use crate::attrs;
 use crate::id::StudyId;
 use crate::storage::{FinalizationToken, TrialOwnerToken};
 use crate::study::{Evaluation, Recipe, Restart};
+use core::fmt::{Debug, Formatter};
 use core::{fmt, mem};
 
 /// The user's code under evaluation.
@@ -113,13 +114,13 @@ pub struct TrialCtx<'runtime> {
     pub(super) run: TrialRuntime<'runtime>,
 }
 
-impl fmt::Debug for TrialCtx<'_> {
+impl Debug for TrialCtx<'_> {
     /// Shows the trial's identity and what it has resolved so far.
     ///
     /// The storage, sampler and scheduler handles are omitted: none of the
     /// three seams requires `Debug`, and a context is not the place to demand
     /// it.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("TrialCtx")
             .field("meta", &self.meta)
             .field("budget", &self.budget)
@@ -131,14 +132,13 @@ impl fmt::Debug for TrialCtx<'_> {
 }
 
 impl<'runtime> TrialCtx<'runtime> {
-    /// Builds a context.
-    ///
-    /// **Crate-internal on purpose.** The study loop constructs contexts; user
-    /// code receives one. Keeping it unexported is what lets the loop grow
-    /// the parameter list (storage, sampler, scheduler and clock handles all
-    /// arrive through [`TrialRuntime`]) without a breaking change — the frozen
-    /// public contract is the *methods* below, which is what objectives
-    /// actually call.
+    // Crate-internal on purpose: the study loop constructs contexts and user
+    // code receives one. Keeping it unexported lets the loop grow the
+    // parameter list (storage, sampler, scheduler and clock handles all arrive
+    // through `TrialRuntime`) without a breaking change; the frozen public
+    // contract is the methods below, which is what objectives call.
+    /// Builds the context of the trial `meta` describes, seeded from
+    /// `study_seed`, under the study's `budget` and the loop's `run` handles.
     #[must_use]
     pub(crate) const fn new(
         meta: TrialMeta,
@@ -571,7 +571,7 @@ impl<'runtime> TrialCtx<'runtime> {
         key: impl Into<String>,
         value: impl Into<serde_json::Value>,
     ) -> Result<()> {
-        let key = key.into();
+        let key: String = key.into();
         attrs::validate_user_attr_key(&key)?;
         if self.run.trial_is_immutable() {
             return Ok(());
@@ -622,7 +622,7 @@ impl<'runtime> TrialCtx<'runtime> {
         if self.run.trial_is_immutable() {
             return Ok(());
         }
-        let reference = reference.into();
+        let reference: String = reference.into();
         let mut checkpoints = CHECKPOINT_STATE
             .read(self.run.storage, self.run.study, self.meta.id)?
             .unwrap_or_else(TrialCheckpoints::default);
@@ -785,8 +785,9 @@ impl<'runtime> TrialCtx<'runtime> {
         Ok(())
     }
 
+    // Only the study loop calls this.
     /// Begins a replicate: routes the objective's seed and captured reports to
-    /// this replicate. Study-loop internal.
+    /// this replicate.
     ///
     /// `resume` overrides the replicate's starting checkpoint (a later segment
     /// of a rung-synchronous fan resumes from what the replicate itself
@@ -821,7 +822,8 @@ impl<'runtime> TrialCtx<'runtime> {
         self.run.pruned = false;
     }
 
-    /// Ends a replicate, taking whatever it reported. Study-loop internal.
+    // Only the study loop calls this.
+    /// Ends a replicate, taking whatever it reported.
     pub(crate) fn take_replicate_capture(&mut self) -> Vec<(u64, Vec<f64>)> {
         self.run
             .fan
@@ -830,15 +832,16 @@ impl<'runtime> TrialCtx<'runtime> {
             .unwrap_or_default()
     }
 
+    // Only the study loop calls this.
     /// Takes the constraint values this replicate recorded, if any.
-    /// Study-loop internal.
     pub(crate) fn take_replicate_constraints(&mut self) -> Option<Vec<f64>> {
         let fan = self.run.fan.as_mut()?;
         fan.constraints.take()
     }
 
+    // Only the study loop calls this.
     /// Takes whether this replicate yielded at its sync step, and the latest
-    /// checkpoint it recorded. Study-loop internal.
+    /// checkpoint it recorded.
     pub(crate) fn take_replicate_progress(&mut self) -> (bool, Option<(u64, String)>) {
         self.run.fan.as_mut().map_or((false, None), |fan| {
             (mem::take(&mut fan.yielded), fan.checkpoint.take())

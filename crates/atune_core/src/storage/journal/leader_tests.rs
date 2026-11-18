@@ -156,7 +156,7 @@ fn concurrent_writers_of_one_handle_share_one_publication() {
     let trials: Vec<TrialId> = (0..WRITERS)
         .map(|_| storage.create_trial(study, None).expect("trial").id)
         .collect();
-    let writes = (0..2 * WRITERS)
+    let writes: Vec<Write<bool>> = (0..2 * WRITERS)
         .map(|writer| {
             let trial = trials[writer % WRITERS];
             write(move |storage| {
@@ -190,7 +190,7 @@ fn an_apply_failure_fails_the_writers_planned_into_its_group() {
     for failing in [2, WRITERS - 1] {
         let dir = temp_dir("leader-apply");
         let (storage, study) = opened(&dir, JournalOptions::new());
-        let writes = (0..WRITERS)
+        let writes: Vec<Write<()>> = (0..WRITERS)
             .map(|writer| {
                 write(move |storage: &JournalStorage| {
                     // The first writer leads, and only the leader applies.
@@ -296,7 +296,7 @@ fn a_writer_deferred_by_the_byte_cap_is_planned_under_the_next_leader() {
         )
         .expect("reopen under the cap"),
     );
-    let writes = (0..WRITERS)
+    let writes: Vec<Write<()>> = (0..WRITERS)
         .map(|writer| {
             write(move |storage: &JournalStorage| {
                 storage.set_study_user_attr(study, &key(writer), serde_json::json!(writer))
@@ -372,7 +372,7 @@ fn a_round_that_cannot_lock_fails_every_queued_writer() {
         1_000,
     )
     .expect("hold the append lock elsewhere");
-    let writes = (0..WRITERS)
+    let writes: Vec<Write<()>> = (0..WRITERS)
         .map(|writer| {
             write(move |storage: &JournalStorage| {
                 storage.set_study_user_attr(study, &key(writer), serde_json::json!(writer))

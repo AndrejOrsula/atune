@@ -24,7 +24,7 @@
 
 use atune_bench::dehb_bench::{DeKnobs, MultiFidelity};
 use atune_bench::{Problem, SamplerKind, dehb_bench};
-use core::fmt;
+use core::fmt::Display;
 use core::str::FromStr;
 use serde_json::json;
 use std::process::ExitCode;
@@ -112,7 +112,7 @@ const USAGE: &str = "usage: atune_bench [BUDGET] [SEEDS]   (both positive intege
 fn positional<T>(raw: Option<String>, name: &str, default: T) -> Result<T, String>
 where
     T: FromStr + PartialEq + From<u8>,
-    T::Err: fmt::Display,
+    T::Err: Display,
 {
     let Some(raw) = raw else {
         return Ok(default);

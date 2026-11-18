@@ -5,9 +5,9 @@
 use std::io::Cursor;
 
 use crate::test_support::TempDir;
-use atune_facade::optuna_compat;
+use atune_facade::{MemStorage, StudyReader, optuna_compat};
 use pyo3::conversion::FromPyObjectOwned;
-use pyo3::prelude::*;
+use pyo3::prelude::{Bound, PyAnyMethods, PyDictMethods, Python};
 use pyo3::types::PyDict;
 use std::ffi::CStr;
 use std::fs;
@@ -82,7 +82,7 @@ del study
     }
 
     let storage = atune_facade::open_storage_read_only(&utf8(&study_path)).unwrap();
-    let reader = atune_facade::StudyReader::try_new_with_storage(storage).unwrap();
+    let reader = StudyReader::try_new_with_storage(storage).unwrap();
     let mut cli = Vec::new();
     optuna_compat::export_reader(&reader, &mut cli).unwrap();
     let python = fs::read(&journal_path).unwrap();
@@ -149,11 +149,8 @@ type Fields = (usize, usize, usize, usize, usize, usize, usize, Vec<String>);
 #[test]
 fn import_report_mirrors_the_facade_report() {
     let text = mixed_journal();
-    let expected = optuna_compat::import_journal(
-        Cursor::new(text.as_bytes()),
-        &atune_facade::MemStorage::new(),
-    )
-    .unwrap();
+    let expected =
+        optuna_compat::import_journal(Cursor::new(text.as_bytes()), &MemStorage::new()).unwrap();
     assert_eq!(
         (expected.parsed, expected.attempted, expected.committed),
         (5, 2, 2)

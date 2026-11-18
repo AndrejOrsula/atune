@@ -79,7 +79,7 @@ pub(super) fn read_session(study: &Path) -> CliResult<Option<ScriptSession>> {
     let session = parse_session(&serde_json::from_str(&text)?)?;
     if session.storage != canonical_storage_identity(study)? {
         return Err(CliError::usage(
-            "session record belongs to a different journal path",
+            "session record belongs to a different journal path".to_owned(),
         ));
     }
     Ok(Some(session))
@@ -163,7 +163,7 @@ fn record_string<'a>(value: &'a serde_json::Value, name: &str) -> CliResult<&'a 
 pub(super) fn write_session(study: &Path, session: &ScriptSession) -> CliResult<()> {
     if session.storage != canonical_storage_identity(study)? {
         return Err(CliError::usage(
-            "refusing to write a session for a different journal path",
+            "refusing to write a session for a different journal path".to_owned(),
         ));
     }
     let bytes = serde_json::to_vec(&serde_json::json!({

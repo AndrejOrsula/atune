@@ -44,10 +44,10 @@
 //!   `b_max`" *is* "best true among the fully-evaluated", with no selection on
 //!   information the searcher did not have.
 //!
-//! [`MfReport::curve`] records that incumbent against **cumulative units**, so
+//! [`MultiFidelityReport::curve`] records that incumbent against **cumulative units**, so
 //! the two claims the oracle asserts are both readable off one run:
-//! quality-at-matched-budget ([`MfReport::incumbent_true`]) and
-//! budget-to-matched-quality ([`MfReport::units_to_reach`]).
+//! quality-at-matched-budget ([`MultiFidelityReport::incumbent_true`]) and
+//! budget-to-matched-quality ([`MultiFidelityReport::units_to_reach`]).
 //!
 //! # How DEHB drives the fidelity through the real loop
 //!
@@ -200,7 +200,7 @@ impl MultiFidelity {
         // The proxy bowl's centre alternates 0.25 / 0.75 in unit space, so it sits
         // off the true optimum in every dimension (the built-in surfaces all
         // minimize at the domain centre, u = 0.5).
-        let centre = (0..schema.len())
+        let centre: Vec<f64> = (0..schema.len())
             .map(|i| if i % 2 == 0 { 0.25 } else { 0.75 })
             .collect();
         Ok(Self {
@@ -458,7 +458,7 @@ impl MultiFidelity {
 
 /// One evaluated trial, as the oracle reads it back.
 #[derive(Debug, Clone, PartialEq)]
-pub struct MfTrial {
+pub struct MultiFidelityTrial {
     /// The per-study trial number (also its order — one worker).
     pub number: u64,
     /// The fidelity it ran to, which is the resource it was charged.
@@ -472,14 +472,14 @@ pub struct MfTrial {
 
 /// What one search run achieved, in resource units.
 #[derive(Debug, Clone, PartialEq)]
-pub struct MfReport {
+pub struct MultiFidelityReport {
     /// A short label for the searcher (`dehb`, `random`, `tpe`, …).
     pub label: String,
     /// Total fidelity units spent — the sum over trials of the budget each ran to.
     /// This is the axis every comparison here is matched on.
     pub units_spent: u64,
     /// Every trial, in trial order.
-    pub trials: Vec<MfTrial>,
+    pub trials: Vec<MultiFidelityTrial>,
     /// The **true** value of the incumbent — the best configuration this run
     /// evaluated at the full budget. `f64::INFINITY` if it never reached the top
     /// fidelity.
@@ -489,7 +489,7 @@ pub struct MfReport {
     pub curve: Vec<(u64, f64)>,
 }
 
-impl MfReport {
+impl MultiFidelityReport {
     /// The fewest units at which the incumbent was already at least as good as
     /// `target` — `None` if the run never reached it.
     ///
@@ -547,7 +547,7 @@ pub fn run_dehb(
     knobs: DeKnobs,
     unit_budget: u64,
     seed: u64,
-) -> Result<MfReport> {
+) -> Result<MultiFidelityReport> {
     let dehb = Arc::new(problem.dehb(knobs)?);
     let study = build_study(
         "dehb-oracle",
@@ -588,7 +588,7 @@ pub fn run_full_fidelity(
     kind: SamplerKind,
     unit_budget: u64,
     seed: u64,
-) -> Result<MfReport> {
+) -> Result<MultiFidelityReport> {
     let study = build_study("full-fidelity", problem, seed, unit_budget, kind.build())?;
     let top = problem.max_fidelity();
     study.optimize(move |ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
@@ -617,7 +617,7 @@ pub fn run_on_ladder(
     kind: SamplerKind,
     unit_budget: u64,
     seed: u64,
-) -> Result<MfReport> {
+) -> Result<MultiFidelityReport> {
     // One job per unit at worst (the cheapest rung costs `min_fidelity`), so this
     // is always long enough for the run the budget allows.
     let jobs =
@@ -709,7 +709,11 @@ fn suggest_point(problem: &MultiFidelity, ctx: &mut TrialCtx<'_>) -> Result<Assi
 /// A trial is charged its highest reported step (the loop's own fidelity
 /// accounting), and only a trial that ran at the top fidelity can move the
 /// incumbent.
-fn report_from_study(problem: &MultiFidelity, study: &Study, label: &str) -> Result<MfReport> {
+fn report_from_study(
+    problem: &MultiFidelity,
+    study: &Study,
+    label: &str,
+) -> Result<MultiFidelityReport> {
     let view = study.view()?;
     let mut trials: Vec<_> = view.all().collect();
     trials.sort_by_key(|trial| trial.number.get());
@@ -722,7 +726,7 @@ fn report_from_study(problem: &MultiFidelity, study: &Study, label: &str) -> Res
         let fidelity = trial
             .intermediates
             .iter()
-            .map(|(step, _)| *step)
+            .map(|intermediate| intermediate.step)
             .max()
             .unwrap_or(0);
         units = units.saturating_add(fidelity);
@@ -730,7 +734,7 @@ fn report_from_study(problem: &MultiFidelity, study: &Study, label: &str) -> Res
         if fidelity >= problem.max_fidelity() && truth < best {
             best = truth;
         }
-        records.push(MfTrial {
+        records.push(MultiFidelityTrial {
             number: trial.number.get(),
             fidelity,
             observed: trial.single_objective_value().unwrap_or(f64::NAN),
@@ -739,7 +743,7 @@ fn report_from_study(problem: &MultiFidelity, study: &Study, label: &str) -> Res
         curve.push((units, best));
     }
 
-    Ok(MfReport {
+    Ok(MultiFidelityReport {
         label: label.to_owned(),
         units_spent: units,
         trials: records,

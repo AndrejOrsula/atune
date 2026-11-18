@@ -49,11 +49,20 @@ use std::sync::Arc;
 ///   — freeze-thaw does not spend a slot on a trial behind on its best case.
 fn seam_curves() -> Vec<LabeledCurve> {
     vec![
-        LabeledCurve::new("mid", LearningCurve::new_with_deceptive(0.75)),
-        LabeledCurve::new("slow_win", LearningCurve::new_with_noisy(0.98, 0.10, 0.15)),
-        LabeledCurve::new("deceptive", LearningCurve::new_with_deceptive(0.50)),
-        LabeledCurve::new("mid", LearningCurve::new_with_deceptive(0.75)),
-        LabeledCurve::new("deceptive", LearningCurve::new_with_deceptive(0.50)),
+        LabeledCurve::new("mid".to_owned(), LearningCurve::new_with_deceptive(0.75)),
+        LabeledCurve::new(
+            "slow_win".to_owned(),
+            LearningCurve::new_with_noisy(0.98, 0.10, 0.15),
+        ),
+        LabeledCurve::new(
+            "deceptive".to_owned(),
+            LearningCurve::new_with_deceptive(0.50),
+        ),
+        LabeledCurve::new("mid".to_owned(), LearningCurve::new_with_deceptive(0.75)),
+        LabeledCurve::new(
+            "deceptive".to_owned(),
+            LearningCurve::new_with_deceptive(0.50),
+        ),
     ]
 }
 
@@ -182,7 +191,10 @@ fn sweep_curves() -> Vec<LabeledCurve> {
     pattern
         .into_iter()
         .map(|(label, asymptote, rate)| {
-            LabeledCurve::new(label, LearningCurve::new_with_noisy(asymptote, rate, 0.05))
+            LabeledCurve::new(
+                label.to_owned(),
+                LearningCurve::new_with_noisy(asymptote, rate, 0.05),
+            )
         })
         .collect()
 }
@@ -310,11 +322,17 @@ fn freeze_thaw_resumes_a_stranded_winner_on_a_freed_slot() {
         (12, 0.95),
     ]);
     let curves = vec![
-        LabeledCurve::new("mid", LearningCurve::new_with_deceptive(0.75)),
-        LabeledCurve::new("mid", LearningCurve::new_with_deceptive(0.75)),
-        LabeledCurve::new("winner", winner),
-        LabeledCurve::new("deceptive", LearningCurve::new_with_deceptive(0.50)),
-        LabeledCurve::new("deceptive", LearningCurve::new_with_deceptive(0.50)),
+        LabeledCurve::new("mid".to_owned(), LearningCurve::new_with_deceptive(0.75)),
+        LabeledCurve::new("mid".to_owned(), LearningCurve::new_with_deceptive(0.75)),
+        LabeledCurve::new("winner".to_owned(), winner),
+        LabeledCurve::new(
+            "deceptive".to_owned(),
+            LearningCurve::new_with_deceptive(0.50),
+        ),
+        LabeledCurve::new(
+            "deceptive".to_owned(),
+            LearningCurve::new_with_deceptive(0.50),
+        ),
     ];
     let report = freeze_thaw_bench::run(
         Arc::new(FreezeThaw::try_new(1).unwrap().with_kappa(4.0)),

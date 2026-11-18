@@ -59,7 +59,7 @@ impl PbtEngine {
     /// `[min, max]` of its values; the initial perturbation direction alternates
     /// by cluster index so several knobs do not move in lockstep.
     pub(crate) fn new(cluster_values: &[Vec<f64>], period: u32, up: f64, down: f64) -> Self {
-        let clusters = cluster_values
+        let clusters: Vec<PbtCluster> = cluster_values
             .iter()
             .enumerate()
             .map(|(index, values)| {

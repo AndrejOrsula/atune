@@ -3,7 +3,7 @@
 //! The scenario is `atune_bench`'s `freeze_thaw_oracle` seam: five curves,
 //! seed 7, twelve steps, the bench's own `SplitMix64` noise recomputed in Python.
 
-use pyo3::prelude::*;
+use pyo3::prelude::{PyAnyMethods, PyDictMethods, Python};
 use pyo3::types::PyDict;
 use std::ffi::{CStr, CString};
 

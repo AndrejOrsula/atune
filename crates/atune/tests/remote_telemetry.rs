@@ -14,7 +14,7 @@ use atune_core::pareto::constraint;
 use atune_core::storage::{Cursor, MemStorage, ReserveAndCreateRequest, Storage};
 use atune_core::study::{StudyConfig, StudyReader};
 use atune_core::telemetry::{METRICS_TARGET, Metric};
-use core::fmt;
+use core::fmt::Debug;
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex, Once};
@@ -22,7 +22,7 @@ use std::thread;
 use std::time::Duration;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Record};
-use tracing::{span, subscriber};
+use tracing::{Subscriber, span, subscriber};
 
 /// One captured metric event, as an exporter would see it: two label strings,
 /// a value, and the operation it belongs to.
@@ -38,7 +38,7 @@ impl Event {
 }
 
 impl Visit for Event {
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
         self.fields
             .insert(field.name().to_owned(), format!("{value:?}"));
     }
@@ -69,7 +69,7 @@ impl Capture {
     }
 }
 
-impl tracing::Subscriber for Capture {
+impl Subscriber for Capture {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         metadata.target() == METRICS_TARGET || metadata.target() == "atune::remote"
     }
@@ -125,7 +125,7 @@ impl tracing::Subscriber for Capture {
 /// out before it can — which is the stronger version of that equivalence claim.
 fn open_the_global_gates() {
     struct Permissive;
-    impl tracing::Subscriber for Permissive {
+    impl Subscriber for Permissive {
         fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
             true
         }
@@ -246,15 +246,18 @@ fn a_lifecycle_control_call_emits_joinable_remote_metrics() -> Result<(), &'stat
             .iter()
             .filter(|event| event.get("metric") == Metric::RemoteRequestLatency.name())
             .collect();
-        assert_eq!(queue.len(), 1, "one lifecycle call has one queue metric");
+        let [queue_metric] = queue.as_slice() else {
+            panic!("one lifecycle call has one queue metric");
+        };
+        let [latency_metric] = latency.as_slice() else {
+            panic!("one lifecycle call has one latency metric");
+        };
         assert_eq!(
-            latency.len(),
-            1,
-            "one lifecycle call has one latency metric"
+            queue_metric.get("operation"),
+            latency_metric.get("operation")
         );
-        assert_eq!(queue[0].get("operation"), latency[0].get("operation"));
-        assert_ne!(queue[0].get("operation"), "0");
-        assert_eq!(queue[0].get("outcome"), "ok");
+        assert_ne!(queue_metric.get("operation"), "0");
+        assert_eq!(queue_metric.get("outcome"), "ok");
         assert_eq!(latency[0].get("outcome"), "ok");
         for event in queue.iter().chain(&latency) {
             let mut names: Vec<&str> = event.fields.keys().map(String::as_str).collect();
@@ -405,6 +408,50 @@ fn a_remote_multi_page_snapshot_counts_trials_state_and_pending_outbox_exactly()
     Ok(())
 }
 
+/// A whole `sync` walk restarts once when its page session expires, and only
+/// once: with every continuation expiring, the first expiry is counted as one
+/// restart and the second comes back as the page-session error itself rather
+/// than as an exhausted restart budget.
+#[test]
+fn sync_restarts_an_expired_walk_once_then_returns_the_session_error() -> Result<(), &'static str> {
+    open_the_global_gates();
+    let capture = Capture::default();
+    let seen = capture.clone();
+
+    subscriber::with_default(capture, || {
+        let backend = Arc::new(MemStorage::new());
+        let study = backend
+            .create_study(StudyConfig::new("sync-restart-budget"))
+            .unwrap();
+        // One more trial than a default page holds, so every walk continues.
+        for _ in 0..513 {
+            backend.create_trial(study, None).unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = ServeConfig::new().with_page_session_ttl(Duration::ZERO);
+        let _server = thread::spawn(move || remote::serve_with(backend, listener, config));
+        let remote = RemoteStorage::try_new(addr).unwrap();
+        let result = remote.sync(study, Cursor::BEGIN);
+        assert!(
+            matches!(
+                &result,
+                Err(error::Error::Storage(message))
+                    if message.contains("page session restart required")
+            ),
+            "the second expiry is returned as the session error: {result:?}"
+        );
+    });
+
+    let events = seen.events()?;
+    let restarts = events
+        .iter()
+        .filter(|event| event.get("event") == "page_session_restart")
+        .count();
+    assert_eq!(restarts, 1, "exactly one restart is attempted and counted");
+    Ok(())
+}
+
 /// An expired pinned page produces one explicit, bounded restart event. The
 /// event carries only its closed reason and a join value; study/trial payloads
 /// never enter the telemetry record.
@@ -460,11 +507,13 @@ fn an_expired_page_emits_a_distinct_restart_event() -> Result<(), &'static str> 
         .iter()
         .filter(|event| event.get("metric") == Metric::RemotePageRestart.name())
         .collect();
-    assert_eq!(restart_metrics.len(), 1);
-    assert_eq!(restart_metrics[0].get("outcome"), "ok");
-    assert_eq!(restart_metrics[0].get("value"), "1");
+    let [restart_metric] = restart_metrics.as_slice() else {
+        panic!("expected exactly one restart metric");
+    };
+    assert_eq!(restart_metric.get("outcome"), "ok");
+    assert_eq!(restart_metric.get("value"), "1");
     assert_eq!(
-        restart_metrics[0].get("operation"),
+        restart_metric.get("operation"),
         restarts[0].get("operation")
     );
     Ok(())

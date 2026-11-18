@@ -411,7 +411,7 @@ fn a_reopened_study_continues_the_same_population() {
 
     // And the state seam is really what carries it: a resumed study whose
     // sampler is never restored diverges.
-    let sampler_state = storage.get_state(Scope::Sampler(id)).unwrap();
+    let sampler_state = storage.get_state(&Scope::Sampler(id)).unwrap();
     assert!(
         sampler_state.is_some(),
         "NSGA-II must persist its population"
@@ -1017,9 +1017,14 @@ fn the_test_stage_ranks_test_infeasible_candidates_last() {
 
     // The test replicates carry their constraints; the tune state is untouched.
     let fan = study.trial_fan(tune_best.id).unwrap().unwrap();
-    assert_eq!(fan.test.len(), 3);
-    assert_eq!(fan.test[0].constraints, [-1.0]);
-    assert!(fan.test[1].constraints[0] > 0.0);
+    let [first_test, second_test, _] = fan.test.as_slice() else {
+        panic!(
+            "expected `fan.test` to have length 3, got {}",
+            fan.test.len()
+        );
+    };
+    assert_eq!(first_test.constraints, [-1.0]);
+    assert!(second_test.constraints[0] > 0.0);
     assert_eq!(
         study.trial_constraints(tune_best.id).unwrap().as_deref(),
         Some(&[-1.0][..])

@@ -1,6 +1,6 @@
 //! Multi-seed and replicate execution behavior.
 
-use pyo3::prelude::*;
+use pyo3::prelude::{PyAnyMethods, Python};
 
 use super::support;
 

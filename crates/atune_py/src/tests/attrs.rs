@@ -1,6 +1,6 @@
 //! User attributes on studies and trials, and the reserved `atune:` namespace.
 
-use pyo3::prelude::*;
+use pyo3::prelude::{PyAnyMethods, Python};
 
 use super::support;
 

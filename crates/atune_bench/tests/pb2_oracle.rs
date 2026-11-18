@@ -49,6 +49,7 @@
     reason = "an integration test compares exact constants"
 )]
 
+use atune::gp::Posterior;
 use atune::pb2::{TvGp, TvKernel};
 use atune_bench::pbt_bench::ScheduleProblem;
 use atune_bench::{pb2_bench, pbt_bench};
@@ -107,7 +108,10 @@ fn tv_gp_posterior_and_ucb_golden() {
 
     // Interpolation query (t=1.5, θ=0.35): mean 0.65785731462410857507,
     // variance 0.15029881443130252661.
-    let (mean, var) = gp.posterior(1.5, &[0.35]);
+    let Posterior {
+        mean,
+        variance: var,
+    } = gp.posterior(1.5, &[0.35]);
     close(mean, 0.657_857_314_624_108_575_07, 1e-9, "posterior mean");
     close(var, 0.150_298_814_431_302_526_61, 1e-9, "posterior var");
 
@@ -183,7 +187,7 @@ fn pb2_beats_random_pbt_because_of_the_gp_bandit() {
 
     // (a) The problem is genuinely schedule-dependent (else the whole test is
     // vacuous): the ideal tracking schedule dwarfs the best fixed hyperparameter.
-    let (_, best_fixed) = problem.best_fixed(400, 1);
+    let best_fixed = problem.best_fixed(400, 1).total;
     let ideal = problem.ideal_schedule_total(1);
     assert!(
         ideal > best_fixed + 40.0,

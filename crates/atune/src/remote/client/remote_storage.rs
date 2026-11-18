@@ -13,14 +13,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::connection::Connection;
 use super::paging::PageWalkKey;
 use atune_core::telemetry;
-use std::{process, time};
+use std::process;
+use std::time::Duration;
 
 /// A duration as whole microseconds, saturating.
 ///
 /// Milliseconds are too coarse for a loopback round trip — the case an
 /// operator most needs to see is the one that is fast until it is not — and
 /// `u128` is not a metric value.
-pub(super) fn micros(elapsed: time::Duration) -> u64 {
+pub(super) fn micros(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
 }
 

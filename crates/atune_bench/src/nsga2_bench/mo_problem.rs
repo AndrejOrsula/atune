@@ -1,4 +1,5 @@
 use super::suite;
+use super::suite::SuiteKind;
 use atune_core::Result;
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use atune_core::study::Direction;
@@ -59,13 +60,13 @@ pub(super) enum Kind {
     ConstrEx,
     /// One of the extended ZDT/DTLZ problems, evaluated by the `suite`
     /// submodule.
-    Suite(suite::SuiteKind),
+    Suite(SuiteKind),
 }
 
 /// One decision variable: a name and an inclusive linear range.
 #[derive(Debug, Clone)]
 pub(super) struct Var {
-    /// The parameter name, `x0`, `x1`, …
+    /// The parameter name: `x0`, `x1` and so on.
     pub(super) name: String,
     /// Inclusive lower bound.
     pub(super) low: f64,

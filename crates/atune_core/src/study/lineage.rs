@@ -29,7 +29,7 @@ use crate::scheduler::RestartMode;
 use crate::space::Assignment;
 use crate::storage::trial_state::TrialStateSpec;
 use crate::study::StudyView;
-use crate::trial::FrozenTrial;
+use crate::trial::{FrozenTrial, Intermediate};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -393,7 +393,11 @@ pub(crate) fn build_recipe(
         let start_step = origin.and_then(|(origin, _)| origin.fork_step).unwrap_or(0);
         let end_step = match chain.get(index + 1) {
             Some((_, next)) => next.and_then(|(next, _)| next.fork_step),
-            None => trial.intermediates.iter().map(|(step, _)| *step).max(),
+            None => trial
+                .intermediates
+                .iter()
+                .map(|Intermediate { step, .. }| *step)
+                .max(),
         };
         let event = origin.map(|(origin, parent)| RecipeEvent {
             kind: if origin.restart.is_some() {
@@ -433,7 +437,7 @@ mod tests {
     use crate::scheduler::RestartMode;
     use crate::space::ParamValue;
     use crate::study::{Direction, StudyView};
-    use crate::trial::{FrozenTrial, TrialState};
+    use crate::trial::{FrozenTrial, Intermediate, TrialState};
     use std::collections::BTreeMap;
 
     const STUDY: StudyId = StudyId::new(1);
@@ -463,7 +467,9 @@ mod tests {
         view.upsert(trial(2, Some(TrialId::new(2)), 0.096, 2.0));
 
         let lineage = fork_lineage(&view);
-        assert_eq!(lineage.len(), 3);
+        let [root, first_fork, second_fork] = lineage.as_slice() else {
+            panic!("expected a root and two forks");
+        };
         // Ordered by number.
         assert_eq!(
             lineage.iter().map(|e| e.number.get()).collect::<Vec<_>>(),
@@ -471,21 +477,24 @@ mod tests {
         );
 
         // The root has no parent and an empty mutation.
-        assert!(!lineage[0].is_fork());
-        assert!(lineage[0].mutation.is_empty());
-        assert_eq!(lineage[0].value, Some(5.0));
+        assert!(!root.is_fork());
+        assert!(root.mutation.is_empty());
+        assert_eq!(root.value, Some(5.0));
 
         // The forks record their parent and the perturbed `lr` only.
-        assert_eq!(lineage[1].parent, Some(TrialId::new(1)));
-        assert_eq!(lineage[1].mutation.len(), 1, "only lr changed");
-        assert_eq!(lineage[1].mutation.get("lr"), Some(&ParamValue::F64(0.12)));
+        assert_eq!(first_fork.parent, Some(TrialId::new(1)));
+        assert_eq!(first_fork.mutation.len(), 1, "only lr changed");
+        assert_eq!(first_fork.mutation.get("lr"), Some(&ParamValue::F64(0.12)));
         assert!(
-            lineage[1].mutation.get("hidden").is_none(),
+            first_fork.mutation.get("hidden").is_none(),
             "an inherited shape param is not part of the mutation"
         );
 
-        assert_eq!(lineage[2].parent, Some(TrialId::new(2)));
-        assert_eq!(lineage[2].mutation.get("lr"), Some(&ParamValue::F64(0.096)));
+        assert_eq!(second_fork.parent, Some(TrialId::new(2)));
+        assert_eq!(
+            second_fork.mutation.get("lr"),
+            Some(&ParamValue::F64(0.096))
+        );
     }
 
     /// A study with no forks reconstructs a flat lineage: every entry is a root.
@@ -515,7 +524,10 @@ mod tests {
 
     fn reporting(mut trial: FrozenTrial, steps: &[u64]) -> FrozenTrial {
         for step in steps {
-            trial.intermediates.push((*step, vec![1.0]));
+            trial.intermediates.push(Intermediate {
+                step: *step,
+                values: vec![1.0],
+            });
         }
         trial
     }
@@ -608,8 +620,9 @@ mod tests {
     fn a_fresh_restart_starts_its_recipe() {
         let (view, origins) = population();
         let recipe = build_recipe(&view, &origins, id(3)).unwrap();
-        assert_eq!(recipe.segments.len(), 1);
-        let segment = &recipe.segments[0];
+        let [segment] = recipe.segments.as_slice() else {
+            panic!("expected one recipe segment");
+        };
         assert_eq!(
             (segment.trial, segment.start_step, segment.end_step),
             (3, 0, Some(4))

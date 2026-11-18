@@ -6,11 +6,10 @@
     reason = "these tests use small deterministic fixtures"
 )]
 
-use atune_core::OperationId;
 use atune_core::error::Error;
 use atune_core::id::{StudyId, WorkerId};
 use atune_core::storage::finalization::{
-    FinalizationAcquireRequest, FinalizationObservation, FinalizationToken,
+    FinalizationAcquireRequest, FinalizationHold, FinalizationObservation, FinalizationToken,
 };
 use atune_core::storage::{
     ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutation, FencedMutationRequest,
@@ -20,6 +19,7 @@ use atune_core::storage::{
 };
 use atune_core::study::StudyConfig;
 use atune_core::trial::TrialState;
+use atune_core::{OperationId, OutboxRecord};
 
 fn study(storage: &MemStorage) -> StudyId {
     storage
@@ -60,11 +60,11 @@ fn observation_is_read_only_and_claim_lifecycle_is_fenced() {
 
     assert_eq!(
         lifecycle.observe_finalization(study).expect("observation"),
-        FinalizationObservation::new(study, 0, 0, false)
+        FinalizationObservation::new(study, 0, 0, FinalizationHold::Vacant)
     );
     assert!(
         storage
-            .get_state(finalization::finalization_scope(study))
+            .get_state(&finalization::finalization_scope(study))
             .expect("claim read")
             .is_none(),
         "observation must not activate the claim"
@@ -82,7 +82,7 @@ fn observation_is_read_only_and_claim_lifecycle_is_fenced() {
     let renewed = lifecycle.renew_finalization(first).expect("renewal");
     assert_eq!(
         renewed,
-        FinalizationObservation::new(study, first.fence(), 1, true)
+        FinalizationObservation::new(study, first.fence(), 1, FinalizationHold::Held)
     );
     assert!(matches!(
         lifecycle.renew_finalization(FinalizationToken::new(study, first.fence() - 1)),
@@ -92,7 +92,7 @@ fn observation_is_read_only_and_claim_lifecycle_is_fenced() {
     lifecycle.release_finalization(first).expect("release");
     assert_eq!(
         lifecycle.observe_finalization(study).expect("released"),
-        FinalizationObservation::new(study, 1, 1, false)
+        FinalizationObservation::new(study, 1, 1, FinalizationHold::Vacant)
     );
     let second = lifecycle
         .acquire_finalization(FinalizationAcquireRequest::new(study))
@@ -257,13 +257,13 @@ fn activated_claim_keeps_passed_outbox_replay_a_noop_before_legacy_guard() {
     );
     assert!(
         storage
-            .get_state(Scope::Sampler(study))
+            .get_state(&Scope::Sampler(study))
             .expect("sampler")
             .is_none()
     );
     assert!(
         storage
-            .get_state(Scope::Scheduler(study))
+            .get_state(&Scope::Scheduler(study))
             .expect("scheduler")
             .is_none()
     );
@@ -315,17 +315,17 @@ fn activated_claim_keeps_lost_stale_failure_before_state_guard() {
     );
     assert_eq!(
         storage.list_outbox().expect("outbox"),
-        [] as [atune_core::OutboxRecord; 0]
+        [] as [OutboxRecord; 0]
     );
     assert!(
         storage
-            .get_state(Scope::Sampler(study))
+            .get_state(&Scope::Sampler(study))
             .expect("sampler")
             .is_none()
     );
     assert!(
         storage
-            .get_state(Scope::Scheduler(study))
+            .get_state(&Scope::Scheduler(study))
             .expect("scheduler")
             .is_none()
     );

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{Error, Result};
 use crate::parity::block::Compare;
 use std::fs;
+use toml_edit::DocumentMut;
 
 /// The manifest, relative to the repository root.
 pub const MANIFEST: &str = "examples/parity.toml";
@@ -61,10 +62,11 @@ impl Manifest {
     /// manifest, because it reads as coverage.
     pub fn load(root: &Path) -> Result<Self> {
         let path = root.join(MANIFEST);
-        let text = fs::read_to_string(&path).map_err(|source| Error::io(MANIFEST, source))?;
-        let document: toml_edit::DocumentMut = text
-            .parse()
-            .map_err(|error| Error::manifest(MANIFEST, format!("not valid TOML: {error}")))?;
+        let text =
+            fs::read_to_string(&path).map_err(|source| Error::io(Path::new(MANIFEST), source))?;
+        let document: DocumentMut = text.parse().map_err(|error| {
+            Error::manifest(Path::new(MANIFEST), format!("not valid TOML: {error}"))
+        })?;
 
         let mut manifest = Self::default();
         let mut named = BTreeSet::new();
@@ -78,7 +80,7 @@ impl Manifest {
                         let pair = Self::pair(entry)?;
                         if !named.insert(pair.name.clone()) {
                             return Err(Error::manifest(
-                                MANIFEST,
+                                Path::new(MANIFEST),
                                 format!(
                                     "duplicate pair name `{}`; names are unique because a \
                                          name also names the golden file",
@@ -111,7 +113,7 @@ impl Manifest {
                 }
                 other => {
                     return Err(Error::manifest(
-                        MANIFEST,
+                        Path::new(MANIFEST),
                         format!("unknown top-level key `{other}`; expected `pair` or `unpaired`"),
                     ));
                 }
@@ -145,7 +147,7 @@ impl Manifest {
                     .and_then(|item| item.as_value().and_then(toml_edit::Value::as_float))
                     .ok_or_else(|| {
                         Error::manifest(
-                            MANIFEST,
+                            Path::new(MANIFEST),
                             format!(
                                 "pair `{name}` is `params-only` and needs a float `tolerance`; \
                                  the value is compared to it instead of bit-for-bit"
@@ -154,7 +156,7 @@ impl Manifest {
                     })?;
                 if !tolerance.is_finite() || tolerance < 0.0 {
                     return Err(Error::manifest(
-                        MANIFEST,
+                        Path::new(MANIFEST),
                         format!(
                             "pair `{name}` has an invalid `params-only` tolerance; it must be finite and nonnegative"
                         ),
@@ -162,7 +164,7 @@ impl Manifest {
                 }
                 if entry.get("reason").is_none() {
                     return Err(Error::manifest(
-                        MANIFEST,
+                        Path::new(MANIFEST),
                         format!(
                             "pair `{name}` is `params-only` and needs a `reason` recorded in the \
                              manifest, because a weakened gate that does not say why reads as \
@@ -174,7 +176,7 @@ impl Manifest {
             }
             other => {
                 return Err(Error::manifest(
-                    MANIFEST,
+                    Path::new(MANIFEST),
                     format!(
                         "pair `{name}`: unknown `compare` value `{other}`; expected \
                          `parity-block` or `params-only`"
@@ -187,14 +189,17 @@ impl Manifest {
             None => Vec::new(),
             Some(item) => {
                 let array = item.as_array().ok_or_else(|| {
-                    Error::manifest(MANIFEST, format!("pair `{name}`: `args` must be an array"))
+                    Error::manifest(
+                        Path::new(MANIFEST),
+                        format!("pair `{name}`: `args` must be an array"),
+                    )
                 })?;
                 array
                     .iter()
                     .map(|value| {
                         value.as_str().map(str::to_owned).ok_or_else(|| {
                             Error::manifest(
-                                MANIFEST,
+                                Path::new(MANIFEST),
                                 format!("pair `{name}`: every `args` element must be a string"),
                             )
                         })
@@ -221,7 +226,7 @@ impl Manifest {
             (None, Some(item)) => (Arm::Python, item),
             (Some(_), Some(_)) => {
                 return Err(Error::manifest(
-                    MANIFEST,
+                    Path::new(MANIFEST),
                     "an `unpaired` entry names one arm, not both; a file that exists in both \
                      languages is a `pair`"
                         .to_owned(),
@@ -229,7 +234,7 @@ impl Manifest {
             }
             (None, None) => {
                 return Err(Error::manifest(
-                    MANIFEST,
+                    Path::new(MANIFEST),
                     "an `unpaired` entry needs a `rust` or a `python` key".to_owned(),
                 ));
             }
@@ -237,7 +242,7 @@ impl Manifest {
         let file = string_value(item, "unpaired arm", "unpaired")?;
         if entry.get("reason").is_none() {
             return Err(Error::manifest(
-                MANIFEST,
+                Path::new(MANIFEST),
                 format!(
                     "unpaired `{file}` needs a `reason`; silent exclusion is forbidden (a gate \
                      that cannot go red is a gate nobody reads)"
@@ -266,7 +271,7 @@ fn array_of_tables<'doc>(
         .map(|array| array.iter().collect())
         .ok_or_else(|| {
             Error::manifest(
-                MANIFEST,
+                Path::new(MANIFEST),
                 format!("`{key}` must be an array of tables, written `[[{key}]]`"),
             )
         })
@@ -275,16 +280,22 @@ fn array_of_tables<'doc>(
 /// Reads a required string field.
 fn required_string(entry: &toml_edit::Table, key: &str, context: &str) -> Result<String> {
     let item = entry.get(key).ok_or_else(|| {
-        Error::manifest(MANIFEST, format!("{context}: missing required key `{key}`"))
+        Error::manifest(
+            Path::new(MANIFEST),
+            format!("{context}: missing required key `{key}`"),
+        )
     })?;
     string_value(item, key, context)
 }
 
 /// Reads a string field's value.
 fn string_value(item: &toml_edit::Item, key: &str, context: &str) -> Result<String> {
-    item.as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| Error::manifest(MANIFEST, format!("{context}: `{key}` must be a string")))
+    item.as_str().map(str::to_owned).ok_or_else(|| {
+        Error::manifest(
+            Path::new(MANIFEST),
+            format!("{context}: `{key}` must be a string"),
+        )
+    })
 }
 
 /// Fails when a paired Rust arm computes with a fused multiply-add.
@@ -302,15 +313,15 @@ fn string_value(item: &toml_edit::Item, key: &str, context: &str) -> Result<Stri
 /// fused form is avoided.
 fn forbid_fused_multiply_add(root: &Path, pair: &Pair) -> Result<()> {
     let relative = format!("{RUST_DIR}/{}.rs", pair.rust);
-    let source =
-        fs::read_to_string(root.join(&relative)).map_err(|source| Error::io(&relative, source))?;
+    let source = fs::read_to_string(root.join(&relative))
+        .map_err(|source| Error::io(Path::new(&relative), source))?;
     for (number, line) in source.lines().enumerate() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("//") || !trimmed.contains("mul_add") {
             continue;
         }
         return Err(Error::manifest(
-            MANIFEST,
+            Path::new(MANIFEST),
             format!(
                 "pair `{name}`: {relative}:{} computes with a fused multiply-add. A parity \
                  objective must be spelled identically in both arms, and Python before 3.13 has \
@@ -331,7 +342,7 @@ fn require_file(root: &Path, relative: &str, context: &str) -> Result<()> {
         Ok(())
     } else {
         Err(Error::manifest(
-            MANIFEST,
+            Path::new(MANIFEST),
             format!("{context} names `{relative}`, which does not exist"),
         ))
     }
@@ -372,13 +383,13 @@ fn sources(
     extension: &str,
     into: &mut Vec<String>,
 ) -> Result<()> {
-    let entries = fs::read_dir(path).map_err(|source| Error::io(origin, source))?;
+    let entries = fs::read_dir(path).map_err(|source| Error::io(Path::new(origin), source))?;
     for entry in entries {
-        let entry = entry.map_err(|source| Error::io(origin, source))?;
+        let entry = entry.map_err(|source| Error::io(Path::new(origin), source))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let kind = entry
             .file_type()
-            .map_err(|source| Error::io(origin, source))?;
+            .map_err(|source| Error::io(Path::new(origin), source))?;
         if kind.is_dir() {
             if !NOT_EXAMPLES.contains(&name.as_str()) {
                 sources(
@@ -419,7 +430,7 @@ fn unclaimed(
     }
     found.sort();
     Err(Error::manifest(
-        MANIFEST,
+        Path::new(MANIFEST),
         format!(
             "{directory}/{} appears in no `pair` and no `unpaired` entry. Add one: a pair if the \
              other language has the same example, an `unpaired` entry with a `reason` if it is \
@@ -437,13 +448,14 @@ mod tests {
     use crate::{error, generated_doc};
     use std::collections::BTreeSet;
     use std::fs;
+    use toml_edit::DocumentMut;
 
     fn pair_with_tolerance(tolerance: &str) -> error::Result<super::Pair> {
         let source = format!(
             "[[pair]]\nname = \"test\"\nrust = \"test\"\npython = \"test.py\"\
              \ncompare = \"params-only\"\ntolerance = {tolerance}\nreason = \"test\"\n"
         );
-        let document: toml_edit::DocumentMut = source.parse().unwrap();
+        let document: DocumentMut = source.parse().unwrap();
         let entry = document["pair"]
             .as_array_of_tables()
             .unwrap()

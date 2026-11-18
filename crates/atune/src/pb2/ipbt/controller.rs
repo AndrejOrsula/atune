@@ -1,6 +1,7 @@
 use super::proposal::ProposalModel;
 use crate::gp::linalg::Cholesky;
 use crate::gp::{self, HALF_LN_2PI, linalg};
+use crate::pb2::Feasibility;
 use atune_core::error::{Error, Result};
 use atune_core::seed;
 use atune_core::seed::Stream;
@@ -10,7 +11,8 @@ use atune_core::study::Direction;
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
-use std::{cmp, fmt, result};
+use std::fmt::Display;
+use std::{cmp, result};
 
 /// Active fixed slots and their next training interval.
 #[non_exhaustive]
@@ -182,13 +184,23 @@ pub struct Ipbt {
     state: State,
 }
 
+/// The payload as [`Ipbt::snapshot`] encodes it: [`Snapshot`]'s fields in the
+/// same order, borrowed so a checkpoint does not deep-copy the population.
+/// Both serialize to the same bytes.
+#[derive(Debug, Serialize)]
+struct SnapshotView<'state> {
+    config: &'state Config,
+    state: &'state State,
+}
+
+/// The [`StateBlob`] payload of an [`Ipbt`], as decoded.
 #[derive(Debug, Serialize, Deserialize)]
 struct Snapshot {
     config: Config,
     state: State,
 }
 
-fn invalid(detail: impl fmt::Display) -> Error {
+fn invalid(detail: impl Display) -> Error {
     Error::InvalidSpace(format!("ipbt: {detail}"))
 }
 
@@ -296,9 +308,9 @@ impl Ipbt {
     /// # Errors
     /// Returns `Error::InvalidSpace` for inactive/unknown slots, duplicate
     /// reports, or a missing required start evaluation.
-    pub fn report(&mut self, slot: usize, fitness: f64, feasible: bool) -> Result<()> {
+    pub fn report(&mut self, slot: usize, fitness: f64, feasibility: Feasibility) -> Result<()> {
         let evaluate_start = self.state.evaluate_start;
-        let value = (feasible && fitness.is_finite())
+        let value = (feasibility == Feasibility::Feasible && fitness.is_finite())
             .then(|| super::super::scheduler::oriented(fitness, self.config.direction));
         let member = self.reportable(slot)?;
         if member.final_report.is_some() {
@@ -918,9 +930,9 @@ impl Ipbt {
         StateBlob::encode(
             "atune.ipbt",
             1,
-            &Snapshot {
-                config: self.config.clone(),
-                state: self.state.clone(),
+            &SnapshotView {
+                config: &self.config,
+                state: &self.state,
             },
         )
     }
@@ -1360,7 +1372,7 @@ fn improvement_means(values: &[f64]) -> Option<(f64, f64)> {
                 let mean = inverse_y.iter().sum::<f64>() / inverse_one.iter().sum::<f64>();
                 let residual: Vec<f64> = values.iter().map(|v| v - mean).collect();
                 let alpha = chol.solve(&residual);
-                let quad = residual.iter().zip(&alpha).map(|(a, b)| a * b).sum::<f64>();
+                let quad: f64 = residual.iter().zip(&alpha).map(|(a, b)| a * b).sum();
                 let lml =
                     -0.5 * quad - 0.5 * chol.log_det() - linalg::count_as_f64(n) * HALF_LN_2PI;
                 if lml > best_lml {

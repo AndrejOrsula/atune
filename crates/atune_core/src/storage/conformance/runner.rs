@@ -86,7 +86,7 @@ pub fn check_absurd_inputs_do_not_panic(new_storage: &dyn Fn() -> Box<dyn Storag
                 StateBlob::new("k", u32::MAX, serde_json::json!(null)),
             ),
         );
-        let got = support::expect_ok(CHECK, "get_state must succeed", storage.get_state(scope));
+        let got = support::expect_ok(CHECK, "get_state must succeed", storage.get_state(&scope));
         support::expect_true(
             CHECK,
             "an extreme scope name is still a distinct, readable key",

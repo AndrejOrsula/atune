@@ -3,8 +3,7 @@
 //! Unit tests for CLI parsing, cell collection, and statistics.
 
 use crate::cell::Cell;
-use crate::run::collect_results;
-use crate::{cli, stats};
+use crate::{cli, run, stats};
 use atune_bench::nsga2_bench::MoSearcher;
 use std::sync::Mutex;
 use std::thread;
@@ -22,7 +21,7 @@ fn poisoned_cell_collector_returns_an_error() {
     });
     assert!(joined.is_err(), "the scoped worker panic is observed");
     assert_eq!(
-        collect_results(results).expect_err("poison must fail collection"),
+        run::collect_results(results).expect_err("poison must fail collection"),
         "cell result slots mutex poisoned while collecting results"
     );
 }

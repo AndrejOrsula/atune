@@ -15,7 +15,7 @@ use super::{ResourceUnit, StudyView};
 use crate::id::{TrialId, TrialNumber};
 use crate::scheduler::RestartMode;
 use crate::seed_protocol::ReplicateFan;
-use crate::trial::{FrozenTrial, TrialState};
+use crate::trial::{FrozenTrial, Intermediate, TrialState};
 use std::collections::BTreeMap;
 
 /// A study's resource ledger ([`Study::resource_ledger`](crate::study::Study::resource_ledger)).
@@ -107,7 +107,11 @@ pub(in crate::study) fn trained(trial: &FrozenTrial, base: u64) -> u64 {
 }
 
 fn highest_step(trial: &FrozenTrial) -> Option<u64> {
-    trial.intermediates.iter().map(|(step, _)| *step).max()
+    trial
+        .intermediates
+        .iter()
+        .map(|Intermediate { step, .. }| *step)
+        .max()
 }
 
 /// The step training age counts from: the fork step of the most recent
@@ -196,7 +200,7 @@ mod tests {
     use crate::study::estimate::{EstimateRecord, EstimateSource, Evaluation, TrialEstimates};
     use crate::study::lineage::{ForkOrigin, Restart};
     use crate::study::{Direction, ResourceUnit, StudyView, handle};
-    use crate::trial::{FrozenTrial, TrialState};
+    use crate::trial::{FrozenTrial, Intermediate, TrialState};
     use std::collections::BTreeMap;
 
     const fn id(number: u64) -> TrialId {
@@ -213,7 +217,13 @@ mod tests {
             let mut trial =
                 FrozenTrial::new(id(number), TrialNumber::new(number), StudyId::new(1), 0);
             trial.state = state;
-            trial.intermediates = steps.iter().map(|step| (*step, vec![1.0])).collect();
+            trial.intermediates = steps
+                .iter()
+                .map(|step| Intermediate {
+                    step: *step,
+                    values: vec![1.0],
+                })
+                .collect();
             view.upsert(trial);
         };
         add(0, TrialState::Complete, &[4, 8, 16]);

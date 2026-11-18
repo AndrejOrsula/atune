@@ -45,10 +45,13 @@ use atune::remote;
 use atune::storage::RemoteStorage;
 use atune_core::id::{StudyId, TrialId};
 use atune_core::space::{Assignment, Distribution, ParamValue};
-use atune_core::storage::{Cursor, MemStorage, Storage};
+use atune_core::storage::{Cursor, MemStorage, ParamWrite, Storage};
 use atune_core::study::{Direction, StudyConfig};
-use atune_core::trial::{FrozenTrial, TrialState};
-use proptest::prelude::*;
+use atune_core::trial::{FrozenTrial, Intermediate, TrialState};
+use proptest::prelude::{
+    Just, ProptestConfig, Strategy, TestCaseError, any, prop, prop_assert, prop_assert_eq,
+    prop_oneof, proptest,
+};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -443,12 +446,12 @@ fn wire_floats() -> impl Strategy<Value = f64> {
 }
 
 /// A parameter value inside a distribution the client will accept.
-fn wire_param(raw: u8) -> (String, Distribution, ParamValue) {
-    (
-        "lr".to_owned(),
-        Distribution::try_new_with_float(0.0, 1.0).unwrap(),
-        ParamValue::F64(f64::from(raw) / 255.0),
-    )
+fn wire_param(raw: u8) -> ParamWrite {
+    ParamWrite {
+        name: "lr".to_owned(),
+        distribution: Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+        value: ParamValue::F64(f64::from(raw) / 255.0),
+    }
 }
 
 // =========================================================================
@@ -569,8 +572,8 @@ proptest! {
         if wrote_params.is_ok() {
             let actual = backend.get_trial(trial)?;
             prop_assert_eq!(
-                format!("{:?}", actual.params.get(&entry.0)),
-                format!("{:?}", Some(&entry.2)),
+                format!("{:?}", actual.params.get(&entry.name)),
+                format!("{:?}", Some(&entry.value)),
                 "the client claimed a parameter write the backend does not show"
             );
         }
@@ -578,7 +581,13 @@ proptest! {
             let actual = backend.get_trial(trial)?;
             prop_assert_eq!(
                 format!("{:?}", actual.intermediates),
-                format!("{:?}", vec![(1_u64, vec![intermediate])]),
+                format!(
+                    "{:?}",
+                    vec![Intermediate {
+                        step: 1,
+                        values: vec![intermediate]
+                    }]
+                ),
                 "the client claimed a report the backend does not show"
             );
         }
@@ -608,8 +617,8 @@ proptest! {
                 "get_trial returned a trial that is not the backend's"
             );
         }
-        if let Ok((deltas, _)) = synced {
-            for delta in deltas {
+        if let Ok(page) = synced {
+            for delta in page.deltas {
                 let actual = backend.get_trial(delta.trial.id)?;
                 prop_assert_eq!(
                     canon(&delta.trial),
@@ -675,17 +684,22 @@ proptest! {
             "objective values must survive the wire bit for bit"
         );
         prop_assert_eq!(
-            format!("{:?}", observed.params.get(&entry.0)),
-            format!("{:?}", Some(&entry.2)),
+            format!("{:?}", observed.params.get(&entry.name)),
+            format!("{:?}", Some(&entry.value)),
             "a parameter must survive the wire bit for bit"
         );
 
         // The same must hold through the delta feed, which is a different
         // encoding path (a paged `SyncPage`, not a point read).
-        let (deltas, _) = client.sync(study, Cursor::BEGIN)?;
-        prop_assert_eq!(deltas.len(), 1, "one trial was created, one delta must come back");
+        let page = client.sync(study, Cursor::BEGIN)?;
+        let [delta] = page.deltas.as_slice() else {
+            return Err(TestCaseError::fail(format!(
+                "one trial was created, one delta must come back (got {})",
+                page.deltas.len()
+            )));
+        };
         prop_assert_eq!(
-            canon(&deltas[0].trial),
+            canon(&delta.trial),
             canon(&actual),
             "the delta feed must carry the same trial the point read does"
         );
@@ -765,7 +779,7 @@ fn the_byte_flip_carve_out_is_still_load_bearing() {
     let reparsed: Assignment =
         serde_json::from_str(&corrupted).expect("the corrupted frame still parses as valid JSON");
     let value = reparsed
-        .get(&entry.0)
+        .get(&entry.name)
         .and_then(ParamValue::as_f64)
         .expect("and still carries a parameter of the right shape");
     assert!(
@@ -775,7 +789,10 @@ fn the_byte_flip_carve_out_is_still_load_bearing() {
     );
     assert_ne!(
         value,
-        entry.2.as_f64().expect("the fixture parameter is a float"),
+        entry
+            .value
+            .as_f64()
+            .expect("the fixture parameter is a float"),
         "the carve-out is still needed: a flipped digit reaches the caller as a different, \
          plausible value. If this line ever fails, the wire has gained an integrity check \
          and `PAYLOAD_INTEGRITY_IS_THE_TRANSPORTS` should be deleted along with the \
@@ -850,7 +867,7 @@ fn a_surplus_response_frame_must_not_make_a_later_call_return_another_calls_ok()
         "the offset must be named as such, not reported as some other failure: {offset_error}"
     );
     assert!(
-        stored.as_deref().is_none_or(<[(u64, Vec<f64>)]>::is_empty),
+        stored.as_deref().is_none_or(<[Intermediate]>::is_empty),
         "the finished trial must never hold an intermediate value, got {stored:?}"
     );
     reported.as_ref().expect_err(

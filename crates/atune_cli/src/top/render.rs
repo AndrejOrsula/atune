@@ -215,17 +215,23 @@ fn render_history(buf: &mut Buffer, area: Rect, summary: &StudySummary) {
     }
 }
 
+/// How many rows an optional capped list panel takes: `0` when empty, else
+/// `count.min(cap)` item lines plus one title row.
+fn height_for_items(count: usize, cap: usize) -> u16 {
+    if count == 0 {
+        0
+    } else {
+        let lines = count.min(cap);
+        u16::try_from(lines).unwrap_or(u16::MAX).saturating_add(1)
+    }
+}
+
 /// The recent-trials table: a column header and the tail of the trial list, as
 /// many rows as fit.
 /// How many rows the growth panel takes: none at all for a closed study, else
 /// the newest [`MAX_GROWTH_LINES`] movement lines plus the panel title.
 pub(super) fn growth_height(summary: &StudySummary) -> u16 {
-    if summary.growth.is_empty() {
-        0
-    } else {
-        let lines = summary.growth.len().min(MAX_GROWTH_LINES);
-        u16::try_from(lines).unwrap_or(u16::MAX).saturating_add(1)
-    }
+    height_for_items(summary.growth.len(), MAX_GROWTH_LINES)
 }
 
 /// The bound-movement record: one line per
@@ -252,12 +258,7 @@ fn render_growth(buf: &mut Buffer, area: Rect, summary: &StudySummary) {
 const MAX_PENDING_LINES: usize = 4;
 
 fn pending_height(summary: &StudySummary) -> u16 {
-    if summary.pending_finalizations.is_empty() {
-        0
-    } else {
-        let lines = summary.pending_finalizations.len().min(MAX_PENDING_LINES);
-        u16::try_from(lines).unwrap_or(u16::MAX).saturating_add(1)
-    }
+    height_for_items(summary.pending_finalizations.len(), MAX_PENDING_LINES)
 }
 
 /// Renders pending terminal finalizations as data. This panel never advances

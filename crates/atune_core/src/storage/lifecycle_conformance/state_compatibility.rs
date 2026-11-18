@@ -75,7 +75,7 @@ fn pause_with_hostile_state(
     let before_cursor = storage
         .sync(study, Cursor::BEGIN)
         .expect("pause baseline cursor")
-        .1;
+        .cursor;
     let hostile = hostile_state(slot, mismatch);
     let request = match slot {
         StateSlot::Sampler => FencedMutationRequest::new(
@@ -107,14 +107,14 @@ fn pause_with_hostile_state(
     );
     assert_eq!(
         storage
-            .get_state(Scope::Sampler(study))
+            .get_state(&Scope::Sampler(study))
             .expect("pause sampler"),
         Some(sampler),
         "rejected pause preserves sampler state"
     );
     assert_eq!(
         storage
-            .get_state(Scope::Scheduler(study))
+            .get_state(&Scope::Scheduler(study))
             .expect("pause scheduler"),
         Some(scheduler),
         "rejected pause preserves scheduler state"
@@ -123,7 +123,7 @@ fn pause_with_hostile_state(
         storage
             .sync(study, before_cursor)
             .expect("pause rejected cursor")
-            .1,
+            .cursor,
         before_cursor,
         "rejected pause emits no cursor delta"
     );
@@ -232,14 +232,14 @@ fn pause_with_malformed_state(new_storage: &dyn Fn() -> Box<dyn Storage>, slot: 
         StateSlot::Sampler => {
             assert_eq!(
                 storage
-                    .get_state(Scope::Sampler(study))
+                    .get_state(&Scope::Sampler(study))
                     .expect("malformed pause sampler"),
                 Some(malformed.clone()),
                 "pause stores opaque sampler state"
             );
             assert_eq!(
                 storage
-                    .get_state(Scope::Scheduler(study))
+                    .get_state(&Scope::Scheduler(study))
                     .expect("malformed pause scheduler"),
                 Some(scheduler),
                 "sampler pause preserves scheduler state"
@@ -248,14 +248,14 @@ fn pause_with_malformed_state(new_storage: &dyn Fn() -> Box<dyn Storage>, slot: 
         StateSlot::Scheduler => {
             assert_eq!(
                 storage
-                    .get_state(Scope::Sampler(study))
+                    .get_state(&Scope::Sampler(study))
                     .expect("malformed pause sampler"),
                 Some(sampler),
                 "scheduler pause preserves sampler state"
             );
             assert_eq!(
                 storage
-                    .get_state(Scope::Scheduler(study))
+                    .get_state(&Scope::Scheduler(study))
                     .expect("malformed pause scheduler"),
                 Some(malformed.clone()),
                 "pause stores opaque scheduler state"
@@ -330,7 +330,7 @@ fn assert_hostile_outbox_preserved(
     let before_cursor = storage
         .sync(study, Cursor::BEGIN)
         .expect("outbox baseline cursor")
-        .1;
+        .cursor;
     let request = match slot {
         StateSlot::Sampler => OutboxAdvanceRequest::new(key, phase).with_sampler_state(hostile),
         StateSlot::Scheduler => OutboxAdvanceRequest::new(key, phase).with_scheduler_state(hostile),
@@ -357,14 +357,14 @@ fn assert_hostile_outbox_preserved(
     );
     assert_eq!(
         storage
-            .get_state(Scope::Sampler(study))
+            .get_state(&Scope::Sampler(study))
             .expect("outbox sampler"),
         Some(sampler),
         "rejected outbox advance preserves sampler state"
     );
     assert_eq!(
         storage
-            .get_state(Scope::Scheduler(study))
+            .get_state(&Scope::Scheduler(study))
             .expect("outbox scheduler"),
         Some(scheduler),
         "rejected outbox advance preserves scheduler state"
@@ -373,7 +373,7 @@ fn assert_hostile_outbox_preserved(
         storage
             .sync(study, before_cursor)
             .expect("outbox rejected cursor")
-            .1,
+            .cursor,
         before_cursor,
         "rejected outbox advance emits no cursor delta"
     );
@@ -526,14 +526,14 @@ fn assert_outbox_wrote_slot(
         StateSlot::Sampler => {
             assert_eq!(
                 storage
-                    .get_state(Scope::Sampler(study))
+                    .get_state(&Scope::Sampler(study))
                     .expect("malformed outbox sampler"),
                 Some(malformed.clone()),
                 "outbox writes opaque sampler state"
             );
             assert_eq!(
                 storage
-                    .get_state(Scope::Scheduler(study))
+                    .get_state(&Scope::Scheduler(study))
                     .expect("malformed outbox scheduler"),
                 Some(scheduler.clone()),
                 "sampler state write preserves scheduler state"
@@ -542,14 +542,14 @@ fn assert_outbox_wrote_slot(
         StateSlot::Scheduler => {
             assert_eq!(
                 storage
-                    .get_state(Scope::Sampler(study))
+                    .get_state(&Scope::Sampler(study))
                     .expect("malformed outbox sampler"),
                 Some(sampler.clone()),
                 "scheduler state write preserves sampler state"
             );
             assert_eq!(
                 storage
-                    .get_state(Scope::Scheduler(study))
+                    .get_state(&Scope::Scheduler(study))
                     .expect("malformed outbox scheduler"),
                 Some(malformed.clone()),
                 "outbox writes opaque scheduler state"
@@ -593,7 +593,7 @@ fn check_claim_state_contract(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     let before_cursor = storage
         .sync(study, Cursor::BEGIN)
         .expect("claim baseline cursor")
-        .1;
+        .cursor;
     let incompatible_claim = support::lifecycle(&*storage).claim(
         ClaimRequest::new(ClaimTarget::Reservation(reservation), WorkerId::new(1), 1).with_state(
             scope.clone(),
@@ -612,7 +612,7 @@ fn check_claim_state_contract(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         "incompatible claim preserves the trial"
     );
     assert_eq!(
-        storage.get_state(scope.clone()).expect("claim state"),
+        storage.get_state(&scope).expect("claim state"),
         Some(baseline),
         "incompatible claim preserves checkpoint state"
     );
@@ -620,7 +620,7 @@ fn check_claim_state_contract(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         storage
             .sync(study, before_cursor)
             .expect("claim rejected cursor")
-            .1,
+            .cursor,
         before_cursor,
         "incompatible claim emits no cursor delta"
     );
@@ -641,7 +641,7 @@ fn check_claim_state_contract(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         "claim token identifies the reserved trial"
     );
     assert_eq!(
-        storage.get_state(scope).expect("malformed claim state"),
+        storage.get_state(&scope).expect("malformed claim state"),
         Some(malformed),
         "claim stores opaque checkpoint state"
     );
@@ -679,7 +679,7 @@ fn intent_with_hostile_state(new_storage: &dyn Fn() -> Box<dyn Storage>, stale: 
     let cursor = storage
         .sync(study, Cursor::BEGIN)
         .expect("intent baseline cursor")
-        .1;
+        .cursor;
     let result = if stale {
         let observation = support::lifecycle(&*storage)
             .observe(trial)
@@ -706,14 +706,14 @@ fn intent_with_hostile_state(new_storage: &dyn Fn() -> Box<dyn Storage>, stale: 
     );
     assert_eq!(
         storage
-            .get_state(Scope::Sampler(study))
+            .get_state(&Scope::Sampler(study))
             .expect("intent sampler"),
         Some(sampler),
         "rejected finalization preserves sampler state"
     );
     assert_eq!(
         storage
-            .get_state(Scope::Scheduler(study))
+            .get_state(&Scope::Scheduler(study))
             .expect("intent scheduler"),
         Some(scheduler),
         "rejected finalization preserves scheduler state"
@@ -722,7 +722,7 @@ fn intent_with_hostile_state(new_storage: &dyn Fn() -> Box<dyn Storage>, stale: 
         storage
             .sync(study, cursor)
             .expect("intent rejected cursor")
-            .1,
+            .cursor,
         cursor,
         "rejected finalization emits no cursor delta"
     );
@@ -776,7 +776,7 @@ fn check_finalized_state_compatibility(new_storage: &dyn Fn() -> Box<dyn Storage
         "finalized state rejects a mismatched header"
     );
     assert_eq!(
-        storage.get_state(scope).expect("finalized state"),
+        storage.get_state(&scope).expect("finalized state"),
         Some(baseline),
         "rejected finalized-state write preserves baseline"
     );
@@ -810,7 +810,7 @@ fn check_replacement_compatibility(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     let before_cursor = storage
         .sync(study, Cursor::BEGIN)
         .expect("replacement cursor")
-        .1;
+        .cursor;
     assert!(
         matches!(
             support::lifecycle(&*storage).create_replacement(effect.key(key)),
@@ -820,7 +820,7 @@ fn check_replacement_compatibility(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     );
     assert_eq!(
         storage
-            .get_state(replacement_scope)
+            .get_state(&replacement_scope)
             .expect("replacement state"),
         Some(replacement_baseline),
         "rejected replacement preserves existing state"
@@ -829,7 +829,7 @@ fn check_replacement_compatibility(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         storage
             .sync(study, before_cursor)
             .expect("replacement rejected cursor")
-            .1,
+            .cursor,
         before_cursor,
         "rejected replacement emits no cursor delta"
     );

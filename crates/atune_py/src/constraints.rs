@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use pyo3::prelude::*;
+use pyo3::prelude::{Bound, PyAny, PyAnyMethods, PyDictMethods, PyResult};
 use pyo3::types::PyDict;
 
 use crate::errors::{self, AtuneError};
-use atune_facade::constraint_order;
+use atune_facade::{Study, constraint_order};
 use pyo3::exceptions::PyValueError;
 use pyo3::types::PyFloat;
 
@@ -58,7 +58,7 @@ pub(crate) fn from_dict(values: Option<&Bound<'_, PyDict>>) -> PyResult<BTreeMap
 /// Validates a declaration against the persistent study schema. A pre-existing
 /// Rust/imported positional vector has decimal index keys until named metadata
 /// exists. Calls run under the GIL; initialize once before independent writers.
-pub(crate) fn validate_keys(study: &atune_facade::Study, keys: &[String]) -> PyResult<()> {
+pub(crate) fn validate_keys(study: &Study, keys: &[String]) -> PyResult<()> {
     if keys.is_empty() {
         return Ok(());
     }
@@ -91,7 +91,7 @@ pub(crate) fn validate_keys(study: &atune_facade::Study, keys: &[String]) -> PyR
 }
 
 /// Freezes the initial schema through the existing study metadata setter.
-pub(crate) fn remember_keys(study: &atune_facade::Study, keys: &[String]) -> PyResult<()> {
+pub(crate) fn remember_keys(study: &Study, keys: &[String]) -> PyResult<()> {
     if !keys.is_empty()
         && !study
             .user_attrs()

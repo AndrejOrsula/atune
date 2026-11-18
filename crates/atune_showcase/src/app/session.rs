@@ -1,7 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
 use atune_gui::StudyObservation;
-use egui::{Color32, Rect, Sense, TextureHandle, pos2, vec2};
+use egui::{Color32, Rect, Sense, TextureHandle, Theme};
 
 use super::ModelKey;
 use crate::belief::{Belief, ModelMap, Prediction};
@@ -13,6 +13,7 @@ use crate::landscape::{BrushKind, BrushSize, Landscape};
 use crate::model_job::ModelService;
 use crate::problem::Problem;
 use core::fmt;
+use core::fmt::{Debug, Formatter};
 
 /// How quickly a running study advances.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -176,7 +177,10 @@ pub struct Painted {
 pub(in crate::app) struct FunctionMap {
     pub(in crate::app) problem: Problem,
     pub(in crate::app) texture: TextureHandle,
-    pub(in crate::app) shaded: Shaded,
+    /// The lowest raw value sampled.
+    pub(in crate::app) min_value: f64,
+    /// The highest raw value sampled.
+    pub(in crate::app) max_value: f64,
     pub(in crate::app) range: (f64, f64),
     pub(in crate::app) contours: Vec<[[f64; 2]; 2]>,
 }
@@ -273,8 +277,8 @@ pub struct Session {
     pub(in crate::app) painted: Painted,
 }
 
-impl fmt::Debug for Session {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for Session {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
             .field("controller", &self.controller)
             .field("pace", &self.pace)
@@ -484,7 +488,7 @@ impl Session {
         ui.allocate_rect(rect, Sense::hover());
         let learner = self.controller.config().problem.is_learner();
         let panels = layout(rect, self.view.map != ModelMap::Off, learner);
-        let palette = palette(ui.visuals().dark_mode);
+        let palette = palette(Theme::from_dark_mode(ui.visuals().dark_mode));
         self.refresh_observation();
         let mut busy = self.refresh_function_map(ui.ctx(), clock, palette);
         if panels.model.is_some() || self.model_service.is_some() {
@@ -536,8 +540,8 @@ impl Session {
 /// The texture coordinates of a whole image.
 const fn full_uv() -> Rect {
     Rect {
-        min: pos2(0.0, 0.0),
-        max: pos2(1.0, 1.0),
+        min: egui::pos2(0.0, 0.0),
+        max: egui::pos2(1.0, 1.0),
     }
 }
 
@@ -579,11 +583,11 @@ pub(in crate::app) struct Colors {
     pub(in crate::app) empty: Color32,
 }
 
-pub(in crate::app) fn palette(dark: bool) -> Colors {
+pub(in crate::app) fn palette(theme: Theme) -> Colors {
     // Text, axes, the best-so-far line and empty plots copy the demo kit v1
     // tokens (`demo-kit/tokens.css`: text, muted, border, accent,
     // surface-2); points, references and contours are data colors.
-    if dark {
+    if theme == Theme::Dark {
         Colors {
             text: Color32::from_rgb(0xd4, 0xd4, 0xd4),
             weak: Color32::from_rgb(0xb0, 0xb0, 0xb0),
@@ -613,9 +617,9 @@ pub(in crate::app) fn palette(dark: bool) -> Colors {
 /// The canvas background is `--demo-surface`, like the page's panels, and
 /// egui's own text, strokes, links and selection take the kit's text, border
 /// and accent.
-pub fn apply_kit(style: &mut egui::Style, dark: bool) {
-    let colors = palette(dark);
-    let (surface, background, accent) = if dark {
+pub fn apply_kit(style: &mut egui::Style, theme: Theme) {
+    let colors = palette(theme);
+    let (surface, background, accent) = if theme == Theme::Dark {
         (
             Color32::from_rgb(0x2f, 0x2f, 0x2f),
             Color32::from_rgb(0x1f, 0x1f, 0x1f),
@@ -698,8 +702,11 @@ pub fn layout(rect: Rect, model: bool, policy: bool) -> Panels {
     let (rect, policy) = if policy {
         let top = (rect.bottom() - POLICY_HEIGHT).max(rect.top());
         (
-            Rect::from_min_max(rect.min, pos2(rect.right(), (top - GAP).max(rect.top()))),
-            Some(Rect::from_min_max(pos2(rect.left(), top), rect.max)),
+            Rect::from_min_max(
+                rect.min,
+                egui::pos2(rect.right(), (top - GAP).max(rect.top())),
+            ),
+            Some(Rect::from_min_max(egui::pos2(rect.left(), top), rect.max)),
         )
     } else {
         (rect, None)
@@ -711,18 +718,18 @@ pub fn layout(rect: Rect, model: bool, policy: bool) -> Panels {
     let room = (rect.width() - CHART_MIN_WIDTH - GAP * maps) / maps;
     let width = full.min(room);
     if width >= 0.75 * full && width >= 200.0 && rect.height() >= CHART_MIN_HEIGHT {
-        let function = Rect::from_min_size(rect.min, vec2(width, rect.height()));
+        let function = Rect::from_min_size(rect.min, egui::vec2(width, rect.height()));
         let model = model.then(|| {
             Rect::from_min_size(
-                pos2(function.right() + GAP, rect.top()),
-                vec2(width, rect.height()),
+                egui::pos2(function.right() + GAP, rect.top()),
+                egui::vec2(width, rect.height()),
             )
         });
         let left = model.unwrap_or(function).right() + GAP;
         return Panels {
             function,
             model,
-            chart: Rect::from_min_max(pos2(left, rect.top()), rect.max),
+            chart: Rect::from_min_max(egui::pos2(left, rect.top()), rect.max),
             policy,
         };
     }
@@ -736,17 +743,17 @@ pub fn layout(rect: Rect, model: bool, policy: bool) -> Panels {
     let height = (width - extra_width + extra_height)
         .min((rect.height() - CHART_MIN_HEIGHT - GAP * rows) / rows)
         .max(0.0);
-    let function = Rect::from_min_size(rect.min, vec2(width, height));
+    let function = Rect::from_min_size(rect.min, egui::vec2(width, height));
     let model = model.then(|| {
         if side_by_side {
             Rect::from_min_size(
-                pos2(function.right() + GAP, rect.top()),
-                vec2(width, height),
+                egui::pos2(function.right() + GAP, rect.top()),
+                egui::vec2(width, height),
             )
         } else {
             Rect::from_min_size(
-                pos2(rect.left(), function.bottom() + GAP),
-                vec2(width, height),
+                egui::pos2(rect.left(), function.bottom() + GAP),
+                egui::vec2(width, height),
             )
         }
     });
@@ -754,7 +761,7 @@ pub fn layout(rect: Rect, model: bool, policy: bool) -> Panels {
     Panels {
         function,
         model,
-        chart: Rect::from_min_max(pos2(rect.left(), top.min(rect.bottom())), rect.max),
+        chart: Rect::from_min_max(egui::pos2(rect.left(), top.min(rect.bottom())), rect.max),
         policy,
     }
 }
@@ -766,11 +773,11 @@ pub(in crate::app) fn map_plot(area: Rect) -> Option<Rect> {
     let side = room.min(area.height() - TITLE_HEIGHT - MAP_BOTTOM);
     (side >= 60.0).then(|| {
         Rect::from_min_size(
-            pos2(
+            egui::pos2(
                 area.left() + MAP_LEFT + (room - side) / 2.0,
                 area.top() + TITLE_HEIGHT,
             ),
-            vec2(side, side),
+            egui::vec2(side, side),
         )
     })
 }
@@ -811,7 +818,7 @@ pub(in crate::app) fn tick(low: f64, high: f64) -> String {
 mod tests {
     use std::cell::Cell;
 
-    use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+    use egui::{Context, Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
 
     use super::{Pace, Session, View, compact, layout, tick};
     use crate::belief::ModelMap;
@@ -838,7 +845,7 @@ mod tests {
 
     fn render(s: &mut Session, size: egui::Vec2) -> usize {
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+            screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), size)),
             ..Default::default()
         };
         crate::run_headless(&Context::default(), input, |ui| {
@@ -946,7 +953,7 @@ mod tests {
     #[test]
     fn layouts_fit_the_canvas() {
         // A desktop canvas: two full-height maps and the chart in one row.
-        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1232.0, 424.0));
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1232.0, 424.0));
         let panels = layout(rect, true, false);
         let model = panels.model.unwrap();
         assert!(panels.function.right() < model.left() && model.right() < panels.chart.left());
@@ -957,7 +964,7 @@ mod tests {
         // gives its canvas that much more height, so the other panels keep
         // their size.
         let below = super::POLICY_HEIGHT + super::GAP;
-        let taller = Rect::from_min_size(rect.min, rect.size() + vec2(0.0, below));
+        let taller = Rect::from_min_size(rect.min, rect.size() + egui::vec2(0.0, below));
         let learner = layout(taller, true, true);
         let policy = learner.policy.unwrap();
         assert_eq!(
@@ -971,14 +978,14 @@ mod tests {
         let single = layout(rect, false, false);
         assert!(single.model.is_none() && single.chart.width() > 700.0);
         // A tablet: two maps side by side above the chart.
-        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(700.0, 590.0));
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(700.0, 590.0));
         let panels = layout(rect, true, false);
         let model = panels.model.unwrap();
         assert!(panels.function.right() < model.left());
         assert!(model.bottom() < panels.chart.top() && panels.chart.height() >= 200.0);
         // Phones: everything stacked, nothing outside the canvas.
         for (width, height) in [(270.0, 720.0), (340.0, 860.0)] {
-            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
+            let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, height));
             let panels = layout(rect, true, false);
             let model = panels.model.unwrap();
             assert!(panels.function.bottom() < model.top(), "{width}");
@@ -990,7 +997,7 @@ mod tests {
             assert!(super::map_plot(panels.function).is_some(), "{width}");
             // The page gives CartPole's canvas room for the policy strip,
             // so the maps keep their size.
-            let taller = Rect::from_min_size(rect.min, rect.size() + vec2(0.0, below));
+            let taller = Rect::from_min_size(rect.min, rect.size() + egui::vec2(0.0, below));
             let learner = layout(taller, true, true);
             let policy = learner.policy.unwrap();
             assert_eq!(learner.function, panels.function, "{width}");
@@ -1003,7 +1010,7 @@ mod tests {
     #[test]
     fn the_heatmap_follows_a_problem_change() {
         let mut s = session(Pace::Fast);
-        render(&mut s, vec2(1232.0, 424.0));
+        render(&mut s, egui::vec2(1232.0, 424.0));
         let shown = |s: &Session| s.function_map.as_ref().map(|map| map.problem.clone());
         assert_eq!(shown(&s), Some(Problem::Rastrigin));
         s.controller
@@ -1013,7 +1020,7 @@ mod tests {
                 SchedulerChoice::None,
             )
             .expect("valid problem reconfiguration");
-        render(&mut s, vec2(1232.0, 424.0));
+        render(&mut s, egui::vec2(1232.0, 424.0));
         assert_eq!(shown(&s), Some(Problem::Himmelblau));
     }
 
@@ -1023,7 +1030,7 @@ mod tests {
             RunConfig::new_with_demo(Problem::Ackley, SamplerChoice::GpEi, SchedulerChoice::None),
             Pace::Fast,
         );
-        let size = vec2(1232.0, 424.0);
+        let size = egui::vec2(1232.0, 424.0);
         render(&mut s, size);
         assert_eq!(s.model_points(), Some(0), "no trials, no model");
         s.controller.start();
@@ -1068,7 +1075,10 @@ mod tests {
         let mut frames = 0;
         loop {
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1232.0, 424.0))),
+                screen_rect: Some(Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1232.0, 424.0),
+                )),
                 ..Default::default()
             };
             let mut busy = false;
@@ -1096,12 +1106,12 @@ mod tests {
         fn new() -> Self {
             Self {
                 ctx: Context::default(),
-                screen: Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 480.0)),
+                screen: Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 480.0)),
                 time: 0.0,
             }
         }
 
-        fn frame(&mut self, s: &mut Session, events: Vec<Event>) {
+        fn frame(&mut self, s: &mut Session, events: Vec<Event>) -> FullOutput {
             self.time += 0.05;
             let input = RawInput {
                 screen_rect: Some(self.screen),
@@ -1111,7 +1121,7 @@ mod tests {
             };
             crate::run_headless(&self.ctx, input, |ui| {
                 s.show(ui);
-            });
+            })
         }
 
         fn button(pos: Pos2, pressed: bool) -> Event {
@@ -1194,8 +1204,8 @@ mod tests {
             kind: Some(BrushKind::Hill),
             size: BrushSize::Medium,
         };
-        let from = plot.left_center() + vec2(10.0, 0.0);
-        let to = plot.right_center() - vec2(10.0, 0.0);
+        let from = plot.left_center() + egui::vec2(10.0, 0.0);
+        let to = plot.right_center() - egui::vec2(10.0, 0.0);
         pointer.drag(&mut s, from, to);
         let added = terms(&s) - 2;
         assert!(
@@ -1234,7 +1244,7 @@ mod tests {
         let painted = *s.painted();
         let digest = s.controller.sequence_digest();
         for plot in [painted.function.unwrap(), painted.model.unwrap()] {
-            for at in [plot.center(), plot.left_top() + vec2(5.0, 5.0)] {
+            for at in [plot.center(), plot.left_top() + egui::vec2(5.0, 5.0)] {
                 pointer.frame(&mut s, vec![Event::PointerMoved(at)]);
                 pointer.frame(&mut s, vec![]);
             }
@@ -1256,6 +1266,79 @@ mod tests {
         let reading = s.function_reading(&problem, painted.function.unwrap(), at);
         assert!(reading[0].starts_with("Trial "), "{reading:?}");
         assert_eq!(s.controller.sequence_digest(), digest);
+    }
+
+    /// Every shape a frame painted, nested shape lists flattened.
+    fn painted_shapes(output: &FullOutput) -> Vec<&Shape> {
+        fn push<'a>(shape: &'a Shape, out: &mut Vec<&'a Shape>) {
+            if let Shape::Vec(shapes) = shape {
+                for shape in shapes {
+                    push(shape, out);
+                }
+            } else {
+                out.push(shape);
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            push(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// A session ten trials into a CMA-ES run, painted once.
+    fn ten_trials(pointer: &mut Pointer) -> Session {
+        let mut s = session(Pace::Fast);
+        s.controller.start();
+        for _ in 0..10 {
+            s.controller.tick();
+        }
+        pointer.frame(&mut s, vec![]);
+        s
+    }
+
+    /// The function map fades older trials, so its dots differ in opacity.
+    #[test]
+    fn the_function_map_fades_older_trials() {
+        let mut pointer = Pointer::new();
+        let mut s = ten_trials(&mut pointer);
+        let output = pointer.frame(&mut s, vec![]);
+        let plot = s.painted().function.unwrap();
+        let alphas: Vec<u8> = painted_shapes(&output)
+            .into_iter()
+            .filter_map(|shape| match shape {
+                Shape::Circle(dot)
+                    if (dot.radius - 3.0).abs() < f32::EPSILON
+                        && dot.fill.a() > 0
+                        && plot.contains(dot.center) =>
+                {
+                    Some(dot.fill.a())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(alphas.len() >= 2, "{alphas:?}");
+        assert!(alphas.iter().min() < alphas.iter().max(), "{alphas:?}");
+    }
+
+    /// Hovering the function map shows its reading as a tooltip.
+    #[test]
+    fn hovering_the_function_map_shows_its_reading() {
+        let mut pointer = Pointer::new();
+        pointer.ctx.all_styles_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let mut s = ten_trials(&mut pointer);
+        let shows_reading = |output: &FullOutput| {
+            painted_shapes(output).into_iter().any(|shape| {
+                matches!(shape, Shape::Text(text) if text.galley.text().starts_with("f(x, y) = "))
+            })
+        };
+        assert!(!shows_reading(&pointer.frame(&mut s, vec![])));
+        let at = s.painted().function.unwrap().center();
+        pointer.frame(&mut s, vec![Event::PointerMoved(at)]);
+        assert!(shows_reading(&pointer.frame(&mut s, vec![])));
     }
 
     #[test]
@@ -1325,7 +1408,7 @@ mod tests {
             now.get()
         };
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+            screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), size)),
             time: Some(time),
             ..Default::default()
         };
@@ -1344,7 +1427,7 @@ mod tests {
             RunConfig::new_with_demo(Problem::Cartpole, SamplerChoice::Tpe, SchedulerChoice::None);
         let ctx = Context::default();
         let mut s = session_of(config, Pace::Fast);
-        let size = vec2(1232.0, 424.0 + super::POLICY_HEIGHT + super::GAP);
+        let size = egui::vec2(1232.0, 424.0 + super::POLICY_HEIGHT + super::GAP);
         assert!(
             render_timed(&ctx, &mut s, size, 0.0),
             "the landscape is pending"
@@ -1379,10 +1462,14 @@ mod tests {
         let busy = render_timed(&ctx, &mut s, size, 11.0);
         assert_eq!(busy, s.landscape_progress().is_some());
 
-        for size in [vec2(700.0, 802.0), vec2(270.0, 932.0), vec2(340.0, 1072.0)] {
+        for size in [
+            egui::vec2(700.0, 802.0),
+            egui::vec2(270.0, 932.0),
+            egui::vec2(340.0, 1072.0),
+        ] {
             let _ = render_timed(&ctx, &mut s, size, 12.0);
             let painted = *s.painted();
-            let screen = Rect::from_min_size(pos2(0.0, 0.0), size);
+            let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), size);
             let policy = painted.policy.expect("the policy panel fits");
             let chart = painted.chart.expect("the chart fits");
             assert!(screen.contains_rect(policy), "{size:?}: {policy:?}");
@@ -1427,10 +1514,10 @@ mod tests {
             })
             .collect();
         for (size, config) in [
-            vec2(1232.0, 424.0),
-            vec2(700.0, 590.0),
-            vec2(270.0, 720.0),
-            vec2(340.0, 860.0),
+            egui::vec2(1232.0, 424.0),
+            egui::vec2(700.0, 590.0),
+            egui::vec2(270.0, 720.0),
+            egui::vec2(340.0, 860.0),
         ]
         .into_iter()
         .flat_map(|size| configs.clone().map(|config| (size, config)))

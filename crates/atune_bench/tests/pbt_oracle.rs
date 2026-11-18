@@ -72,7 +72,7 @@ fn pbt_discovers_a_schedule_and_beats_the_best_fixed_hyperparameter() {
 
     // The strong fixed baseline: the best of 400 log-spaced fixed learning rates,
     // each run over the whole schedule. And the ceiling a perfect schedule hits.
-    let (_, best_fixed) = problem.best_fixed(400, SEED);
+    let best_fixed = problem.best_fixed(400, SEED).total;
     let ideal = problem.ideal_schedule_total(SEED);
 
     // The problem really is schedule-dependent: the ideal schedule strictly beats
@@ -154,7 +154,7 @@ fn pbt_beats_random_search_at_matched_budget() {
 
     // Random search over schedules does beat the best *fixed* value (a lucky
     // schedule can), so this is a genuine, harder-than-fixed baseline...
-    let (_, best_fixed) = problem.best_fixed(400, SEED);
+    let best_fixed = problem.best_fixed(400, SEED).total;
     assert!(
         random > best_fixed,
         "random schedule search ({random:.2}) should clear the best fixed value ({best_fixed:.2})"
@@ -316,7 +316,7 @@ fn without_exploit_pbt_cannot_assemble_a_schedule() {
         "so no lineage deepens past a single segment"
     );
 
-    let (_, best_fixed) = problem.best_fixed(400, SEED);
+    let best_fixed = problem.best_fixed(400, SEED).total;
     assert!(
         starved.best_progress < best_fixed,
         "without exploit ({:.2}) PBT cannot even match a fixed hyperparameter ({best_fixed:.2})",
@@ -385,7 +385,7 @@ fn pbt_beats_the_best_fixed_hyperparameter_on_most_seeds() {
     let mut wins = 0_u64;
     for seed in 1..=n {
         let report = pbt_bench::run_pbt(&problem, &pbt, BUDGET, seed).unwrap();
-        let (_, best_fixed) = problem.best_fixed(400, seed);
+        let best_fixed = problem.best_fixed(400, seed).total;
         if report.best_progress > best_fixed {
             wins += 1;
         }

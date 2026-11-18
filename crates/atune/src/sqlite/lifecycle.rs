@@ -2,11 +2,7 @@
 //! planner decides over, and the reserve, claim, fenced-mutation, terminal,
 //! outbox-advance and abandon transactions that apply its plans.
 
-use super::{
-    TrialLock, bump_seq, encode, outbox, put_param, put_values, recorded_distribution, study_row,
-    touch, unsupported,
-};
-use atune_core::attrs::UserAttrs;
+use super::{TrialLock, capability, encode, outbox};
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::space::{Distribution, ParamValue};
@@ -94,7 +90,7 @@ pub(super) fn lifecycle_entry<C: Deref<Target = Connection>>(
     // the memory backend and keeps lifecycle callers from treating a missing
     // identity as a lease race.
     let _ = trial_state_row(tx, trial)?;
-    Err(unsupported(what))
+    Err(super::unsupported(what))
 }
 
 /// Loads only the state headers named by one lifecycle request.
@@ -276,7 +272,7 @@ pub(super) fn lifecycle_facts<'a, C: Deref<Target = Connection>>(
     let current = trial_state_row(tx, trial)?;
     let lifecycle = lifecycle_row(tx, trial)?;
     let managed = lifecycle.is_some();
-    let row = study_row(tx, current.study)?;
+    let row = super::study_row(tx, current.study)?;
     Ok(LifecycleFacts::new(
         LifecycleTrialFacts::new(
             trial,
@@ -453,7 +449,7 @@ pub(super) fn reserve_lifecycle_trial_tx<C: Deref<Target = Connection>>(
     attempt: u32,
     now: u64,
 ) -> Result<ReservationOutcome> {
-    let row = study_row(tx, study)?;
+    let row = super::study_row(tx, study)?;
     // All creation paths allocate contiguous numbers and advance next_number
     // in the same transaction. Trial rows are never deleted, so this existing
     // counter is also the durable cardinality (including failed reservations).
@@ -467,7 +463,7 @@ pub(super) fn reserve_lifecycle_trial_tx<C: Deref<Target = Connection>>(
     let next_number = number
         .checked_add(1)
         .ok_or_else(|| encode::overflow("trial number"))?;
-    let seq = bump_seq(tx, study, row.seq)?;
+    let seq = super::bump_seq(tx, study, row.seq)?;
     tx.execute(
         "INSERT INTO trial(study, number, state, seq, created_at_millis, retries, worker, parent)
          VALUES (?1, ?2, 'waiting', ?3, ?4, ?5, ?6, ?7)",
@@ -488,7 +484,7 @@ pub(super) fn reserve_lifecycle_trial_tx<C: Deref<Target = Connection>>(
 
     if let Some(template) = template {
         for (name, value) in &template.fixed {
-            put_param(tx, trial, name, *value, None)?;
+            super::put_param(tx, trial, name, *value, None)?;
         }
     }
     tx.execute(
@@ -514,7 +510,7 @@ where
     let mut in_batch: BTreeMap<&str, &Distribution> = BTreeMap::new();
     for (name, dist, value) in batch {
         dist.validate()?;
-        let recorded = recorded_distribution(tx, study, name)?;
+        let recorded = super::recorded_distribution(tx, study, name)?;
         let previous = recorded
             .as_ref()
             .or_else(|| in_batch.get(name.as_str()).copied());
@@ -548,7 +544,7 @@ where
     I: IntoIterator<Item = (&'a String, &'a Distribution, &'a ParamValue)>,
 {
     for (name, dist, value) in batch {
-        put_param(tx, trial, name, *value, Some(dist))?;
+        super::put_param(tx, trial, name, *value, Some(dist))?;
         tx.execute(
             "INSERT OR IGNORE INTO study_param(study, name, dist) VALUES (?1, ?2, ?3)",
             rusqlite::params![
@@ -621,24 +617,15 @@ pub(super) fn put_trial_user_attr<C: Deref<Target = Connection>>(
     key: &str,
     value: serde_json::Value,
 ) -> Result<()> {
-    let raw: String = tx
-        .query_row(
-            "SELECT user_attrs FROM trial WHERE id = ?1",
-            [encode::to_i64(trial.get())],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|err| encode::sql("reading trial user attributes", &err))?
-        .ok_or_else(|| encode::no_trial(trial))?;
-    let mut attrs: UserAttrs = encode::from_json("trial user attributes", &raw)?;
-    attrs.insert(key.to_owned(), value);
-    let encoded = encode::to_json("trial user attributes", &attrs)?;
-    tx.execute(
-        "UPDATE trial SET user_attrs = ?1 WHERE id = ?2",
-        rusqlite::params![encoded, encode::to_i64(trial.get())],
+    capability::put_user_attr_tx(
+        tx,
+        "trial",
+        encode::to_i64(trial.get()),
+        "trial",
+        key,
+        value,
+        || encode::no_trial(trial),
     )
-    .map_err(|err| encode::sql("writing trial user attributes", &err))?;
-    Ok(())
 }
 
 /// Applies one owner-fenced mutation inside the caller's transaction.
@@ -842,9 +829,9 @@ pub(super) fn fenced_mutate_tx<C: Deref<Target = Connection>>(
 
     let lock = TrialLock {
         study: current.study,
-        row: study_row(tx, current.study)?,
+        row: super::study_row(tx, current.study)?,
     };
-    touch(tx, trial, &lock)
+    super::touch(tx, trial, &lock)
 }
 
 /// Validates the terminal plan before any writes.
@@ -904,7 +891,7 @@ fn put_terminal_values<C: Deref<Target = Connection>>(
 ) -> Result<()> {
     match outcome {
         TerminalOutcome::Complete(values) | TerminalOutcome::Pruned(Some(values)) => {
-            put_values(tx, trial, values)
+            super::put_values(tx, trial, values)
         }
         TerminalOutcome::Pruned(None) | TerminalOutcome::Failed(_) => Ok(()),
     }
@@ -1024,9 +1011,9 @@ pub(super) fn terminal_with_intent_tx<C: Deref<Target = Connection>>(
     release_terminal_owner(tx, request.token)?;
     let lock = TrialLock {
         study: current.study,
-        row: study_row(tx, current.study)?,
+        row: super::study_row(tx, current.study)?,
     };
-    touch(tx, trial, &lock)?;
+    super::touch(tx, trial, &lock)?;
     outbox::insert_outbox(
         tx,
         &OutboxRecord {
@@ -1232,9 +1219,9 @@ pub(super) fn claim_tx<C: Deref<Target = Connection>>(
     }
     let lock = TrialLock {
         study: current.study,
-        row: study_row(tx, current.study)?,
+        row: super::study_row(tx, current.study)?,
     };
-    touch(tx, trial, &lock)?;
+    super::touch(tx, trial, &lock)?;
 
     Ok(TrialOwnerToken::new(trial, request.worker, next_epoch))
 }
@@ -1273,8 +1260,8 @@ pub(super) fn abandon_tx<C: Deref<Target = Connection>>(
     }
     let lock = TrialLock {
         study: current.study,
-        row: study_row(tx, current.study)?,
+        row: super::study_row(tx, current.study)?,
     };
-    touch(tx, trial, &lock)?;
+    super::touch(tx, trial, &lock)?;
     Ok(true)
 }

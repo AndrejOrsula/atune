@@ -42,8 +42,8 @@ use crate::storage::finalization::{
 use crate::storage::lifecycle::{
     AbandonRequest, ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutation,
     FencedMutationRequest, LeaseObservation, LifecycleEffectTarget, LifecycleFacts, LifecyclePlan,
-    LifecycleRequest, LifecycleTrialFacts, RenewRequest, ReservationOutcome, TerminalOutcome,
-    TerminalRequest, TrialOwnerToken, TrialReservation,
+    LifecycleRequest, LifecycleTrialFacts, ParamWrite, RenewRequest, ReservationOutcome,
+    TerminalOutcome, TerminalRequest, TrialOwnerToken, TrialReservation,
 };
 use crate::storage::outbox_page::BorrowedOutboxRecord;
 use crate::storage::{

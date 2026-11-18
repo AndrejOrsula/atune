@@ -22,7 +22,7 @@
 //! TPE's acquisition is a **ratio** `l(x) / g(x)` of densities built from the
 //! same functions, and the quality oracle (`tpe::tests`) measures the end
 //! result empirically rather than trusting the constants.
-use crate::special::ln_norm_cdf;
+use crate::special;
 pub(crate) use crate::special::{ln_norm_pdf, norm_cdf, norm_ppf};
 
 /// `ln(Φ(b) − Φ(a))`: the log standard-normal mass of `[a, b]`.
@@ -65,11 +65,11 @@ pub(crate) fn log_gauss_mass(a: f64, b: f64) -> f64 {
         return half.ln() + log_sum_exp(terms);
     }
     if b <= 0.0 {
-        log_diff(ln_norm_cdf(b), ln_norm_cdf(a))
+        log_diff(special::ln_norm_cdf(b), special::ln_norm_cdf(a))
     } else if a >= 0.0 {
-        log_diff(ln_norm_cdf(-a), ln_norm_cdf(-b))
+        log_diff(special::ln_norm_cdf(-a), special::ln_norm_cdf(-b))
     } else {
-        (-ln_norm_cdf(a).exp() - ln_norm_cdf(-b).exp()).ln_1p()
+        (-special::ln_norm_cdf(a).exp() - special::ln_norm_cdf(-b).exp()).ln_1p()
     }
 }
 
@@ -102,7 +102,8 @@ pub(crate) fn log_sum_exp(terms: impl Iterator<Item = f64> + Clone) -> f64 {
     reason = "tests compare exact limits such as 0 and -inf"
 )]
 mod tests {
-    use super::{ln_norm_cdf, ln_norm_pdf, log_gauss_mass, log_sum_exp, norm_cdf};
+    use super::{ln_norm_pdf, log_gauss_mass, log_sum_exp, norm_cdf};
+    use crate::special;
     use core::iter;
 
     /// The interval mass agrees with the CDF difference where that is well
@@ -136,7 +137,7 @@ mod tests {
         let low = log_gauss_mass(-50.0, -45.0);
         let high = log_gauss_mass(45.0, 50.0);
         assert!(low.is_finite() && (low - high).abs() < 1e-9 * low.abs());
-        assert!((low - ln_norm_cdf(-45.0)).abs() < 1e-6 * low.abs());
+        assert!((low - special::ln_norm_cdf(-45.0)).abs() < 1e-6 * low.abs());
         // Degenerate intervals are empty.
         assert_eq!(log_gauss_mass(1.0, 1.0), f64::NEG_INFINITY);
         assert_eq!(log_gauss_mass(2.0, 1.0), f64::NEG_INFINITY);

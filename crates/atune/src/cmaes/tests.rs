@@ -24,8 +24,9 @@
 
 use super::linalg::{self, MAX_CONDITION};
 use super::{
-    Cmaes, Config, Constants, MAX_DIMENSION, MAX_POPULATION, MIN_POPULATION, STATE_KIND,
-    STATE_VERSION, Settings, box_muller, default_population_size, helpers, is_continuous,
+    Cmaes, CmaesState, Config, Constants, MAX_DIMENSION, MAX_POPULATION, MIN_POPULATION,
+    STATE_KIND, STATE_VERSION, Settings, box_muller, default_population_size, helpers,
+    is_continuous,
 };
 use crate::cmaes::state::Scored;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
@@ -180,7 +181,8 @@ fn the_learning_rates_are_the_tabulated_ones() {
         .map(|i| 3.5_f64.ln() - f64::from(i).ln())
         .collect();
     let sum: f64 = raw.iter().sum();
-    for (got, want) in c.weights.iter().zip(raw.iter().map(|w| w / sum)) {
+    let normalized = raw.iter().map(|w| w / sum);
+    for (got, want) in c.weights.iter().zip(normalized) {
         assert!((got - want).abs() < 1e-15, "{got} vs {want}");
     }
     assert!((c.weights.iter().sum::<f64>() - 1.0).abs() < 1e-15);
@@ -956,7 +958,7 @@ impl Reference {
     }
 
     /// Asserts that a live sampler state is this reference, entry by entry.
-    fn assert_matches(&self, state: &super::CmaesState, label: &str) {
+    fn assert_matches(&self, state: &CmaesState, label: &str) {
         assert_eq!(state.generation, self.generation, "{label}: generation");
         assert_close(state.sigma, self.sigma, &format!("{label}: sigma"));
         for (i, want) in self.mean.iter().enumerate() {
@@ -1265,7 +1267,7 @@ fn the_offspring_is_a_draw_from_the_learned_distribution() {
 /// made the branch worth a test in the first place.
 #[test]
 fn the_heaviside_branch_fires_and_restores_the_lost_variance() {
-    let mut state = super::CmaesState::default();
+    let mut state = CmaesState::default();
     state.ensure_initialised(
         &Config {
             sigma0: 0.2,
@@ -1335,7 +1337,7 @@ fn the_heaviside_branch_fires_and_restores_the_lost_variance() {
 fn separable_multi_step_h_sigma_matches_hand_equations() {
     let dim = 2;
     let lambda = 4;
-    let mut state = super::CmaesState::default();
+    let mut state = CmaesState::default();
     state.ensure_initialised(
         &Config {
             sigma0: super::DEFAULT_INITIAL_SIGMA,
@@ -1380,7 +1382,7 @@ fn separable_multi_step_h_sigma_matches_hand_equations() {
             .iter()
             .enumerate()
             .map(|(rank, offset)| {
-                let x = (0..dim)
+                let x: Vec<f64> = (0..dim)
                     .map(|i| (reference.mean[i] + reference.sigma * offset[i]).clamp(0.0, 1.0))
                     .collect();
                 (x, as_f64(rank))
@@ -1777,7 +1779,7 @@ fn a_non_finite_objective_is_refused_and_the_state_stays_finite() {
         "a non-finite float would appear as JSON null: {text}"
     );
     let parsed: StateBlob = serde_json::from_str(&text).unwrap();
-    let decoded: super::CmaesState = parsed.decode().unwrap();
+    let decoded: CmaesState = parsed.decode().unwrap();
     assert!(decoded.sigma.is_finite() && decoded.sigma > 0.0);
     assert!(linalg::all_finite(&decoded.mean));
     assert!(linalg::all_finite(&decoded.cov));
@@ -1814,7 +1816,7 @@ fn a_non_finite_objective_is_refused_and_the_state_stays_finite() {
     );
     let text = serde_json::to_string(&mixed.state().unwrap().unwrap()).unwrap();
     assert!(!text.contains("null"), "{text}");
-    let decoded: super::CmaesState = serde_json::from_str::<StateBlob>(&text)
+    let decoded: CmaesState = serde_json::from_str::<StateBlob>(&text)
         .unwrap()
         .decode()
         .unwrap();
@@ -1826,7 +1828,7 @@ fn a_non_finite_objective_is_refused_and_the_state_stays_finite() {
 /// and every persisted field comes back finite.
 #[test]
 fn the_sanitizer_scrubs_a_poisoned_state() {
-    let mut state = super::CmaesState::default();
+    let mut state = CmaesState::default();
     state.ensure_initialised(
         &Config {
             sigma0: 0.2,
@@ -1925,26 +1927,26 @@ fn a_mismatched_restore_is_a_clean_error() {
 }
 
 /// A named way of corrupting one field of an otherwise valid state.
-type Corruption = (&'static str, Box<dyn Fn(&mut super::CmaesState)>);
+type Corruption = (&'static str, Box<dyn Fn(&mut CmaesState)>);
 
 /// One way to break each field of an otherwise valid state, paired with the
 /// substring the rejection must name.
 fn corruptions() -> Vec<Corruption> {
     vec![
-        ("dimension", Box::new(|s: &mut super::CmaesState| s.dim = 0)),
+        ("dimension", Box::new(|s: &mut CmaesState| s.dim = 0)),
         (
             "dimension",
-            Box::new(|s: &mut super::CmaesState| s.dim = MAX_DIMENSION + 1),
+            Box::new(|s: &mut CmaesState| s.dim = MAX_DIMENSION + 1),
         ),
         (
             "driven parameter name",
-            Box::new(|s: &mut super::CmaesState| {
+            Box::new(|s: &mut CmaesState| {
                 s.driven.pop();
             }),
         ),
         (
             "population size",
-            Box::new(|s: &mut super::CmaesState| s.lambda = 0),
+            Box::new(|s: &mut CmaesState| s.lambda = 0),
         ),
         // The `initialised` flag used to short-circuit **every** check below
         // it, so a blob that lied about it went completely unvalidated — and
@@ -1952,11 +1954,11 @@ fn corruptions() -> Vec<Corruption> {
         // loop from its unchecked `dim`.
         (
             "uninitialised state must be blank",
-            Box::new(|s: &mut super::CmaesState| s.initialised = false),
+            Box::new(|s: &mut CmaesState| s.initialised = false),
         ),
         (
             "dimension",
-            Box::new(|s: &mut super::CmaesState| {
+            Box::new(|s: &mut CmaesState| {
                 s.initialised = false;
                 s.dim = 3_000_000_000;
             }),
@@ -1966,31 +1968,25 @@ fn corruptions() -> Vec<Corruption> {
         // so `B`, `D` and `C^(-1/2)` stop tracking `C`.
         (
             "cached eigendecomposition",
-            Box::new(|s: &mut super::CmaesState| s.eigen_generation = u64::MAX),
+            Box::new(|s: &mut CmaesState| s.eigen_generation = u64::MAX),
         ),
         (
             "parent count",
-            Box::new(|s: &mut super::CmaesState| s.mu = s.lambda),
+            Box::new(|s: &mut CmaesState| s.mu = s.lambda),
         ),
-        (
-            "step size",
-            Box::new(|s: &mut super::CmaesState| s.sigma = -1.0),
-        ),
-        (
-            "mean has",
-            Box::new(|s: &mut super::CmaesState| s.mean.push(0.5)),
-        ),
+        ("step size", Box::new(|s: &mut CmaesState| s.sigma = -1.0)),
+        ("mean has", Box::new(|s: &mut CmaesState| s.mean.push(0.5))),
         (
             "covariance has",
-            Box::new(|s: &mut super::CmaesState| s.cov.truncate(3)),
+            Box::new(|s: &mut CmaesState| s.cov.truncate(3)),
         ),
         (
             "basis has",
-            Box::new(|s: &mut super::CmaesState| s.basis.push(0.0)),
+            Box::new(|s: &mut CmaesState| s.basis.push(0.0)),
         ),
         (
             "axis scale",
-            Box::new(|s: &mut super::CmaesState| {
+            Box::new(|s: &mut CmaesState| {
                 if let Some(first) = s.scales.first_mut() {
                     *first = 0.0;
                 }
@@ -1998,7 +1994,7 @@ fn corruptions() -> Vec<Corruption> {
         ),
         (
             "scored offspring",
-            Box::new(|s: &mut super::CmaesState| {
+            Box::new(|s: &mut CmaesState| {
                 s.population = vec![
                     Scored {
                         loss: 1.0,
@@ -2010,7 +2006,7 @@ fn corruptions() -> Vec<Corruption> {
         ),
         (
             "in-flight offspring is malformed",
-            Box::new(|s: &mut super::CmaesState| {
+            Box::new(|s: &mut CmaesState| {
                 s.pending.insert(
                     999,
                     super::state::Offspring {
@@ -2039,7 +2035,7 @@ fn a_corrupt_blob_is_rejected_field_by_field() {
             f64::from(u32::try_from(n).unwrap()),
         );
     }
-    let good: super::CmaesState = cmaes.state().unwrap().unwrap().decode().unwrap();
+    let good: CmaesState = cmaes.state().unwrap().unwrap().decode().unwrap();
 
     for (needle, corrupt) in corruptions() {
         let mut broken = good.clone();
@@ -2068,15 +2064,15 @@ fn a_corrupt_blob_is_rejected_field_by_field() {
 /// through `covariance_resets` as recoveries that never happened.
 #[test]
 fn a_blank_blob_with_a_forged_reset_count_is_refused() {
-    let blank = super::CmaesState::default();
+    let blank = CmaesState::default();
     let blob = StateBlob::encode(STATE_KIND, STATE_VERSION, &blank).unwrap();
     let fresh = legacy();
     fresh.restore_state(&blob).unwrap();
     assert_eq!(fresh.covariance_resets().unwrap(), 0);
 
-    let forged = super::CmaesState {
+    let forged = CmaesState {
         resets: 7,
-        ..super::CmaesState::default()
+        ..CmaesState::default()
     };
     let blob = StateBlob::encode(STATE_KIND, STATE_VERSION, &forged).unwrap();
     let err = legacy().restore_state(&blob).unwrap_err();
@@ -2132,7 +2128,7 @@ fn a_restored_sampler_draws_the_identical_next_offspring() {
     assert_eq!(left.inv_sqrt, right.inv_sqrt, "C^(-1/2) is rebuilt exactly");
 
     // decode -> encode is a fixed point: what storage writes is what it reads.
-    let decoded: super::CmaesState = parsed.decode().unwrap();
+    let decoded: CmaesState = parsed.decode().unwrap();
     let re_encoded = StateBlob::encode(STATE_KIND, STATE_VERSION, &decoded).unwrap();
     assert_eq!(re_encoded, blob);
 }
@@ -2346,7 +2342,7 @@ fn an_all_equal_generation_is_clean_and_deterministic() {
 /// counted, finite afterwards, and not a panic.
 #[test]
 fn a_collapsed_covariance_resets_cleanly() {
-    let mut state = super::CmaesState::default();
+    let mut state = CmaesState::default();
     state.ensure_initialised(
         &Config {
             sigma0: 0.2,

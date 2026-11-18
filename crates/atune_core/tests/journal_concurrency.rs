@@ -48,8 +48,8 @@ use atune_core::clock::{Clock, ManualClock};
 use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::space::{Distribution, ParamValue};
 use atune_core::storage::{
-    Cursor, Durability, JournalOptions, JournalStorage, ReservationOutcome,
-    ReserveAndCreateRequest, Storage, StudyCreateOutcome, StudySummary,
+    Cursor, Durability, JournalOptions, JournalStorage, ParamWrite, ReservationOutcome,
+    ReserveAndCreateRequest, Storage, StudyCreateOutcome, StudySummary, SyncPage,
 };
 use atune_core::study::{StudyConfig, StudyLocator};
 use atune_core::trial::TrialState;
@@ -223,11 +223,11 @@ fn concurrency_worker_child() {
                     storage
                         .write_params(
                             trial,
-                            &[(
-                                "lr".to_owned(),
-                                Distribution::try_new_with_float(0.0, 1.0).ok()?,
-                                ParamValue::F64(0.5),
-                            )],
+                            &[ParamWrite {
+                                name: "lr".to_owned(),
+                                distribution: Distribution::try_new_with_float(0.0, 1.0).ok()?,
+                                value: ParamValue::F64(0.5),
+                            }],
                         )
                         .ok()?;
                     storage.report(trial, 1, &[0.5]).ok()?;
@@ -406,7 +406,7 @@ fn processes_never_gap_or_repeat_a_number() {
     // numbered 0..N with no gap and no repeat. Any lost or torn append would
     // show up as a missing number here.
     let storage = JournalStorage::try_new_with_options(&path, worker_options(0)).unwrap();
-    let (deltas, _) = storage.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
+    let SyncPage { deltas, .. } = storage.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
     let mut numbers: Vec<u64> = deltas.iter().map(|d| d.trial.number.get()).collect();
     numbers.sort_unstable();
     let expected: Vec<u64> = (0..(WORKERS * PER_WORKER) as u64).collect();
@@ -433,7 +433,7 @@ fn process_global_trial_budget_never_overshoots() {
     let path = dir.join("study.jsonl");
     seed_study(&path, "budget");
 
-    let children = (1..=WORKERS)
+    let children: Vec<Child> = (1..=WORKERS)
         .map(|worker| spawn_worker("budget", &path, worker))
         .collect();
     let codes = wait_all(children, &path);
@@ -443,7 +443,7 @@ fn process_global_trial_budget_never_overshoots() {
     );
 
     let storage = JournalStorage::try_new_with_options(&path, worker_options(0)).unwrap();
-    let (deltas, _) = storage.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
+    let SyncPage { deltas, .. } = storage.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
     assert_eq!(deltas.len() as u64, GLOBAL_BUDGET);
     assert_eq!(
         deltas
@@ -527,7 +527,7 @@ fn interleaved_process_writers_lose_nothing_and_become_visible() {
     let mut writers_exited_at = None;
     let observed = loop {
         let exited = workers.poll();
-        let (deltas, _) = reader.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
+        let SyncPage { deltas, .. } = reader.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
         if deltas.len() >= total {
             break deltas.len();
         }
@@ -557,7 +557,7 @@ fn interleaved_process_writers_lose_nothing_and_become_visible() {
     // half-written record is discarded, which would drop a trial and fail the
     // count.
     let storage = JournalStorage::try_new_with_options(&path, worker_options(0)).unwrap();
-    let (deltas, _) = storage.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
+    let SyncPage { deltas, .. } = storage.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
     assert_eq!(deltas.len(), total, "no writes may be lost");
     let mut numbers: Vec<u64> = deltas.iter().map(|d| d.trial.number.get()).collect();
     numbers.sort_unstable();
@@ -610,7 +610,7 @@ fn plant_lock(path: &Path, worker: u64, at_millis: u64) {
 /// Plants a legacy lock owned by `worker`, stamped at `at_millis`.
 #[cfg(not(unix))]
 fn plant_lock(path: &Path, worker: u64, at_millis: u64) {
-    std::fs::write(
+    fs::write(
         path,
         format!("atune-journal-lock worker={worker} at={at_millis}"),
     )

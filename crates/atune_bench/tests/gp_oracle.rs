@@ -42,7 +42,7 @@
 )]
 
 use atune::gp;
-use atune::gp::{Gp, HyperFit};
+use atune::gp::{Gp, HyperFit, Posterior};
 use atune::sampler::{GpEi, Random};
 use atune::study::Direction;
 use atune_bench::Problem;
@@ -138,7 +138,10 @@ fn gp_posterior_golden() {
         (0.7, 0.470_629_028_754_453_59, 0.067_116_464_574_308_48),
     ];
     for &(x, mean, variance) in cases {
-        let (got_mean, got_var) = gp.posterior(&[x]);
+        let Posterior {
+            mean: got_mean,
+            variance: got_var,
+        } = gp.posterior(&[x]);
         close(got_mean, mean, 1e-9, &format!("μ({x})"));
         close(got_var, variance, 1e-9, &format!("σ²({x})"));
     }

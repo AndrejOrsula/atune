@@ -173,7 +173,9 @@ mod tests {
         let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
         view.upsert(trial(0, 5.0, 1.0));
         let lines = finding_lines(&view);
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains("Too few trials"), "{}", lines[0]);
+        let [line] = lines.as_slice() else {
+            panic!("expected one finding line");
+        };
+        assert!(line.contains("Too few trials"), "{line}");
     }
 }

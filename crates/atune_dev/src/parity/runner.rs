@@ -9,6 +9,7 @@ use crate::generated_doc;
 use core::result;
 use std::ffi::OsString;
 use std::{env, fs, io};
+use toml_edit::DocumentMut;
 
 /// Runs every example under `examples/rust/`.
 ///
@@ -40,7 +41,7 @@ pub fn run_examples() -> result::Result<(), Vec<Error>> {
     // having held.
     if names.is_empty() {
         return Err(vec![Error::io(
-            manifest::RUST_DIR,
+            Path::new(manifest::RUST_DIR),
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "holds no `.rs` example, so `run-examples` would pass by having nothing to \
@@ -100,7 +101,7 @@ fn required_features(root: &Path, example: &str) -> Vec<String> {
     let Ok(text) = fs::read_to_string(root.join(FACADE_MANIFEST)) else {
         return Vec::new();
     };
-    let Ok(document) = text.parse::<toml_edit::DocumentMut>() else {
+    let Ok(document) = text.parse::<DocumentMut>() else {
         return Vec::new();
     };
     let Some(entries) = document
@@ -173,15 +174,15 @@ fn python_program() -> OsString {
 
 /// Runs a command, requiring exit 0 and returning its stdout.
 fn capture(mut command: Command, origin: &str) -> Result<String> {
-    let output = command
-        .output()
-        .map_err(|source| Error::arm(origin, format!("could not be started: {source}")))?;
+    let output = command.output().map_err(|source| {
+        Error::arm(origin.to_owned(), format!("could not be started: {source}"))
+    })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let mut tail: Vec<&str> = stderr.lines().rev().take(6).collect();
         tail.reverse();
         return Err(Error::arm(
-            origin,
+            origin.to_owned(),
             format!(
                 "exited with {}. Last stderr lines:\n{}",
                 output.status,

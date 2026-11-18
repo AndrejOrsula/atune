@@ -524,10 +524,11 @@ mod tests {
             "built only from a formula"
         );
         assert!(!problem.optimum_is_known());
-        assert_eq!(problem.minimizers().len(), 1);
-        let lowest = problem.minimizers()[0];
+        let [lowest] = problem.minimizers() else {
+            panic!("expected one minimizer");
+        };
         assert_eq!(
-            problem.evaluate(&lowest).to_bits(),
+            problem.evaluate(lowest).to_bits(),
             problem.optimum().to_bits()
         );
         assert!(problem.formula().starts_with("f(x, y) = 0.1*(x^2"));

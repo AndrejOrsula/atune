@@ -5,7 +5,9 @@ use atune_facade::space::{Assignment, CatChoiceValue, CatChoices, Distribution, 
 use atune_facade::study::Direction;
 use atune_facade::trial::TrialState;
 use pyo3::IntoPyObjectExt;
-use pyo3::prelude::*;
+use pyo3::prelude::{
+    Bound, PyAnyMethods, PyDictMethods, PyListMethods, PyResult, PyTypeMethods, Python,
+};
 use pyo3::types::{PyAny, PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
 
 use crate::errors::AtuneError;

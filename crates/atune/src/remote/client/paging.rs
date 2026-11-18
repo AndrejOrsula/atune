@@ -5,16 +5,15 @@
 use super::RemoteStorage;
 use crate::remote::server::DEFAULT_MAX_PAGE_SESSION_BYTES;
 use crate::remote::wire::{
-    PageLimit, PageToken, Payload, Request, SnapshotRequestRepr, TrialChunkRepr, WireF64,
-    encoded_len,
+    self, PageLimit, PageToken, Payload, Request, SnapshotRequestRepr, TrialChunkRepr, WireF64,
 };
 use atune_core::error::{Error, Result};
-use atune_core::id::StudyId;
+use atune_core::id::{StudyId, TrialId};
 #[cfg(doc)]
 use atune_core::storage::Storage;
 use atune_core::storage::{Cursor, OutboxRecord, Scope, SnapshotConsistency, StateBlob, SyncPage};
 use atune_core::telemetry::OperationId;
-use atune_core::trial::{FrozenTrial, TrialDelta};
+use atune_core::trial::{FrozenTrial, Intermediate, TrialDelta};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
@@ -129,6 +128,28 @@ impl WalkProgress {
     }
 }
 
+/// Keeps only the latest-sequence entry of each trial, in sequence order.
+///
+/// Pages are read one after another from one immutable server session, so a
+/// trial cannot be mixed with a later revision. A backend is still allowed to
+/// return duplicate sequence entries; the latest entry wins.
+pub(super) fn keep_latest_per_trial(deltas: &mut Vec<TrialDelta>) {
+    deltas.sort_unstable_by_key(|delta| delta.seq);
+    let mut latest: BTreeMap<TrialId, usize> = BTreeMap::new();
+    for (index, delta) in deltas.iter().enumerate() {
+        latest.insert(delta.trial.id, index);
+    }
+    if latest.len() != deltas.len() {
+        let mut keep: BTreeSet<usize> = latest.into_values().collect();
+        let mut index = 0;
+        deltas.retain(|_| {
+            let included = keep.remove(&index);
+            index += 1;
+            included
+        });
+    }
+}
+
 /// Adds one received window of intermediate reports to a reassembled trial's
 /// encoded size and returns the new size, refusing it past `limit`.
 ///
@@ -146,7 +167,7 @@ pub(super) fn admit_reports(
     if window.is_empty() {
         return Ok(retained);
     }
-    let bytes = encoded_len(&window)
+    let bytes = wire::encoded_len(&window)
         .map_err(|error| Error::Storage(format!("remote: trial report sizing failed: {error}")))?;
     let retained = retained
         .saturating_add(bytes.saturating_sub(2))
@@ -227,6 +248,42 @@ impl RemoteStorage {
         ))
     }
 
+    /// Walks every `sync` page from `cursor` within one server session and
+    /// returns the concatenated deltas and the final cursor. A page-restart
+    /// error is counted when the caller may still restart (`may_restart`).
+    pub(super) fn walk_sync_pages(
+        &self,
+        study: StudyId,
+        cursor: Cursor,
+        may_restart: bool,
+    ) -> Result<(Vec<TrialDelta>, Cursor)> {
+        let limit = PageLimit::default();
+        let mut deltas: Vec<TrialDelta> = Vec::new();
+        let mut at = cursor;
+        let mut session = None;
+        let mut progress = WalkProgress::new("sync", cursor);
+        loop {
+            let (page, next_session) = match self.sync_page(study, at, limit, session) {
+                Ok(next) => next,
+                Err(error) => {
+                    if may_restart && super::is_page_restart(&error) {
+                        super::record_page_restart();
+                    }
+                    return Err(error);
+                }
+            };
+            if page.more {
+                progress.admit(page.cursor, page.deltas.len(), 0)?;
+            }
+            at = page.cursor;
+            session = next_session;
+            deltas.extend(page.deltas);
+            if !page.more {
+                return Ok((deltas, at));
+            }
+        }
+    }
+
     /// Asks for one canonical storage-snapshot page and completes every trial
     /// chunk it truncated. The page token remains private to this walk.
     pub(super) fn snapshot_page(
@@ -260,11 +317,11 @@ impl RemoteStorage {
                 self.complete_trial(delta.chunk, limit)?,
             ));
         }
-        let outboxes = page
+        let outboxes: Vec<_> = page
             .outboxes
             .into_iter()
             .map(TryInto::try_into)
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<_>>()?;
         Ok(SnapshotPage {
             deltas,
             cursor: page.cursor,
@@ -380,7 +437,10 @@ impl RemoteStorage {
                 let mut whole = FrozenTrial::from(expected_head);
                 whole.intermediates = intermediates
                     .into_iter()
-                    .map(|(step, values)| (step, WireF64::unwrap_all(&values)))
+                    .map(|(step, values)| Intermediate {
+                        step,
+                        values: WireF64::unwrap_all(&values),
+                    })
                     .collect();
                 return Ok(whole);
             }
@@ -455,5 +515,59 @@ impl RemoteStorage {
         }
         sessions.insert(key, token);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keep_latest_per_trial;
+    use atune_core::id::{StudyId, TrialId, TrialNumber};
+    use atune_core::trial::{FrozenTrial, TrialDelta};
+
+    fn delta(seq: u64, trial: u64) -> TrialDelta {
+        TrialDelta::new(
+            seq,
+            FrozenTrial::new(
+                TrialId::new(trial),
+                TrialNumber::new(trial),
+                StudyId::new(0),
+                seq,
+            ),
+        )
+    }
+
+    fn seq_and_trial(deltas: &[TrialDelta]) -> Vec<(u64, u64)> {
+        deltas
+            .iter()
+            .map(|delta| (delta.seq, delta.trial.id.get()))
+            .collect()
+    }
+
+    #[test]
+    fn keep_latest_per_trial_orders_by_sequence_and_drops_superseded_entries() {
+        let mut deltas = vec![
+            delta(5, 1),
+            delta(2, 2),
+            delta(1, 1),
+            delta(4, 3),
+            delta(3, 2),
+        ];
+        keep_latest_per_trial(&mut deltas);
+        assert_eq!(
+            seq_and_trial(&deltas),
+            vec![(3, 2), (4, 3), (5, 1)],
+            "each trial keeps only its highest-sequence entry, in sequence order"
+        );
+    }
+
+    #[test]
+    fn keep_latest_per_trial_keeps_distinct_trials_and_sorts_them() {
+        let mut deltas = vec![delta(9, 7), delta(3, 8)];
+        keep_latest_per_trial(&mut deltas);
+        assert_eq!(
+            seq_and_trial(&deltas),
+            vec![(3, 8), (9, 7)],
+            "distinct trials all survive, sorted by sequence"
+        );
     }
 }

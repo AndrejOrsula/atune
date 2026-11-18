@@ -84,7 +84,7 @@ pub(crate) fn parallel_coords(view: &StudyView, obj: usize) -> ParallelCoords {
         hi: obj_hi,
     });
 
-    let lines = trials
+    let lines: Vec<ParallelLine> = trials
         .iter()
         .map(|t| {
             let mut coords: Vec<f64> = names
@@ -168,12 +168,14 @@ mod tests {
         let pc = parallel_coords(&view, 0);
         let names: Vec<&str> = pc.axes.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["lr", "width", "objective"]);
-        assert_eq!(pc.lines.len(), 2);
+        let [first, second] = pc.lines.as_slice() else {
+            panic!("expected two parallel-coordinate lines");
+        };
         // Each line crosses every axis (params + objective).
         assert!(pc.lines.iter().all(|l| l.coords.len() == 3));
         // lr axis: 0.1 → 0.0, 0.2 → 1.0 over its range.
-        assert_eq!(pc.lines[0].coords[0], 0.0);
-        assert_eq!(pc.lines[1].coords[0], 1.0);
+        assert_eq!(first.coords[0], 0.0);
+        assert_eq!(second.coords[0], 1.0);
     }
 
     #[test]

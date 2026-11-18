@@ -1,23 +1,29 @@
 //! Storage and catalog capability forwarding over the remote connection.
 
-use super::RemoteStorage;
 use super::paging::{ActivePageWalk, MAX_CLIENT_PAGE_SESSIONS, PageWalkKey, WalkProgress};
+use super::{RemoteStorage, paging};
 use crate::remote::server::MAX_PAGE_RESTARTS;
-use crate::remote::wire::{
-    PageLimit, Payload, Request, SnapshotRequestRepr, WireF64, batch_to_repr,
-};
+use crate::remote::wire::{self, PageLimit, Payload, Request, SnapshotRequestRepr, WireF64};
 use atune_core::attrs::UserAttrs;
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId};
-use atune_core::space::{Distribution, ParamValue};
 use atune_core::storage::{
-    AtomicImportStorage, Cursor, OutboxKey, Scope, SnapshotConsistency, SnapshotRequest, StateBlob,
-    Storage, StorageSnapshot, StudyCatalog, StudyCreateOutcome, StudyLoadOutcome, StudySummary,
-    SyncPage, TrialLifecycleStorage,
+    AtomicImportStorage, Cursor, OutboxKey, ParamWrite, Scope, SnapshotConsistency,
+    SnapshotRequest, StateBlob, Storage, StorageSnapshot, StudyCatalog, StudyCreateOutcome,
+    StudyLoadOutcome, StudySummary, SyncPage, TrialLifecycleStorage,
 };
 use atune_core::study::StudyConfig;
-use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use atune_core::trial::{FrozenTrial, TrialRecord, TrialState, TrialTemplate};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Unwraps a [`Payload::Unit`] response, reporting any other variant as an
+/// unexpected reply to `method`.
+fn expect_unit(payload: &Payload, method: &'static str) -> Result<()> {
+    match payload {
+        Payload::Unit => Ok(()),
+        _ => Err(super::unexpected(method)),
+    }
+}
 
 impl Storage for RemoteStorage {
     fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
@@ -54,14 +60,14 @@ impl Storage for RemoteStorage {
         key: &str,
         value: serde_json::Value,
     ) -> Result<()> {
-        match self.call(&Request::SetStudyUserAttr {
-            study,
-            key: key.to_owned(),
-            value,
-        })? {
-            Payload::Unit => Ok(()),
-            _ => Err(super::unexpected("set_study_user_attr")),
-        }
+        expect_unit(
+            &self.call(&Request::SetStudyUserAttr {
+                study,
+                key: key.to_owned(),
+                value,
+            })?,
+            "set_study_user_attr",
+        )
     }
 
     fn create_trial(&self, study: StudyId, template: Option<TrialTemplate>) -> Result<TrialRecord> {
@@ -81,14 +87,10 @@ impl Storage for RemoteStorage {
         }
     }
 
-    fn write_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
         match self.call(&Request::WriteParams {
             trial,
-            batch: batch_to_repr(batch),
+            batch: wire::batch_to_repr(batch),
         })? {
             Payload::Unit => Ok(()),
             _ => Err(super::unexpected("write_params")),
@@ -139,14 +141,14 @@ impl Storage for RemoteStorage {
         key: &str,
         value: serde_json::Value,
     ) -> Result<()> {
-        match self.call(&Request::SetTrialUserAttr {
-            trial,
-            key: key.to_owned(),
-            value,
-        })? {
-            Payload::Unit => Ok(()),
-            _ => Err(super::unexpected("set_trial_user_attr")),
-        }
+        expect_unit(
+            &self.call(&Request::SetTrialUserAttr {
+                trial,
+                key: key.to_owned(),
+                value,
+            })?,
+            "set_trial_user_attr",
+        )
     }
 
     fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
@@ -156,8 +158,10 @@ impl Storage for RemoteStorage {
         }
     }
 
-    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
-        match self.call(&Request::GetState { scope })? {
+    fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
+        match self.call(&Request::GetState {
+            scope: scope.clone(),
+        })? {
             Payload::State(blob) => Ok(blob),
             _ => Err(super::unexpected("get_state")),
         }
@@ -176,62 +180,21 @@ impl Storage for RemoteStorage {
         Some(self)
     }
 
-    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
-        let limit = PageLimit::default();
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
         for restart in 0..=MAX_PAGE_RESTARTS {
-            let mut deltas: Vec<TrialDelta> = Vec::new();
-            let mut at = cursor;
-            let mut session = None;
-            let mut progress = WalkProgress::new("sync", cursor);
-            let walk = loop {
-                match self.sync_page(study, at, limit, session) {
-                    Ok((page, next_session)) => {
-                        if page.more
-                            && let Err(error) = progress.admit(page.cursor, page.deltas.len(), 0)
-                        {
-                            break Err(error);
-                        }
-                        at = page.cursor;
-                        session = next_session;
-                        deltas.extend(page.deltas);
-                        if !page.more {
-                            break Ok((deltas, at));
-                        }
-                    }
-                    Err(error) if super::is_page_restart(&error) && restart < MAX_PAGE_RESTARTS => {
-                        super::record_page_restart();
-                        break Err(error);
-                    }
-                    Err(error) => break Err(error),
+            let may_restart = restart < MAX_PAGE_RESTARTS;
+            match self.walk_sync_pages(study, cursor, may_restart) {
+                Ok((mut deltas, at)) => {
+                    paging::keep_latest_per_trial(&mut deltas);
+                    return Ok(SyncPage {
+                        deltas,
+                        cursor: at,
+                        more: false,
+                    });
                 }
-            };
-            let (mut deltas, at) = match walk {
-                Ok(result) => result,
-                Err(error) if super::is_page_restart(&error) && restart < MAX_PAGE_RESTARTS => {
-                    continue;
-                }
+                Err(error) if may_restart && super::is_page_restart(&error) => {}
                 Err(error) => return Err(error),
-            };
-
-            // Pages are read one after another from one immutable server
-            // session, so a trial cannot be mixed with a later revision. A
-            // backend is still allowed to return duplicate sequence entries;
-            // preserve the existing latest-entry-wins behavior for that case.
-            deltas.sort_unstable_by_key(|delta| delta.seq);
-            let mut latest: BTreeMap<TrialId, usize> = BTreeMap::new();
-            for (index, delta) in deltas.iter().enumerate() {
-                latest.insert(delta.trial.id, index);
             }
-            if latest.len() != deltas.len() {
-                let mut keep: BTreeSet<usize> = latest.into_values().collect();
-                let mut index = 0;
-                deltas.retain(|_| {
-                    let included = keep.remove(&index);
-                    index += 1;
-                    included
-                });
-            }
-            return Ok((deltas, at));
         }
         Err(Error::Storage(
             "remote: page session restart budget exhausted".to_owned(),

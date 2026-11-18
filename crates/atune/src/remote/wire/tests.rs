@@ -5,22 +5,23 @@ use super::representation::{FRAME_RESERVE, MIN_PAGE_BYTES};
 use super::{
     ATOMIC_IMPORT_UNKNOWN_PREFIX, AtomicImportResponseEnvelope, AtomicImportV1Response,
     BACKPRESSURE_PREFIX, ChunkWork, ClientHello, ClientRole, DEFAULT_PAGE_BYTES, FrozenTrialRepr,
-    LIFECYCLE_VERSION, LifecycleChoicesRepr, LifecycleOutboxCursorRepr, LifecycleOutboxKeyRepr,
-    LifecycleOutboxPageItemRepr, LifecycleOutboxPageRepr, LifecycleOutboxPageRequestRepr,
-    LifecycleResponseEnvelope, LifecycleV1Response, MAX_FRAME_BYTES, OUTCOME_UNCERTAIN_PREFIX,
-    PageLimit, Payload, Request, RequestEnvelope, RequestEnvelopeRef, ResponseEnvelope,
-    ResponseEnvelopeRef, ServerHello, WIRE_VERSION, WireError, WireF64, WireResult,
+    LIFECYCLE_VERSION, LifecycleChoicesRepr, LifecycleOperationId, LifecycleOutboxCursorRepr,
+    LifecycleOutboxKeyRepr, LifecycleOutboxPageItemRepr, LifecycleOutboxPageRepr,
+    LifecycleOutboxPageRequestRepr, LifecycleResponseEnvelope, LifecycleV1Response,
+    MAX_FRAME_BYTES, OUTCOME_UNCERTAIN_PREFIX, PageLimit, ParamValueRepr, Payload, Request,
+    RequestEnvelope, RequestEnvelopeRef, ResponseEnvelope, ResponseEnvelopeRef, ServerHello,
+    WIRE_VERSION, WireError, WireF64, WireResult,
 };
 use atune_core::error::Error;
 use atune_core::id::{StudyId, TrialId, TrialNumber, WorkerId};
 use atune_core::seed_protocol::ReplicateResult;
 use atune_core::space::{CatChoices, Distribution, ParamValue};
-use atune_core::storage;
 use atune_core::storage::{
     FinalizationIntent, ImportBatchResult, ImportTrialOutcome, OutboxCursor, OutboxKey,
     OutboxPageItem, OutboxPageRequest, OutboxPhase, OutboxRecord, SyncPage, TerminalOutcome,
 };
-use atune_core::trial::{FrozenTrial, TrialDelta};
+use atune_core::trial::{FrozenTrial, Intermediate, TrialDelta};
+use atune_core::{UserAttrs, storage};
 use std::io::Cursor;
 use std::sync::mpsc::channel;
 use std::{io, thread};
@@ -31,7 +32,12 @@ fn dense_trial(id: u64, reports: u64) -> FrozenTrial {
     let mut trial = FrozenTrial::new(TrialId::new(id), TrialNumber::new(id), StudyId::new(1), 0);
     // The step carries the ordering the tests check; the value only has to
     // exist, so it stays a constant rather than a lossy cast of the step.
-    trial.intermediates = (0..reports).map(|step| (step, vec![0.5])).collect();
+    trial.intermediates = (0..reports)
+        .map(|step| Intermediate {
+            step,
+            values: vec![0.5],
+        })
+        .collect();
     trial
 }
 
@@ -118,6 +124,28 @@ fn full_trial_sizing_matches_the_wire_representation_without_report_cloning() {
 }
 
 #[test]
+fn full_trial_and_delta_sizing_match_the_wire_for_short_report_histories() {
+    for reports in 0..=3 {
+        let trial = dense_trial(1, reports);
+        assert_eq!(
+            super::representation::encoded_len_frozen_trial(&trial).unwrap(),
+            super::representation::encoded_len(&FrozenTrialRepr::from(trial.clone())).unwrap(),
+            "trial sizing with {reports} reports"
+        );
+        let delta = TrialDelta::new(7, trial);
+        let expected = super::representation::encoded_len(
+            &super::conversions::TrialDeltaRepr::from(delta.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            super::representation::encoded_len_trial_delta(&delta).unwrap(),
+            expected,
+            "delta sizing with {reports} reports"
+        );
+    }
+}
+
+#[test]
 fn multi_page_trial_head_identity_preserves_nonfinite_and_signed_zero_bits() {
     let mut trial = dense_trial(1, 97);
     trial.values = Some(vec![f64::NAN, -0.0, f64::INFINITY]);
@@ -172,10 +200,8 @@ fn multi_page_trial_head_identity_preserves_nonfinite_and_signed_zero_bits() {
         "continuation identity must distinguish -0.0 from +0.0"
     );
     let mut nan = head.expect("first page head");
-    nan.params.insert(
-        "float".to_owned(),
-        super::ParamValueRepr::F64(WireF64(f64::NAN)),
-    );
+    nan.params
+        .insert("float".to_owned(), ParamValueRepr::F64(WireF64(f64::NAN)));
     let same_nan = nan.clone();
     assert!(
         nan.same_head(&same_nan),
@@ -186,7 +212,10 @@ fn multi_page_trial_head_identity_preserves_nonfinite_and_signed_zero_bits() {
 #[test]
 fn a_single_report_over_the_page_budget_is_rejected_before_emission() {
     let mut trial = dense_trial(1, 0);
-    trial.intermediates = vec![(0, vec![0.5; 20_000])];
+    trial.intermediates = vec![Intermediate {
+        step: 0,
+        values: vec![0.5; 20_000],
+    }];
     let error = super::representation::chunk_trial(&trial, 0, PageLimit::default(), MIN_PAGE_BYTES)
         .expect_err("a report larger than one page must fail closed");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -874,15 +903,9 @@ fn remote_outbox_page_rejects_limits_above_server_budget() {
 
 #[test]
 fn lifecycle_telemetry_identity_keeps_client_namespace() {
-    let first = super::LifecycleOperationId::new(11, 7)
-        .telemetry_operation()
-        .get();
-    let other_client = super::LifecycleOperationId::new(12, 7)
-        .telemetry_operation()
-        .get();
-    let other_sequence = super::LifecycleOperationId::new(11, 8)
-        .telemetry_operation()
-        .get();
+    let first = LifecycleOperationId::new(11, 7).telemetry_operation().get();
+    let other_client = LifecycleOperationId::new(12, 7).telemetry_operation().get();
+    let other_sequence = LifecycleOperationId::new(11, 8).telemetry_operation().get();
     assert_ne!(first, 0);
     assert_ne!(first, other_client, "sequence alone is not a correlation");
     assert_ne!(
@@ -1006,7 +1029,7 @@ fn value_less_pruning_keeps_remote_v5_lifecycle_and_import_bytes() {
             study: 0,
             params: vec![],
             intermediates: vec![],
-            user_attrs: atune_core::UserAttrs::new(),
+            user_attrs: UserAttrs::new(),
             constraints: None,
             outcome: ImportOutcome::Pruned(None),
         }],
@@ -1047,7 +1070,7 @@ fn v1_atomic_import_frames_match_legacy_outcome_goldens() {
                             study: 0,
                             params: Vec::new(),
                             intermediates: Vec::new(),
-                            user_attrs: atune_core::UserAttrs::new(),
+                            user_attrs: UserAttrs::new(),
                             constraints: None,
                             outcome,
                         }],
@@ -1092,7 +1115,7 @@ fn v2_atomic_import_keeps_special_pruned_values() {
             study: 0,
             params: Vec::new(),
             intermediates: Vec::new(),
-            user_attrs: atune_core::UserAttrs::new(),
+            user_attrs: UserAttrs::new(),
             constraints: None,
             outcome: ImportOutcome::Pruned(Some(values.clone())),
         }],
@@ -1131,4 +1154,37 @@ fn atomic_import_selects_overlapping_ranges_and_refuses_invalid_ranges() {
             "{json}"
         );
     }
+}
+
+#[test]
+fn storage_trio_wire_frames_match_golden_bytes() {
+    use atune_core::storage::Scope;
+    let get_state_req = Request::GetState {
+        scope: Scope::Sampler(StudyId::new(3)),
+    };
+    let get_state_json = serde_json::to_string(&get_state_req).unwrap();
+    assert_eq!(get_state_json, r#"{"GetState":{"scope":{"Sampler":3}}}"#);
+    let get_state_decoded: Request = serde_json::from_str(&get_state_json).unwrap();
+    assert!(matches!(
+        get_state_decoded,
+        Request::GetState {
+            scope: Scope::Sampler(s)
+        } if s == StudyId::new(3)
+    ));
+
+    let write_params_req: Request = serde_json::from_str(
+        r#"{"WriteParams":{"trial":5,"batch":[{"name":"lr","dist":{"Float":{"low":0.0,"high":1.0,"log":false,"step":null}},"value":{"F64":0.25}}]}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_string(&write_params_req).unwrap(),
+        r#"{"WriteParams":{"trial":5,"batch":[{"name":"lr","dist":{"Float":{"low":0.0,"high":1.0,"log":false,"step":null}},"value":{"F64":0.25}}]}}"#
+    );
+
+    let sync_payload: Payload =
+        serde_json::from_str(r#"{"Sync":{"deltas":[],"cursor":9,"more":false}}"#).unwrap();
+    assert_eq!(
+        serde_json::to_string(&sync_payload).unwrap(),
+        r#"{"Sync":{"deltas":[],"cursor":9,"more":false}}"#
+    );
 }

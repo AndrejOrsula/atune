@@ -211,6 +211,39 @@ pub(super) fn unsupported(what: &str) -> Error {
     Error::Unsupported(format!("{what} requires the trial lifecycle capability"))
 }
 
+/// Reads, updates and writes back the JSON `user_attrs` column of `table`
+/// for row `id` inside the caller's transaction.
+pub(super) fn put_user_attr_tx<C, F>(
+    tx: &C,
+    table: &'static str,
+    id: i64,
+    entity: &'static str,
+    key: &str,
+    value: serde_json::Value,
+    missing: F,
+) -> Result<()>
+where
+    C: Deref<Target = Connection>,
+    F: FnOnce() -> Error,
+{
+    let select_sql = format!("SELECT user_attrs FROM {table} WHERE id = ?1");
+    let read_context = format!("reading {entity} user attributes");
+    let json_context = format!("{entity} user attributes");
+    let write_context = format!("writing {entity} user attributes");
+    let update_sql = format!("UPDATE {table} SET user_attrs = ?1 WHERE id = ?2");
+    let raw: String = tx
+        .query_row(&select_sql, [id], |row| row.get(0))
+        .optional()
+        .map_err(|err| encode::sql(&read_context, &err))?
+        .ok_or_else(missing)?;
+    let mut attrs: UserAttrs = encode::from_json(&json_context, &raw)?;
+    attrs.insert(key.to_owned(), value);
+    let encoded = encode::to_json(&json_context, &attrs)?;
+    tx.execute(&update_sql, rusqlite::params![encoded, id])
+        .map_err(|err| encode::sql(&write_context, &err))?;
+    Ok(())
+}
+
 /// Writes one study user attribute inside the caller's transaction.
 pub(super) fn set_study_user_attr_tx<C: Deref<Target = Connection>>(
     tx: &C,
@@ -219,24 +252,15 @@ pub(super) fn set_study_user_attr_tx<C: Deref<Target = Connection>>(
     value: serde_json::Value,
 ) -> Result<()> {
     attrs::validate_user_attr_key(key)?;
-    let raw: String = tx
-        .query_row(
-            "SELECT user_attrs FROM study WHERE id = ?1",
-            [encode::to_i64(study.get())],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|err| encode::sql("reading study user attributes", &err))?
-        .ok_or_else(|| encode::no_study(study))?;
-    let mut attrs: UserAttrs = encode::from_json("study user attributes", &raw)?;
-    attrs.insert(key.to_owned(), value);
-    let encoded = encode::to_json("study user attributes", &attrs)?;
-    tx.execute(
-        "UPDATE study SET user_attrs = ?1 WHERE id = ?2",
-        rusqlite::params![encoded, encode::to_i64(study.get())],
+    put_user_attr_tx(
+        tx,
+        "study",
+        encode::to_i64(study.get()),
+        "study",
+        key,
+        value,
+        || encode::no_study(study),
     )
-    .map_err(|err| encode::sql("writing study user attributes", &err))?;
-    Ok(())
 }
 
 /// Inserts one already-validated study while the caller owns the write lock.

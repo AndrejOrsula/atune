@@ -8,18 +8,17 @@
 
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, WorkerId};
-use atune_core::space::{Distribution, ParamValue};
 use atune_core::storage;
 use atune_core::storage::{
     AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FailoverPolicy,
     FencedMutationRequest, FinalizationIntent, FinalizedStateRequest, LeaseObservation, MemStorage,
     OutboxAdvanceRequest, OutboxCursor, OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPage,
-    OutboxPageItem, OutboxPageRequest, OutboxPhase, OutboxRecord, RenewRequest, ReplacementOutcome,
-    ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage,
-    TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+    OutboxPageItem, OutboxPageRequest, OutboxPhase, OutboxRecord, ParamWrite, RenewRequest,
+    ReplacementOutcome, ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest, Scope,
+    StateBlob, Storage, SyncPage, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
 };
 use atune_core::study::StudyConfig;
-use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use atune_core::trial::{FrozenTrial, TrialRecord, TrialState, TrialTemplate};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -128,11 +127,7 @@ impl Storage for ScriptedStorage {
         self.inner.try_transition(trial, from, to)
     }
 
-    fn write_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
         self.inner.write_params(trial, batch)
     }
 
@@ -156,7 +151,7 @@ impl Storage for ScriptedStorage {
         self.inner.put_state(scope, blob)
     }
 
-    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+    fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
         self.inner.get_state(scope)
     }
 
@@ -164,7 +159,7 @@ impl Storage for ScriptedStorage {
         Some(&self.lifecycle)
     }
 
-    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
         self.inner.sync(study, cursor)
     }
 
@@ -385,7 +380,7 @@ fn post_terminal_state_update_keeps_failover_cursor_valid() {
     let terminal_seq = inner
         .sync(study, Cursor::BEGIN)
         .expect("terminal sync")
-        .0
+        .deltas
         .into_iter()
         .find(|delta| delta.trial.id == source)
         .expect("terminal delta")
@@ -394,9 +389,7 @@ fn post_terminal_state_update_keeps_failover_cursor_valid() {
         .set_study_user_attr(study, "post_terminal_attr", serde_json::json!(true))
         .expect("post-terminal study attribute");
     let trial_scope = Scope::Trial(source);
-    let before_state = inner
-        .get_state(trial_scope.clone())
-        .expect("initial trial state");
+    let before_state = inner.get_state(&trial_scope).expect("initial trial state");
     assert!(matches!(
         inner.put_state(
             trial_scope.clone(),
@@ -405,7 +398,9 @@ fn post_terminal_state_update_keeps_failover_cursor_valid() {
         Err(Error::Unsupported(_))
     ));
     assert_eq!(
-        inner.get_state(trial_scope).expect("unchanged trial state"),
+        inner
+            .get_state(&trial_scope)
+            .expect("unchanged trial state"),
         before_state
     );
     inner
@@ -420,7 +415,7 @@ fn post_terminal_state_update_keeps_failover_cursor_valid() {
     let after_seq = inner
         .sync(study, Cursor::BEGIN)
         .expect("post-terminal sync")
-        .0
+        .deltas
         .into_iter()
         .find(|delta| delta.trial.id == source)
         .expect("post-terminal delta")
@@ -451,7 +446,7 @@ fn post_terminal_state_update_keeps_failover_cursor_valid() {
     );
     assert_eq!(
         inner
-            .get_state(Scope::Trial(source))
+            .get_state(&Scope::Trial(source))
             .expect("finalized state read"),
         Some(StateBlob::new(
             "fan",
@@ -467,7 +462,10 @@ fn terminal_trial_attribute_mutation_is_rejected_without_sequence_change() {
     let study = study(&inner, "failover-page-terminal-attr");
     let (source, _) = failed_replacement(&inner, study, 1);
     let before_trial = inner.get_trial(source).expect("terminal trial");
-    let before_deltas = inner.sync(study, Cursor::BEGIN).expect("terminal sync").0;
+    let before_deltas = inner
+        .sync(study, Cursor::BEGIN)
+        .expect("terminal sync")
+        .deltas;
 
     assert!(matches!(
         inner.set_trial_user_attr(source, "post_terminal", serde_json::json!(true)),
@@ -478,7 +476,10 @@ fn terminal_trial_attribute_mutation_is_rejected_without_sequence_change() {
         before_trial
     );
     assert_eq!(
-        inner.sync(study, Cursor::BEGIN).expect("unchanged sync").0,
+        inner
+            .sync(study, Cursor::BEGIN)
+            .expect("unchanged sync")
+            .deltas,
         before_deltas
     );
 }
@@ -490,9 +491,14 @@ fn horizon_change_between_pages_is_rejected_before_replay() {
     let (source_a, _) = failed_replacement(&inner, study, 1);
     let (source_b, _) = failed_replacement(&inner, study, 2);
     let valid = first_page(&inner, study);
-    assert_eq!(valid.items.len(), 2);
-    let first = valid.items[0].clone();
-    let mut second = valid.items[1].clone();
+    let [first, second] = valid.items.as_slice() else {
+        panic!(
+            "expected `valid.items` to have length 2, got {}",
+            valid.items.len()
+        );
+    };
+    let first = first.clone();
+    let mut second = second.clone();
     second.cursor = OutboxCursor::new(
         study,
         valid.horizon + 1,

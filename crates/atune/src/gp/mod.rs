@@ -151,14 +151,22 @@ mod kernel;
 // `pub(crate)` (not `pub`) so the sibling `pb2` facade scheduler can reuse the
 // `faer` Cholesky (`factor`/`solve`/`solve_lower`/`log_det`) for its own
 // time-varying GP without re-implementing it — the public API is unchanged.
+mod gp_ei;
 pub(crate) mod linalg;
 mod logei;
 mod mle;
 mod model;
 mod sampler;
-mod settings;
 
 pub use acquisition::MAX_PENDING;
+use gp_ei::{
+    ACQ_STREAM, DEPTH_ARD, DEPTH_CONSTRAINTS, DEPTH_MIXED, DEPTH_MULTI, DEPTH_OPTUNA_SEARCH,
+    DEPTH_PENDING, INITIAL_REFINE_STEP,
+};
+pub use gp_ei::{
+    DEFAULT_CANDIDATES, DEFAULT_REFINEMENT_ROUNDS, GpEi, MAX_CANDIDATES, MAX_REFINEMENT_ROUNDS,
+    MIN_WARMUP, OPTUNA_CANDIDATES, OPTUNA_LOCAL_STARTS, OPTUNA_STARTUP_TRIALS,
+};
 pub use kernel::{
     ArdMatern52, Matern52, SQRT5, euclidean_distance, matern52, matern52_dlengthscale,
     matern52_squared,
@@ -173,16 +181,8 @@ use model::GpKernel;
 use model::heuristic_lengthscale;
 #[cfg(feature = "pb2")]
 pub(crate) use model::standardize_labeled;
-pub use model::{Gp, MAX_TRAIN};
+pub use model::{Gp, MAX_TRAIN, Posterior};
 pub(crate) use model::{NOISE_FRACTION, SIGNAL_VARIANCE};
-use settings::{
-    ACQ_STREAM, DEPTH_ARD, DEPTH_CONSTRAINTS, DEPTH_MIXED, DEPTH_MULTI, DEPTH_OPTUNA_SEARCH,
-    DEPTH_PENDING, INITIAL_REFINE_STEP,
-};
-pub use settings::{
-    DEFAULT_CANDIDATES, DEFAULT_REFINEMENT_ROUNDS, GpEi, MAX_CANDIDATES, MAX_REFINEMENT_ROUNDS,
-    MIN_WARMUP, OPTUNA_CANDIDATES, OPTUNA_LOCAL_STARTS, OPTUNA_STARTUP_TRIALS,
-};
 
 #[cfg(test)]
 use atune_core::error::Error;

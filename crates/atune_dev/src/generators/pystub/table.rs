@@ -6,6 +6,8 @@ use crate::error::{Error, Result};
 use crate::generated_doc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::path::Path;
+use toml_edit::DocumentMut;
 
 // ---------------------------------------------------------------------------
 // The annotation table
@@ -51,8 +53,9 @@ impl TypeTable {
     /// Reads and validates [`TABLE`].
     pub(super) fn load() -> Result<Self> {
         let path = generated_doc::repo_root().join(TABLE);
-        let text = fs::read_to_string(&path).map_err(|source| Error::io(TABLE, source))?;
-        let document: toml_edit::DocumentMut = text.parse().map_err(|error| {
+        let text =
+            fs::read_to_string(&path).map_err(|source| Error::io(Path::new(TABLE), source))?;
+        let document: DocumentMut = text.parse().map_err(|error| {
             super::python_stub::unclassifiable(format!("{TABLE} is not valid TOML: {error}"))
         })?;
 
@@ -156,10 +159,10 @@ impl TypeTable {
         self.check_submodule_coverage(surfaces)?;
         // Inline-typed source has no generated stub, but its parameters must
         // pass the same missing/stale annotation checks as rendered callables.
-        for surface in surfaces
+        let optuna_surfaces = surfaces
             .iter()
-            .filter(|surface| surface.dotted == "atune.optuna")
-        {
+            .filter(|surface| surface.dotted == "atune.optuna");
+        for surface in optuna_surfaces {
             for member in &surface.members {
                 let dotted = format!("{}.{}", surface.dotted, member.name);
                 super::render::callable_block(self, &dotted, member, 0)?;

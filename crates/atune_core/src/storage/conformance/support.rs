@@ -4,10 +4,10 @@ use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId};
 use crate::space::{Distribution, ParamValue};
-use crate::storage::Storage;
+use crate::storage::{ParamWrite, Storage};
 use crate::study_data::StudyConfig;
 use crate::trial::TrialState;
-use core::fmt;
+use core::fmt::Debug;
 #[cfg(all(feature = "system", not(target_family = "wasm")))]
 use std::panic;
 #[cfg(all(feature = "system", not(target_family = "wasm")))]
@@ -43,7 +43,7 @@ pub(super) fn expect_ok<T>(check: &str, invariant: &str, got: Result<T>) -> T {
     }
 }
 
-pub(super) fn expect_not_found<T: fmt::Debug>(check: &str, invariant: &str, got: Result<T>) {
+pub(super) fn expect_not_found<T: Debug>(check: &str, invariant: &str, got: Result<T>) {
     match got {
         Err(Error::NotFound(_)) => {}
         other => fail(
@@ -54,7 +54,7 @@ pub(super) fn expect_not_found<T: fmt::Debug>(check: &str, invariant: &str, got:
     }
 }
 
-pub(super) fn expect_conflict<T: fmt::Debug>(check: &str, invariant: &str, got: Result<T>) {
+pub(super) fn expect_conflict<T: Debug>(check: &str, invariant: &str, got: Result<T>) {
     match got {
         Err(Error::Conflict(_)) => {}
         other => fail(
@@ -65,7 +65,7 @@ pub(super) fn expect_conflict<T: fmt::Debug>(check: &str, invariant: &str, got: 
     }
 }
 
-pub(super) fn expect_incompatible<T: fmt::Debug>(
+pub(super) fn expect_incompatible<T: Debug>(
     check: &str,
     invariant: &str,
     got: Result<T>,
@@ -80,7 +80,7 @@ pub(super) fn expect_incompatible<T: fmt::Debug>(
     }
 }
 
-pub(super) fn expect_err<T: fmt::Debug>(check: &str, invariant: &str, got: Result<T>) {
+pub(super) fn expect_err<T: Debug>(check: &str, invariant: &str, got: Result<T>) {
     if let Ok(value) = got {
         fail(
             check,
@@ -90,7 +90,7 @@ pub(super) fn expect_err<T: fmt::Debug>(check: &str, invariant: &str, got: Resul
     }
 }
 
-pub(super) fn expect_unsupported<T: fmt::Debug>(check: &str, invariant: &str, got: Result<T>) {
+pub(super) fn expect_unsupported<T: Debug>(check: &str, invariant: &str, got: Result<T>) {
     match got {
         Err(Error::Unsupported(_)) => {}
         other => fail(
@@ -191,30 +191,22 @@ pub(super) fn advance(
     );
 }
 
-pub(super) fn float_param(
-    name: &str,
-    low: f64,
-    high: f64,
-    value: f64,
-) -> (String, Distribution, ParamValue) {
-    (
-        name.to_owned(),
-        Distribution::try_new_with_float(low, high).expect("valid float distribution"),
-        ParamValue::F64(value),
-    )
+pub(super) fn float_param(name: &str, low: f64, high: f64, value: f64) -> ParamWrite {
+    ParamWrite {
+        name: name.to_owned(),
+        distribution: Distribution::try_new_with_float(low, high)
+            .expect("valid float distribution"),
+        value: ParamValue::F64(value),
+    }
 }
 
-pub(super) fn cat_param(
-    name: &str,
-    labels: &[&str],
-    index: u32,
-) -> (String, Distribution, ParamValue) {
-    (
-        name.to_owned(),
-        Distribution::try_new_with_categorical_labels(labels.iter().copied())
+pub(super) fn cat_param(name: &str, labels: &[&str], index: u32) -> ParamWrite {
+    ParamWrite {
+        name: name.to_owned(),
+        distribution: Distribution::try_new_with_categorical_labels(labels.iter().copied())
             .expect("valid categorical"),
-        ParamValue::Cat(index),
-    )
+        value: ParamValue::Cat(index),
+    }
 }
 
 /// True when the concurrent checks have a thread implementation to use.

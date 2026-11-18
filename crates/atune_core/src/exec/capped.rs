@@ -14,6 +14,7 @@ use std::time::Duration;
 /// kill machinery instead of reimplementing it and risking a wedged child
 /// hanging the whole study.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum CappedRun {
     /// The child exited on its own; its status and captured output (each the last
     /// `cap` bytes).

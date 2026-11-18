@@ -18,13 +18,14 @@
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
 use super::acquisition::{Axes, optuna_candidates};
-use super::{Gp, GpEi, Kernel, OPTUNA_CANDIDATES, OPTUNA_STARTUP_TRIALS};
+use super::{Gp, GpEi, Kernel, OPTUNA_CANDIDATES, OPTUNA_STARTUP_TRIALS, Posterior};
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::sampler;
 use atune_core::sampler::{Qmc, Random, Sampler};
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
+use rand::TryRng;
 use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -63,7 +64,10 @@ fn gp_posterior_matches_the_kernel_algebra() {
         (0.7, 0.470_629_028_754_453_59, 0.067_116_464_574_308_48),
     ];
     for &(x, mean, variance) in cases {
-        let (got_mean, got_var) = gp.posterior(&[x]);
+        let Posterior {
+            mean: got_mean,
+            variance: got_var,
+        } = gp.posterior(&[x]);
         close(got_mean, mean, 1e-9, &format!("μ({x})"));
         close(got_var, variance, 1e-9, &format!("σ²({x})"));
     }
@@ -82,7 +86,10 @@ fn gp_posterior_matches_the_kernel_algebra() {
         (0.2, 0.315_743_824_741_453_23, 0.225_422_091_342_324_79),
         (0.6, -1.722_022_419_648_313_5, 0.214_075_182_478_855_43),
     ] {
-        let (got_mean, got_var) = gp3.posterior(&[x]);
+        let Posterior {
+            mean: got_mean,
+            variance: got_var,
+        } = gp3.posterior(&[x]);
         close(got_mean, mean, 1e-9, &format!("3pt μ({x})"));
         close(got_var, variance, 1e-9, &format!("3pt σ²({x})"));
     }
@@ -131,7 +138,10 @@ fn fit_standardizes_and_posterior_and_acquisition_share_the_frame() {
         (0.75, 8.368_815_756_899_847_34, 0.063_851_138_215_616_857_2),
     ];
     for &(x, mean, variance) in posterior_cases {
-        let (got_mean, got_var) = gp.posterior(&[x]);
+        let Posterior {
+            mean: got_mean,
+            variance: got_var,
+        } = gp.posterior(&[x]);
         close(got_mean, mean, 1e-9, &format!("fit μ({x})"));
         close(got_var, variance, 1e-9, &format!("fit σ²({x})"));
     }
@@ -167,7 +177,7 @@ fn extreme_target_spread_is_finite_or_refused_by_both_fit_paths() {
         match fit {
             Ok(gp) => {
                 assert!(gp.alpha.iter().all(|value| value.is_finite()));
-                let (mean, variance) = gp.posterior(&[0.5]);
+                let Posterior { mean, variance } = gp.posterior(&[0.5]);
                 assert!(mean.is_finite(), "accepted GP has finite mean: {mean}");
                 assert!(
                     variance.is_finite(),
@@ -192,7 +202,7 @@ fn large_constant_targets_remain_finite_in_both_fit_paths() {
         Gp::try_new_with_mle(&inputs, &targets, 17),
     ] {
         let gp = fit.expect("a finite constant target has representable variance");
-        let (mean, variance) = gp.posterior(&[0.5]);
+        let Posterior { mean, variance } = gp.posterior(&[0.5]);
         assert!(mean.is_finite(), "accepted GP has finite mean: {mean}");
         assert!(
             variance.is_finite(),
@@ -240,7 +250,7 @@ fn inverse_variance_bound_includes_signal_amplitude() {
     match build(1e154) {
         Err(super::Error::Sampler(_)) => {}
         Ok(gp) => {
-            let (mean, variance) = gp.posterior(&[0.5]);
+            let Posterior { mean, variance } = gp.posterior(&[0.5]);
             assert!(mean.is_finite(), "accepted model has finite mean: {mean}");
             assert!(
                 variance.is_finite(),
@@ -251,7 +261,7 @@ fn inverse_variance_bound_includes_signal_amplitude() {
     }
 
     let gp = build(1e150).expect("nearby inverse variance remains representable");
-    let (mean, variance) = gp.posterior(&[0.5]);
+    let Posterior { mean, variance } = gp.posterior(&[0.5]);
     assert!(mean.is_finite(), "control model has finite mean: {mean}");
     assert!(
         variance.is_finite(),
@@ -271,15 +281,40 @@ fn posterior_interpolates_and_variance_collapses_at_data() {
     let gp =
         Gp::try_new_with_hyperparameters(&[vec![0.2], vec![0.8]], &[3.0, -1.0], 0.5, 1.0, 1e-8)
             .unwrap();
-    let (mean_at_data, var_at_data) = gp.posterior(&[0.2]);
+    let Posterior {
+        mean: mean_at_data,
+        variance: var_at_data,
+    } = gp.posterior(&[0.2]);
     close(mean_at_data, 3.0, 1e-3, "μ at a training point ≈ y");
     assert!(
         var_at_data < 1e-6,
         "variance collapses at data: {var_at_data}"
     );
 
-    let (_, var_away) = gp.posterior(&[0.5]);
+    let Posterior {
+        variance: var_away, ..
+    } = gp.posterior(&[0.5]);
     assert!(var_away > var_at_data, "variance grows away from data");
+}
+
+/// The posterior names its moments: the mean is the interpolated target and
+/// the variance the non-negative uncertainty, never the other way round.
+#[test]
+fn posterior_names_its_mean_and_variance() {
+    let gp =
+        Gp::try_new_with_hyperparameters(&[vec![0.2], vec![0.8]], &[3.0, -1.0], 0.5, 1.0, 1e-8)
+            .unwrap();
+    let Posterior { mean, variance } = gp.posterior(&[0.8]);
+    close(
+        mean,
+        -1.0,
+        1e-3,
+        "the mean recovers the target at a training point",
+    );
+    assert!(
+        (0.0..1e-6).contains(&variance),
+        "the variance collapses at data: {variance}"
+    );
 }
 
 fn unit_bowl_space() -> SpaceSchema {
@@ -709,10 +744,10 @@ fn every_kind_is_in_support_when_the_gp_drives() {
             .sample_relative(&view, &meta(0, number), &space)
             .unwrap();
         // A cheap objective over the unit encodings.
-        let value = space
+        let value: f64 = space
             .iter()
             .filter_map(|spec| spec.distribution().to_unit(params.get(spec.name())?).ok())
-            .sum::<f64>();
+            .sum();
         let mut trial =
             FrozenTrial::new(TrialId::new(number + 1), TrialNumber::new(number), STUDY, 0);
         trial.state = TrialState::Complete;
@@ -823,7 +858,7 @@ fn optuna_search_roulette_uses_ei_weights_without_replacement() {
     struct FixedRng {
         calls: usize,
     }
-    impl rand::TryRng for FixedRng {
+    impl TryRng for FixedRng {
         type Error = Infallible;
         fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
             self.calls += 1;

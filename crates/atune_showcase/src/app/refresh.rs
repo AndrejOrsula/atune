@@ -7,10 +7,10 @@ use atune_gui::StudyObservation;
 
 use super::{
     Colors, LANDSCAPE_SLICE, LEARNER_LANDSCAPE, LandscapeJob, MODEL_SLICE, ModelJob, ModelKey,
-    Observed, Session, paint,
+    ModelState, Observed, Session, paint,
 };
 use crate::belief;
-use crate::belief::{Belief, ModelMap};
+use crate::belief::{Belief, ModelMap, Prediction};
 use crate::controller::TrialOutcome;
 use crate::heatmap::{self, Field, Ramp, Sampling};
 use crate::model_job::{self, ModelRaster, ModelReply, ModelRequest};
@@ -42,7 +42,7 @@ impl Session {
         }
         let config = controller.config();
         let observation = StudyObservation::new(
-            config.problem.name(),
+            config.problem.name().to_owned(),
             format!(
                 "{} · {} · seed {}",
                 config.sampler.label(),
@@ -81,12 +81,12 @@ impl Session {
         if !problem.is_learner() {
             self.landscape = None;
             self.function_map = heatmap::shaded(problem, heatmap::grid(problem))
-                .map(|shaded| paint::function_map(ctx, problem, shaded));
+                .map(|shaded| paint::function_map(ctx, problem, &shaded));
             return false;
         }
         if let Some(shaded) = LEARNER_LANDSCAPE.get() {
             self.landscape = None;
-            self.function_map = Some(paint::function_map(ctx, problem, shaded.clone()));
+            self.function_map = Some(paint::function_map(ctx, problem, shaded));
             return false;
         }
         self.function_map = None;
@@ -119,8 +119,8 @@ impl Session {
             let Some(shaded) = self.landscape.take().and_then(|job| job.sampling.finish()) else {
                 return false;
             };
-            let _ = LEARNER_LANDSCAPE.set(shaded.clone());
-            self.function_map = Some(paint::function_map(ctx, problem, shaded));
+            self.function_map = Some(paint::function_map(ctx, problem, &shaded));
+            let _ = LEARNER_LANDSCAPE.set(shaded);
             return false;
         }
         if job
@@ -249,7 +249,7 @@ impl Session {
     /// refresh trains the current state through the original sliced path.
     fn model_fallback(&mut self) {
         self.model_service = None;
-        self.model = super::ModelState::default();
+        self.model = ModelState::default();
     }
 
     fn refresh_worker_model(&mut self, ctx: &egui::Context, want: ModelKey) {
@@ -331,7 +331,7 @@ impl Session {
         }
     }
 
-    pub(super) fn model_prediction(&mut self, unit: [f64; 2]) -> Option<belief::Prediction> {
+    pub(super) fn model_prediction(&mut self, unit: [f64; 2]) -> Option<Prediction> {
         let state = &mut self.model;
         let key = state.shown?;
         let picture = state.picture.as_ref()?;

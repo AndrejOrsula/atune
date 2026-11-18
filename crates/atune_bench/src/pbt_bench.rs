@@ -126,6 +126,15 @@ impl Default for ScheduleProblem {
     }
 }
 
+/// The best fixed learning rate on a grid, from [`ScheduleProblem::best_fixed`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BestFixed {
+    /// The learning rate.
+    pub lr: f64,
+    /// Its total reward over every segment.
+    pub total: f64,
+}
+
 impl ScheduleProblem {
     /// The optimal `log10(lr)` for segment `s` — high early, low late.
     #[must_use]
@@ -164,19 +173,20 @@ impl ScheduleProblem {
     /// The best total any **fixed** learning rate reaches, swept over a dense grid
     /// of `grid` log-spaced values — the strong "best fixed hyperparameter"
     /// baseline PBT must beat.
-    ///
-    /// Returns `(lr, total)`.
     #[must_use]
-    pub fn best_fixed(&self, grid: u32, seed: u64) -> (f64, f64) {
+    pub fn best_fixed(&self, grid: u32, seed: u64) -> BestFixed {
         let (x_low, x_high) = (self.lr_low.log10(), self.lr_high.log10());
         let steps = grid.max(2);
-        let mut best = (self.lr_low, f64::NEG_INFINITY);
+        let mut best = BestFixed {
+            lr: self.lr_low,
+            total: f64::NEG_INFINITY,
+        };
         for i in 0..steps {
             let frac = f64::from(i) / f64::from(steps - 1);
             let lr = 10.0_f64.powf((x_high - x_low).mul_add(frac, x_low));
             let total = self.fixed_total(lr, seed);
-            if total > best.1 {
-                best = (lr, total);
+            if total > best.total {
+                best = BestFixed { lr, total };
             }
         }
         best
@@ -712,12 +722,48 @@ mod tests {
     #[test]
     fn a_schedule_beats_the_best_fixed_hyperparameter() {
         let problem = ScheduleProblem::default();
-        let (_, best_fixed) = problem.best_fixed(200, 12345);
+        let best_fixed = problem.best_fixed(200, 12345).total;
         let ideal = problem.ideal_schedule_total(12345);
         assert!(
             ideal > best_fixed + 5.0,
             "the schedule optimum ({ideal:.2}) must clear the best fixed ({best_fixed:.2})"
         );
+    }
+
+    /// `best_fixed` sweeps the log-spaced grid from `lr_low` to `lr_high` and
+    /// returns the grid point with the highest total, with that total.
+    #[test]
+    fn best_fixed_returns_the_highest_grid_point() {
+        let problem = ScheduleProblem {
+            segments: 4,
+            x0: -2.0,
+            shift: 0.0,
+            noise: 0.0,
+            lr_low: 1e-3,
+            lr_high: 1e-1,
+            ..ScheduleProblem::default()
+        };
+        let grid = [1e-3, 1e-2, 1e-1];
+        let best = problem.best_fixed(3, 7);
+        assert!(
+            (best.lr - 1e-2).abs() < 1e-12,
+            "the optimum 10^-2 is the middle point, got {}",
+            best.lr
+        );
+        assert_eq!(
+            best.total.to_bits(),
+            problem.fixed_total(best.lr, 7).to_bits()
+        );
+        for lr in grid {
+            assert!(problem.fixed_total(lr, 7) <= best.total);
+        }
+        // Off-optimum grids still pick a grid point, here the upper end.
+        let skewed = ScheduleProblem {
+            x0: -0.5,
+            ..problem
+        }
+        .best_fixed(3, 7);
+        assert!((skewed.lr - 1e-1).abs() < 1e-12, "got {}", skewed.lr);
     }
 
     /// `x_opt` decreases with the segment — high lr early, low lr late.

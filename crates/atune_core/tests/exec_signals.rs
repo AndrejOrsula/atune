@@ -26,7 +26,7 @@ use atune_core::exec::{CommandTemplate, Subprocess};
 use atune_core::space::dsl;
 use atune_core::study::{Budget, Study, StudyConfig};
 use atune_core::trial::{FrozenTrial, TrialState};
-use rustix::process::{Pid, Signal, getpid, kill_process};
+use rustix::process::{self, Pid, Signal};
 use signal_hook::{consts, flag};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -63,11 +63,12 @@ fn thread_ids() -> Option<Vec<Pid>> {
 /// that window: Linux allocates ids cyclically up to `pid_max`, so an id is
 /// reused only after the counter wraps.
 fn signal_every_thread(stop: &AtomicBool, sent: &AtomicUsize) {
-    let own = getpid();
+    let own = process::getpid();
     while !stop.load(Ordering::SeqCst) {
-        for thread in thread_ids().unwrap_or_else(|| vec![own]) {
+        let threads = thread_ids().unwrap_or_else(|| vec![own]);
+        for thread in threads {
             // A thread that exited since the listing answers `ESRCH`.
-            if kill_process(thread, Signal::USR1).is_ok() {
+            if process::kill_process(thread, Signal::USR1).is_ok() {
                 sent.fetch_add(1, Ordering::SeqCst);
             }
         }

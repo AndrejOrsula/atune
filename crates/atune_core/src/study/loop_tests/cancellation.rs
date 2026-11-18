@@ -28,21 +28,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(feature = "system")]
-use crate::storage::{FailoverPolicy, fail_over_stale};
+use crate::storage::{self, FailoverPolicy};
 #[cfg(feature = "system")]
 use std::thread;
 
 // ------------------------------------------------------- worker cancellation
 
-/// A hard error stops the other workers instead of letting them run the budget
-/// out.
-///
-/// The `# Errors` section of [`optimize`](Study::optimize) promises the other
-/// workers "finish the trial they hold first" — which was aspirational: nothing
-/// cancelled them, so a storage fault on the third trial of a 500-trial study
-/// still produced 500 evaluations before the error surfaced. For an RL workload
-/// (trials measured in minutes to hours) that is the whole point of failing
-/// fast.
+/// A hard error stops other workers from claiming more trials. Workers already
+/// evaluating a trial finish it before `optimize` returns the error.
 #[cfg(feature = "system")]
 #[test]
 fn a_hard_error_stops_the_surviving_workers() {
@@ -379,8 +372,8 @@ impl TerminalFault {
 fn assert_a_failed_terminal_keeps_the_lease(name: &str, fault: TerminalFault) {
     const GRACE_MILLIS: u64 = 60_000;
     let hooks = Arc::new(LeaseHooks::default());
-    let storage = Arc::new(HookedStorage::new(&hooks));
-    let study = hooked_study(&storage, name);
+    let hooked = Arc::new(HookedStorage::new(&hooks));
+    let study = hooked_study(&hooked, name);
 
     let mut ctx = study.ask().unwrap().unwrap();
     let trial = ctx.meta().id;
@@ -410,11 +403,11 @@ fn assert_a_failed_terminal_keeps_the_lease(name: &str, fault: TerminalFault) {
         0,
         "the restart decision observed the trial"
     );
-    assert_eq!(storage.get_trial(trial).unwrap().state, TrialState::Running);
+    assert_eq!(hooked.get_trial(trial).unwrap().state, TrialState::Running);
 
     let policy = FailoverPolicy::new(GRACE_MILLIS, WorkerId::new(99));
     assert!(
-        fail_over_stale(&*storage, study.id(), 0, &policy)
+        storage::fail_over_stale(&*hooked, study.id(), 0, &policy)
             .unwrap()
             .is_empty(),
         "a first sighting never fails a trial over"
@@ -427,7 +420,7 @@ fn assert_a_failed_terminal_keeps_the_lease(name: &str, fault: TerminalFault) {
         |progress| progress.renewals >= seen + 2,
     );
     assert!(
-        fail_over_stale(&*storage, study.id(), GRACE_MILLIS, &policy)
+        storage::fail_over_stale(&*hooked, study.id(), GRACE_MILLIS, &policy)
             .unwrap()
             .is_empty(),
         "the live context's trial was failed over past the grace"
@@ -437,15 +430,12 @@ fn assert_a_failed_terminal_keeps_the_lease(name: &str, fault: TerminalFault) {
         study
             .tell_paused_recoverable(&mut ctx)
             .expect("the retry pauses the still-owned trial");
-        assert_eq!(storage.get_trial(trial).unwrap().state, TrialState::Paused);
+        assert_eq!(hooked.get_trial(trial).unwrap().state, TrialState::Paused);
     } else {
         study
             .tell_recoverable(&mut ctx, 1.0.into())
             .expect("the retry commits on the still-owned trial");
-        assert_eq!(
-            storage.get_trial(trial).unwrap().state,
-            TrialState::Complete
-        );
+        assert_eq!(hooked.get_trial(trial).unwrap().state, TrialState::Complete);
     }
 }
 

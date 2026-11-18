@@ -69,66 +69,12 @@ mod replicate_fan;
 #[cfg(test)]
 mod tests;
 
-use crate::id::{StudyId, TrialId};
-use crate::storage::Scope;
-use crate::storage::trial_state::TrialStateSpec;
 pub use aggregate::Aggregate;
-pub use protocol::{Pairing, SeedProtocol};
-pub use replicate_fan::{ReplicateFan, ReplicateResult, aggregate_columns, overfit_gap};
-
-/// The fixed trial-number slot paired ([`Pairing::Paired`]) seeds are derived
-/// from, in place of the real trial number.
-///
-/// Using a constant here is exactly what makes a paired replicate seed a pure
-/// function of `(study_seed, replicate_index)` — independent of which trial is
-/// being evaluated — and therefore identical across every trial. Its value is
-/// part of the stability commitment: changing it resamples every paired study.
-pub const PAIRED_TRIAL_SLOT: u64 = 0;
-
-/// The offset added to a test replicate's index so the test seed stream is
-/// disjoint from the tune stream.
-///
-/// Tune replicate *j* uses <code>[Stream::Replicate](crate::seed::Stream::Replicate)\(j)</code>; test replicate *j* uses
-/// `Stream::Replicate(TEST_REPLICATE_OFFSET + j)`. As long as the tune fan
-/// width stays below `2^31` (it always does — it is a handful of seeds) the two
-/// streams can never overlap, so a configuration is never tested on a seed it
-/// was tuned on. Part of the stability commitment.
-pub const TEST_REPLICATE_OFFSET: u32 = 1 << 31;
-
-/// The largest fan width, tune or test, a study configuration may declare.
-///
-/// Two limits meet here and the tighter one wins. The *correctness* limit is
-/// [`TEST_REPLICATE_OFFSET`]: at or above it the tune stream would reach into
-/// the test stream's replicate indices and a configuration could be tested on a
-/// seed it was tuned on, while `test_seed`'s saturating add would collapse
-/// every high replicate onto one stream. The *practical* limit is far lower —
-/// every replicate in a fan is a whole evaluation of the objective, held in
-/// memory together — so the enforced cap sits where a fan is still a fan rather
-/// than an accident, and a study that wants more is asking for something the
-/// aggregate was never meant to average.
-pub const MAX_FAN_WIDTH: u32 = 4096;
-
-/// The `kind` tag of the per-trial replicate-fan state blob.
-///
-/// The fan is persisted as a typed [`StateBlob`](crate::storage::StateBlob) on
-/// an independently keyed [`Scope::Named`] slot.
-/// Historical v1 data in [`Scope::Trial`] remains
-/// readable, but new fan and retry writes cannot collide.
-pub const FAN_BLOB_KIND: &str = "atune.fan";
-
-/// The schema version of the [`FAN_BLOB_KIND`] payload ([`ReplicateFan`]).
-pub const FAN_BLOB_VERSION: u32 = 1;
-
-pub(crate) const FAN_STATE: TrialStateSpec =
-    TrialStateSpec::new(FAN_BLOB_KIND, FAN_BLOB_VERSION, true);
-
-/// The independently keyed state scope for a trial's replicate fan.
-///
-/// Readers retain compatibility with the historical
-/// [`Scope::Trial`] slot,
-/// but all new fan writes use this key so retry lineage cannot overwrite the
-/// fan (or vice versa).
-#[must_use]
-pub fn fan_scope(study: StudyId, trial: TrialId) -> Scope {
-    FAN_STATE.scope(study, trial)
-}
+pub use protocol::{
+    MAX_FAN_WIDTH, PAIRED_TRIAL_SLOT, Pairing, SeedProtocol, TEST_REPLICATE_OFFSET,
+};
+pub(crate) use replicate_fan::FAN_STATE;
+pub use replicate_fan::{
+    FAN_BLOB_KIND, FAN_BLOB_VERSION, ReplicateFan, ReplicateResult, aggregate_columns, fan_scope,
+    overfit_gap,
+};

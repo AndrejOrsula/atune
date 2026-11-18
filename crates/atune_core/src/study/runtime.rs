@@ -33,6 +33,7 @@ use std::sync::Arc;
 use crate::scheduler::RestartMode;
 use crate::study::{Evaluation, Recipe, Restart};
 use core::fmt;
+use core::fmt::{Debug, Formatter};
 #[cfg(feature = "system")]
 use core::result;
 use core::sync::atomic::AtomicBool;
@@ -227,8 +228,8 @@ fn classify_renewal(
     }
 }
 
-impl fmt::Debug for LeaseGuard {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for LeaseGuard {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("LeaseGuard")
             .field("token", &self.token)
             .finish_non_exhaustive()
@@ -1027,22 +1028,26 @@ mod tests {
                 .iter()
                 .filter(|event| event.metric == "lease_renewal_latency")
                 .collect();
-            assert_eq!(renewal.len(), 1, "{label}: one renewal event");
-            assert_eq!(latency.len(), 1, "{label}: one latency event");
-            assert_eq!(renewal[0].outcome, expected, "{label}: renewal outcome");
-            assert_eq!(latency[0].outcome, expected, "{label}: latency outcome");
+            let [renewal_event] = renewal.as_slice() else {
+                panic!("{label}: one renewal event");
+            };
+            let [latency_event] = latency.as_slice() else {
+                panic!("{label}: one latency event");
+            };
+            assert_eq!(renewal_event.outcome, expected, "{label}: renewal outcome");
+            assert_eq!(latency_event.outcome, expected, "{label}: latency outcome");
             assert_eq!(
-                renewal[0].value,
+                renewal_event.value,
                 Some(token.epoch()),
                 "{label}: epoch value"
             );
-            assert_eq!(renewal[0].operation, Some(101), "{label}: operation id");
+            assert_eq!(renewal_event.operation, Some(101), "{label}: operation id");
             assert_eq!(
-                latency[0].operation,
+                latency_event.operation,
                 Some(101),
                 "{label}: latency operation id"
             );
-            assert_eq!(latency[0].value, Some(7), "{label}: latency in micros");
+            assert_eq!(latency_event.value, Some(7), "{label}: latency in micros");
         }
     }
 
@@ -1081,8 +1086,10 @@ mod tests {
             .iter()
             .filter(|event| event.metric == "active_trial_leases")
             .collect();
-        assert_eq!(gauges.len(), 1, "startup emits the active gauge");
-        assert_eq!(gauges[0].value, Some(1), "starting one lease sets gauge");
+        let [gauge_event] = gauges.as_slice() else {
+            panic!("startup emits the active gauge");
+        };
+        assert_eq!(gauge_event.value, Some(1), "starting one lease sets gauge");
         assert!(gauges.iter().all(|event| event.outcome == "ok"));
         assert_eq!(
             gauge.current(),

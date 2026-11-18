@@ -64,6 +64,7 @@ pub use crate::cli::{Cli, Command};
 
 use crate::common::CliResult;
 use std::{io, process};
+use tracing_subscriber::EnvFilter;
 
 /// Parses the command line, dispatches, and exits non-zero on failure.
 ///
@@ -97,8 +98,7 @@ const ENV_LOG_FILTER: &str = "RUST_LOG";
 /// The default filter is `off`, preserving every existing CLI stdout/stderr
 /// protocol. A host that already installed a global subscriber keeps it.
 fn init_tracing() {
-    let filter = tracing_subscriber::EnvFilter::try_from_env(ENV_LOG_FILTER)
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("off"));
+    let filter = EnvFilter::try_from_env(ENV_LOG_FILTER).unwrap_or_else(|_| EnvFilter::new("off"));
     drop(
         tracing_subscriber::fmt()
             .with_env_filter(filter)

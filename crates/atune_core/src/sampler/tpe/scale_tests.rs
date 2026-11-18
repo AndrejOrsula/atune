@@ -1,6 +1,6 @@
 //! Differential coverage of the compact marginal path against the general model.
 
-use super::{Obs, Tpe};
+use super::{Observation, Tpe};
 use crate::direction::Direction;
 use crate::id::{StudyId, TrialId, TrialNumber};
 use crate::sampler::Sampler;
@@ -63,7 +63,7 @@ fn compact_marginal_matches_general_model_for_every_setting_combination() {
                         seed,
                     );
                     let params = [("x", &dist)];
-                    let observations = tpe
+                    let observations: Vec<Observation> = tpe
                         .gather(&view, direction, &params)
                         .into_iter()
                         .filter(|obs| obs.coords.contains_key("x"))
@@ -104,7 +104,7 @@ fn compact_marginal_preserves_startup_and_filters_drifted_or_missing_values() {
         for startup in [0, 1, 10] {
             let tpe = Tpe::new().with_startup_trials(startup);
             let meta = TrialMeta::new_with_study_seed(TrialId::new(100), TrialNumber::new(99), 1);
-            let observations: Vec<Obs> = tpe
+            let observations: Vec<Observation> = tpe
                 .gather(&view, Direction::Minimize, &[("x", &dist)])
                 .into_iter()
                 .filter(|obs| obs.coords.contains_key("x"))

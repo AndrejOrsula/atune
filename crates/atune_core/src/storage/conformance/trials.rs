@@ -6,8 +6,8 @@ use super::support;
 use crate::error::Error;
 use crate::id::TrialId;
 use crate::space::{Assignment, Distribution, ParamValue};
-use crate::storage::{Cursor, Storage};
-use crate::trial::{TrialState, TrialTemplate};
+use crate::storage::{Cursor, ParamWrite, Storage, SyncPage};
+use crate::trial::{Intermediate, TrialState, TrialTemplate};
 #[cfg(all(feature = "system", not(target_family = "wasm")))]
 use std::thread;
 
@@ -166,7 +166,7 @@ pub fn check_create_trial_honours_the_template(new_storage: &dyn Fn() -> Box<dyn
     );
 
     // The template is also visible to a reader that never called `get_trial`.
-    let (deltas, _) = support::expect_ok(
+    let SyncPage { deltas, .. } = support::expect_ok(
         CHECK,
         "sync must succeed",
         storage.sync(study, Cursor::BEGIN),
@@ -231,7 +231,7 @@ pub fn check_trial_numbers_are_per_study(new_storage: &dyn Fn() -> Box<dyn Stora
         &format!("study a: {in_a:?}, study b: {in_b:?}"),
     );
 
-    let (deltas, _) =
+    let SyncPage { deltas, .. } =
         support::expect_ok(CHECK, "sync must succeed", storage.sync(a, Cursor::BEGIN));
     support::expect_true(
         CHECK,
@@ -673,19 +673,19 @@ pub fn check_distribution_compatibility_gate(new_storage: &dyn Fn() -> Box<dyn S
         ),
         (
             "a changed distribution kind must be rejected",
-            vec![(
-                "lr".to_owned(),
-                Distribution::try_new_with_int(0, 10).unwrap(),
-                ParamValue::I64(3),
-            )],
+            vec![ParamWrite {
+                name: "lr".to_owned(),
+                distribution: Distribution::try_new_with_int(0, 10).unwrap(),
+                value: ParamValue::I64(3),
+            }],
         ),
         (
             "a flipped log scale must be rejected",
-            vec![(
-                "lr".to_owned(),
-                Distribution::try_new_with_log_float(0.1, 1.0).unwrap(),
-                ParamValue::F64(0.5),
-            )],
+            vec![ParamWrite {
+                name: "lr".to_owned(),
+                distribution: Distribution::try_new_with_log_float(0.1, 1.0).unwrap(),
+                value: ParamValue::F64(0.5),
+            }],
         ),
     ] {
         support::expect_incompatible(CHECK, invariant, storage.write_params(third, &batch));
@@ -717,6 +717,7 @@ pub fn check_intermediate_values_are_ordered_and_keyed_by_step(
     new_storage: &dyn Fn() -> Box<dyn Storage>,
 ) {
     const CHECK: &str = "check_intermediate_values_are_ordered_and_keyed_by_step";
+    let entry = |step, values: &[f64]| Intermediate::from((step, values.to_vec()));
     let storage = new_storage();
     let study = support::single_objective(CHECK, storage.as_ref(), "reports");
     let trial = support::trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
@@ -732,7 +733,7 @@ pub fn check_intermediate_values_are_ordered_and_keyed_by_step(
     support::expect_true(
         CHECK,
         "reports are retained in the order they were accepted",
-        frozen.intermediates == vec![(10, vec![0.9]), (20, vec![0.8]), (30, vec![0.7])],
+        frozen.intermediates == vec![entry(10, &[0.9]), entry(20, &[0.8]), entry(30, &[0.7])],
         &format!("{:?}", frozen.intermediates),
     );
 
@@ -747,13 +748,13 @@ pub fn check_intermediate_values_are_ordered_and_keyed_by_step(
     support::expect_true(
         CHECK,
         "a repeated step overwrites its entry instead of duplicating it",
-        frozen.intermediates == vec![(10, vec![0.9]), (20, vec![0.1]), (30, vec![0.7])],
+        frozen.intermediates == vec![entry(10, &[0.9]), entry(20, &[0.1]), entry(30, &[0.7])],
         &format!("{:?}", frozen.intermediates),
     );
     support::expect_true(
         CHECK,
         "the most advanced accepted report is the last one",
-        frozen.last_intermediate() == Some(&(30, vec![0.7])),
+        frozen.last_intermediate() == Some(&entry(30, &[0.7])),
         &format!("{:?}", frozen.last_intermediate()),
     );
 
@@ -768,7 +769,7 @@ pub fn check_intermediate_values_are_ordered_and_keyed_by_step(
     support::expect_true(
         CHECK,
         "a new step is appended in acceptance order",
-        frozen.intermediates.len() == 4 && frozen.intermediates.last() == Some(&(5, vec![0.6])),
+        frozen.intermediates.len() == 4 && frozen.intermediates.last() == Some(&entry(5, &[0.6])),
         &format!("{:?}", frozen.intermediates),
     );
 
@@ -784,7 +785,7 @@ pub fn check_intermediate_values_are_ordered_and_keyed_by_step(
     support::expect_true(
         CHECK,
         "reported values are stored verbatim, however many there are",
-        frozen.intermediates == vec![(1, vec![0.5, 1.5])],
+        frozen.intermediates == vec![entry(1, &[0.5, 1.5])],
         &format!("{:?}", frozen.intermediates),
     );
 }
@@ -955,7 +956,7 @@ pub fn check_error_text_survives_onto_a_failed_trial(new_storage: &dyn Fn() -> B
         &format!("{:?}", fresh.error),
     );
 
-    let (_, before) = support::expect_ok(
+    let SyncPage { cursor: before, .. } = support::expect_ok(
         CHECK,
         "sync must succeed",
         storage.sync(study, Cursor::BEGIN),
@@ -974,7 +975,8 @@ pub fn check_error_text_survives_onto_a_failed_trial(new_storage: &dyn Fn() -> B
     );
 
     // The next latest-snapshot sync includes the changed trial and its error.
-    let (deltas, _) = support::expect_ok(CHECK, "sync must succeed", storage.sync(study, before));
+    let SyncPage { deltas, .. } =
+        support::expect_ok(CHECK, "sync must succeed", storage.sync(study, before));
     support::expect_true(
         CHECK,
         "set_error marks the trial changed and its latest snapshot carries the message",

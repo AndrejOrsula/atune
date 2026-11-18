@@ -8,12 +8,11 @@ use super::support;
 use crate::direction::Direction;
 use crate::error::Error;
 use crate::id::WorkerId;
-use crate::storage::Storage;
-use crate::storage::conformance::on_every_handle;
 use crate::storage::lifecycle::{
     ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest, ReservationOutcome,
     ReserveAndCreateRequest, TerminalOutcome, TerminalRequest,
 };
+use crate::storage::{Storage, conformance};
 use crate::trial::TrialState;
 
 /// Checks that a trial budget counts the records every handle created.
@@ -36,7 +35,7 @@ pub fn check_budget_is_global_across_handles(
         &[Direction::Minimize],
     );
 
-    let outcomes = on_every_handle(open.as_ref(), HANDLES, |handle| {
+    let outcomes = conformance::on_every_handle(open.as_ref(), HANDLES, |handle| {
         (0..ATTEMPTS)
             .map(|_| {
                 support::lifecycle(handle)
@@ -48,7 +47,7 @@ pub fn check_budget_is_global_across_handles(
             })
             .collect::<Vec<_>>()
     });
-    let mut numbers = outcomes
+    let mut numbers: Vec<_> = outcomes
         .iter()
         .flatten()
         .filter_map(|outcome| match outcome {
@@ -61,7 +60,7 @@ pub fn check_budget_is_global_across_handles(
             ),
             ReservationOutcome::Exhausted => None,
         })
-        .collect::<Vec<_>>();
+        .collect();
     numbers.sort_unstable();
     assert_eq!(
         numbers,

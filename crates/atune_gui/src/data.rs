@@ -10,8 +10,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::findings;
-#[cfg(not(target_arch = "wasm32"))]
-use atune::importance;
+use atune::importance::{self, ParamImportance};
 use atune_core::id::TrialNumber;
 use atune_core::space::SpacePolicy;
 use atune_core::storage::{OutboxRecord, SnapshotConsistency};
@@ -129,7 +128,7 @@ impl StudyData {
         let mut data = Self::observed(name, source, snapshot);
         if data.view.directions().len() == 1 {
             let raw = importance::param_importances_snapshot(snapshot, 0)?;
-            data.importances = importance::normalized(&raw);
+            data.importances = normalized_pairs(&raw);
         }
         data.findings = findings::finding_lines_snapshot(snapshot);
         Ok(data)
@@ -199,6 +198,15 @@ impl StudyData {
 fn charted(trial: Option<&FrozenTrial>) -> Option<(&[f64], &[f64])> {
     let trial = trial?;
     Some((trial.objective_value()?, trial.constraints.as_slice()))
+}
+
+/// Normalized importances as the `(name, share)` pairs the charts read, so the
+/// pure geometry layer needs no `atune` type.
+pub(crate) fn normalized_pairs(raw: &[ParamImportance]) -> Vec<(String, f64)> {
+    importance::normalized(raw)
+        .into_iter()
+        .map(|entry| (entry.name, entry.importance))
+        .collect()
 }
 
 /// How many trials this thread has copied out of snapshots: what the tests
@@ -587,7 +595,7 @@ mod tests {
         let reader =
             StudyReader::try_new(Arc::clone(&storage) as Arc<dyn Storage>, StudyId::new(0))
                 .expect("hydrate copied canonical fixture");
-        let expected_importances = importance::normalized(
+        let expected_importances = super::normalized_pairs(
             &importance::param_importances_snapshot(reader.snapshot(), 0)
                 .expect("canonical importance"),
         );

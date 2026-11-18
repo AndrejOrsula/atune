@@ -4,7 +4,7 @@ use crate::error::Error;
 use crate::id::{StudyId, TrialId, TrialNumber};
 use crate::space::{ParamValue, SpaceSchema};
 use crate::storage::Cursor;
-use crate::trial::{FrozenTrial, TrialDelta, TrialState};
+use crate::trial::{FrozenTrial, Intermediate, TrialDelta, TrialState};
 use std::collections::BTreeMap;
 use std::ptr;
 
@@ -34,7 +34,10 @@ fn populated() -> StudyView {
     view.upsert(trial(0, TrialState::Complete, Some(1.5)));
     view.upsert(trial(2, TrialState::Running, None));
     let mut pruned = trial(4, TrialState::Pruned, None);
-    pruned.intermediates.push((1, vec![0.25]));
+    pruned.intermediates.push(Intermediate {
+        step: 1,
+        values: vec![0.25],
+    });
     view.upsert(pruned);
     view.upsert(trial(5, TrialState::Paused, None));
     view

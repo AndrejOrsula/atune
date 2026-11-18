@@ -2,11 +2,10 @@
 //! `AtomicImportStorage` forwarding, and source-order chunk planning.
 
 use super::RemoteStorage;
-use crate::remote::wire;
 use crate::remote::wire::{
-    ATOMIC_IMPORT_UNKNOWN_PREFIX, AtomicImportRequestEnvelope, AtomicImportToken,
+    self, ATOMIC_IMPORT_UNKNOWN_PREFIX, AtomicImportRequestEnvelope, AtomicImportToken,
     AtomicImportV1Request, AtomicImportV1Response, ImportTrialV2, Payload, Request,
-    RequestEnvelopeRef, encoded_len,
+    RequestEnvelopeRef,
 };
 use atune_core::error::{Error, Result};
 use atune_core::storage::{
@@ -215,7 +214,7 @@ pub(super) fn import_chunk_request_len(
     let request = Request::AtomicImport {
         request: AtomicImportRequestEnvelope::new(request, version),
     };
-    encoded_len(&RequestEnvelopeRef {
+    wire::encoded_len(&RequestEnvelopeRef {
         seq: u64::MAX,
         request_id: u64::MAX,
         request: &request,
@@ -263,12 +262,12 @@ pub(super) fn plan_import_chunks(
         .studies
         .iter()
         .enumerate()
-        .map(|(index, study)| (ImportLane::Studies, index, encoded_len(study)))
+        .map(|(index, study)| (ImportLane::Studies, index, wire::encoded_len(study)))
         .chain(batch.trials.iter().enumerate().map(|(index, trial)| {
             let len = if version == 2 {
-                encoded_len(&ImportTrialV2::from(trial))
+                wire::encoded_len(&ImportTrialV2::from(trial))
             } else {
-                encoded_len(trial)
+                wire::encoded_len(trial)
             };
             (ImportLane::Trials, index, len)
         }));

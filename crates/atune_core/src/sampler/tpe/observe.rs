@@ -8,7 +8,7 @@
 //! `scale_tests` pins.
 
 use super::Tpe;
-use super::model::{self, Draw, Obs, Param, ParamEstimator};
+use super::model::{self, Draw, Observation, Param, ParamEstimator};
 use crate::direction::Direction;
 use crate::error::Result;
 use crate::pareto::ViolationRank;
@@ -32,7 +32,7 @@ impl Tpe {
         study: &StudyView,
         direction: Direction,
         params: &[Param<'_>],
-    ) -> Vec<Obs> {
+    ) -> Vec<Observation> {
         let mut observations = Vec::with_capacity(study.len());
         let mut worst_loss = f64::NEG_INFINITY;
         let mut worst_violation = ViolationRank::ZERO;
@@ -54,7 +54,7 @@ impl Tpe {
             if violation > worst_violation {
                 worst_violation = violation.clone();
             }
-            observations.push(Obs {
+            observations.push(Observation {
                 number: trial.number.get(),
                 loss,
                 // The scalar loss is sufficient for a single-objective view.
@@ -68,7 +68,7 @@ impl Tpe {
 
         if self.constant_liar && worst_loss.is_finite() {
             for trial in study.running() {
-                observations.push(Obs {
+                observations.push(Observation {
                     number: trial.number.get(),
                     loss: worst_loss,
                     losses: Vec::new(),
@@ -85,7 +85,7 @@ impl Tpe {
 
     /// Gathers full objective vectors for opt-in MOTPE. Directions are
     /// normalized here so Pareto ranking can use an all-minimize relation.
-    pub(super) fn gather_multi(&self, study: &StudyView, params: &[Param<'_>]) -> Vec<Obs> {
+    pub(super) fn gather_multi(&self, study: &StudyView, params: &[Param<'_>]) -> Vec<Observation> {
         let directions = study.directions();
         let mut observations = Vec::new();
         let mut worst_losses = vec![f64::NEG_INFINITY; directions.len()];
@@ -114,7 +114,7 @@ impl Tpe {
             if violation > worst_violation {
                 worst_violation = violation.clone();
             }
-            observations.push(Obs {
+            observations.push(Observation {
                 number: trial.number.get(),
                 loss: losses.first().copied().unwrap_or(0.0),
                 losses,
@@ -127,7 +127,7 @@ impl Tpe {
 
         if self.constant_liar && worst_losses.iter().all(|loss| loss.is_finite()) {
             for trial in study.running() {
-                observations.push(Obs {
+                observations.push(Observation {
                     number: trial.number.get(),
                     loss: worst_losses.first().copied().unwrap_or(0.0),
                     losses: worst_losses.clone(),
@@ -148,77 +148,107 @@ impl Tpe {
         direction: Direction,
         name: &str,
         dist: &Distribution,
-    ) -> (Vec<ScalarObs>, usize) {
-        let mut observations = Vec::with_capacity(study.len());
-        let mut worst_loss = f64::NEG_INFINITY;
-        let mut worst_violation = ViolationRank::ZERO;
-        if matches!(dist, Distribution::Float { .. }) {
-            for (number, state, value, recorded_violation, x) in study.scalar_float_history(name) {
-                if !matches!(state, TrialState::Complete | TrialState::Pruned) {
-                    continue;
-                }
-                let Some(value) = value.filter(|v| v.is_finite()) else {
-                    continue;
-                };
-                let loss = model::normalize_loss(value, direction);
-                let violation = if self.constraints {
-                    recorded_violation
-                } else {
-                    ViolationRank::ZERO
-                };
-                worst_loss = worst_loss.max(loss);
-                if violation > worst_violation {
-                    worst_violation = violation.clone();
-                }
-                if let Some(draw) = x.and_then(|x| model::value_to_draw(dist, &ParamValue::F64(x)))
-                {
-                    observations.push((number, violation, loss, draw));
-                }
-            }
+    ) -> (Vec<ScalarObservation>, usize) {
+        let (mut observations, worst) = if matches!(dist, Distribution::Float { .. }) {
+            self.finished_float(study, direction, name, dist)
         } else {
-            for trial in study.visible() {
-                let Some(value) = trial.single_objective_value().filter(|v| v.is_finite()) else {
-                    continue;
-                };
-                let loss = model::normalize_loss(value, direction);
-                let violation = if self.constraints {
-                    ViolationRank::from_constraints(&trial.constraints)
-                } else {
-                    ViolationRank::ZERO
-                };
-                // Include trials missing this parameter in the liar's maxima,
-                // exactly as gather does before group membership is filtered.
-                worst_loss = worst_loss.max(loss);
-                if violation > worst_violation {
-                    worst_violation = violation.clone();
-                }
-                if let Some(draw) = trial
-                    .params
-                    .get(name)
-                    .and_then(|v| model::value_to_draw(dist, v))
-                {
-                    observations.push((trial.number.get(), violation, loss, draw));
-                }
-            }
-        }
+            self.finished_visible(study, direction, name, dist)
+        };
         let completed = observations.len();
-        if self.constant_liar && worst_loss.is_finite() {
+        if self.constant_liar && worst.loss.is_finite() {
             for trial in study.running() {
                 if let Some(draw) = trial
                     .params
                     .get(name)
                     .and_then(|v| model::value_to_draw(dist, v))
                 {
-                    observations.push((
-                        trial.number.get(),
-                        worst_violation.clone(),
-                        worst_loss,
+                    observations.push(ScalarObservation {
+                        number: trial.number.get(),
+                        violation: worst.violation.clone(),
+                        loss: worst.loss,
                         draw,
-                    ));
+                    });
                 }
             }
         }
         (observations, completed)
+    }
+
+    /// The finished rows of a float parameter, read from the view's cached
+    /// scalar history, and the liar maxima over them.
+    fn finished_float(
+        &self,
+        study: &StudyView,
+        direction: Direction,
+        name: &str,
+        dist: &Distribution,
+    ) -> (Vec<ScalarObservation>, Worst) {
+        let mut observations = Vec::with_capacity(study.len());
+        let mut worst = Worst::new();
+        for (number, state, value, recorded_violation, x) in study.scalar_float_history(name) {
+            if !matches!(state, TrialState::Complete | TrialState::Pruned) {
+                continue;
+            }
+            let Some(value) = value.filter(|v| v.is_finite()) else {
+                continue;
+            };
+            let loss = model::normalize_loss(value, direction);
+            let violation = if self.constraints {
+                recorded_violation
+            } else {
+                ViolationRank::ZERO
+            };
+            worst.note(loss, &violation);
+            if let Some(draw) = x.and_then(|x| model::value_to_draw(dist, &ParamValue::F64(x))) {
+                observations.push(ScalarObservation {
+                    number,
+                    violation,
+                    loss,
+                    draw,
+                });
+            }
+        }
+        (observations, worst)
+    }
+
+    /// The finished rows of a non-float parameter, read from the visible
+    /// trials, and the liar maxima over them.
+    fn finished_visible(
+        &self,
+        study: &StudyView,
+        direction: Direction,
+        name: &str,
+        dist: &Distribution,
+    ) -> (Vec<ScalarObservation>, Worst) {
+        let mut observations = Vec::with_capacity(study.len());
+        let mut worst = Worst::new();
+        for trial in study.visible() {
+            let Some(value) = trial.single_objective_value().filter(|v| v.is_finite()) else {
+                continue;
+            };
+            let loss = model::normalize_loss(value, direction);
+            let violation = if self.constraints {
+                ViolationRank::from_constraints(&trial.constraints)
+            } else {
+                ViolationRank::ZERO
+            };
+            // Include trials missing this parameter in the liar's maxima,
+            // exactly as gather does before group membership is filtered.
+            worst.note(loss, &violation);
+            if let Some(draw) = trial
+                .params
+                .get(name)
+                .and_then(|v| model::value_to_draw(dist, v))
+            {
+                observations.push(ScalarObservation {
+                    number: trial.number.get(),
+                    violation,
+                    loss,
+                    draw,
+                });
+            }
+        }
+        (observations, worst)
     }
 
     /// Single-parameter marginal path, with coordinates stored inline instead
@@ -278,8 +308,44 @@ impl Tpe {
     }
 }
 
-/// One scalar observation: trial number, violation, loss, and coordinate.
-type ScalarObs = (u64, ViolationRank, f64, Draw);
+/// One scalar observation of a parameter.
+struct ScalarObservation {
+    /// The trial number, which orders observations chronologically.
+    number: u64,
+    /// The constraint violation; a lower rank sorts first.
+    violation: ViolationRank,
+    /// The direction-normalized loss.
+    loss: f64,
+    /// The parameter's coordinate.
+    draw: Draw,
+}
+
+/// The constant liar's maxima: the worst loss and violation over every
+/// finished observation, including trials that lack the modelled parameter.
+struct Worst {
+    /// The largest direction-normalized loss.
+    loss: f64,
+    /// The highest violation rank.
+    violation: ViolationRank,
+}
+
+impl Worst {
+    /// No observation yet: a loss below every finite one and no violation.
+    fn new() -> Self {
+        Self {
+            loss: f64::NEG_INFINITY,
+            violation: ViolationRank::ZERO,
+        }
+    }
+
+    /// Raises the maxima to cover one finished observation.
+    fn note(&mut self, loss: f64, violation: &ViolationRank) {
+        self.loss = self.loss.max(loss);
+        if *violation > self.violation {
+            self.violation = violation.clone();
+        }
+    }
+}
 
 /// Chronologically weighted coordinates of an estimator.
 type WeightedDraws = Vec<(Draw, f64)>;
@@ -290,7 +356,7 @@ type WeightedDraws = Vec<(Draw, f64)>;
 /// the constant liar's pending ones (the order [`Tpe::gather_single`] builds);
 /// a pending row ranks after every completed one, as in the general path.
 fn scalar_draws(
-    observations: Vec<ScalarObs>,
+    observations: Vec<ScalarObservation>,
     completed: usize,
     n_good: usize,
 ) -> (WeightedDraws, WeightedDraws) {
@@ -304,8 +370,8 @@ fn scalar_draws(
         order.select_nth_unstable_by(n_good, |&a, &b| {
             (a >= completed)
                 .cmp(&(b >= completed))
-                .then(observations[a].1.cmp(&observations[b].1))
-                .then(observations[a].2.total_cmp(&observations[b].2))
+                .then(observations[a].violation.cmp(&observations[b].violation))
+                .then(observations[a].loss.total_cmp(&observations[b].loss))
                 .then(a.cmp(&b))
         });
     }
@@ -324,16 +390,19 @@ fn scalar_draws(
     }
     // Input is visible trials by number, followed by pending trials by
     // number. Filtering before sorting retains these ordered runs.
-    let chronological = |a: &ScalarObs, b: &ScalarObs| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)))
+    let chronological = |a: &ScalarObservation, b: &ScalarObservation| {
+        a.number.cmp(&b.number).then_with(|| {
+            a.violation
+                .cmp(&b.violation)
+                .then(a.loss.total_cmp(&b.loss))
+        })
     };
     good.sort_by(chronological);
     bad.sort_by(chronological);
-    let draws = |set: &[(u64, ViolationRank, f64, Draw)]| {
+    let draws = |set: &[ScalarObservation]| {
         set.iter()
             .zip(model::recency_weights(set.len()))
-            .map(|(obs, weight)| (obs.3, weight))
+            .map(|(obs, weight)| (obs.draw, weight))
             .collect::<Vec<_>>()
     };
     (draws(&good), draws(&bad))

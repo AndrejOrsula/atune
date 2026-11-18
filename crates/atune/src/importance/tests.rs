@@ -41,7 +41,7 @@
 )]
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
-use super::{PedAnova, normalized, param_importances};
+use super::{ParamImportance, PedAnova, normalized, param_importances};
 use atune_core::error;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::sampler::Grid;
@@ -95,12 +95,65 @@ fn multi_view_of(trials: Vec<FrozenTrial>) -> StudyView {
     view
 }
 
+/// `normalized` keeps each parameter's name beside its share of the total.
+#[test]
+fn normalized_splits_an_all_zero_total_evenly() {
+    let zero = |name: &str| ParamImportance {
+        name: name.into(),
+        importance: 0.0,
+    };
+    let shares: Vec<f64> = normalized(&[zero("a"), zero("b"), zero("c"), zero("d")])
+        .into_iter()
+        .map(|entry| entry.importance)
+        .collect();
+    assert_eq!(
+        shares,
+        vec![0.25; 4],
+        "no signal gives every parameter an equal share"
+    );
+    assert_eq!(
+        normalized(&[zero("only")])[0].importance,
+        1.0,
+        "a lone parameter holds the whole share"
+    );
+    assert!(normalized(&[]).is_empty(), "no parameters, no shares");
+}
+
+#[test]
+fn normalized_keeps_names_beside_their_shares() {
+    let raw = vec![
+        ParamImportance {
+            name: "lr".into(),
+            importance: 3.0,
+        },
+        ParamImportance {
+            name: "depth".into(),
+            importance: 1.0,
+        },
+    ];
+    let shares = normalized(&raw);
+    assert_eq!(
+        shares,
+        vec![
+            ParamImportance {
+                name: "lr".into(),
+                importance: 0.75,
+            },
+            ParamImportance {
+                name: "depth".into(),
+                importance: 0.25,
+            },
+        ],
+        "order and names survive; values sum to one"
+    );
+}
+
 /// Look a parameter's importance up by name.
-fn get(importances: &[(String, f64)], name: &str) -> f64 {
+fn get(importances: &[ParamImportance], name: &str) -> f64 {
     importances
         .iter()
-        .find(|(param, _)| param == name)
-        .map(|(_, value)| *value)
+        .find(|entry| entry.name == name)
+        .map(|entry| entry.importance)
         .unwrap_or_else(|| panic!("missing importance for `{name}`; got {importances:?}"))
 }
 
@@ -410,7 +463,7 @@ fn hand_derived_categorical_golden() {
         (1, 0),
         (1, 1),
     ];
-    let trials = rows
+    let trials: Vec<FrozenTrial> = rows
         .iter()
         .enumerate()
         .map(|(number, &(a, b))| {
@@ -435,7 +488,7 @@ fn hand_derived_categorical_golden() {
     assert!(get(&raw, "c2").abs() < 1e-9, "c2 = {}", get(&raw, "c2"));
 
     // The irrelevant parameter never outranks the decisive one.
-    assert_eq!(raw[0].0, "c1");
+    assert_eq!(raw[0].name, "c1");
 
     // Normalized: c1 takes essentially all the mass.
     let norm = normalized(&raw);
@@ -451,7 +504,7 @@ fn hand_derived_categorical_golden() {
 fn numeric_path_golden() {
     let dist = Distribution::try_new_with_float(0.0, 10.0).unwrap();
     let xs = [0.1, 0.5, 0.9, 1.3, 2.0, 3.5, 5.0, 6.5, 8.0, 9.7];
-    let trials = xs
+    let trials: Vec<FrozenTrial> = xs
         .iter()
         .enumerate()
         .map(|(number, &x)| {
@@ -702,7 +755,7 @@ fn realistic_golden() {
         other => panic!("unexpected choice {other}"),
     };
 
-    let trials = rows
+    let trials: Vec<FrozenTrial> = rows
         .iter()
         .enumerate()
         .map(|(number, &(v1, v2, label, value))| {
@@ -738,7 +791,9 @@ fn realistic_golden() {
 
     // Descending order: x1 dominates, then x2, then c.
     assert_eq!(
-        raw.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+        raw.iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
         ["x1", "x2", "c"]
     );
 
@@ -746,7 +801,7 @@ fn realistic_golden() {
     assert!((get(&norm, "x1") - 0.886_027_057_377_956_2).abs() < 1e-6);
     assert!((get(&norm, "x2") - 0.112_965_744_313_611_34).abs() < 1e-6);
     assert!((get(&norm, "c") - 0.001_007_198_308_432_342_5).abs() < 1e-6);
-    assert!((norm.iter().map(|(_, v)| v).sum::<f64>() - 1.0).abs() < 1e-12);
+    assert!((norm.iter().map(|entry| entry.importance).sum::<f64>() - 1.0).abs() < 1e-12);
 }
 
 /// The `evaluate_on_local = false` variant of the realistic golden — the
@@ -897,7 +952,7 @@ fn realistic_golden_global_reference() {
         (-9.13598300918038, 56.80164025773095, 2, 83.48450363106258),
         (-5.916340272792091, 22.966564097670464, 1, 35.01390442656869),
     ];
-    let trials = rows
+    let trials: Vec<FrozenTrial> = rows
         .iter()
         .enumerate()
         .map(|(number, &(v1, v2, ci, value))| {
@@ -966,9 +1021,15 @@ fn few_trials_are_all_zero() {
         let raw = param_importances(&view_of(trials), 0).unwrap();
         // 0 trials -> no intersection -> empty; 1-2 trials -> the one param at 0.0.
         if count == 0 {
-            assert_eq!(raw, [] as [(String, f64); 0]);
+            assert_eq!(raw, [] as [ParamImportance; 0]);
         } else {
-            assert_eq!(raw, vec![("x".to_owned(), 0.0)]);
+            assert_eq!(
+                raw,
+                vec![ParamImportance {
+                    name: "x".to_owned(),
+                    importance: 0.0
+                }]
+            );
         }
     }
 }
@@ -980,7 +1041,7 @@ fn single_valued_param_is_zero() {
     let x = Distribution::try_new_with_float(0.0, 10.0).unwrap();
     let pinned = Distribution::try_new_with_categorical_labels(["only"]).unwrap(); // one choice -> single-valued
     let xs = [0.1, 0.5, 0.9, 1.3, 2.0, 3.5, 5.0, 6.5, 8.0, 9.7];
-    let trials = xs
+    let trials: Vec<FrozenTrial> = xs
         .iter()
         .enumerate()
         .map(|(number, &v)| {
@@ -1010,7 +1071,7 @@ fn define_by_run_param_is_excluded_without_panic() {
     let x = Distribution::try_new_with_float(0.0, 10.0).unwrap();
     let extra = Distribution::try_new_with_float(0.0, 1.0).unwrap();
     let xs = [0.1, 0.5, 0.9, 1.3, 2.0, 3.5, 5.0, 6.5, 8.0, 9.7];
-    let trials = xs
+    let trials: Vec<FrozenTrial> = xs
         .iter()
         .enumerate()
         .map(|(number, &v)| {
@@ -1028,7 +1089,7 @@ fn define_by_run_param_is_excluded_without_panic() {
 
     let raw = param_importances(&view_of(trials), 0).unwrap();
     assert!(
-        raw.iter().all(|(name, _)| name == "x"),
+        raw.iter().all(|entry| entry.name == "x"),
         "extra must be excluded: {raw:?}"
     );
     assert!(get(&raw, "x") > 0.0);
@@ -1067,7 +1128,7 @@ fn mixed_study(n: u64, seed: u64) -> (Vec<FrozenTrial>, [&'static str; 3]) {
     let ln_lo = 1e-4_f64.ln();
     let ln_hi = 1e-1_f64.ln();
 
-    let trials = (0..n)
+    let trials: Vec<FrozenTrial> = (0..n)
         .map(|number| {
             let x = rng.unit().mul_add(10.0, -5.0);
             let lr = rng.unit().mul_add(ln_hi - ln_lo, ln_lo).exp();
@@ -1342,7 +1403,11 @@ print(json.dumps(dict(imp)))
     eprintln!("optuna: {optuna_imp:?}");
 
     assert_eq!(atune_imp.len(), optuna_imp.len(), "same parameter set");
-    for (name, atune_value) in &atune_imp {
+    for ParamImportance {
+        name,
+        importance: atune_value,
+    } in &atune_imp
+    {
         let optuna_value = optuna_imp
             .get(name)
             .unwrap_or_else(|| panic!("optuna missing `{name}`"));
@@ -1410,13 +1475,17 @@ fn conditional_hand_derived_golden() {
         .with_conditional(true)
         .param_importances(&view, 0)
         .unwrap();
-    assert_eq!(conditional.len(), 2, "{conditional:?}");
-    assert_eq!(conditional[0].0, "sub");
+    let [first, _] = conditional.as_slice() else {
+        panic!("{conditional:?}");
+    };
+    assert_eq!(first.name, "sub");
     assert!((get(&conditional, "sub") - 1.0 / 72.0).abs() < 1e-9);
     assert!((get(&conditional, "kind") - 1.0 / 144.0).abs() < 1e-9);
 
     let default = param_importances(&view, 0).unwrap();
-    assert_eq!(default.len(), 1, "{default:?}");
+    let [_] = default.as_slice() else {
+        panic!("{default:?}");
+    };
     assert_eq!(get(&default, "kind"), get(&conditional, "kind"));
 }
 
@@ -1449,7 +1518,17 @@ fn conditional_matches_default_on_fixed_space() {
             let default = super::evaluator::evaluate(&view, 0, local).unwrap();
             let conditional = super::evaluator::evaluate_conditional(&view, 0, local).unwrap();
             assert_eq!(default.len(), conditional.len());
-            for ((d_name, d_value), (c_name, c_value)) in default.iter().zip(&conditional) {
+            for (
+                ParamImportance {
+                    name: d_name,
+                    importance: d_value,
+                },
+                ParamImportance {
+                    name: c_name,
+                    importance: c_value,
+                },
+            ) in default.iter().zip(&conditional)
+            {
                 assert_eq!(d_name, c_name);
                 assert_eq!(
                     d_value.to_bits(),
@@ -1499,27 +1578,36 @@ fn conditional_regime_edge_cases() {
         .with_conditional(true)
         .param_importances(&view, 0)
         .unwrap();
-    let names: Vec<&str> = conditional.iter().map(|(name, _)| name.as_str()).collect();
+    let names: Vec<&str> = conditional
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
     assert_eq!(names, ["x", "fixed", "once"]);
     assert!(get(&conditional, "x") > 0.0);
     assert_eq!(get(&conditional, "fixed"), 0.0);
     assert_eq!(get(&conditional, "once"), 0.0);
     // The default intersection drops both `x` (drifted) and `once` (absent).
     let default = param_importances(&view, 0).unwrap();
-    assert_eq!(default, vec![("fixed".to_owned(), 0.0)]);
+    assert_eq!(
+        default,
+        vec![ParamImportance {
+            name: "fixed".to_owned(),
+            importance: 0.0
+        }]
+    );
 
     let tiny = PedAnova::new()
         .with_conditional(true)
         .param_importances(&view_of(trials[..2].to_vec()), 0)
         .unwrap();
-    assert!(tiny.iter().all(|(_, value)| *value == 0.0), "{tiny:?}");
+    assert!(tiny.iter().all(|entry| entry.importance == 0.0), "{tiny:?}");
     assert_eq!(tiny.len(), 3);
 
     let empty = PedAnova::new()
         .with_conditional(true)
         .param_importances(&view_of(Vec::new()), 0)
         .unwrap();
-    assert_eq!(empty, Vec::<(String, f64)>::new());
+    assert_eq!(empty, Vec::<ParamImportance>::new());
     let err = PedAnova::new()
         .with_conditional(true)
         .param_importances(&view, 1)
@@ -1581,7 +1669,7 @@ fn conditional_branch_presence_hand_derived_score() {
             }
         }
         rows.extend(iter::repeat_n((None, 0.5), n_absent.saturating_sub(6)));
-        let trials = rows
+        let trials: Vec<FrozenTrial> = rows
             .iter()
             .enumerate()
             .map(|(number, &(branch, value))| {
@@ -1601,7 +1689,10 @@ fn conditional_branch_presence_hand_derived_score() {
 
     let view = view_with(6);
     let conditional = evaluator.param_importances(&view, 0).unwrap();
-    let names: Vec<&str> = conditional.iter().map(|(name, _)| name.as_str()).collect();
+    let names: Vec<&str> = conditional
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
     assert_eq!(names, ["y", "kind"], "{conditional:?}");
     let y_score = get(&conditional, "y");
     assert!(y_score > 0.0);
@@ -1614,8 +1705,10 @@ fn conditional_branch_presence_hand_derived_score() {
     // The plain evaluator assesses only the intersection space: `y` is gone
     // and `kind` is unchanged.
     let default = param_importances(&view, 0).unwrap();
-    assert_eq!(default.len(), 1, "{default:?}");
-    assert_eq!(default[0].0, "kind");
+    let [first] = default.as_slice() else {
+        panic!("{default:?}");
+    };
+    assert_eq!(first.name, "kind");
     assert_eq!(get(&default, "kind"), get(&conditional, "kind"));
     assert_eq!(super::evaluator::evaluate(&view, 0, true).unwrap(), default);
 
@@ -1645,7 +1738,7 @@ fn conditional_study(n: u64, seed: u64) -> (Vec<FrozenTrial>, [&'static str; 3])
     let mut rng = SplitMix64::new(seed);
     let ln_lo = 1e-4_f64.ln();
     let ln_hi = 1e-1_f64.ln();
-    let trials = (0..n)
+    let trials: Vec<FrozenTrial> = (0..n)
         .map(|number| {
             let model = ((rng.unit() * 3.0).floor() as usize).min(2);
             let x = rng.unit().mul_add(10.0, -5.0);
@@ -1696,14 +1789,24 @@ fn conditional_is_deterministic() {
     let second = evaluator.param_importances(&view_of(reversed), 0).unwrap();
     assert_eq!(first.len(), 5, "{first:?}");
     assert_eq!(first.len(), second.len());
-    for ((a_name, a_value), (b_name, b_value)) in first.iter().zip(&second) {
+    for (
+        ParamImportance {
+            name: a_name,
+            importance: a_value,
+        },
+        ParamImportance {
+            name: b_name,
+            importance: b_value,
+        },
+    ) in first.iter().zip(&second)
+    {
         assert_eq!(a_name, b_name);
         assert_eq!(a_value.to_bits(), b_value.to_bits(), "{a_name}");
     }
     assert!(
         first
             .iter()
-            .all(|(_, value)| value.is_finite() && *value >= 0.0)
+            .all(|entry| entry.importance.is_finite() && entry.importance >= 0.0)
     );
 }
 
@@ -1726,7 +1829,14 @@ fn conditional_optuna_golden() {
         ("lr", 0.0),
     ];
     assert_eq!(raw.len(), expected.len(), "{raw:?}");
-    for ((name, value), (expected_name, expected_value)) in raw.iter().zip(expected) {
+    for (
+        ParamImportance {
+            name,
+            importance: value,
+        },
+        (expected_name, expected_value),
+    ) in raw.iter().zip(expected)
+    {
         assert_eq!(name, expected_name);
         assert!(
             (value - expected_value).abs() < 1e-12,

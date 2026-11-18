@@ -2,11 +2,11 @@
 #![expect(clippy::float_cmp, reason = "tests compare exact deterministic state")]
 
 use super::{
-    Action, Assignment, Best, Direction, Distribution, Error, Ipbt, ProposalModel, Round, Snapshot,
-    SpaceSchema, StateBlob, Stream, TrainingRow, improvement_means, rounded_count,
+    Action, Assignment, Best, Direction, Distribution, Error, Feasibility, Ipbt, ProposalModel,
+    Round, Snapshot, SpaceSchema, StateBlob, Stream, TrainingRow, improvement_means, rounded_count,
     sample_standardize,
 };
-use crate::gp::linalg;
+use crate::gp::{Posterior, linalg};
 use atune_core::seed;
 use atune_core::space::{ParamSpec, ParamValue};
 use rand::RngExt;
@@ -35,7 +35,7 @@ fn drive(p: &mut Ipbt, reward: f64) -> Vec<Action> {
         if round.evaluate_start {
             p.report_start(slot, 0.0).unwrap();
         }
-        p.report(slot, reward, true).unwrap();
+        p.report(slot, reward, Feasibility::Feasible).unwrap();
     }
     p.decide().unwrap()
 }
@@ -105,7 +105,8 @@ fn initial_survivors_and_exploit_are_exact() {
     let params: Vec<Assignment> = (0..16).map(|i| p.params(i).unwrap().clone()).collect();
     for slot in 0..16 {
         p.report_start(slot, -1.0).unwrap();
-        p.report(slot, linalg::count_as_f64(slot), true).unwrap();
+        p.report(slot, linalg::count_as_f64(slot), Feasibility::Feasible)
+            .unwrap();
     }
     let actions = p.decide().unwrap();
     let retired: Vec<usize> = actions
@@ -144,18 +145,19 @@ fn report_protocol_and_inactive_slots() {
     let pristine = p.snapshot().unwrap();
     let _ = p.decide().unwrap_err();
     assert_eq!(p.snapshot().unwrap(), pristine);
-    let _ = p.report(0, 1.0, true).unwrap_err();
+    let _ = p.report(0, 1.0, Feasibility::Feasible).unwrap_err();
     let _ = p.report_start(16, 0.0).unwrap_err();
     p.report_start(0, 0.0).unwrap();
     let _ = p.report_start(0, 0.0).unwrap_err();
-    p.report(0, -1.0, true).unwrap();
-    let _ = p.report(0, 0.0, true).unwrap_err();
+    p.report(0, -1.0, Feasibility::Feasible).unwrap();
+    let _ = p.report(0, 0.0, Feasibility::Feasible).unwrap_err();
     for slot in 1..16 {
         p.report_start(slot, 0.0).unwrap();
-        p.report(slot, linalg::count_as_f64(slot), true).unwrap();
+        p.report(slot, linalg::count_as_f64(slot), Feasibility::Feasible)
+            .unwrap();
     }
     p.decide().unwrap();
-    let _ = p.report(0, 0.0, true).unwrap_err();
+    let _ = p.report(0, 0.0, Feasibility::Feasible).unwrap_err();
     let _ = p.report_start(15, 0.0).unwrap_err();
     let _ = p.decide().unwrap_err();
 }
@@ -176,7 +178,7 @@ fn last_two_steps_and_once_only_floor_split() {
     assert_eq!(steps, [5.0, 5.0, 5.0, 4.0, 5.0]);
     assert_eq!(p.clock(), 24.0);
     let _ = p.decide().unwrap_err();
-    let _ = p.report(0, 1.0, true).unwrap_err();
+    let _ = p.report(0, 1.0, Feasibility::Feasible).unwrap_err();
     let mut p = Ipbt::builder(space(), 2, 23.0, 5.0)
         .oversample(1)
         .build()
@@ -459,7 +461,8 @@ fn training_rows_use_campaign_time_previous_reward_and_trial_groups() {
     let mut p = population();
     for i in 0..16 {
         p.report_start(i, 1.0).unwrap();
-        p.report(i, linalg::count_as_f64(i) + 2.0, true).unwrap();
+        p.report(i, linalg::count_as_f64(i) + 2.0, Feasibility::Feasible)
+            .unwrap();
     }
     p.decide().unwrap();
     let data = p.training_rows();
@@ -471,7 +474,7 @@ fn training_rows_use_campaign_time_previous_reward_and_trial_groups() {
     }
     let anchor = p.state.members[8].fitness.unwrap();
     for i in p.active() {
-        p.report(i, anchor + 1.0, true).unwrap();
+        p.report(i, anchor + 1.0, Feasibility::Feasible).unwrap();
     }
     p.decide().unwrap();
     let data = p.training_rows();
@@ -501,7 +504,7 @@ fn restart_bo_source_descendants_duration_and_time_shift() {
     let source = p.state.members[p.active()[0]].source.unwrap();
     let theta = p.state.sources[source].theta.clone();
     for i in p.active() {
-        p.report(i, 10.0, true).unwrap();
+        p.report(i, 10.0, Feasibility::Feasible).unwrap();
     }
     p.decide().unwrap();
     assert_eq!(p.state.sources[source].best, Some(10.0));
@@ -528,10 +531,13 @@ fn pending_fantasies_keep_mean_and_reduce_latent_variance() {
     ];
     let base = ProposalModel::new(&rows, -2.0, 2.0, &[]).unwrap();
     let fantasy = ProposalModel::new(&rows, -2.0, 2.0, &[vec![0.4]]).unwrap();
-    let (mean, variance) = base
+    let Posterior { mean, variance } = base
         .gp
         .posterior_standardized(base.time, &[0.4, base.context]);
-    let (mean2, variance2) = fantasy
+    let Posterior {
+        mean: mean2,
+        variance: variance2,
+    } = fantasy
         .gp
         .posterior_standardized(fantasy.time, &[0.4, fantasy.context]);
     assert!((mean - mean2).abs() < 1e-12);
@@ -592,8 +598,12 @@ fn determinism_report_order_and_direction_sign_invariance() {
             if a.state.evaluate_start {
                 a.report_start(slot, -1.0).unwrap();
             }
-            a.report(slot, f64::from(round) + linalg::count_as_f64(slot), true)
-                .unwrap();
+            a.report(
+                slot,
+                f64::from(round) + linalg::count_as_f64(slot),
+                Feasibility::Feasible,
+            )
+            .unwrap();
         }
         for &slot in slots.iter().rev() {
             if b.state.evaluate_start {
@@ -601,8 +611,10 @@ fn determinism_report_order_and_direction_sign_invariance() {
                 minimize.report_start(slot, 1.0).unwrap();
             }
             let fitness = f64::from(round) + linalg::count_as_f64(slot);
-            b.report(slot, fitness, true).unwrap();
-            minimize.report(slot, -fitness, true).unwrap();
+            b.report(slot, fitness, Feasibility::Feasible).unwrap();
+            minimize
+                .report(slot, -fitness, Feasibility::Feasible)
+                .unwrap();
         }
         let actions = a.decide().unwrap();
         assert_eq!(actions, b.decide().unwrap());
@@ -619,14 +631,15 @@ fn snapshots_reproduce_actions_including_partial_reports_and_restart() {
         drive(&mut a, 1.0);
     }
     let first = a.active()[0];
-    a.report(first, 1.0, true).unwrap();
+    a.report(first, 1.0, Feasibility::Feasible).unwrap();
     let blob = a.snapshot().unwrap();
     assert!(blob.is("atune.ipbt", 1));
     let mut b = population();
     b.restore(&blob).unwrap();
-    for slot in a.active().into_iter().filter(|&i| i != first) {
-        a.report(slot, 1.0, true).unwrap();
-        b.report(slot, 1.0, true).unwrap();
+    let others = a.active().into_iter().filter(|&i| i != first);
+    for slot in others {
+        a.report(slot, 1.0, Feasibility::Feasible).unwrap();
+        b.report(slot, 1.0, Feasibility::Feasible).unwrap();
     }
     assert_eq!(a.decide().unwrap(), b.decide().unwrap());
     assert_eq!(a.restarts(), 1);
@@ -639,8 +652,8 @@ fn snapshots_reproduce_actions_including_partial_reports_and_restart() {
             a.report_start(slot, 0.0).unwrap();
             b.report_start(slot, 0.0).unwrap();
         }
-        a.report(slot, 2.0, true).unwrap();
-        b.report(slot, 2.0, true).unwrap();
+        a.report(slot, 2.0, Feasibility::Feasible).unwrap();
+        b.report(slot, 2.0, Feasibility::Feasible).unwrap();
     }
     assert_eq!(a.decide().unwrap(), b.decide().unwrap());
     for _ in 0..5 {
@@ -751,9 +764,9 @@ fn invalid_fitness_never_donates_archives_or_adds_rows() {
     for slot in 0..16 {
         p.report_start(slot, 0.0).unwrap();
         let (fitness, feasible) = match slot {
-            15 => (f64::NAN, true),
-            14 => (1e6, false),
-            _ => (linalg::count_as_f64(slot), true),
+            15 => (f64::NAN, Feasibility::Feasible),
+            14 => (1e6, Feasibility::Infeasible),
+            _ => (linalg::count_as_f64(slot), Feasibility::Feasible),
         };
         p.report(slot, fitness, feasible).unwrap();
     }
@@ -768,7 +781,8 @@ fn invalid_fitness_never_donates_archives_or_adds_rows() {
     assert_eq!(p.state.rows.len(), 18); // eight survivor start/end pairs plus two explores
     let active = p.active();
     for slot in active {
-        p.report(slot, f64::INFINITY, true).unwrap();
+        p.report(slot, f64::INFINITY, Feasibility::Feasible)
+            .unwrap();
     }
     let rows = p.state.rows.len();
     let actions = p.decide().unwrap();
@@ -811,7 +825,8 @@ fn end_to_end_synthetic_learners_spend_budget_and_keep_best_checkpoint() {
             }
             let x = p.params(slot).unwrap().get("x").unwrap().as_f64().unwrap();
             weights[slot] += round.step * (1.0 - (x - 0.37).powi(2));
-            p.report(slot, weights[slot], true).unwrap();
+            p.report(slot, weights[slot], Feasibility::Feasible)
+                .unwrap();
         }
         for action in p.decide().unwrap() {
             match action {
@@ -868,7 +883,8 @@ fn no_improvement_rows_use_uniform_fallback_and_random_labels() {
     let mut p = population();
     for i in 0..16 {
         p.report_start(i, f64::NAN).unwrap();
-        p.report(i, linalg::count_as_f64(i), true).unwrap();
+        p.report(i, linalg::count_as_f64(i), Feasibility::Feasible)
+            .unwrap();
     }
     let actions = p.decide().unwrap();
     assert_eq!(
@@ -917,7 +933,8 @@ fn odd_population_half_quantile_keeps_overlapping_top_and_bottom() {
         .unwrap();
     for slot in 0..3 {
         p.report_start(slot, 0.0).unwrap();
-        p.report(slot, linalg::count_as_f64(slot), true).unwrap();
+        p.report(slot, linalg::count_as_f64(slot), Feasibility::Feasible)
+            .unwrap();
     }
     let actions = p.decide().unwrap();
     let copies: Vec<(usize, usize)> = actions
@@ -939,8 +956,12 @@ fn signed_zero_fitness_ties_rank_by_slot() {
         .unwrap();
     for slot in 0..4 {
         p.report_start(slot, 0.0).unwrap();
-        p.report(slot, if slot % 2 == 0 { 0.0 } else { -0.0 }, true)
-            .unwrap();
+        p.report(
+            slot,
+            if slot % 2 == 0 { 0.0 } else { -0.0 },
+            Feasibility::Feasible,
+        )
+        .unwrap();
     }
     let actions = p.decide().unwrap();
     assert_eq!(
@@ -964,4 +985,34 @@ fn initial_round_applies_floor_split_before_oversampled_cost() {
     drive(&mut p, 2.0);
     assert_eq!(p.clock(), 13.0);
     assert_eq!(p.round(), None);
+}
+
+#[test]
+fn from_feasible_maps_the_bool_boundary_onto_the_enum() {
+    assert_eq!(
+        Feasibility::from_feasible(true),
+        Feasibility::Feasible,
+        "a feasible bool is a feasible report"
+    );
+    assert_eq!(
+        Feasibility::from_feasible(false),
+        Feasibility::Infeasible,
+        "an infeasible bool is an infeasible report"
+    );
+}
+
+/// Pins the snapshot bytes to the encoding of an owned copy of the state, so
+/// serializing borrowed fields cannot change the persisted blob.
+#[test]
+fn snapshot_bytes_match_an_owned_copy_of_the_state() {
+    let mut p = population();
+    for _ in 0..3 {
+        drive(&mut p, 1.0);
+    }
+    let owned = Snapshot {
+        config: p.config.clone(),
+        state: p.state.clone(),
+    };
+    let expected = StateBlob::encode("atune.ipbt", 1, &owned).unwrap();
+    assert_eq!(p.snapshot().unwrap(), expected);
 }

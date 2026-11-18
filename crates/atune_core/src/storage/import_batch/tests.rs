@@ -77,7 +77,7 @@ fn mem_publication_returns_ordered_ids_and_trials() {
     );
     assert!(
         storage
-            .get_state(pareto::constraint_scope(StudyId::new(0), TrialId::new(0)))
+            .get_state(&pareto::constraint_scope(StudyId::new(0), TrialId::new(0)))
             .unwrap()
             .is_some()
     );
@@ -98,7 +98,7 @@ fn late_batch_conflict_leaves_existing_destination_unchanged() {
     storage.import_batch(&existing).unwrap();
     let before = serde_json::to_string(&storage.get_trial(TrialId::new(0)).unwrap()).unwrap();
     let before_constraints = storage
-        .get_state(pareto::constraint_scope(StudyId::new(0), TrialId::new(0)))
+        .get_state(&pareto::constraint_scope(StudyId::new(0), TrialId::new(0)))
         .unwrap();
     let before_attrs = storage.study_user_attrs(StudyId::new(0)).unwrap();
 
@@ -125,7 +125,7 @@ fn late_batch_conflict_leaves_existing_destination_unchanged() {
     );
     assert_eq!(
         storage
-            .get_state(pareto::constraint_scope(StudyId::new(0), TrialId::new(0)))
+            .get_state(&pareto::constraint_scope(StudyId::new(0), TrialId::new(0)))
             .unwrap(),
         before_constraints
     );
@@ -202,9 +202,14 @@ fn incompatible_trial_is_reported_as_a_safe_skip() {
     });
     let storage = MemStorage::new();
     let result = storage.import_batch(&batch).unwrap();
-    assert_eq!(result.outcomes.len(), 2);
+    let [_, incompatible] = result.outcomes.as_slice() else {
+        panic!(
+            "expected `result.outcomes` to have length 2, got {}",
+            result.outcomes.len()
+        );
+    };
     assert!(matches!(
-        result.outcomes[1],
+        incompatible,
         ImportTrialOutcome::Incompatible { .. }
     ));
     assert_eq!(storage.trial_count().unwrap(), 2);
@@ -380,6 +385,11 @@ fn imported_terminal_trials_leave_only_done_outboxes() {
     let result = storage.import_batch(&batch()).unwrap();
     assert_eq!(result.outcomes, vec![ImportTrialOutcome::Committed]);
     let outboxes = storage.list_outbox().unwrap();
-    assert_eq!(outboxes.len(), 1);
-    assert_eq!(outboxes[0].phase, OutboxPhase::Done);
+    let [only_outbox] = outboxes.as_slice() else {
+        panic!(
+            "expected `outboxes` to have length 1, got {}",
+            outboxes.len()
+        );
+    };
+    assert_eq!(only_outbox.phase, OutboxPhase::Done);
 }

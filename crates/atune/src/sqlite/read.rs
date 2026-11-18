@@ -12,8 +12,8 @@ use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, TrialNumber, WorkerId};
 use atune_core::space::Distribution;
 use atune_core::storage::Cursor;
-use atune_core::trial::{FrozenTrial, TrialDelta};
-use rusqlite::{Connection, Row};
+use atune_core::trial::{FrozenTrial, Intermediate, TrialDelta};
+use rusqlite::{Connection, Row, ToSql};
 use std::collections::BTreeMap;
 
 /// The trial columns, in the order [`base_from_row`] reads them.
@@ -97,7 +97,7 @@ pub(super) fn load_deltas_limited(
 fn deltas_matching(
     conn: &Connection,
     filter: &str,
-    args: &[&dyn rusqlite::ToSql],
+    args: &[&dyn ToSql],
 ) -> Result<Vec<TrialDelta>> {
     let mut trials = base_rows(conn, filter, args)?;
     if trials.is_empty() {
@@ -132,7 +132,7 @@ fn row_limit(max_trials: usize) -> i64 {
 fn base_rows(
     conn: &Connection,
     filter: &str,
-    args: &[&dyn rusqlite::ToSql],
+    args: &[&dyn ToSql],
 ) -> Result<BTreeMap<TrialId, (u64, FrozenTrial)>> {
     let query = format!("SELECT {TRIAL_COLUMNS} FROM trial WHERE id IN ({filter})");
     let mut statement = conn
@@ -155,7 +155,7 @@ fn fill(
     conn: &Connection,
     trials: &mut BTreeMap<TrialId, (u64, FrozenTrial)>,
     filter: &str,
-    args: &[&dyn rusqlite::ToSql],
+    args: &[&dyn ToSql],
 ) -> Result<()> {
     load_params(conn, trials, filter, args)?;
     load_values(conn, trials, filter, args)?;
@@ -215,7 +215,7 @@ fn load_params(
     conn: &Connection,
     trials: &mut BTreeMap<TrialId, (u64, FrozenTrial)>,
     filter: &str,
-    args: &[&dyn rusqlite::ToSql],
+    args: &[&dyn ToSql],
 ) -> Result<()> {
     let query = format!(
         "SELECT trial, name, kind, num, num_tag, int_value, dist FROM trial_param \
@@ -257,7 +257,7 @@ fn load_values(
     conn: &Connection,
     trials: &mut BTreeMap<TrialId, (u64, FrozenTrial)>,
     filter: &str,
-    args: &[&dyn rusqlite::ToSql],
+    args: &[&dyn ToSql],
 ) -> Result<()> {
     let query = format!(
         "SELECT trial, value, tag FROM trial_value WHERE trial IN ({filter}) ORDER BY trial, idx"
@@ -290,7 +290,7 @@ fn load_reports(
     conn: &Connection,
     trials: &mut BTreeMap<TrialId, (u64, FrozenTrial)>,
     filter: &str,
-    args: &[&dyn rusqlite::ToSql],
+    args: &[&dyn ToSql],
 ) -> Result<()> {
     // The reports themselves first: a report with an *empty* value list is a
     // legal observation, and it exists only as a row in this table.
@@ -312,7 +312,10 @@ fn load_reports(
         let (raw, step) = row.map_err(|err| encode::sql("reading a report row", &err))?;
         trial_mut(trials, raw, "trial_report")?
             .intermediates
-            .push((encode::to_u64(step), Vec::new()));
+            .push(Intermediate {
+                step: encode::to_u64(step),
+                values: Vec::new(),
+            });
     }
 
     let query = format!(
@@ -347,7 +350,7 @@ fn load_reports(
             .ok_or_else(|| {
                 Error::Storage(format!("sqlite: report ordinal {ord} has no report row"))
             })?
-            .1
+            .values
             .push(value);
     }
     Ok(())

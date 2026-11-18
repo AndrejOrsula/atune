@@ -1,9 +1,10 @@
 use super::policy::{GrowthReason, Open, Sides, SpacePolicy};
+use super::proposal::Proposal;
 use super::{Side, measurement, proposal};
 use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::id::TrialNumber;
-use crate::pareto::{self, Point};
+use crate::pareto::{self, Point, Standing, ViolationRank};
 use crate::space::{Distribution, ParamSpec, ParamValue, SpaceSchema};
 use crate::trial::{FrozenTrial, TrialState};
 use crate::view::StudyView;
@@ -212,13 +213,13 @@ struct Front {
 impl Front {
     /// Admits candidate `index` into its width's group, if it reaches it.
     fn admit(&mut self, candidates: &[Candidate], index: usize, direction: Direction) {
-        let (width, rank) = match pareto::Standing::new(&candidates[index].constraints) {
-            pareto::Standing::Undeclared => {
+        let (width, rank) = match Standing::new(&candidates[index].constraints) {
+            Standing::Undeclared => {
                 self.undeclared.admit(candidates, index, direction);
                 return;
             }
-            pareto::Standing::Feasible(width) => (width, None),
-            pareto::Standing::Infeasible(width, rank) => (width, Some(rank)),
+            Standing::Feasible(width) => (width, None),
+            Standing::Infeasible(width, rank) => (width, Some(rank)),
         };
         let group = self
             .declared
@@ -251,7 +252,7 @@ impl Front {
 struct Group {
     /// The members' shared violation rank, `None` when they are feasible —
     /// which `Option`'s order ranks first, as the front does.
-    rank: Option<pareto::ViolationRank>,
+    rank: Option<ViolationRank>,
     /// How many candidates the group holds.
     members: usize,
     /// Its best members in quality order, at most
@@ -260,7 +261,7 @@ struct Group {
 }
 
 impl Group {
-    const fn new(rank: Option<pareto::ViolationRank>) -> Self {
+    const fn new(rank: Option<ViolationRank>) -> Self {
         Self {
             rank,
             members: 0,
@@ -328,7 +329,7 @@ impl GrowthReplay {
             [one] => Some(*one),
             _ => None,
         };
-        let params = policy
+        let params: BTreeMap<String, ParamState> = policy
             .iter()
             .map(|(name, open)| {
                 (
@@ -511,7 +512,7 @@ impl GrowthReplay {
                 let value = trial
                     .single_objective_value()
                     .unwrap_or_else(|| direction.worst_value());
-                let open_values = self
+                let open_values: BTreeMap<String, ParamValue> = self
                     .params
                     .keys()
                     .filter_map(|name| trial.params.get(name).map(|value| (name.clone(), *value)))
@@ -553,10 +554,9 @@ impl GrowthReplay {
         #[cfg(test)]
         tests::TOP_SETS.with(|built| built.set(built.get() + 1));
         let order = self.top_set(direction);
-        if order.is_empty() {
+        let Some(&best) = order.first() else {
             return;
-        }
-        let best = order[0];
+        };
 
         let names: Vec<String> = self.params.keys().cloned().collect();
         for name in names {
@@ -740,12 +740,12 @@ impl GrowthReplay {
         }
         let (live, inner_edge, barred) =
             match proposal::propose(&param.live, side, param.open.factor_value()) {
-                proposal::Proposal::Grow(live, inner_edge) => (live, inner_edge, false),
-                proposal::Proposal::AtSignBarrier(live) => {
+                Proposal::Grow(live, inner_edge) => (live, inner_edge, false),
+                Proposal::AtSignBarrier(live) => {
                     let inner_edge = proposal::raw_bound(&param.live, side);
                     (live, inner_edge, true)
                 }
-                proposal::Proposal::Brake(reason) => {
+                Proposal::Brake(reason) => {
                     Self::freeze(&mut self.decisions, param, name, side, completed, reason);
                     return;
                 }

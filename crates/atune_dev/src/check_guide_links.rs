@@ -635,10 +635,9 @@ fn collect_files(
     {
         return Ok(());
     }
-    let entries = fs::read_dir(directory)
-        .map_err(|io| Error::io(directory.to_string_lossy().into_owned(), io))?;
+    let entries = fs::read_dir(directory).map_err(|io| Error::io(directory, io))?;
     for entry in entries {
-        let entry = entry.map_err(|io| Error::io(directory.to_string_lossy().into_owned(), io))?;
+        let entry = entry.map_err(|io| Error::io(directory, io))?;
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if SKIPPED.contains(&name.as_str()) {
@@ -662,7 +661,7 @@ fn collect_files(
             Err(error) => {
                 let relative = relative_to_root(generated_doc::repo_root(), &path)
                     .unwrap_or_else(|| path.display().to_string());
-                return Err(Error::io(relative, error));
+                return Err(Error::io(Path::new(&relative), error));
             }
         };
         if kind.is_dir() {
@@ -715,7 +714,7 @@ fn read_scanned_file(path: &Path, relative: &str, failures: &mut Vec<Error>) -> 
         Ok(text) => Some(text),
         Err(error) if error.kind() == io::ErrorKind::InvalidData => None,
         Err(error) => {
-            failures.push(Error::io(relative, error));
+            failures.push(Error::io(Path::new(relative), error));
             None
         }
     }
@@ -772,8 +771,10 @@ mod tests {
     fn the_repository_form_is_rejected_with_the_site_form_to_use() {
         let line = format!("//! see [storage]({REPOSITORY_DOCS_PREFIX}concepts/storage.md)");
         let failures = check_repository_form("crates/atune/src/lib.rs", 12, &line);
-        assert_eq!(failures.len(), 1);
-        let message = failures[0].to_string();
+        let [failure] = failures.as_slice() else {
+            panic!("expected one failure, got: {failures:?}");
+        };
+        let message = failure.to_string();
         assert!(message.contains("crates/atune/src/lib.rs:12"), "{message}");
         assert!(
             message.contains(&format!("{SITE_PAGE_PREFIX}concepts/storage/")),
@@ -798,8 +799,10 @@ mod tests {
         assert_eq!(form, "tree/main");
         let line = format!("//! the how-tos live at <{prefix}howto/>");
         let failures = check_repository_form("crates/atune/src/lib.rs", 3, &line);
-        assert_eq!(failures.len(), 1);
-        let message = failures[0].to_string();
+        let [failure] = failures.as_slice() else {
+            panic!("expected one failure, got: {failures:?}");
+        };
+        let message = failure.to_string();
         // Quoted back as the form actually written, not translated to the other one.
         assert!(message.contains("tree/main/docs/howto/"), "{message}");
         assert!(!message.contains("blob/main"), "{message}");
@@ -917,8 +920,9 @@ mod tests {
         // Measured, not asserted: the exempt file really does contain what the
         // check rejects everywhere else, so `the_tree_passes_every_check` cannot be
         // passing vacuously.
-        assert_eq!(VERSION_EXEMPT.len(), 1);
-        let (path, _) = VERSION_EXEMPT[0];
+        let [(path, _)] = VERSION_EXEMPT.as_slice() else {
+            panic!("expected one version exemption, got: {VERSION_EXEMPT:?}");
+        };
         let text = fs::read_to_string(generated_doc::repo_root().join(path)).unwrap();
         let has_offending = text
             .lines()
@@ -1099,8 +1103,10 @@ mod tests {
             // Root and some ACL configurations can still read mode-000 files.
             return;
         }
-        assert_eq!(failures.len(), 1, "{failures:?}");
-        let message = failures[0].to_string();
+        let [failure] = failures.as_slice() else {
+            panic!("expected one failure, got: {failures:?}");
+        };
+        let message = failure.to_string();
         assert!(message.contains("docs/unreadable.md"), "{message}");
     }
 
@@ -1177,18 +1183,18 @@ mod tests {
         // Eleven links in this tree were outside the scan: ten `LICENSE-*` files and
         // `crates/atune/examples`.
         use std::collections::BTreeSet;
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs as unix_fs;
         use std::path::PathBuf;
 
         let dir = TempDir::new("guide-links-symlinks");
         let root = dir.path();
         fs::create_dir_all(root.join("real")).unwrap();
         fs::write(root.join("real/page.md"), "text\n").unwrap();
-        symlink(root.join("real/page.md"), root.join("linked.md")).unwrap();
-        symlink(root.join("real"), root.join("linked-dir")).unwrap();
-        symlink(root.join("absent.md"), root.join("broken.md")).unwrap();
+        unix_fs::symlink(root.join("real/page.md"), root.join("linked.md")).unwrap();
+        unix_fs::symlink(root.join("real"), root.join("linked-dir")).unwrap();
+        unix_fs::symlink(root.join("absent.md"), root.join("broken.md")).unwrap();
         // The cycle: a directory that contains a link back to its own parent.
-        symlink(root, root.join("real/loop")).unwrap();
+        unix_fs::symlink(root, root.join("real/loop")).unwrap();
 
         let mut files = Vec::new();
         let mut visited = BTreeSet::new();
@@ -1206,9 +1212,11 @@ mod tests {
             .iter()
             .filter(|path| path.file_name().is_some_and(|name| name == "page.md"))
             .collect();
-        assert_eq!(pages.len(), 1, "{files:?}");
+        let [page] = pages.as_slice() else {
+            panic!("expected one page, got: {files:?}");
+        };
         assert_eq!(
-            pages[0].canonicalize().unwrap(),
+            page.canonicalize().unwrap(),
             root.join("real/page.md").canonicalize().unwrap()
         );
     }

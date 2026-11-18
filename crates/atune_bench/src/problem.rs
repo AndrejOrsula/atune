@@ -80,8 +80,8 @@ impl Curve {
 /// One decision variable: a name and an inclusive linear range.
 ///
 /// The standard test functions are all defined over boxed continuous domains,
-/// so a variable is exactly a `[low, high]` interval. Kept private; problems are
-/// built through the named constructors.
+/// so a variable is exactly a `[low, high]` interval.
+// Kept private: problems are built through the named constructors.
 #[derive(Debug, Clone)]
 struct Var {
     /// The parameter name, e.g. `x0`.
@@ -192,7 +192,7 @@ impl Problem {
         optimum: f64,
     ) -> Self {
         let offsets = vec![0.0; ranges.len()];
-        let vars = ranges
+        let vars: Vec<Var> = ranges
             .into_iter()
             .map(|(name, low, high)| Var {
                 name,
@@ -481,7 +481,7 @@ impl Problem {
 /// expensive `r → 1` corner; a **cost-aware** one (CARBS) discovers that a
 /// well-tuned `x` at *small* `r` is nearly as good for a fraction of the cost, and
 /// concentrates there. The efficiency metric that separates them is
-/// [`capped_best_perf`](Self::capped_best_perf): the best loss reached among
+/// [`capped_best_performance`](Self::capped_best_performance): the best loss reached among
 /// trials whose cost stays under [`cost_cap`](Self::cost_cap) (here the cost at
 /// `r = 0.25`). A cost-aware search fills the cheap region with well-tuned points
 /// and wins it; a cost-blind search wastes its budget above the cap.
@@ -508,7 +508,7 @@ impl CostProblem {
     /// at `r = 0.25`.
     #[must_use]
     pub fn new_with_resource_bowl(tuning_dims: usize) -> Self {
-        let offsets = (0..tuning_dims)
+        let offsets: Vec<f64> = (0..tuning_dims)
             .map(|i| if i % 2 == 0 { 1.234 } else { -2.345 })
             .collect();
         Self {
@@ -576,7 +576,7 @@ impl CostProblem {
     /// is within [`cost_cap`](Self::cost_cap) — the performance-per-cost metric the
     /// CARBS ablation is scored on. `f64::INFINITY` if no record is affordable.
     #[must_use]
-    pub fn capped_best_perf(&self, records: &[(f64, f64)]) -> f64 {
+    pub fn capped_best_performance(&self, records: &[(f64, f64)]) -> f64 {
         let cap = self.cost_cap();
         records
             .iter()
@@ -684,7 +684,7 @@ mod tests {
         let expensive_tuned = (-5.0, 20.0); // the global optimum, disqualified
         let cheap_untuned = (8.0, 1.5); // cheap but badly tuned
         assert_eq!(
-            problem.capped_best_perf(&[cheap_tuned, expensive_tuned, cheap_untuned]),
+            problem.capped_best_performance(&[cheap_tuned, expensive_tuned, cheap_untuned]),
             -1.25,
             "the capped metric ignores the over-budget global optimum"
         );

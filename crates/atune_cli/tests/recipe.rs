@@ -105,20 +105,25 @@ fn recipe_prints_the_forked_schedule_and_writes_the_same_bytes_to_a_file() {
     assert_eq!(recipe["version"], 1);
     assert_eq!(recipe["leaf"], 1);
     let segments = recipe["segments"].as_array().unwrap();
-    assert_eq!(segments.len(), 2);
+    let [segment_zero, segment_one] = segments.as_slice() else {
+        panic!(
+            "expected `segments` to have length 2, got {}",
+            segments.len()
+        );
+    };
     assert_eq!(
         (
-            &segments[0]["trial"],
-            &segments[0]["start_step"],
-            &segments[0]["end_step"]
+            &segment_zero["trial"],
+            &segment_zero["start_step"],
+            &segment_zero["end_step"]
         ),
         (&Value::from(0), &Value::from(0), &Value::from(8))
     );
-    assert!(segments[0]["event"].is_null());
-    assert_eq!(segments[1]["start_step"], 8);
-    assert_eq!(segments[1]["end_step"], 16);
-    assert_eq!(segments[1]["event"]["kind"], "fork");
-    assert_eq!(segments[1]["event"]["fork_step"], 8);
+    assert!(segment_zero["event"].is_null());
+    assert_eq!(segment_one["start_step"], 8);
+    assert_eq!(segment_one["end_step"], 16);
+    assert_eq!(segment_one["event"]["kind"], "fork");
+    assert_eq!(segment_one["event"]["fork_step"], 8);
     assert!(stdout.ends_with(b"}\n"));
 
     let out = dir.path().join("recipe.json");

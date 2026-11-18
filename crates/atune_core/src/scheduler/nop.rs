@@ -43,7 +43,8 @@ use crate::view::StudyView;
 pub struct NopScheduler;
 
 impl NopScheduler {
-    /// Creates the scheduler.
+    /// Creates the scheduler. It holds no state, so every value is the same as
+    /// [`NopScheduler::default`].
     #[must_use]
     pub const fn new() -> Self {
         Self

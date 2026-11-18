@@ -89,7 +89,7 @@ impl MabcEngine {
     /// contract; this allocates the ring and per-arm tables once, here.
     pub(crate) fn new(cluster_values: &[Vec<f64>], window: u32, c: f64) -> Self {
         let ring_cap = window as usize;
-        let clusters = cluster_values
+        let clusters: Vec<MabcCluster> = cluster_values
             .iter()
             .map(|values| MabcCluster {
                 values: values.clone(),

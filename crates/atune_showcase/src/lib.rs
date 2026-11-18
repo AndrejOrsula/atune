@@ -23,6 +23,9 @@
 //!   visibility pausing, and the portfolio embed messages. It is started only
 //!   by the `atune_showcase` binary.
 
+#[cfg(test)]
+use egui::{FullOutput, RawInput, Ui};
+
 pub mod app;
 pub mod belief;
 pub mod cartpole;
@@ -46,9 +49,9 @@ pub mod web;
 #[cfg(test)]
 pub(crate) fn run_headless(
     ctx: &egui::Context,
-    input: egui::RawInput,
-    run_ui: impl FnMut(&mut egui::Ui),
-) -> egui::FullOutput {
+    input: RawInput,
+    run_ui: impl FnMut(&mut Ui),
+) -> FullOutput {
     let mut output = ctx.run_ui(input, run_ui);
     output.textures_delta.clear();
     output

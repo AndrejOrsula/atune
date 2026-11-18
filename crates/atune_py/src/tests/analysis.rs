@@ -1,13 +1,14 @@
 //! Python study analysis, objective summaries, and lineage views.
 
-use pyo3::prelude::*;
+use pyo3::prelude::{Bound, PyAnyMethods, Python};
 
 use super::support;
 use crate::test_support::TempDir;
-use atune_facade::importance;
+use atune_facade::importance::{self, ParamImportance};
 use atune_facade::space::{Assignment, ParamValue, Scale};
 use atune_facade::storage::{JournalStorage, Storage};
 use atune_facade::trial::TrialTemplate;
+use atune_facade::{Budget, Study, StudyConfig};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -471,8 +472,13 @@ fn constrained_python_analysis_uses_the_snapshot_population() {
             "the canonical front is feasible first"
         );
         assert_eq!(actual.len(), expected.len());
-        for ((actual_name, actual_value), (expected_name, expected_value)) in
-            actual.iter().zip(expected.iter())
+        for (
+            (actual_name, actual_value),
+            ParamImportance {
+                name: expected_name,
+                importance: expected_value,
+            },
+        ) in actual.iter().zip(expected.iter())
         {
             assert_eq!(
                 actual_name, expected_name,
@@ -491,12 +497,12 @@ fn constrained_python_analysis_uses_the_snapshot_population() {
 /// not win `best_trial`, `pareto_front`, or the importance population, while
 /// `trials`/`get_trials` retain listing semantics while exposing the hydrated
 /// constraint state.
-fn write_constrained_python_analysis_study(path: &Path) -> Vec<(String, f64)> {
+fn write_constrained_python_analysis_study(path: &Path) -> Vec<ParamImportance> {
     let storage = Arc::new(JournalStorage::try_new(path).unwrap());
-    let study = atune_facade::Study::builder()
+    let study = Study::builder()
         .storage(Arc::clone(&storage) as Arc<dyn Storage>)
-        .budget(atune_facade::Budget::new_with_trials(4))
-        .create(atune_facade::StudyConfig::new("constrained"))
+        .budget(Budget::new_with_trials(4))
+        .create(StudyConfig::new("constrained"))
         .unwrap();
     for (x, y) in [(0.0, 1.0), (1.0, 0.0), (2.0, 0.0), (3.0, 0.0)] {
         let mut params = Assignment::new();

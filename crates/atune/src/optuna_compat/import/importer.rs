@@ -4,17 +4,16 @@ use std::io::BufRead;
 use atune_core::UserAttrs;
 use atune_core::error::{Error, Result};
 use atune_core::seed_protocol::{Aggregate, Pairing, SeedProtocol};
-use atune_core::space::{CatChoices, Distribution, ParamValue, Scale};
+use atune_core::space::{CatChoiceValue, CatChoices, Distribution, ParamValue, Scale};
 use atune_core::storage::{
     ImportBatch, ImportBatchResult, ImportOutcome as BatchOutcome, ImportStudy, ImportTrial,
     ImportTrialOutcome, ParamWrite, Storage,
 };
 use atune_core::study::{ResourceUnit, StudyConfig};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::super::mapping::{
-    STATE_COMPLETE, STATE_FAIL, STATE_PRUNED, STATE_RUNNING, STATE_WAITING, is_boolean_choices,
-    typed_choice,
+    self, STATE_COMPLETE, STATE_FAIL, STATE_PRUNED, STATE_RUNNING, STATE_WAITING,
 };
 use super::model::{ModelAdmission, PendingModel, PendingParam, PendingStudy, PendingTrial};
 use super::{constraints, input, model};
@@ -258,16 +257,16 @@ pub fn import_journal_with_options<R: BufRead>(
         &mut report,
         options.model_entries,
     )?;
-    let configs = model
+    let configs: Vec<_> = model
         .studies
         .iter()
         .map(|study| build_config(study, &mut report))
-        .collect::<Vec<_>>();
-    let study_attrs = model
+        .collect();
+    let study_attrs: Vec<_> = model
         .studies
         .iter()
         .map(retained_study_user_attrs)
-        .collect::<Vec<_>>();
+        .collect();
 
     let batch = import_batch(&model.studies, &configs, &study_attrs, staged)?;
     let result = atomic.import_batch(&batch)?;
@@ -479,11 +478,11 @@ fn staged_outcome(
             BatchOutcome::Pruned(objective.cloned())
         }
         Some(STATE_FAIL) => {
-            reject_objective(ordinal, "failed", objective, errors);
+            reject_objective(ordinal, "failed", objective.map(Vec::as_slice), errors);
             BatchOutcome::Failed(error_text.unwrap_or_else(|| "Optuna trial failed".to_owned()))
         }
         Some(STATE_RUNNING | STATE_WAITING) | None => {
-            reject_objective(ordinal, "unfinished", objective, errors);
+            reject_objective(ordinal, "unfinished", objective.map(Vec::as_slice), errors);
             BatchOutcome::Unfinished
         }
         Some(other) => {
@@ -514,7 +513,7 @@ fn check_arity(ordinal: usize, what: &str, values: &[f64], arity: usize, errors:
 fn reject_objective(
     ordinal: usize,
     state: &str,
-    objective: Option<&Vec<f64>>,
+    objective: Option<&[f64]>,
     errors: &mut StageErrors,
 ) {
     if objective.is_some() {
@@ -867,71 +866,10 @@ pub(super) fn map_distribution(
                 "param `{param_name}` distribution has no attributes"
             ))
         })?;
-    let attr = |key: &str| attributes.get(key);
-
     let pair = match name {
-        "FloatDistribution" => {
-            let low = attr("low")
-                .and_then(tolerant_f64)
-                .ok_or_else(|| malformed(format!("param `{param_name}` float low missing")))?;
-            let high = attr("high")
-                .and_then(tolerant_f64)
-                .ok_or_else(|| malformed(format!("param `{param_name}` float high missing")))?;
-            let log = log_attribute(attr("log"), param_name)?;
-            let step = match attr("step") {
-                None | Some(Value::Null) => None,
-                Some(value) => Some(tolerant_f64(value).ok_or_else(|| {
-                    malformed(format!("param `{param_name}` float step is not numeric"))
-                })?),
-            };
-            let dist =
-                Distribution::try_new_with_float_options(low, high, Scale::from_log(log), step)?;
-            Ok((dist, ParamValue::F64(internal)))
-        }
-        "IntDistribution" => {
-            let low = attr("low")
-                .and_then(tolerant_i64)
-                .ok_or_else(|| malformed(format!("param `{param_name}` int low missing")))?;
-            let high = attr("high")
-                .and_then(tolerant_i64)
-                .ok_or_else(|| malformed(format!("param `{param_name}` int high missing")))?;
-            let log = log_attribute(attr("log"), param_name)?;
-            let step = match attr("step") {
-                None => 1,
-                Some(value) => tolerant_i64(value).ok_or_else(|| {
-                    malformed(format!("param `{param_name}` int step is not an integer"))
-                })?,
-            };
-            let dist =
-                Distribution::try_new_with_int_options(low, high, Scale::from_log(log), step)?;
-            let value = checked_i64(internal, param_name)?;
-            Ok((dist, ParamValue::I64(value)))
-        }
-        "CategoricalDistribution" => {
-            let choices = attr("choices").and_then(Value::as_array).ok_or_else(|| {
-                malformed(format!("param `{param_name}` categorical has no choices"))
-            })?;
-            if is_boolean_choices(choices) {
-                let value = checked_index(internal, choices.len(), param_name)?;
-                Ok((Distribution::Bool, ParamValue::Bool(value != 0)))
-            } else {
-                let typed = choices
-                    .iter()
-                    .map(typed_choice)
-                    .collect::<result::Result<Vec<_>, String>>()
-                    .map_err(|reason| incompatible(param_name, reason))?;
-                let dist = CatChoices::try_new_with_typed_choices(typed)
-                    .map(Distribution::new_with_categorical_choices)
-                    .map_err(|error| {
-                        incompatible(
-                            param_name,
-                            format!("categorical choices cannot be represented: {error}"),
-                        )
-                    })?;
-                let value = checked_index(internal, choices.len(), param_name)?;
-                Ok((dist, ParamValue::Cat(value)))
-            }
-        }
+        "FloatDistribution" => map_float(attributes, internal, param_name),
+        "IntDistribution" => map_int(attributes, internal, param_name),
+        "CategoricalDistribution" => map_categorical(attributes, internal, param_name),
         other => Err(incompatible(
             param_name,
             format!("unsupported distribution `{other}"),
@@ -944,6 +882,87 @@ pub(super) fn map_distribution(
         });
     }
     Ok(pair)
+}
+
+/// Maps an Optuna `FloatDistribution` and its recorded internal value.
+fn map_float(
+    attributes: &Map<String, Value>,
+    internal: f64,
+    param_name: &str,
+) -> Result<(Distribution, ParamValue)> {
+    let attr = |key: &str| attributes.get(key);
+    let low = attr("low")
+        .and_then(tolerant_f64)
+        .ok_or_else(|| malformed(format!("param `{param_name}` float low missing")))?;
+    let high = attr("high")
+        .and_then(tolerant_f64)
+        .ok_or_else(|| malformed(format!("param `{param_name}` float high missing")))?;
+    let log = log_attribute(attr("log"), param_name)?;
+    let step =
+        match attr("step") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(tolerant_f64(value).ok_or_else(|| {
+                malformed(format!("param `{param_name}` float step is not numeric"))
+            })?),
+        };
+    let dist = Distribution::try_new_with_float_options(low, high, Scale::from_log(log), step)?;
+    Ok((dist, ParamValue::F64(internal)))
+}
+
+/// Maps an Optuna `IntDistribution` and its recorded internal value.
+fn map_int(
+    attributes: &Map<String, Value>,
+    internal: f64,
+    param_name: &str,
+) -> Result<(Distribution, ParamValue)> {
+    let attr = |key: &str| attributes.get(key);
+    let low = attr("low")
+        .and_then(tolerant_i64)
+        .ok_or_else(|| malformed(format!("param `{param_name}` int low missing")))?;
+    let high = attr("high")
+        .and_then(tolerant_i64)
+        .ok_or_else(|| malformed(format!("param `{param_name}` int high missing")))?;
+    let log = log_attribute(attr("log"), param_name)?;
+    let step = match attr("step") {
+        None => 1,
+        Some(value) => tolerant_i64(value)
+            .ok_or_else(|| malformed(format!("param `{param_name}` int step is not an integer")))?,
+    };
+    let dist = Distribution::try_new_with_int_options(low, high, Scale::from_log(log), step)?;
+    let value = checked_i64(internal, param_name)?;
+    Ok((dist, ParamValue::I64(value)))
+}
+
+/// Maps an Optuna `CategoricalDistribution` and its recorded choice index.
+fn map_categorical(
+    attributes: &Map<String, Value>,
+    internal: f64,
+    param_name: &str,
+) -> Result<(Distribution, ParamValue)> {
+    let attr = |key: &str| attributes.get(key);
+    let choices = attr("choices")
+        .and_then(Value::as_array)
+        .ok_or_else(|| malformed(format!("param `{param_name}` categorical has no choices")))?;
+    if mapping::is_boolean_choices(choices) {
+        let value = checked_index(internal, choices.len(), param_name)?;
+        Ok((Distribution::Bool, ParamValue::Bool(value != 0)))
+    } else {
+        let typed: Vec<(String, CatChoiceValue)> = choices
+            .iter()
+            .map(mapping::typed_choice)
+            .collect::<result::Result<_, _>>()
+            .map_err(|reason| incompatible(param_name, reason))?;
+        let dist = CatChoices::try_new_with_typed_choices(typed)
+            .map(Distribution::new_with_categorical_choices)
+            .map_err(|error| {
+                incompatible(
+                    param_name,
+                    format!("categorical choices cannot be represented: {error}"),
+                )
+            })?;
+        let value = checked_index(internal, choices.len(), param_name)?;
+        Ok((dist, ParamValue::Cat(value)))
+    }
 }
 
 // -------------------------------------------------------------- scalar helpers

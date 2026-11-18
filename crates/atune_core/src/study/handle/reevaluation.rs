@@ -1,7 +1,7 @@
 use super::{
-    Assignment, BTreeMap, Error, FinalReport, FinalizedStateRequest, FrozenTrial, Objective,
-    Outcome, ReevalEntry, ReplicateResult, Result, SpaceSchema, Study, StudySnapshot, StudyView,
-    TrialCtx, TrialId, TrialRuntime, WriteScope,
+    Assignment, BTreeMap, Error, FinalReport, FrozenTrial, Objective, Outcome, ReevalEntry,
+    ReplicateResult, Result, SpaceSchema, Study, StudySnapshot, StudyView, TrialCtx, TrialId,
+    TrialRuntime, WriteScope,
 };
 use crate::id::TrialNumber;
 use crate::pareto::{Point, constraint};
@@ -233,10 +233,10 @@ impl Study {
 
         // Resolve every candidate's replay before any objective runs, so a
         // recipe error fails the call without spending evaluations.
-        let plans = ranked
+        let plans: Vec<_> = ranked
             .iter()
             .map(|trial| self.replay_plan(&snapshot, trial, evaluation))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<_>>()?;
 
         let mut entries = Vec::with_capacity(ranked.len());
         // Each entry's test-stage constraints: the componentwise worst over
@@ -259,10 +259,10 @@ impl Study {
                         && replicate.values.iter().all(|value| value.is_finite())
                 });
             let test_value = if eligible {
-                let values = replicates
+                let values: Vec<_> = replicates
                     .iter()
                     .map(|replicate| replicate.values[0])
-                    .collect::<Vec<_>>();
+                    .collect();
                 self.protocol.aggregate().apply(&values)?
             } else {
                 f64::NAN
@@ -423,12 +423,7 @@ impl Study {
         estimates: &TrialEstimates,
         operation: OperationId,
     ) -> Result<()> {
-        let (scope, blob) =
-            ESTIMATE_STATE.prepare_write(self.storage.as_ref(), self.id, trial, estimates)?;
-        self.lifecycle()?.put_finalized_state_with_operation(
-            FinalizedStateRequest::new(trial, scope, blob),
-            operation,
-        )
+        self.store_finalized_state(trial, ESTIMATE_STATE, estimates, operation)
     }
 
     /// The stored test set for `trial`, if it can stand in for a rerun: one

@@ -26,12 +26,12 @@ fn empty_then_nonempty_and_objective_only(storage: &Arc<dyn Storage>, name: &str
     let mut ctx = study.ask().expect("ask first trial").expect("trial exists");
     let trial = ctx.meta().id;
     let scope = pareto::constraint_scope(study.id(), trial);
-    assert_eq!(storage.get_state(scope.clone()).expect("read state"), None);
+    assert_eq!(storage.get_state(&scope).expect("read state"), None);
 
     ctx.record_constraints(&[])
         .expect("an empty vector is a no-op");
     assert_eq!(
-        storage.get_state(scope.clone()).expect("read empty state"),
+        storage.get_state(&scope).expect("read empty state"),
         None,
         "an empty constraint vector must not create canonical state"
     );
@@ -40,7 +40,7 @@ fn empty_then_nonempty_and_objective_only(storage: &Arc<dyn Storage>, name: &str
         .expect("a later non-empty vector declares constraints");
     assert!(
         storage
-            .get_state(scope)
+            .get_state(&scope)
             .expect("read declared state")
             .is_some(),
         "the later non-empty vector must still be persisted"

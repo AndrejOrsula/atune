@@ -25,6 +25,7 @@
 use crate::error::Result;
 use crate::generated_doc::GeneratedDoc;
 use crate::markdown;
+use atune_cli::Cli;
 use clap::{Arg, Command, CommandFactory};
 use std::fmt::Write as _;
 
@@ -42,7 +43,7 @@ impl GeneratedDoc for CliReference {
     }
 
     fn render(&self) -> Result<String> {
-        let mut command = atune_cli::Cli::command();
+        let mut command = Cli::command();
         // Populates the synthesised `--help`/`--version` arguments, the
         // subcommand display names and the usage strings. Without it the getters
         // below describe a half-built command, and *which* half depends on
@@ -122,10 +123,10 @@ fn render_command(out: &mut String, command: &mut Command, ancestry: &str) {
     render_arguments(out, "Arguments", &positionals);
     render_arguments(out, "Options", &options);
 
-    for sub in command
+    let documented = command
         .get_subcommands_mut()
-        .filter(|sub| is_documented(sub))
-    {
+        .filter(|sub| is_documented(sub));
+    for sub in documented {
         render_command(out, sub, &full_name);
     }
 }
@@ -236,5 +237,82 @@ fn spelling(arg: &Arg) -> String {
     match (arg.get_short(), arg.get_long()) {
         (Some(short), Some(_)) => format!("-{short}, {arg}"),
         _ => arg.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_command;
+    use clap::{Arg, ArgAction, Command};
+
+    #[test]
+    fn renders_visible_command_markdown_and_skips_hidden_surface() {
+        let mut command = Command::new("atune")
+            .long_about("Run studies.\n\nKeep their results.")
+            .visible_alias("tune")
+            .arg(Arg::new("study").help("Study name").required(true))
+            .arg(
+                Arg::new("format")
+                    .long("format")
+                    .short('f')
+                    .help("Output format")
+                    .default_value("text"),
+            )
+            .arg(Arg::new("secret").long("secret").hide(true))
+            .subcommand(
+                Command::new("run").about("Run a study").arg(
+                    Arg::new("dry-run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue),
+                ),
+            )
+            .subcommand(Command::new("internal").hide(true));
+        command.build();
+
+        let mut markdown = String::new();
+        render_command(&mut markdown, &mut command, "");
+
+        assert!(markdown.contains("## `atune`\n"), "{markdown}");
+        assert!(markdown.contains("Also spelled `tune`.\n"), "{markdown}");
+        assert!(
+            markdown.contains("Run studies.\n\nKeep their results."),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("**Commands**\n\n- `atune run` — Run a study"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("**Arguments**\n\n- `<study>` — Study name"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("**Options**\n\n- `-f, --format <format>` — Output format"),
+            "{markdown}"
+        );
+        assert!(markdown.contains("Default: `text`."), "{markdown}");
+        assert!(markdown.contains("## `atune run`\n"), "{markdown}");
+        assert!(!markdown.contains("secret"), "{markdown}");
+        assert!(!markdown.contains("internal"), "{markdown}");
+        assert!(!markdown.contains("atune help"), "{markdown}");
+    }
+
+    #[test]
+    fn command_without_optional_markdown_sections_renders_its_usage() {
+        let mut command = Command::new("quiet").disable_help_flag(true);
+        command.build();
+
+        let mut markdown = String::new();
+        render_command(&mut markdown, &mut command, "parent");
+
+        assert!(markdown.contains("## `parent quiet`\n"), "{markdown}");
+        assert!(
+            markdown.contains("```console\nUsage: quiet\n```"),
+            "{markdown}"
+        );
+        assert!(!markdown.contains("Also spelled"), "{markdown}");
+        assert!(!markdown.contains("**Commands**"), "{markdown}");
+        assert!(!markdown.contains("**Arguments**"), "{markdown}");
+        assert!(!markdown.contains("**Options**"), "{markdown}");
     }
 }

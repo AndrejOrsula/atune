@@ -1,6 +1,6 @@
 //! Study snapshots and reporting accessors.
 
-use super::{CachedView, Study};
+use super::{CachedView, CheckpointOrigin, CheckpointReference, Study};
 use crate::checkpoint::{CHECKPOINT_STATE, TrialCheckpoints};
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId};
@@ -30,11 +30,11 @@ impl Study {
     /// [`Error::Storage`] on a backend fault or a poisoned internal lock.
     pub fn view(&self) -> Result<StudyView> {
         let mut guard = self.lock_view()?;
-        let (mut deltas, cursor) = self.storage.sync(self.id, guard.view.cursor())?;
+        let mut page = self.storage.sync(self.id, guard.view.cursor())?;
         if self.sampler.reads_constraints() {
-            attach_finished_constraints(self.storage.as_ref(), self.id, &mut deltas)?;
+            attach_finished_constraints(self.storage.as_ref(), self.id, &mut page.deltas)?;
         }
-        guard.apply(deltas, cursor)?;
+        guard.apply(page.deltas, page.cursor)?;
         Ok(guard.view.clone())
     }
 
@@ -149,6 +149,7 @@ impl Study {
             .map(|(_, reference)| reference))
     }
 
+    // Kept crate-internal so that the public accessor stays reference-only.
     /// A trial's most advanced checkpoint as `(step, reference)`, if it recorded
     /// one.
     ///
@@ -156,8 +157,7 @@ impl Study {
     /// the study loop needs the *step* as well as the reference so a fork child or
     /// a resumed trial can continue the resource axis from where its predecessor
     /// left off ([`TrialCtx::parent_step`](crate::objective::TrialCtx::parent_step)),
-    /// rather than restart it at zero. Kept crate-internal — the public accessor
-    /// stays reference-only.
+    /// rather than restart it at zero.
     ///
     /// # Errors
     ///
@@ -166,7 +166,7 @@ impl Study {
         Ok(self.trial_checkpoints(trial)?.and_then(|checkpoints| {
             checkpoints
                 .latest()
-                .map(|(step, reference)| (step, reference.to_owned()))
+                .map(|checkpoint| (checkpoint.step, checkpoint.reference.to_owned()))
         }))
     }
 
@@ -181,29 +181,30 @@ impl Study {
     /// # Errors
     ///
     /// As [`trial_checkpoints`](Study::trial_checkpoints).
-    pub(crate) fn checkpoint_origin(&self, trial: TrialId) -> Result<super::CheckpointOrigin> {
+    pub(crate) fn checkpoint_origin(&self, trial: TrialId) -> Result<CheckpointOrigin> {
         let Some(checkpoints) = self.trial_checkpoints(trial)? else {
-            return Ok(super::CheckpointOrigin {
+            return Ok(CheckpointOrigin {
                 latest: None,
                 replicates: BTreeMap::new(),
             });
         };
-        let latest = checkpoints
-            .latest()
-            .map(|(step, reference)| super::CheckpointReference {
-                step,
-                reference: reference.to_owned(),
-            });
-        let replicates = checkpoints
+        let latest = checkpoints.latest().map(|checkpoint| CheckpointReference {
+            step: checkpoint.step,
+            reference: checkpoint.reference.to_owned(),
+        });
+        let replicates: BTreeMap<u32, (u64, String)> = checkpoints
             .replicates
             .keys()
             .filter_map(|&replicate| {
-                checkpoints
-                    .latest_for(replicate)
-                    .map(|(step, reference)| (replicate, (step, reference.to_owned())))
+                checkpoints.latest_for(replicate).map(|checkpoint| {
+                    (
+                        replicate,
+                        (checkpoint.step, checkpoint.reference.to_owned()),
+                    )
+                })
             })
             .collect();
-        Ok(super::CheckpointOrigin { latest, replicates })
+        Ok(CheckpointOrigin { latest, replicates })
     }
 
     /// The constraint values a trial recorded, if it recorded any.

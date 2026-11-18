@@ -520,7 +520,7 @@ fn imports_a_granular_optimize_trial() {
         trial.distributions.get("opt"),
         Some(Distribution::Cat { .. })
     ));
-    assert_eq!(trial.intermediates, vec![(0, vec![0.5])]);
+    assert_eq!(trial.intermediates, vec![Intermediate { step: 0, values: vec![0.5] }]);
 }
 
 #[test]
@@ -680,7 +680,7 @@ fn pruned_trial_takes_the_recorded_value() {
     assert_eq!(trial.state, TrialState::Pruned);
     assert_eq!(trial.values, Some(vec![0.7]));
     assert_eq!(trial.single_objective_value(), Some(0.7));
-    assert_eq!(trial.intermediates, vec![(0, vec![0.9]), (1, vec![0.55])]);
+    assert_eq!(trial.intermediates, vec![Intermediate { step: 0, values: vec![0.9] }, Intermediate { step: 1, values: vec![0.55] }]);
     let reader = StudyReader::try_new(Arc::new(storage), StudyId::new(0)).unwrap();
     let mut journal = Vec::new();
     optuna_compat::export_reader(&reader, &mut journal).unwrap();
@@ -693,7 +693,7 @@ fn pruned_trial_takes_the_recorded_value() {
 }
 
 /// Imports one study whose only study attr is `atune:seed_protocol`.
-fn import_seed_protocol(protocol: &str) -> (MemStorage, super::ImportReport) {
+fn import_seed_protocol(protocol: &str) -> (MemStorage, ImportReport) {
     let study = r#"{"op_code":0,"study_name":"seeds","directions":[1]}"#;
     import(&format!(
         "{study}\n{{\"op_code\":2,\"study_id\":0,\"user_attr\":{{\"atune:seed_protocol\":{protocol}}}}}\n"
@@ -864,7 +864,7 @@ fn pruned_import_keeps_values_through_views_and_journal_export() {
                     let expected =
                         has_values.then(|| if multi { vec![0.7, 3.0] } else { vec![0.7] });
                     let intermediates = if has_intermediates {
-                        vec![(2, vec![0.55])]
+                        vec![Intermediate { step: 2, values: vec![0.55] }]
                     } else {
                         vec![]
                     };
@@ -884,7 +884,7 @@ fn assert_pruned_import_round_trip(
     text: &str,
     multi: bool,
     expected: Option<&[f64]>,
-    expected_intermediates: &[(u64, Vec<f64>)],
+    expected_intermediates: &[Intermediate],
 ) {
     let (storage, report) = import(text);
     assert_eq!(report.committed, 1);
@@ -899,7 +899,7 @@ fn assert_pruned_import_round_trip(
     let objective = expected.or_else(|| {
         expected_intermediates
             .last()
-            .map(|(_, values)| values.as_slice())
+            .map(|Intermediate { values, .. }| values.as_slice())
     });
     assert_eq!(visible.objective_value(), objective);
     // Keep atune's existing semantics: visible pruned trials
@@ -1066,16 +1066,18 @@ fn assert_native_journal_pruned(
     assert_eq!(
         trial.intermediates,
         if has_intermediates {
-            vec![(2, vec![0.55])]
+            vec![Intermediate { step: 2, values: vec![0.55] }]
         } else {
             vec![]
         }
     );
     let records = backend.trial_lifecycle().unwrap().list_outbox().unwrap();
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].key.trial_id(), trial.id);
+    let [record] = records.as_slice() else {
+        panic!("expected exactly one outbox record");
+    };
+    assert_eq!(record.key.trial_id(), trial.id);
     assert_eq!(
-        records[0].terminal,
+        record.terminal,
         TerminalOutcome::Pruned(Some(vec![0.7, 3.0]))
     );
 }

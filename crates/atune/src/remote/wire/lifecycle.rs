@@ -12,12 +12,13 @@ use atune_core::scheduler::RestartMode;
 use atune_core::space::{CatChoiceValue, CatChoices, Distribution, ParamValue, Scale};
 use atune_core::storage::{
     AbandonRequest, ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutation,
-    FencedMutationRequest, FinalizationAcquireRequest, FinalizationIntent, FinalizationObservation,
-    FinalizationToken, FinalizedStateRequest, LeaseObservation, OutboxAdvanceRequest, OutboxCursor,
-    OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey, OutboxKey,
-    OutboxPage, OutboxPageItem, OutboxPageRequest, OutboxPhase, OutboxRecord, ParamWrite,
-    RenewRequest, ReplacementOutcome, ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest,
-    Scope, StateBlob, TerminalOutcome, TerminalRequest, TrialOwnerToken, TrialReservation,
+    FencedMutationRequest, FinalizationAcquireRequest, FinalizationHold, FinalizationIntent,
+    FinalizationObservation, FinalizationToken, FinalizedStateRequest, LeaseObservation,
+    OutboxAdvanceRequest, OutboxCursor, OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent,
+    OutboxEffectKey, OutboxKey, OutboxPage, OutboxPageItem, OutboxPageRequest, OutboxPhase,
+    OutboxRecord, ParamWrite, RenewRequest, ReplacementOutcome, ReplacementSpec,
+    ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, TerminalOutcome,
+    TerminalRequest, TrialOwnerToken, TrialReservation,
 };
 use atune_core::telemetry::OperationId;
 use atune_core::trial::TrialState;
@@ -114,7 +115,7 @@ const LIFECYCLE_CATEGORICAL_VERSION: u32 = 1;
 
 impl From<CatChoices> for LifecycleChoicesRepr {
     fn from(choices: CatChoices) -> Self {
-        let records = choices
+        let records: Vec<LifecycleChoiceRepr> = choices
             .as_slice()
             .iter()
             .cloned()
@@ -785,11 +786,11 @@ impl TryFrom<LifecycleOutboxPageRepr> for OutboxPage {
     type Error = Error;
 
     fn try_from(page: LifecycleOutboxPageRepr) -> Result<Self> {
-        let items = page
+        let items: Vec<_> = page
             .items
             .into_iter()
             .map(TryInto::try_into)
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<_>>()?;
         Ok(Self::new(
             items,
             page.next.map(Into::into),
@@ -1102,7 +1103,7 @@ impl From<LifecycleFinalizationObservationRepr> for FinalizationObservation {
             StudyId::new(observation.study),
             observation.fence,
             observation.heartbeat_seq,
-            observation.held,
+            FinalizationHold::from_held(observation.held),
         )
     }
 }

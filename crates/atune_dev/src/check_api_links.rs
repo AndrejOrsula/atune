@@ -49,6 +49,7 @@
 use crate::error::{Error, Result};
 use crate::generated_doc;
 use crate::generators::api_links;
+use crate::generators::api_links::ApiMap;
 use core::result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::Metadata;
@@ -155,7 +156,7 @@ fn rustdoc_tree() -> Result<PathBuf> {
         .args(["metadata", "--format-version", "1", "--no-deps"])
         .current_dir(generated_doc::repo_root())
         .output()
-        .map_err(|io| Error::io("cargo metadata", io))?;
+        .map_err(|io| Error::io(Path::new("cargo metadata"), io))?;
     if !output.status.success() {
         return Err(cargo_metadata_failed(&output));
     }
@@ -246,7 +247,7 @@ fn require_dir(path: &Path, what: &str, command: &str) -> Result<()> {
 }
 
 /// Every `rust:` value names a file that exists.
-fn check_rust_forward(map: &api_links::ApiMap, doc: &Path) -> Vec<Error> {
+fn check_rust_forward(map: &ApiMap, doc: &Path) -> Vec<Error> {
     map.rust
         .iter()
         .filter(|(_, path)| !doc.join(path).is_file())
@@ -262,15 +263,11 @@ fn check_rust_forward(map: &api_links::ApiMap, doc: &Path) -> Vec<Error> {
 }
 
 /// Every item page in the facade's subtree is claimed by some `rust:` value.
-fn check_rust_reverse(map: &api_links::ApiMap, doc: &Path) -> Vec<Error> {
+fn check_rust_reverse(map: &ApiMap, doc: &Path) -> Vec<Error> {
     check_rust_reverse_with(map, doc, &FsPageTree)
 }
 
-fn check_rust_reverse_with(
-    map: &api_links::ApiMap,
-    doc: &Path,
-    tree: &impl PageTree,
-) -> Vec<Error> {
+fn check_rust_reverse_with(map: &ApiMap, doc: &Path, tree: &impl PageTree) -> Vec<Error> {
     let claimed: BTreeSet<&str> = map.rust.values().map(String::as_str).collect();
     let mut unclaimed: Vec<String> = Vec::new();
     if let Err(error) = collect_pages_with(tree, &doc.join(FACADE_TREE), doc, &mut unclaimed) {
@@ -405,10 +402,10 @@ fn collect_pages_with(
 
 fn page_tree_error(path: &Path, error: io::Error) -> Error {
     Error::io(
-        format!(
+        Path::new(&format!(
             "reading rustdoc tree at {} (built by `{DOC_COMMAND}`)",
             path.display()
-        ),
+        )),
         error,
     )
 }
@@ -616,7 +613,7 @@ fn find_raw_text_end(bytes: &[u8], mut cursor: usize, name: &str) -> Option<usiz
 }
 
 /// Every `python:`/`cli:` anchor appears as an `id="…"` on the page it names.
-fn check_anchors(map: &api_links::ApiMap, site: &Path) -> Vec<Error> {
+fn check_anchors(map: &ApiMap, site: &Path) -> Vec<Error> {
     let mut identifiers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut failures = Vec::new();
     for (section, symbols) in [("python", &map.python), ("cli", &map.cli)] {
@@ -663,10 +660,10 @@ fn read_identifiers(site: &Path, page: &str) -> Result<BTreeSet<String>> {
     let built = site.join(page.trim_end_matches(".md")).join("index.html");
     let text = fs::read_to_string(&built).map_err(|io| {
         Error::io(
-            format!(
+            Path::new(&format!(
                 "{} (built from docs/{page}; run `{SITE_COMMAND}`)",
                 built.display()
-            ),
+            )),
             io,
         )
     })?;
@@ -687,6 +684,7 @@ mod tests {
         parse_cargo_metadata, read_identifiers, rustdoc_tree,
     };
     use crate::generators::api_links;
+    use crate::generators::api_links::ApiMap;
     use std::collections::{BTreeMap, BTreeSet};
     use std::fmt::Write as _;
     use std::io;
@@ -774,7 +772,7 @@ mod tests {
         }
     }
 
-    fn write_complete_fixture(map: &api_links::ApiMap, doc: &Path, site: &Path) {
+    fn write_complete_fixture(map: &ApiMap, doc: &Path, site: &Path) {
         for path in map.rust.values() {
             write_file(&doc.join(path), b"synthetic rustdoc page");
         }
@@ -908,7 +906,7 @@ mod tests {
             "atune run".to_owned(),
             "reference/cli.md#atune-run".to_owned(),
         );
-        let map = api_links::ApiMap {
+        let map = ApiMap {
             crates: BTreeMap::new(),
             rust: BTreeMap::new(),
             python,
@@ -966,7 +964,7 @@ mod tests {
         let fixture = TempDir::new("walk-errors");
         let doc = fixture.path().join("doc");
         let root = doc.join("atune");
-        let map = api_links::ApiMap {
+        let map = ApiMap {
             crates: BTreeMap::new(),
             rust: BTreeMap::new(),
             python: BTreeMap::new(),
@@ -984,12 +982,10 @@ mod tests {
                 failure,
             };
             let failures = check_rust_reverse_with(&map, &doc, &tree);
-            assert_eq!(failures.len(), 1, "{failures:?}");
-            assert!(
-                failures[0].to_string().contains("injected"),
-                "{}",
-                failures[0]
-            );
+            let [failure] = failures.as_slice() else {
+                panic!("expected one failure, got: {failures:?}");
+            };
+            assert!(failure.to_string().contains("injected"), "{}", failure);
         }
     }
 
@@ -1003,7 +999,7 @@ mod tests {
         let root = doc.join("atune");
         write_file(&root.join("index.html"), b"module");
         symlink(&root, root.join("loop")).unwrap();
-        let map = api_links::ApiMap {
+        let map = ApiMap {
             crates: BTreeMap::new(),
             rust: BTreeMap::new(),
             python: BTreeMap::new(),
@@ -1011,11 +1007,13 @@ mod tests {
         };
 
         let failures = check_rust_reverse_with(&map, &doc, &FsPageTree);
-        assert_eq!(failures.len(), 1, "{failures:?}");
+        let [failure] = failures.as_slice() else {
+            panic!("expected one failure, got: {failures:?}");
+        };
         assert!(
-            failures[0].to_string().contains("rustdoc tree at"),
+            failure.to_string().contains("rustdoc tree at"),
             "{}",
-            failures[0]
+            failure
         );
     }
 
@@ -1035,7 +1033,7 @@ mod tests {
             module.join("index.html"),
         )
         .unwrap();
-        let map = api_links::ApiMap {
+        let map = ApiMap {
             crates: BTreeMap::new(),
             rust: BTreeMap::new(),
             python: BTreeMap::new(),
@@ -1043,12 +1041,10 @@ mod tests {
         };
 
         let failures = check_rust_reverse_with(&map, &doc, &FsPageTree);
-        assert_eq!(failures.len(), 1, "{failures:?}");
-        assert!(
-            failures[0].to_string().contains("index.html"),
-            "{}",
-            failures[0]
-        );
+        let [failure] = failures.as_slice() else {
+            panic!("expected one failure, got: {failures:?}");
+        };
+        assert!(failure.to_string().contains("index.html"), "{}", failure);
     }
 
     #[cfg(unix)]
@@ -1071,7 +1067,7 @@ mod tests {
             } else {
                 fs::create_dir(&index).unwrap();
             }
-            let map = api_links::ApiMap {
+            let map = ApiMap {
                 crates: BTreeMap::new(),
                 rust: BTreeMap::new(),
                 python: BTreeMap::new(),
@@ -1079,12 +1075,10 @@ mod tests {
             };
 
             let failures = check_rust_reverse_with(&map, &doc, &FsPageTree);
-            assert_eq!(failures.len(), 1, "symlink={use_symlink}: {failures:?}");
-            assert!(
-                failures[0].to_string().contains("index.html"),
-                "{}",
-                failures[0]
-            );
+            let [failure] = failures.as_slice() else {
+                panic!("symlink={use_symlink}: expected one failure, got: {failures:?}");
+            };
+            assert!(failure.to_string().contains("index.html"), "{}", failure);
         }
     }
 

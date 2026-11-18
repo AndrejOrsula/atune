@@ -258,7 +258,8 @@ pub struct AbandonRequest {
 }
 
 impl AbandonRequest {
-    /// Creates an abandon request.
+    /// Creates a request to abandon `reservation` for `reason`, with no
+    /// correlated operation ([`OperationId::NONE`]).
     #[must_use]
     pub fn new(reservation: TrialReservation, reason: impl Into<String>) -> Self {
         Self {
@@ -665,5 +666,27 @@ impl FinalizedStateRequest {
     #[must_use]
     pub const fn new(trial: TrialId, scope: Scope, blob: StateBlob) -> Self {
         Self { trial, scope, blob }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn param_write_serde_matches_tuple_golden_bytes() {
+        let write = ParamWrite {
+            name: "lr".to_owned(),
+            distribution: Distribution::try_new_with_float(0.0, 1.0)
+                .expect("valid float distribution"),
+            value: ParamValue::F64(0.25),
+        };
+        let json = serde_json::to_string(&write).expect("serialize ParamWrite");
+        assert_eq!(
+            json,
+            r#"["lr",{"Float":{"low":0.0,"high":1.0,"log":false,"step":null}},{"F64":0.25}]"#
+        );
+        let decoded: ParamWrite = serde_json::from_str(&json).expect("deserialize ParamWrite");
+        assert_eq!(decoded, write);
     }
 }

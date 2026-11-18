@@ -1,7 +1,7 @@
 //! Compact JSON transport shared by Python stateful-controller snapshots.
 
 use atune_facade::atune_core::storage::StateBlob;
-use pyo3::prelude::*;
+use pyo3::prelude::{Bound, PyBytesMethods, PyResult, Python};
 use pyo3::types::PyBytes;
 
 use crate::errors::AtuneError;

@@ -92,8 +92,10 @@
 //! let view = study.view()?;
 //! let raw = atune::importance::param_importances(&view, 0)?;
 //! // Both tuned parameters are assessed; `x` is by far the more important.
-//! assert_eq!(raw.len(), 2);
-//! assert_eq!(raw[0].0, "x");
+//! let [first, _] = raw.as_slice() else {
+//!     panic!("expected exactly two importances");
+//! };
+//! assert_eq!(first.name, "x");
 //! # Ok::<(), atune::Error>(())
 //! ```
 
@@ -101,7 +103,8 @@ mod evaluator;
 mod parzen;
 
 pub use evaluator::{
-    PedAnova, normalized, param_importances, param_importances_snapshot, param_importances_study,
+    ParamImportance, PedAnova, normalized, param_importances, param_importances_snapshot,
+    param_importances_study,
 };
 
 #[cfg(test)]

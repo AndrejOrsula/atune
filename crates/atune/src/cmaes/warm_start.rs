@@ -96,13 +96,13 @@ fn unit_points(
             {
                 return None;
             }
-            let coords = driven
+            let coords: Vec<f64> = driven
                 .iter()
                 .map(|name| {
                     let live = space.distribution(name)?;
                     live.to_unit(source.params.get(name)?).ok()
                 })
-                .collect::<Option<Vec<f64>>>()?;
+                .collect::<Option<_>>()?;
             let loss = match direction {
                 Direction::Minimize => source.value,
                 Direction::Maximize => -source.value,

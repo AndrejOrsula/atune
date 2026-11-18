@@ -26,11 +26,11 @@ use std::process::Command;
 use std::sync::Arc;
 
 use atune::id::StudyId;
-use atune::optuna_compat;
 use atune::space::{CatChoiceValue, CatChoices, Distribution, ParamValue, Scale};
 use atune::storage::JournalStorage;
 use atune::study::{Direction, Study, StudyConfig, StudyReader};
 use atune::trial::{FrozenTrial, TrialState};
+use atune::{TrialCtx, optuna_compat};
 use serde_json::Value;
 use std::fs;
 use std::fs::File;
@@ -42,7 +42,7 @@ const MULTI_NAME: &str = "rich-multi";
 
 /// Suggests the four distribution kinds on a fresh context, the categorical
 /// both as labels and as typed scalars.
-fn suggest_all(ctx: &mut atune::TrialCtx<'_>) {
+fn suggest_all(ctx: &mut TrialCtx<'_>) {
     let _ = ctx.suggest_f64("lr", 1e-5..=1e-1, Scale::Log).unwrap();
     let _ = ctx.suggest_int("units", 1..=512, Scale::Linear).unwrap();
     let _ = ctx.suggest_cat("opt", &["adam", "sgd"]).unwrap();
@@ -145,7 +145,9 @@ fn structural_fidelity_reparses_without_python() {
     assert_eq!(ops[0]["directions"], serde_json::json!([1]));
 
     let creates: Vec<&Value> = ops.iter().filter(|op| op["op_code"] == 4).collect();
-    assert_eq!(creates.len(), 4, "four trials");
+    let [t0, _, t2, t3] = creates.as_slice() else {
+        panic!("four trials (expected length 4, got {})", creates.len());
+    };
     assert!(
         ops.iter()
             .filter(|op| op["op_code"] == 2)
@@ -154,7 +156,6 @@ fn structural_fidelity_reparses_without_python() {
     );
 
     // #0 complete, all four distribution kinds, an intermediate curve.
-    let t0 = creates[0];
     assert_eq!(t0["state"], 1); // COMPLETE
     assert_eq!(t0["value"], 0.42);
     assert_eq!(t0["intermediate_values"]["10"], 0.8);
@@ -174,12 +175,10 @@ fn structural_fidelity_reparses_without_python() {
     assert_eq!(dist_names["norm"], "CategoricalDistribution");
 
     // #2 pruned: value is the last intermediate.
-    let t2 = creates[2];
     assert_eq!(t2["state"], 2); // PRUNED
     assert_eq!(t2["value"], 0.55);
 
     // #3 failed: FAIL state, error flattened into user_attrs, no value.
-    let t3 = creates[3];
     assert_eq!(t3["state"], 3); // FAIL
     assert!(t3["value"].is_null());
     assert_eq!(t3["user_attrs"]["atune:error"], "diverged: nan loss");
@@ -388,8 +387,11 @@ fn optuna_5_0_loads_and_matches_single_objective() {
 
         // Intermediate values match (objective 0's curve, keyed by step string).
         let mut mine_inter = serde_json::Map::new();
-        for (step, values) in &mine.intermediates {
-            mine_inter.insert(step.to_string(), serde_json::json!(values[0]));
+        for intermediate in &mine.intermediates {
+            mine_inter.insert(
+                intermediate.step.to_string(),
+                serde_json::json!(intermediate.values[0]),
+            );
         }
         assert_eq!(
             theirs["intermediate_values"],

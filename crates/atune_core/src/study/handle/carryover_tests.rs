@@ -6,17 +6,16 @@ use super::Study;
 use crate::clock::ManualClock;
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId};
-use crate::space::{Distribution, ParamValue};
 use crate::storage::{
     AbandonRequest, ClaimRequest, Cursor, FailStaleRequest, FencedMutationRequest,
     FinalizationAcquireRequest, FinalizationIntent, FinalizationObservation, FinalizationToken,
     FinalizedStateRequest, LeaseObservation, MemStorage, OutboxAdvanceRequest,
-    OutboxEffectCompletion, OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord, RenewRequest,
-    ReplacementOutcome, ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage,
-    TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+    OutboxEffectCompletion, OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord, ParamWrite,
+    RenewRequest, ReplacementOutcome, ReservationOutcome, ReserveAndCreateRequest, Scope,
+    StateBlob, Storage, SyncPage, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
 };
 use crate::study::{Budget, StudyConfig};
-use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use crate::trial::{FrozenTrial, TrialRecord, TrialState, TrialTemplate};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -57,11 +56,7 @@ impl Storage for FaultCreate {
     fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
         self.inner.try_transition(trial, from, to)
     }
-    fn write_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
         self.inner.write_params(trial, batch)
     }
     fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
@@ -79,13 +74,13 @@ impl Storage for FaultCreate {
     fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
         self.inner.put_state(scope, blob)
     }
-    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+    fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
         self.inner.get_state(scope)
     }
     fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
         Some(self)
     }
-    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
         self.inner.sync(study, cursor)
     }
     fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {

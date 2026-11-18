@@ -59,7 +59,10 @@ use atune_facade::scheduler::Scheduler;
 use atune_facade::space::{Assignment, CatChoices, Distribution, ParamValue, ValueKind};
 use atune_facade::trial::TrialState;
 use numpy::PyArray1;
-use pyo3::prelude::*;
+use pyo3::prelude::{
+    Bound, Py, PyAnyMethods, PyDictMethods, PyListMethods, PyRef, PyResult, Python, pyclass,
+    pymethods,
+};
 use pyo3::types::{PyAny, PyBool, PyDict, PyList};
 
 use crate::errors::{self, AtuneError};
@@ -75,8 +78,9 @@ use atune_facade::sampler::Sampler;
 use atune_facade::storage::Storage;
 use atune_facade::study::{FinalReport, StudyBuilder};
 use atune_facade::trial::TrialTemplate;
-use atune_facade::{optuna_compat, trial};
+use atune_facade::{Budget, PedAnova, optuna_compat, trial};
 use std::fmt;
+use std::fmt::{Debug, Formatter};
 use std::path::PathBuf;
 
 /// A Python-callable study handle.
@@ -165,8 +169,8 @@ impl HandleSettings {
     }
 }
 
-impl fmt::Debug for Study {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for Study {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Study")
             .field("owner_thread", &self.owner_thread)
             .field("parked", &self.parked)
@@ -456,11 +460,11 @@ impl Study {
         n_trials: Option<usize>,
         timeout: Option<f64>,
         max_resource: Option<u64>,
-    ) -> PyResult<atune_facade::Budget> {
+    ) -> PyResult<Budget> {
         // With no `timeout` the deadline is `u64::MAX`, which no real clock
         // reaches.
         let deadline = objective::deadline_millis(timeout)?;
-        let mut budget = atune_facade::Budget::new().with_deadline_millis(deadline);
+        let mut budget = Budget::new().with_deadline_millis(deadline);
         if let Some(n_trials) = n_trials {
             let base = self.detached(py, atune_facade::Study::trial_count)?;
             budget.max_trials =
@@ -1286,7 +1290,7 @@ impl Study {
         self.ensure_owner()?;
         let importances = self.detached(py, |inner| {
             let snapshot = inner.snapshot()?;
-            let raw = atune_facade::PedAnova::new()
+            let raw = PedAnova::new()
                 .with_conditional(conditional)
                 .param_importances_snapshot(&snapshot, objective)?;
             Ok(if normalize {
@@ -1298,8 +1302,8 @@ impl Study {
         // A Python dict preserves insertion order, so inserting in the returned
         // descending-importance order matches Optuna's most-important-first dict.
         let dict = PyDict::new(py);
-        for (name, value) in importances {
-            dict.set_item(name, value)?;
+        for entry in importances {
+            dict.set_item(entry.name, entry.importance)?;
         }
         Ok(dict)
     }

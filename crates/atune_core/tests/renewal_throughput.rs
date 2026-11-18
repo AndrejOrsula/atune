@@ -23,16 +23,17 @@ mod support;
 use atune_core::storage::{JournalStorage, Storage};
 use atune_core::study::{Study, StudyConfig};
 use atune_core::telemetry::METRICS_TARGET;
+use std::fmt::Debug;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use std::{env, fmt, thread};
+use std::{env, thread};
 use support::TempDir;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Record};
-use tracing::{span, subscriber};
+use tracing::{Subscriber, span, subscriber};
 
-/// Live trials one handle holds, the soak's concurrency.
+/// Live trials one handle holds during the soak.
 const LIVE: usize = 64;
 /// Measured window when `ATUNE_RENEWAL_SECS` is unset.
 const DEFAULT_SECS: u64 = 30;
@@ -62,10 +63,10 @@ impl Visit for Fields {
         }
     }
 
-    fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
+    fn record_debug(&mut self, _field: &Field, _value: &dyn Debug) {}
 }
 
-impl tracing::Subscriber for PublicationCounter {
+impl Subscriber for PublicationCounter {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         metadata.target() == METRICS_TARGET
     }

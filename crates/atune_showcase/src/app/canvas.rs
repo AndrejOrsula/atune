@@ -3,11 +3,11 @@
 //! the policy replay.
 
 use atune_gui::EguiChartsExt as _;
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Stroke, pos2};
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Stroke};
 
 use super::{
     BEST, Colors, NEWEST, POLICY_HOLD, POLICY_RATE, Replay, Session, TITLE_HEIGHT, TPE_GOOD,
-    UNIT_UV, compact, paint,
+    UNIT_UV, paint,
 };
 use crate::belief::{self, ModelMap};
 use crate::cartpole;
@@ -17,13 +17,14 @@ use crate::heatmap::{self, Ramp};
 use crate::landscape::{BrushKind, MAX_STROKE};
 use crate::problem::Problem;
 use core::mem;
+use egui::{CursorIcon, Ui};
 
 impl Session {
     /// The function panel: heatmap, trials, overlays, brush and hover.
     /// Returns whether an animation wants another frame.
     pub(super) fn show_function(
         &mut self,
-        ui: &egui::Ui,
+        ui: &Ui,
         area: Rect,
         plot: Rect,
         palette: Colors,
@@ -43,11 +44,32 @@ impl Session {
         let painter = ui.painter_at(area);
         let problem = self.controller.config().problem.clone();
         let (title, subtitle) = self.function_titles(&problem, drawing);
+        let to_screen = paint::screen_mapper(&problem, plot);
         paint::titles(&painter, area, plot, &title, &subtitle, palette);
+        self.paint_function_background(&painter, plot, &problem, palette, &to_screen);
+        self.paint_function_distribution(&painter, plot);
+        let animating = self.paint_function_trials(ui, &painter, &to_screen);
+        if let Some(kind) = drawing {
+            self.paint_brush(ui, &painter, plot, kind, &to_screen);
+        } else {
+            self.paint_function_hover(response, plot, &problem);
+        }
+        animating
+    }
+
+    /// Paints the value map or landscape, the frame, the colour bar and the minimizers.
+    fn paint_function_background(
+        &self,
+        painter: &Painter,
+        plot: Rect,
+        problem: &Problem,
+        palette: Colors,
+        to_screen: &impl Fn(&[f64]) -> Option<Pos2>,
+    ) {
         if let Some(map) = &self.function_map {
             painter.image(map.texture.id(), plot, UNIT_UV, Color32::WHITE);
             if self.view.contours {
-                paint::paint_contours(&painter, plot, &map.contours, palette.contour);
+                paint::paint_contours(painter, plot, &map.contours, palette.contour);
             }
         } else if let Some(job) = &self.landscape {
             match &job.texture {
@@ -59,14 +81,17 @@ impl Session {
                 }
             }
         }
-        paint::frame_and_axes(&painter, plot, &problem, palette);
-        paint::colorbar(&painter, plot, Ramp::Value);
-        let to_screen = paint::screen_mapper(&problem, plot);
+        paint::frame_and_axes(painter, plot, problem, palette);
+        paint::colorbar(painter, plot, Ramp::Value);
         for minimizer in problem.minimizers() {
             if let Some(centre) = to_screen(minimizer) {
-                paint::cross(&painter, centre, 6.0, Stroke::new(1.5, Color32::WHITE));
+                paint::cross(painter, centre, 6.0, Stroke::new(1.5, Color32::WHITE));
             }
         }
+    }
+
+    /// Paints the CMA-ES search distribution, or the reason it is unavailable.
+    fn paint_function_distribution(&mut self, painter: &Painter, plot: Rect) {
         match self.controller.cmaes_distribution() {
             Ok(Some(distribution)) => {
                 self.algorithm_error = None;
@@ -77,17 +102,28 @@ impl Session {
         }
         if let Some(error) = &self.algorithm_error {
             painter.text(
-                pos2(plot.left() + 8.0, plot.top() + 8.0),
+                egui::pos2(plot.left() + 8.0, plot.top() + 8.0),
                 Align2::LEFT_TOP,
                 format!("CMA-ES state unavailable: {error}"),
                 FontId::proportional(12.0),
                 Color32::LIGHT_RED,
             );
         }
+    }
+
+    /// Paints the trials, the TPE good set, the best trial and the newest-trial
+    /// marker; returns whether the newest marker is still growing.
+    fn paint_function_trials(
+        &self,
+        ui: &Ui,
+        painter: &Painter,
+        to_screen: &impl Fn(&[f64]) -> Option<Pos2>,
+    ) -> bool {
         let records = self.controller.records();
-        paint::paint_trials(&painter, records, &to_screen, true);
+        paint::paint_trials(painter, records, to_screen, true);
         if let Some(good) = belief::tpe_good(&self.controller) {
-            for record in records.iter().filter(|r| good.contains(&r.number)) {
+            let good_records = records.iter().filter(|r| good.contains(&r.number));
+            for record in good_records {
                 if let Some(at) = to_screen(&record.params) {
                     painter.circle_stroke(at, 5.5, Stroke::new(2.0, TPE_GOOD));
                 }
@@ -114,17 +150,20 @@ impl Session {
             };
             painter.circle_stroke(at, radius, Stroke::new(2.0, NEWEST));
         }
-        if let Some(kind) = drawing {
-            self.paint_brush(ui, &painter, plot, kind, &to_screen);
-        } else if !response.dragged() {
-            let reading = response
-                .hover_pos()
-                .map(|pointer| self.function_reading(&problem, plot, pointer));
-            if let Some(lines) = reading {
-                response.on_hover_ui_at_pointer(|ui| paint::tooltip(ui, &lines));
-            }
-        }
         animating
+    }
+
+    /// Paints the function tooltip when the pointer is over the map.
+    ///
+    /// Only called with no brush active, when the map senses hover alone, so
+    /// the pointer cannot be dragging across it.
+    fn paint_function_hover(&self, response: Response, plot: Rect, problem: &Problem) {
+        let reading = response
+            .hover_pos()
+            .map(|pointer| self.function_reading(problem, plot, pointer));
+        if let Some(lines) = reading {
+            response.on_hover_ui_at_pointer(|ui| paint::tooltip(ui, &lines));
+        }
     }
 
     /// The function panel's title and subtitle: the brush's instruction while
@@ -136,8 +175,8 @@ impl Session {
             None => match (&self.function_map, &self.landscape) {
                 (Some(map), _) => format!(
                     "darker is lower · {} to {}",
-                    compact(map.shaded.min_value),
-                    compact(map.shaded.max_value)
+                    super::compact(map.min_value),
+                    super::compact(map.max_value)
                 ),
                 (None, Some(job)) => format!(
                     "computing the landscape… {} of {} training runs",
@@ -174,14 +213,14 @@ impl Session {
             format!(
                 "{} = {}",
                 paint::value_name(problem),
-                compact(problem.evaluate(&point))
+                super::compact(problem.evaluate(&point))
             ),
         ]
     }
 
     /// The model panel: the model map, its markers, the completed trials,
     /// and a hover reading of the prediction against the function.
-    pub(super) fn show_model(&mut self, ui: &egui::Ui, area: Rect, plot: Rect, palette: Colors) {
+    pub(super) fn show_model(&mut self, ui: &Ui, area: Rect, plot: Rect, palette: Colors) {
         let painter = ui.painter_at(area);
         let problem = self.controller.config().problem.clone();
         let map = self.view.map;
@@ -249,7 +288,7 @@ impl Session {
                     format!(
                         "{} = {}",
                         paint::value_name(&problem),
-                        compact(problem.evaluate(&point))
+                        super::compact(problem.evaluate(&point))
                     ),
                 ],
                 unit,
@@ -264,8 +303,8 @@ impl Session {
                 |prediction| {
                     format!(
                         "model: {} ± {}",
-                        compact(prediction.mean),
-                        compact(prediction.deviation)
+                        super::compact(prediction.mean),
+                        super::compact(prediction.deviation)
                     )
                 },
             );
@@ -278,7 +317,7 @@ impl Session {
     }
 
     /// The chart panel. Returns its area.
-    pub(super) fn show_chart(&self, ui: &egui::Ui, area: Rect, palette: Colors) -> Option<Rect> {
+    pub(super) fn show_chart(&self, ui: &Ui, area: Rect, palette: Colors) -> Option<Rect> {
         if area.width() < 60.0 || area.height() < 60.0 {
             return None;
         }
@@ -315,20 +354,21 @@ impl Session {
             ChartKind::Params => ("Where each trial looked".to_owned(), params),
         };
         painter.text(
-            pos2(area.left() + 4.0, area.top() + 2.0),
+            egui::pos2(area.left() + 4.0, area.top() + 2.0),
             Align2::LEFT_TOP,
             title,
             FontId::proportional(14.0),
             palette.text,
         );
         painter.text(
-            pos2(area.left() + 4.0, area.top() + 19.0),
+            egui::pos2(area.left() + 4.0, area.top() + 19.0),
             Align2::LEFT_TOP,
             subtitle,
             FontId::proportional(11.0),
             palette.weak,
         );
-        let chart = Rect::from_min_max(pos2(area.left(), area.top() + TITLE_HEIGHT), area.max);
+        let chart =
+            Rect::from_min_max(egui::pos2(area.left(), area.top() + TITLE_HEIGHT), area.max);
         if self.controller.records().is_empty() {
             painter.text(
                 chart.center(),
@@ -377,7 +417,7 @@ impl Session {
     /// [`POLICY_RATE`] and looped after [`POLICY_HOLD`], or a placeholder
     /// before the first completed trial. Under reduced motion it shows the last
     /// step only. Returns whether the animation wants another frame.
-    pub(super) fn show_policy(&mut self, ui: &egui::Ui, area: Rect, palette: Colors) -> bool {
+    pub(super) fn show_policy(&mut self, ui: &Ui, area: Rect, palette: Colors) -> bool {
         let now = ui.input(|input| input.time);
         let generation = self.controller.generation();
         let best = self
@@ -397,8 +437,8 @@ impl Session {
         let painter = ui.painter_at(area);
         let problem = &self.controller.config().problem;
         let scene = Rect::from_min_max(
-            pos2(area.left() + 6.0, area.top() + TITLE_HEIGHT),
-            pos2(area.right() - 6.0, area.bottom() - 2.0),
+            egui::pos2(area.left() + 6.0, area.top() + TITLE_HEIGHT),
+            egui::pos2(area.right() - 6.0, area.bottom() - 2.0),
         );
         let Some(replay) = &self.replay else {
             paint::panel_titles(
@@ -450,14 +490,14 @@ impl Session {
             "balanced to the limit"
         };
         painter.text(
-            pos2(area.right() - 4.0, area.top() + 2.0),
+            egui::pos2(area.right() - 4.0, area.top() + 2.0),
             Align2::RIGHT_TOP,
             format!("step {step} of {steps}"),
             FontId::proportional(14.0),
             palette.text,
         );
         painter.text(
-            pos2(area.right() - 4.0, area.top() + 19.0),
+            egui::pos2(area.right() - 4.0, area.top() + 19.0),
             Align2::RIGHT_TOP,
             ending,
             FontId::proportional(11.0),
@@ -468,15 +508,9 @@ impl Session {
 
     /// Collects a stroke over the heatmap: a click adds one term, a drag one
     /// per brush radius travelled, and releasing applies them.
-    fn take_brush_input(
-        &mut self,
-        ui: &egui::Ui,
-        response: &Response,
-        plot: Rect,
-        kind: BrushKind,
-    ) {
+    fn take_brush_input(&mut self, ui: &Ui, response: &Response, plot: Rect, kind: BrushKind) {
         if response.hovered() || response.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         }
         let problem = self.controller.config().problem.clone();
         let to_params = |pos: Pos2| paint::pointer_params(&problem, plot, pos);
@@ -536,7 +570,7 @@ impl Session {
     )]
     fn paint_brush(
         &self,
-        ui: &egui::Ui,
+        ui: &Ui,
         painter: &Painter,
         plot: Rect,
         kind: BrushKind,

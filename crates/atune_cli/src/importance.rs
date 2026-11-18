@@ -12,7 +12,7 @@
 use crate::cli::ImportanceArgs;
 use crate::common::{self, CliResult};
 use crate::summary;
-use atune::importance;
+use atune::importance::{self, ParamImportance};
 
 /// Runs `atune importance`.
 ///
@@ -45,7 +45,7 @@ pub(crate) fn importance(args: &ImportanceArgs) -> CliResult<()> {
 /// Mirrors the aligned-column style of the `best`/`trials` tables. An empty
 /// ranking — a study with no shared search space across its completed trials —
 /// prints a one-line notice instead of an empty table.
-fn importance_table(importances: &[(String, f64)], raw: bool) -> String {
+fn importance_table(importances: &[ParamImportance], raw: bool) -> String {
     use core::fmt::Write as _;
 
     if importances.is_empty() {
@@ -60,7 +60,7 @@ fn importance_table(importances: &[(String, f64)], raw: bool) -> String {
     };
     let display_names: Vec<(String, f64)> = importances
         .iter()
-        .map(|(name, value)| (common::escape_plain_text(name), *value))
+        .map(|entry| (common::escape_plain_text(&entry.name), entry.importance))
         .collect();
     let name_width = display_names
         .iter()

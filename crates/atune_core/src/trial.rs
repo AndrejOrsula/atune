@@ -30,6 +30,7 @@ use crate::seed_protocol::ReplicateResult;
 use crate::space::{Assignment, Distribution};
 use crate::{error, seed};
 use core::fmt;
+use core::fmt::{Display, Formatter};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -120,9 +121,31 @@ impl TrialState {
 }
 
 /// Writes [`as_str`](TrialState::as_str).
-impl fmt::Display for TrialState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for TrialState {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.pad(self.as_str())
+    }
+}
+
+/// One intermediate report recorded on a [`FrozenTrial`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "(u64, Vec<f64>)", into = "(u64, Vec<f64>)")]
+pub struct Intermediate {
+    /// The resource step of the report.
+    pub step: u64,
+    /// The objective values reported at `step`.
+    pub values: Vec<f64>,
+}
+
+impl From<(u64, Vec<f64>)> for Intermediate {
+    fn from((step, values): (u64, Vec<f64>)) -> Self {
+        Self { step, values }
+    }
+}
+
+impl From<Intermediate> for (u64, Vec<f64>) {
+    fn from(intermediate: Intermediate) -> Self {
+        (intermediate.step, intermediate.values)
     }
 }
 
@@ -156,8 +179,8 @@ pub struct FrozenTrial {
     pub distributions: BTreeMap<String, Distribution>,
     /// The final objective values, once known.
     pub values: Option<Vec<f64>>,
-    /// Intermediate reports as `(step, values)`, in report order.
-    pub intermediates: Vec<(u64, Vec<f64>)>,
+    /// Intermediate reports, in report order.
+    pub intermediates: Vec<Intermediate>,
     /// Creation time, from the study's [`Clock`](crate::clock::Clock).
     pub created_at_millis: u64,
     /// Completion time, once finished.
@@ -305,7 +328,7 @@ impl FrozenTrial {
 
     /// The most recent intermediate report, if any.
     #[must_use]
-    pub fn last_intermediate(&self) -> Option<&(u64, Vec<f64>)> {
+    pub fn last_intermediate(&self) -> Option<&Intermediate> {
         self.intermediates.last()
     }
 
@@ -323,11 +346,11 @@ impl FrozenTrial {
     ///
     /// ```
     /// use atune_core::id::{StudyId, TrialId, TrialNumber};
-    /// use atune_core::trial::{FrozenTrial, TrialState};
+    /// use atune_core::trial::{FrozenTrial, Intermediate, TrialState};
     ///
     /// let mut trial = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), StudyId::new(0), 0);
-    /// trial.intermediates.push((10, vec![0.7]));
-    /// trial.intermediates.push((20, vec![0.4]));
+    /// trial.intermediates.push(Intermediate { step: 10, values: vec![0.7] });
+    /// trial.intermediates.push(Intermediate { step: 20, values: vec![0.4] });
     /// trial.state = TrialState::Pruned;
     ///
     /// assert_eq!(trial.objective_value(), Some(&[0.4][..]));
@@ -337,8 +360,8 @@ impl FrozenTrial {
         match self.state {
             TrialState::Complete => self.values.as_deref(),
             TrialState::Pruned => self.values.as_deref().or_else(|| {
-                let (_, values) = self.last_intermediate()?;
-                (!values.is_empty()).then_some(values.as_slice())
+                let last = self.last_intermediate()?;
+                (!last.values.is_empty()).then_some(last.values.as_slice())
             }),
             _ => None,
         }
@@ -571,7 +594,7 @@ pub fn require_objective_value(trial: &FrozenTrial) -> Result<&[f64]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FrozenTrial, TrialDelta, TrialMeta, TrialState, TrialTemplate};
+    use super::{FrozenTrial, Intermediate, TrialDelta, TrialMeta, TrialState, TrialTemplate};
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::seed;
     use crate::seed::Stream;
@@ -645,8 +668,14 @@ mod tests {
     #[test]
     fn pruned_trials_adopt_their_last_intermediate_value() {
         let mut trial = trial();
-        trial.intermediates.push((1, vec![0.9]));
-        trial.intermediates.push((2, vec![0.5]));
+        trial.intermediates.push(Intermediate {
+            step: 1,
+            values: vec![0.9],
+        });
+        trial.intermediates.push(Intermediate {
+            step: 2,
+            values: vec![0.5],
+        });
 
         trial.state = TrialState::Running;
         assert_eq!(trial.objective_value(), None, "unfinished trials have none");
@@ -654,7 +683,13 @@ mod tests {
         trial.state = TrialState::Pruned;
         assert_eq!(trial.objective_value(), Some(&[0.5][..]));
         assert_eq!(trial.single_objective_value(), Some(0.5));
-        assert_eq!(trial.last_intermediate(), Some(&(2, vec![0.5])));
+        assert_eq!(
+            trial.last_intermediate(),
+            Some(&Intermediate {
+                step: 2,
+                values: vec![0.5]
+            })
+        );
 
         // An explicit value wins over the intermediate when storage recorded one.
         trial.values = Some(vec![0.25]);
@@ -736,7 +771,10 @@ mod tests {
         trial.state = TrialState::Complete;
         trial.params.insert("lr", ParamValue::F64(0.5));
         trial.values = Some(vec![0.1]);
-        trial.intermediates.push((1, vec![0.2]));
+        trial.intermediates.push(Intermediate {
+            step: 1,
+            values: vec![0.2],
+        });
         trial.error = Some("nothing broke, but the field must survive".into());
         trial.parent = Some(TrialId::new(2));
         trial.replicates = vec![ReplicateResult::new(0, 777, vec![0.375])];
@@ -762,5 +800,15 @@ mod tests {
         assert_eq!(trial.error, None);
         assert_eq!(trial.parent, None, "a trial has no parent unless forked");
         assert!(trial.replicates.is_empty(), "a fresh trial has no fan");
+    }
+
+    #[test]
+    fn frozen_trial_intermediates_serde_matches_tuple_golden_bytes() {
+        let golden = r#"{"id":7,"number":3,"study":1,"state":"Pruned","params":{},"distributions":{},"values":null,"intermediates":[[1,[0.2,0.4]],[3,[0.1,0.3]]],"created_at_millis":1000,"finished_at_millis":null,"heartbeat_millis":null,"retries":0,"error":null,"worker":null,"parent":null}"#;
+        let decoded: FrozenTrial =
+            serde_json::from_str(golden).expect("deserialize FrozenTrial with intermediates");
+        assert_eq!(decoded.objective_value(), Some(&[0.1, 0.3][..]));
+        let encoded = serde_json::to_string(&decoded).expect("serialize FrozenTrial");
+        assert_eq!(encoded, golden);
     }
 }

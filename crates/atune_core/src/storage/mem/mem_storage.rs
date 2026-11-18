@@ -4,15 +4,16 @@ use crate::attrs::{self, UserAttrs};
 use crate::clock::{Clock, ManualClock};
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, TrialNumber};
-use crate::space::{Distribution, ParamValue};
+use crate::space::Distribution;
 use crate::storage::finalization::{self, FinalizationToken, FinalizationWriteKind};
 use crate::storage::{
-    AtomicImportStorage, Cursor, ImportBatch, ImportBatchResult, Scope, SnapshotConsistency,
-    SnapshotRequest, StateBlob, Storage, StorageSnapshot, StudyCatalog, StudyCreateOutcome,
-    StudyLoadOutcome, StudySummary, SyncPage, TrialLifecycleStorage, import_batch, lifecycle,
+    AtomicImportStorage, Cursor, ImportBatch, ImportBatchResult, OutboxRecord, ParamWrite, Scope,
+    SnapshotConsistency, SnapshotRequest, StateBlob, Storage, StorageSnapshot, StudyCatalog,
+    StudyCreateOutcome, StudyLoadOutcome, StudySummary, SyncPage, TrialLifecycleStorage,
+    import_batch, lifecycle,
 };
 use crate::study_data::StudyConfig;
-use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use crate::trial::{FrozenTrial, Intermediate, TrialDelta, TrialRecord, TrialState, TrialTemplate};
 use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::path::PathBuf;
@@ -220,6 +221,59 @@ impl Inner {
         entry.seq = next_seq;
         Ok(())
     }
+
+    /// The current content of each of `entry`'s trials written after
+    /// sequence number `after`, in sequence order.
+    fn deltas_after(&self, entry: &StudyEntry, after: u64) -> Vec<TrialDelta> {
+        entry
+            .updates
+            .range((Excluded(after), Unbounded))
+            .filter_map(|(seq, id)| {
+                self.trials
+                    .get(id)
+                    .map(|trial| TrialDelta::new(*seq, trial.trial.clone()))
+            })
+            .collect()
+    }
+
+    /// The state blobs `request` reads alongside `deltas`: its concrete
+    /// scopes, plus each named scope of its study under one of its prefixes.
+    fn snapshot_states(
+        &self,
+        request: &SnapshotRequest,
+        deltas: &[TrialDelta],
+    ) -> BTreeMap<Scope, StateBlob> {
+        let mut scopes = request.concrete_scopes(deltas);
+        scopes.extend(
+            self.states
+                .keys()
+                .filter(|scope| {
+                    matches!(scope, Scope::Named(study, name)
+                        if *study == request.study()
+                            && request.named_prefixes().any(|prefix| name.starts_with(prefix)))
+                })
+                .cloned(),
+        );
+        scopes
+            .into_iter()
+            .filter_map(|scope| self.states.get(&scope).cloned().map(|blob| (scope, blob)))
+            .collect()
+    }
+
+    /// The outbox records of `study`'s trials, in key order.
+    fn study_outboxes(&self, study: StudyId) -> Result<Vec<OutboxRecord>> {
+        let mut outboxes = Vec::new();
+        for (key, record) in self.outboxes.of_study(study) {
+            let trial = self
+                .trials
+                .get(&key.trial_id())
+                .ok_or_else(|| no_trial(key.trial_id()))?;
+            if trial.study == study {
+                outboxes.push(record.clone());
+            }
+        }
+        Ok(outboxes)
+    }
 }
 
 /// Inserts one validated study while the caller holds the backend's write
@@ -406,16 +460,13 @@ impl Storage for MemStorage {
         Ok(true)
     }
 
-    fn write_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
         let mut guard = self.write()?;
         guard.write_trial(trial, "write_params", |record, study| {
             // ---- validate the whole batch, mutating nothing ----------------
             let mut in_batch: BTreeMap<&str, &Distribution> = BTreeMap::new();
-            for (name, dist, value) in batch {
+            for entry in batch {
+                let (name, dist, value) = (&entry.name, &entry.distribution, &entry.value);
                 dist.validate()?;
                 let recorded = study
                     .seen
@@ -439,13 +490,15 @@ impl Storage for MemStorage {
             }
 
             // ---- commit ----------------------------------------------------
-            for (name, dist, value) in batch {
-                record.params.insert(name.clone(), *value);
-                record.distributions.insert(name.clone(), dist.clone());
+            for entry in batch {
+                record.params.insert(entry.name.clone(), entry.value);
+                record
+                    .distributions
+                    .insert(entry.name.clone(), entry.distribution.clone());
                 study
                     .seen
-                    .entry(name.clone())
-                    .or_insert_with(|| dist.clone());
+                    .entry(entry.name.clone())
+                    .or_insert_with(|| entry.distribution.clone());
             }
             Ok(())
         })
@@ -463,11 +516,14 @@ impl Storage for MemStorage {
             if let Some(slot) = record
                 .intermediates
                 .iter_mut()
-                .find(|(existing, _)| *existing == step)
+                .find(|existing| existing.step == step)
             {
-                slot.1 = values.to_vec();
+                slot.values = values.to_vec();
             } else {
-                record.intermediates.push((step, values.to_vec()));
+                record.intermediates.push(Intermediate {
+                    step,
+                    values: values.to_vec(),
+                });
             }
             Ok(())
         })
@@ -558,8 +614,8 @@ impl Storage for MemStorage {
         Ok(())
     }
 
-    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
-        Ok(self.read()?.states.get(&scope).cloned())
+    fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
+        Ok(self.read()?.states.get(scope).cloned())
     }
 
     fn read_snapshot(&self, request: &SnapshotRequest) -> Result<StorageSnapshot> {
@@ -568,48 +624,14 @@ impl Storage for MemStorage {
             .studies
             .get(&request.study())
             .ok_or_else(|| no_study(request.study()))?;
-        let deltas: Vec<TrialDelta> = entry
-            .updates
-            .range((Excluded(request.cursor().get()), Unbounded))
-            .filter_map(|(seq, id)| {
-                guard
-                    .trials
-                    .get(id)
-                    .map(|trial| TrialDelta::new(*seq, trial.trial.clone()))
-            })
-            .collect();
+        let deltas = guard.deltas_after(entry, request.cursor().get());
         let cursor = Cursor::new(entry.seq.max(request.cursor().get()));
-
-        let mut scopes = request.concrete_scopes(&deltas);
-        for scope in guard.states.keys() {
-            let Scope::Named(study, name) = scope else {
-                continue;
-            };
-            if *study == request.study()
-                && request
-                    .named_prefixes()
-                    .any(|prefix| name.starts_with(prefix))
-            {
-                scopes.insert(scope.clone());
-            }
-        }
-        let states = scopes
-            .into_iter()
-            .filter_map(|scope| guard.states.get(&scope).cloned().map(|blob| (scope, blob)))
-            .collect();
-
-        let mut outboxes = Vec::new();
-        if request.includes_outbox() {
-            for (key, record) in guard.outboxes.of_study(request.study()) {
-                let trial = guard
-                    .trials
-                    .get(&key.trial_id())
-                    .ok_or_else(|| no_trial(key.trial_id()))?;
-                if trial.study == request.study() {
-                    outboxes.push(record.clone());
-                }
-            }
-        }
+        let states = guard.snapshot_states(request, &deltas);
+        let outboxes = if request.includes_outbox() {
+            guard.study_outboxes(request.study())?
+        } else {
+            Vec::new()
+        };
 
         Ok(StorageSnapshot::new(
             deltas,
@@ -632,24 +654,19 @@ impl Storage for MemStorage {
         Some(self)
     }
 
-    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
         let guard = self.read()?;
         let entry = guard.studies.get(&study).ok_or_else(|| no_study(study))?;
 
-        let deltas = entry
-            .updates
-            .range((Excluded(cursor.get()), Unbounded))
-            .filter_map(|(seq, id)| {
-                guard
-                    .trials
-                    .get(id)
-                    .map(|trial| TrialDelta::new(*seq, trial.trial.clone()))
-            })
-            .collect();
+        let deltas = guard.deltas_after(entry, cursor.get());
 
         // Monotone by contract, and equal to the input exactly when nothing is
         // new — including when the caller hands in a cursor from the future.
-        Ok((deltas, Cursor::new(entry.seq.max(cursor.get()))))
+        Ok(SyncPage {
+            deltas,
+            cursor: Cursor::new(entry.seq.max(cursor.get())),
+            more: false,
+        })
     }
 
     fn sync_head(&self, study: StudyId) -> Result<Cursor> {

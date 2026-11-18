@@ -17,17 +17,17 @@ use atune_core::storage::JournalStorage;
 use atune_core::storage::{
     AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FencedMutationRequest,
     FinalizationIntent, LeaseObservation, MemStorage, OutboxAdvanceRequest, OutboxKey, OutboxPhase,
-    OutboxRecord, RenewRequest, ReservationOutcome, ReserveAndCreateRequest, Scope,
+    OutboxRecord, ParamWrite, RenewRequest, ReservationOutcome, ReserveAndCreateRequest, Scope,
     SnapshotConsistency, SnapshotRequest, StateBlob, Storage, StorageSnapshot, StudyCatalog,
-    TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+    SyncPage, TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
 };
 use atune_core::study::{Direction, StudyBuilder, StudyConfig, StudyReader};
 use atune_core::telemetry::{Metric, OperationId, Outcome};
-use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use atune_core::trial::{FrozenTrial, TrialRecord, TrialState, TrialTemplate};
 use atune_core::{Error, pareto, seed_protocol, telemetry};
 #[cfg(feature = "system")]
 use std::env;
-use std::fmt;
+use std::fmt::Debug;
 #[cfg(feature = "system")]
 use std::fs;
 #[cfg(feature = "system")]
@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Record};
-use tracing::{span, subscriber};
+use tracing::{Subscriber, span, subscriber};
 
 #[cfg(feature = "system")]
 #[derive(Debug)]
@@ -576,14 +576,16 @@ fn assert_pending_outbox_filtering_and_order(storage: Arc<dyn Storage>) {
     let reader = StudyReader::try_new(storage, study).expect("read target study");
     assert_eq!(reader.consistency(), SnapshotConsistency::Atomic);
     let pending = reader.pending_finalizations();
-    assert_eq!(pending.len(), 2);
+    let [first_pending, second_pending] = pending else {
+        panic!("expected `pending` to have length 2, got {}", pending.len());
+    };
     assert_eq!(
         pending.iter().map(|record| record.key).collect::<Vec<_>>(),
         [first, second]
     );
     assert!(pending.iter().all(|record| !record.phase.is_done()));
-    assert_eq!(pending[0].phase, OutboxPhase::Initial);
-    assert_eq!(pending[1].phase, OutboxPhase::Initial);
+    assert_eq!(first_pending.phase, OutboxPhase::Initial);
+    assert_eq!(second_pending.phase, OutboxPhase::Initial);
 }
 
 #[test]
@@ -888,11 +890,7 @@ impl Storage for ReaderStorageSpy {
         self.forbidden("try_transition")
     }
 
-    fn write_params(
-        &self,
-        _trial: TrialId,
-        _batch: &[(String, Distribution, ParamValue)],
-    ) -> atune_core::Result<()> {
+    fn write_params(&self, _trial: TrialId, _batch: &[ParamWrite]) -> atune_core::Result<()> {
         self.forbidden("write_params")
     }
 
@@ -916,7 +914,7 @@ impl Storage for ReaderStorageSpy {
         self.forbidden("put_state")
     }
 
-    fn get_state(&self, _scope: Scope) -> atune_core::Result<Option<StateBlob>> {
+    fn get_state(&self, _scope: &Scope) -> atune_core::Result<Option<StateBlob>> {
         self.forbidden("get_state")
     }
 
@@ -948,11 +946,7 @@ impl Storage for ReaderStorageSpy {
         None
     }
 
-    fn sync(
-        &self,
-        _study: StudyId,
-        _cursor: Cursor,
-    ) -> atune_core::Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, _study: StudyId, _cursor: Cursor) -> atune_core::Result<SyncPage> {
         self.forbidden("sync")
     }
 
@@ -1187,7 +1181,7 @@ struct SnapshotMetric {
 }
 
 impl Visit for SnapshotMetric {
-    fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
+    fn record_debug(&mut self, _field: &Field, _value: &dyn Debug) {}
 
     fn record_str(&mut self, field: &Field, value: &str) {
         match field.name() {
@@ -1209,7 +1203,7 @@ impl Visit for SnapshotMetric {
 #[derive(Debug, Clone)]
 struct SnapshotMetricCapture(Arc<Mutex<Vec<SnapshotMetric>>>);
 
-impl tracing::Subscriber for SnapshotMetricCapture {
+impl Subscriber for SnapshotMetricCapture {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         metadata.target() == telemetry::METRICS_TARGET
     }
@@ -1240,7 +1234,7 @@ fn open_global_metrics_gate() {
     #[derive(Debug)]
     struct Permissive;
 
-    impl tracing::Subscriber for Permissive {
+    impl Subscriber for Permissive {
         fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
             true
         }
@@ -1540,11 +1534,7 @@ impl Storage for DefaultOnlyStorage {
         self.inner.try_transition(trial, from, to)
     }
 
-    fn write_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> atune_core::Result<()> {
+    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> atune_core::Result<()> {
         self.inner.write_params(trial, batch)
     }
 
@@ -1568,16 +1558,12 @@ impl Storage for DefaultOnlyStorage {
         self.inner.put_state(scope, blob)
     }
 
-    fn get_state(&self, scope: Scope) -> atune_core::Result<Option<StateBlob>> {
+    fn get_state(&self, scope: &Scope) -> atune_core::Result<Option<StateBlob>> {
         self.state_reads.fetch_add(1, Ordering::Relaxed);
         self.inner.get_state(scope)
     }
 
-    fn sync(
-        &self,
-        study: StudyId,
-        cursor: Cursor,
-    ) -> atune_core::Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, study: StudyId, cursor: Cursor) -> atune_core::Result<SyncPage> {
         self.trial_list_reads.fetch_add(1, Ordering::Relaxed);
         self.inner.sync(study, cursor)
     }
@@ -1638,11 +1624,7 @@ impl Storage for LineageStorageSpy {
         self.inner.try_transition(trial, from, to)
     }
 
-    fn write_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> atune_core::Result<()> {
+    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> atune_core::Result<()> {
         self.inner.write_params(trial, batch)
     }
 
@@ -1666,7 +1648,7 @@ impl Storage for LineageStorageSpy {
         self.inner.put_state(scope, blob)
     }
 
-    fn get_state(&self, scope: Scope) -> atune_core::Result<Option<StateBlob>> {
+    fn get_state(&self, scope: &Scope) -> atune_core::Result<Option<StateBlob>> {
         self.inner.get_state(scope)
     }
 
@@ -1675,11 +1657,7 @@ impl Storage for LineageStorageSpy {
         Storage::read_snapshot(&self.inner, request)
     }
 
-    fn sync(
-        &self,
-        study: StudyId,
-        cursor: Cursor,
-    ) -> atune_core::Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, study: StudyId, cursor: Cursor) -> atune_core::Result<SyncPage> {
         self.inner.sync(study, cursor)
     }
 

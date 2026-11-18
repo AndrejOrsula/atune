@@ -1,6 +1,6 @@
 //! `Study.enqueue`: the template queue and how runs consume it.
 
-use pyo3::prelude::*;
+use pyo3::prelude::{PyAnyMethods, Python};
 
 use super::support;
 

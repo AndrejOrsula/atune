@@ -8,7 +8,7 @@
 use assert_cmd::Command;
 use atune::id::StudyId;
 use atune::space::{Distribution, ParamValue};
-use atune::storage::{Cursor, JournalStorage, Storage};
+use atune::storage::{Cursor, JournalStorage, ParamWrite, Storage};
 use atune::study::StudyConfig;
 use atune::trial::TrialState;
 use serde_json::Value;
@@ -43,17 +43,22 @@ fn write_trial(storage: &JournalStorage, study: StudyId, value: f64, objective: 
         .write_params(
             record.id,
             &[
-                (
-                    CONTROL.to_owned(),
-                    Distribution::try_new_with_float(0.0, 100.0).expect("distribution"),
-                    ParamValue::F64(value),
-                ),
-                (
-                    "optimizer".to_owned(),
-                    Distribution::try_new_with_categorical_labels([CONTROL, OSC_CONTROL, "safe"])
-                        .expect("categorical distribution"),
-                    ParamValue::Cat(1),
-                ),
+                ParamWrite {
+                    name: CONTROL.to_owned(),
+                    distribution: Distribution::try_new_with_float(0.0, 100.0)
+                        .expect("distribution"),
+                    value: ParamValue::F64(value),
+                },
+                ParamWrite {
+                    name: "optimizer".to_owned(),
+                    distribution: Distribution::try_new_with_categorical_labels([
+                        CONTROL,
+                        OSC_CONTROL,
+                        "safe",
+                    ])
+                    .expect("categorical distribution"),
+                    value: ParamValue::Cat(1),
+                },
             ],
         )
         .expect("write parameter");
@@ -213,9 +218,10 @@ fn machine_outputs_and_shell_handshake_keep_their_existing_contracts() {
     assert_no_raw_escape(&json.stdout, "json stdout");
 
     let replayed = JournalStorage::try_new_read_only(&study).expect("replay committed journal");
-    let (trials, _) = replayed
+    let trials = replayed
         .sync(StudyId::new(0), Cursor::BEGIN)
-        .expect("read persisted parameters");
+        .expect("read persisted parameters")
+        .deltas;
     assert!(
         trials
             .iter()

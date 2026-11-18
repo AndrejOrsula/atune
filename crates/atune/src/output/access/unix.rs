@@ -191,7 +191,7 @@ fn apply_unix_access(temp: &NamedTempFile, access: &PlatformAccess) -> Result<()
     #[cfg(target_os = "linux")]
     let mode = Mode::from_raw_mode(access.mode);
     #[cfg(not(target_os = "linux"))]
-    let mode = rustix::fs::Mode::from_raw_mode(access.mode.try_into().map_err(|_| {
+    let mode = Mode::from_raw_mode(access.mode.try_into().map_err(|_| {
         Error::Storage("staged mode is not representable on this Unix target".to_owned())
     })?);
     fs::fchmod(temp.as_file(), mode)

@@ -8,7 +8,7 @@ use super::{
     BTreeMap, BorrowedOutboxRecord, Cursor, Distribution, Error, Excluded,
     FinalizationAcquireRequest, FinalizationObservation, FinalizationToken, FinalizationWriteKind,
     FrozenTrial, JournalState, JsonF64, LeaseObservation, Op, OutboxKey, OutboxPageRequest,
-    OutboxRecord, ParamEntry, ParamValue, ParamValueRepr, Result, Scope, SnapshotConsistency,
+    OutboxRecord, ParamEntry, ParamValueRepr, ParamWrite, Result, Scope, SnapshotConsistency,
     SnapshotRequest, StateBlob, StorageSnapshot, StudyConfig, StudyCreateOutcome, StudyId,
     StudyLoadOutcome, StudySummary, SyncPage, TrialDelta, TrialId, TrialNumber, TrialRecord,
     TrialState, TrialTemplate, TrialTemplateRepr, Unbounded, UserAttrs,
@@ -267,7 +267,7 @@ impl JournalState {
     }
 
     /// Everything that happened in `study` after `cursor`.
-    pub(crate) fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+    pub(crate) fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
         let entry = self
             .studies
             .get(&study)
@@ -285,7 +285,11 @@ impl JournalState {
                     .map(|trial| TrialDelta::new(*seq, trial.trial.clone()))
             })
             .collect();
-        Ok((deltas, Cursor::new(entry.seq.max(cursor.get()))))
+        Ok(SyncPage {
+            deltas,
+            cursor: Cursor::new(entry.seq.max(cursor.get())),
+            more: false,
+        })
     }
 
     /// The cursor a full [`sync`](Self::sync) returns, read from the study head.
@@ -317,12 +321,7 @@ impl JournalState {
         max_trials: usize,
     ) -> Result<SyncPage> {
         if max_trials == 0 {
-            let (deltas, cursor) = self.sync(study, cursor)?;
-            return Ok(SyncPage {
-                deltas,
-                cursor,
-                more: false,
-            });
+            return self.sync(study, cursor);
         }
         let entry = self
             .studies
@@ -378,7 +377,7 @@ impl JournalState {
     /// Reads trials, selected side state, and finalization records from this
     /// already caught-up journal image.
     pub(crate) fn read_snapshot(&self, request: &SnapshotRequest) -> Result<StorageSnapshot> {
-        let (deltas, cursor) = self.sync(request.study(), request.cursor())?;
+        let SyncPage { deltas, cursor, .. } = self.sync(request.study(), request.cursor())?;
         let mut scopes = request.concrete_scopes(&deltas);
         for scope in self.states.keys() {
             let Scope::Named(study, name) = scope else {
@@ -392,7 +391,7 @@ impl JournalState {
                 scopes.insert(scope.clone());
             }
         }
-        let states = scopes
+        let states: BTreeMap<Scope, StateBlob> = scopes
             .into_iter()
             .filter_map(|scope| self.states.get(&scope).cloned().map(|blob| (scope, blob)))
             .collect();
@@ -529,11 +528,7 @@ impl JournalState {
     }
 
     /// Validates a parameter batch — all of it, before any of it is written.
-    pub(crate) fn plan_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<Op> {
+    pub(crate) fn plan_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<Op> {
         let study = self.writable(trial, "write_params")?;
         let seen = &self
             .studies
@@ -542,7 +537,8 @@ impl JournalState {
             .seen;
 
         let mut in_batch: BTreeMap<&str, &Distribution> = BTreeMap::new();
-        for (name, dist, value) in batch {
+        for entry in batch {
+            let (name, dist, value) = (&entry.name, &entry.distribution, &entry.value);
             dist.validate()?;
             let recorded = seen
                 .get(name.as_str())
@@ -568,10 +564,10 @@ impl JournalState {
             trial,
             params: batch
                 .iter()
-                .map(|(name, dist, value)| ParamEntry {
-                    name: name.clone(),
-                    dist: dist.clone(),
-                    value: ParamValueRepr::from(*value),
+                .map(|entry| ParamEntry {
+                    name: entry.name.clone(),
+                    dist: entry.distribution.clone(),
+                    value: ParamValueRepr::from(entry.value),
                 })
                 .collect(),
         })

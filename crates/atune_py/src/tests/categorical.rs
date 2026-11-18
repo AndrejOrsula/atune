@@ -1,6 +1,6 @@
 //! Categorical parameters: typed choices and their read-back.
 
-use pyo3::prelude::*;
+use pyo3::prelude::{PyAnyMethods, Python};
 
 use super::support;
 

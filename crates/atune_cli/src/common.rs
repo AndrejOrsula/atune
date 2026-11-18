@@ -9,6 +9,7 @@
 use atune::error::Error as AtuneError;
 use atune::id::StudyId;
 use atune::sampler::{Cmaes, GpEi, Grid, Qmc, Random, Sampler, Tpe};
+use atune::space::dsl::GrowingSchema;
 use atune::space::{Distribution, ParamValue, SpaceSchema, dsl};
 use atune::storage::{JournalStorage, Storage};
 use atune::study::{Direction, StudyLoadOutcome, StudyLocator, StudyReader};
@@ -49,8 +50,8 @@ pub(crate) enum CliError {
 
 impl CliError {
     /// Builds a [`Usage`](CliError::Usage) error from a message.
-    pub(crate) fn usage(message: impl Into<String>) -> Self {
-        Self::Usage(message.into())
+    pub(crate) fn usage(message: String) -> Self {
+        Self::Usage(message)
     }
 
     /// The process exit code this error maps to: `2` for a usage error, `1`
@@ -247,7 +248,7 @@ pub(crate) fn locate_study(storage: &dyn Storage) -> CliResult<Option<StudyId>> 
         StudyLoadOutcome::Loaded(id) => Ok(Some(id)),
         StudyLoadOutcome::NotFound => Ok(None),
         StudyLoadOutcome::Conflict => Err(CliError::usage(
-            "the storage contains multiple studies; the CLI requires exactly one and will not guess an id",
+            "the storage contains multiple studies; the CLI requires exactly one and will not guess an id".to_owned(),
         )),
     }
 }
@@ -262,10 +263,10 @@ pub(crate) fn locate_study(storage: &dyn Storage) -> CliResult<Option<StudyId>> 
 ///
 /// [`CliError::Usage`] if no parameters were given; [`CliError::Atune`] if any
 /// spec fails to parse or a name is duplicated.
-pub(crate) fn parse_params(entries: &[String]) -> CliResult<dsl::GrowingSchema> {
+pub(crate) fn parse_params(entries: &[String]) -> CliResult<GrowingSchema> {
     if entries.is_empty() {
         return Err(CliError::usage(
-            "no parameters to tune: pass at least one --param name=spec",
+            "no parameters to tune: pass at least one --param name=spec".to_owned(),
         ));
     }
     Ok(dsl::parse_schema_lines_growing(entries)?)
@@ -298,7 +299,8 @@ pub(crate) fn build_sampler(
             let space = space.ok_or_else(|| {
                 CliError::usage(
                     "the grid sampler needs a declared space (--param …); it is not available for \
-                     define-by-run `ask`",
+                     define-by-run `ask`"
+                        .to_owned(),
                 )
             })?;
             Arc::new(Grid::try_new(space.clone())?)
@@ -392,7 +394,9 @@ pub(crate) fn escape_plain_text(value: &str) -> String {
 pub(crate) fn resolve_study_path(explicit: Option<PathBuf>) -> CliResult<PathBuf> {
     explicit
         .or_else(|| env::var_os("ATUNE_JOURNAL").map(PathBuf::from))
-        .ok_or_else(|| CliError::usage("no study given: pass --study <path> or set ATUNE_JOURNAL"))
+        .ok_or_else(|| {
+            CliError::usage("no study given: pass --study <path> or set ATUNE_JOURNAL".to_owned())
+        })
 }
 
 #[cfg(test)]

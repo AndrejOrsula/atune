@@ -2,7 +2,7 @@
 
 use super::admission::{self, JournalLimits};
 use super::durable_dir;
-use super::extent::{self, DataWriter, Head, Pointer};
+use super::extent::{self, DataWriter, Extent, Head, Pointer};
 use super::lock::FileLock;
 use super::record::{
     self, Compaction, DEFAULT_FORMAT_VERSION, FIRST_EXTENT_FORMAT, FORMAT_VERSION, Header, Line,
@@ -32,7 +32,7 @@ fn as_u64(count: usize) -> u64 {
 /// The bytes of an extent's payload past the virtual-stream position `from`;
 /// all of them when the extent starts there or later.
 fn payload_after<'payload>(
-    extent: &extent::Extent,
+    extent: &Extent,
     payload: &'payload [u8],
     from: u64,
 ) -> Result<&'payload [u8]> {
@@ -177,7 +177,7 @@ pub(super) struct Log {
 }
 
 /// A validated chain: the tip it was read up to and its decoded extents.
-type ValidatedChain = (Option<Pointer>, Vec<(extent::Extent, Vec<u8>)>);
+type ValidatedChain = (Option<Pointer>, Vec<(Extent, Vec<u8>)>);
 
 /// How the header a refresh read relates to the one this handle had.
 enum Change {
@@ -415,7 +415,7 @@ impl Log {
     /// Walk only committed back-pointers, stopping at this reader's applied
     /// tip. Strictly decreasing sequence/byte totals bound traversal and reject
     /// cycles, gaps, and histories that dropped an already-applied extent.
-    fn chain(&self, stop: Option<&Pointer>) -> Result<Vec<(extent::Extent, Vec<u8>)>> {
+    fn chain(&self, stop: Option<&Pointer>) -> Result<Vec<(Extent, Vec<u8>)>> {
         let head = self
             .head
             .as_ref()
@@ -452,11 +452,7 @@ impl Log {
         Ok(chain)
     }
 
-    fn extent_records(
-        &self,
-        extent: &extent::Extent,
-        payload: &[u8],
-    ) -> Result<Vec<(u64, OpRecord)>> {
+    fn extent_records(&self, extent: &Extent, payload: &[u8]) -> Result<Vec<(u64, OpRecord)>> {
         let mut reader = Cursor::new(payload);
         let mut offset = extent.start;
         let mut seq = extent.first;

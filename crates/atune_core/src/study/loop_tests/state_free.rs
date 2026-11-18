@@ -17,16 +17,18 @@ use std::sync::{Arc, Mutex};
 use crate::study::StudyEvent;
 use crate::telemetry::tests;
 use std::cell::RefCell;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{OnceLock, Weak};
-use std::{fmt, thread, time};
+use std::fmt::Debug;
+use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::{OnceLock, Weak, mpsc};
+use std::thread;
+use std::time::Duration;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Record};
 use tracing::subscriber::Interest;
-use tracing::{span, subscriber};
+use tracing::{Subscriber, span, subscriber};
 
 /// Diagnostic bound for a hung gate, never a pass condition.
-const DIAGNOSTIC: time::Duration = time::Duration::from_mins(2);
+const DIAGNOSTIC: Duration = Duration::from_mins(2);
 
 /// The scheduler side of a two-way rendezvous: a held call announces itself,
 /// then waits for the test to release it.
@@ -44,8 +46,8 @@ struct GateHandle {
 }
 
 fn gate() -> (Gate, GateHandle) {
-    let (entered_tx, entered_rx) = sync_channel(1);
-    let (release_tx, release_rx) = sync_channel(1);
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
     (
         Gate {
             entered: Mutex::new(entered_tx),
@@ -312,8 +314,10 @@ fn a_parallel_startup_failure_commits_failed_state_free() {
 
     let view = study.view().unwrap();
     let failed: Vec<&FrozenTrial> = view.failed().collect();
-    assert_eq!(failed.len(), 1, "exactly the trial whose startup failed");
-    let message = failed[0].error.as_deref().unwrap_or_default();
+    let [failed_trial] = failed.as_slice() else {
+        panic!("exactly the trial whose startup failed");
+    };
+    let message = failed_trial.error.as_deref().unwrap_or_default();
     assert!(
         message.contains("trial lease renewal requires"),
         "{message}"
@@ -403,7 +407,7 @@ struct StudyEvents {
 struct EventName(String);
 
 impl Visit for EventName {
-    fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
+    fn record_debug(&mut self, _field: &Field, _value: &dyn Debug) {}
 
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "event" {
@@ -412,7 +416,7 @@ impl Visit for EventName {
     }
 }
 
-impl tracing::Subscriber for StudyEvents {
+impl Subscriber for StudyEvents {
     fn register_callsite(&self, metadata: &'static tracing::Metadata<'static>) -> Interest {
         if self.enabled(metadata) {
             Interest::sometimes()
@@ -473,7 +477,7 @@ fn a_report_overlapping_a_callback_waits_and_keeps_its_decision() {
         // Held past the 100 ms test bound removed, so the report below
         // overlaps the callback; the delay is never a pass condition.
         let releaser = scope.spawn(move || {
-            thread::sleep(time::Duration::from_millis(300));
+            thread::sleep(Duration::from_millis(300));
             handle.release();
         });
         let reported = subscriber::with_default(capture, || reporting.report(0, &[1.0]));

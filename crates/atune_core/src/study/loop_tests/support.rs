@@ -13,13 +13,14 @@ use crate::storage::SnapshotRequest;
 use crate::storage::StorageSnapshot;
 use crate::storage::{
     AbandonRequest, ClaimRequest, Cursor, FailStaleRequest, FencedMutationRequest,
-    LeaseObservation, MemStorage, RenewRequest, ReservationOutcome, ReserveAndCreateRequest, Scope,
-    StateBlob, Storage, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+    LeaseObservation, MemStorage, ParamWrite, RenewRequest, ReservationOutcome,
+    ReserveAndCreateRequest, Scope, StateBlob, Storage, SyncPage, TerminalRequest,
+    TrialLifecycleStorage, TrialOwnerToken,
 };
 #[cfg(feature = "system")]
 use crate::study::lineage;
 use crate::study::{Study, StudyConfig, StudyView};
-use crate::trial::{FrozenTrial, TrialDelta, TrialMeta, TrialRecord, TrialState, TrialTemplate};
+use crate::trial::{FrozenTrial, TrialMeta, TrialRecord, TrialState, TrialTemplate};
 #[cfg(feature = "system")]
 use core::cell::Cell;
 use core::f64::consts;
@@ -689,11 +690,7 @@ impl Storage for FaultyStorage {
         self.inner.try_transition(trial, from, to)
     }
 
-    fn write_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
         if self.breaks(FAULT_WRITE_PARAMS) {
             return Err(Error::Storage("injected: write_params".into()));
         }
@@ -720,7 +717,7 @@ impl Storage for FaultyStorage {
         self.inner.put_state(scope, blob)
     }
 
-    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+    fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
         self.inner.get_state(scope)
     }
 
@@ -728,7 +725,7 @@ impl Storage for FaultyStorage {
         Some(self)
     }
 
-    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
         self.inner.sync(study, cursor)
     }
 
@@ -865,11 +862,7 @@ impl Storage for FaultOnce {
         self.inner.try_transition(trial, from, to)
     }
 
-    fn write_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
         self.inner.write_params(trial, batch)
     }
 
@@ -893,7 +886,7 @@ impl Storage for FaultOnce {
         self.inner.put_state(scope, blob)
     }
 
-    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+    fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
         self.inner.get_state(scope)
     }
 
@@ -901,7 +894,7 @@ impl Storage for FaultOnce {
         Some(self)
     }
 
-    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
         self.inner.sync(study, cursor)
     }
 
@@ -964,11 +957,7 @@ impl Storage for CountingStorage {
         self.inner.try_transition(trial, from, to)
     }
 
-    fn write_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
         self.write_params.fetch_add(1, Ordering::SeqCst);
         self.inner.write_params(trial, batch)
     }
@@ -993,7 +982,7 @@ impl Storage for CountingStorage {
         self.inner.put_state(scope, blob)
     }
 
-    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+    fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
         self.inner.get_state(scope)
     }
 
@@ -1001,7 +990,7 @@ impl Storage for CountingStorage {
         Some(self)
     }
 
-    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
         self.syncs.fetch_add(1, Ordering::SeqCst);
         self.inner.sync(study, cursor)
     }
@@ -1239,7 +1228,8 @@ impl LeaseHooks {
             progress.batched += requests.len();
         });
         IN_RENEW_BATCH.set(true);
-        let results = requests.iter().map(|request| renew(*request)).collect();
+        let results: Vec<Result<LeaseObservation>> =
+            requests.iter().map(|request| renew(*request)).collect();
         IN_RENEW_BATCH.set(false);
         results
     }
@@ -1263,11 +1253,7 @@ impl Storage for HookedStorage {
         self.inner.try_transition(trial, from, to)
     }
 
-    fn write_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
         self.inner.write_params(trial, batch)
     }
 
@@ -1291,8 +1277,8 @@ impl Storage for HookedStorage {
         self.inner.put_state(scope, blob)
     }
 
-    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
-        if let Scope::Named(_, name) = &scope
+    fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
+        if let Scope::Named(_, name) = scope
             && name
                 .strip_prefix(lineage::LINEAGE_BLOB_KIND)
                 .is_some_and(|rest| rest.starts_with('.'))
@@ -1318,7 +1304,7 @@ impl Storage for HookedStorage {
         Some(self)
     }
 
-    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
         self.inner.sync(study, cursor)
     }
 

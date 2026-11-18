@@ -1,6 +1,7 @@
 //! [`Patient`]: a decorator that holds back an inner scheduler's prune until
 //! the trial has gone `patience` reports without improving its own best.
 
+use super::FanReportMode;
 use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::id::TrialId;
@@ -9,6 +10,7 @@ use crate::scheduler::{Command, Decision, Scheduler, SchedulerState, ScriptedSch
 use crate::trial::{FrozenTrial, TrialMeta};
 use crate::view::StudyView;
 use core::fmt;
+use core::fmt::{Debug, Formatter};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -66,8 +68,8 @@ pub struct Patient {
     trackers: Mutex<BTreeMap<TrialId, PatientTracker>>,
 }
 
-impl fmt::Debug for Patient {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for Patient {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Patient")
             .field("patience", &self.patience)
             .field("obj", &self.obj)
@@ -171,7 +173,7 @@ impl Scheduler for Patient {
         ScriptedSchedulerCapability::Unsupported
     }
 
-    fn fan_report_mode(&self) -> super::FanReportMode {
+    fn fan_report_mode(&self) -> FanReportMode {
         self.inner.fan_report_mode()
     }
 

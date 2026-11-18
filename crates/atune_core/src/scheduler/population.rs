@@ -2,7 +2,7 @@
 
 use super::api::PopulationReport;
 use crate::error::{Error, Result};
-use crate::trial::TrialState;
+use crate::trial::{Intermediate, TrialState};
 use crate::view::StudyView;
 use std::collections::BTreeSet;
 
@@ -76,10 +76,16 @@ pub fn population_view(study: &StudyView, reports: &[PopulationReport]) -> Resul
             )));
         }
         let mut updated = existing;
-        updated
-            .intermediates
-            .retain(|(reported_step, _)| *reported_step != step);
-        updated.intermediates.push((step, report.values.clone()));
+        updated.intermediates.retain(
+            |Intermediate {
+                 step: reported_step,
+                 ..
+             }| *reported_step != step,
+        );
+        updated.intermediates.push(Intermediate {
+            step,
+            values: report.values.clone(),
+        });
         view.upsert(updated);
     }
     Ok(view)

@@ -1,6 +1,6 @@
 //! Sampler constructors, their keywords and their seeding rules.
 
-use pyo3::prelude::*;
+use pyo3::prelude::{PyAnyMethods, Python};
 
 use super::support;
 use atune_facade::auto_sampler;

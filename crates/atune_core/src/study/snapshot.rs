@@ -519,7 +519,7 @@ mod tests {
         Cursor, Scope, SnapshotConsistency, StateBlob, StorageSnapshot, TerminalOutcome,
     };
     use crate::study::{Direction, StudyConfig, StudyView};
-    use crate::trial::{FrozenTrial, TrialDelta, TrialState};
+    use crate::trial::{FrozenTrial, Intermediate, TrialDelta, TrialState};
     use crate::{error, pareto};
     use std::collections::BTreeMap;
 
@@ -590,7 +590,7 @@ mod tests {
     }
 
     fn hydrated(config: &StudyConfig, trials: Vec<FrozenTrial>) -> StudySnapshot {
-        let deltas = trials
+        let deltas: Vec<TrialDelta> = trials
             .into_iter()
             .enumerate()
             .map(|(index, trial)| {
@@ -682,7 +682,10 @@ mod tests {
             .expect("one direction");
 
         let mut pruned = trial(1, TrialState::Pruned, None, Vec::new());
-        pruned.intermediates.push((7, vec![1.0]));
+        pruned.intermediates.push(Intermediate {
+            step: 7,
+            values: vec![1.0],
+        });
         let snapshot = hydrated(
             &config,
             vec![
@@ -738,7 +741,7 @@ mod tests {
         let first = trial(0, TrialState::Complete, Some(vec![10.0]), vec![-1.0]);
         let second = trial(1, TrialState::Complete, Some(vec![1.0]), vec![-1.0, -1.0]);
         let third = trial(2, TrialState::Complete, Some(vec![5.0]), vec![-1.0]);
-        let deltas = vec![first, second, third]
+        let deltas: Vec<TrialDelta> = vec![first, second, third]
             .into_iter()
             .enumerate()
             .map(|(index, trial)| {
@@ -1084,11 +1087,10 @@ mod tests {
                 terminal.clone(),
             )
             .unwrap_or_else(|error| panic!("{state:?} {values:?} {terminal:?}: {error:?}"));
-            assert_eq!(hydrated.pending_finalizations.len(), 1);
-            assert_eq!(
-                format!("{:?}", hydrated.pending_finalizations[0].terminal),
-                format!("{terminal:?}")
-            );
+            let [pending] = hydrated.pending_finalizations.as_slice() else {
+                panic!("expected one pending finalization");
+            };
+            assert_eq!(format!("{:?}", pending.terminal), format!("{terminal:?}"));
         }
     }
 
@@ -1123,7 +1125,9 @@ mod tests {
             ),
         )
         .expect("a foreign outbox must not fail this study's hydration");
-        assert_eq!(hydrated.pending_finalizations.len(), 1);
-        assert_eq!(hydrated.pending_finalizations[0].key.trial_id(), own.id);
+        let [pending] = hydrated.pending_finalizations.as_slice() else {
+            panic!("expected one pending finalization");
+        };
+        assert_eq!(pending.key.trial_id(), own.id);
     }
 }

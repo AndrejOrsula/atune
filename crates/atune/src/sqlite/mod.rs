@@ -216,7 +216,6 @@ use atune_core::attrs::UserAttrs;
 use atune_core::clock::Clock;
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, TrialNumber, WorkerId};
-use atune_core::space::{Distribution, ParamValue};
 use atune_core::storage::finalization::{
     FinalizationWriteKind, finalization_scope, plan_finalization_acquire,
     plan_finalization_release, plan_finalization_renew, read_finalization_observation,
@@ -234,13 +233,12 @@ use atune_core::storage::{
     replacement_scope,
 };
 use atune_core::study::StudyConfig;
-use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use atune_core::trial::{FrozenTrial, TrialRecord, TrialState, TrialTemplate};
 use lifecycle::{
     advance_outbox_tx, fenced_mutate_tx, fenced_params, finalization_blob,
     lifecycle_effect_targets, lifecycle_entry, lifecycle_facts, lifecycle_seen, lifecycle_states,
     next_trial_id, put_constraints, put_param_batch, put_report, put_state_row,
-    reserve_lifecycle_trial_tx, terminal_with_intent_tx, token_matches, trial_state_row,
-    validate_finalization_write,
+    reserve_lifecycle_trial_tx, token_matches, trial_state_row, validate_finalization_write,
 };
 use outbox::{find_effect, list_outbox_page_tx};
 use rusqlite::OptionalExtension;

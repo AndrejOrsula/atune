@@ -6,7 +6,7 @@
 //! looked at:
 //!
 //! - **Fallible everywhere.** Sampling returns
-//!   [`Result`](crate::error::Result). An infallible `sample()` forces
+//!   [`Result`]. An infallible `sample()` forces
 //!   implementations to panic when a space is exhausted or a numeric
 //!   decomposition fails, and a panicking sampler takes the whole study down.
 //! - **Joint-space aware.** [`Sampler::sample_relative`] receives the entire
@@ -74,6 +74,8 @@
 //! keeps a population spread where, beyond three objectives, nearly every
 //! solution is non-dominated. It carries the same promises as [`Nsga2`].
 
+use crate::error::{Error, Result};
+
 mod api;
 
 pub use api::{Sampler, SamplerState};
@@ -97,3 +99,37 @@ pub use nsga3::{DEFAULT_DIVIDING_PARAMETER, MAX_REFERENCE_POINTS, Nsga3};
 pub use qmc::{HALTON_DIMENSIONS, Qmc, QmcSequence, SOBOL_DIMENSIONS, SOBOL_POINTS};
 pub use random::Random;
 pub use tpe::Tpe;
+
+/// Clamps a finite probability into `[0.0, 1.0]`, returning
+/// `non_finite_fallback` when `value` is `NaN` or infinite.
+#[must_use]
+pub(crate) fn clamp_finite_probability(value: f64, non_finite_fallback: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        non_finite_fallback
+    }
+}
+
+/// Refuses to record a new in-flight trial when a sampler's pending map has
+/// reached `max`.
+///
+/// # Errors
+///
+/// [`Error::Backpressure`] when `pending_len >= max` and the trial is not
+/// already in the pending map.
+pub(crate) fn check_pending_capacity(
+    pending_len: usize,
+    trial_already_pending: bool,
+    max: usize,
+    algorithm: &str,
+    item: &str,
+) -> Result<()> {
+    if pending_len >= max && !trial_already_pending {
+        return Err(Error::Backpressure(format!(
+            "{algorithm} already holds {max} in-flight {item}; finish or fail some \
+             before asking for more"
+        )));
+    }
+    Ok(())
+}

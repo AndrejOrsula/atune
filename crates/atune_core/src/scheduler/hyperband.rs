@@ -227,7 +227,7 @@ mod tests {
     use crate::direction::Direction;
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::scheduler::{Decision, Scheduler};
-    use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+    use crate::trial::{FrozenTrial, Intermediate, TrialMeta, TrialState};
     use crate::view::StudyView;
 
     const STUDY: StudyId = StudyId::new(1);
@@ -314,7 +314,10 @@ mod tests {
             }
             let mut t = FrozenTrial::new(TrialId::new(1_000 + n), num, STUDY, 0);
             t.state = TrialState::Complete;
-            t.intermediates = vec![(first_rung, vec![1.0])];
+            t.intermediates = vec![Intermediate {
+                step: first_rung,
+                values: vec![1.0],
+            }];
             view.upsert(t);
             placed += 1;
         }

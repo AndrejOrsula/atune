@@ -4,7 +4,7 @@
 #[cfg(doc)]
 use super::{parse, parse_growing};
 use crate::space::{Distribution, Open, Sides};
-use core::fmt::{self, Write as _};
+use core::fmt::{self, Display, Formatter, Write as _};
 
 // ------------------------------------------------------------------- display
 
@@ -62,7 +62,7 @@ pub fn render_growing(dist: &Distribution, open: Option<&Open>) -> String {
     }
 }
 
-impl fmt::Display for Distribution {
+impl Display for Distribution {
     /// Renders a human-readable representation in the string DSL.
     ///
     /// For distributions produced by [`parse`], the output re-parses to an
@@ -72,7 +72,7 @@ impl fmt::Display for Distribution {
     /// whitespace, and omits typed choice payloads. Quotes and backslashes are
     /// ordinary label characters, not escape syntax. Use serialization that
     /// preserves payloads when those must be retained.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             // A degenerate continuous float is a fixed value: render the bare
             // number, forced to float syntax so it does not re-read as an int.
@@ -181,7 +181,7 @@ fn looks_like_integer(shortest: &str) -> bool {
 }
 
 /// Writes a fixed float, always in float syntax so it re-parses as a float.
-fn write_fixed_float(f: &mut fmt::Formatter<'_>, v: f64) -> fmt::Result {
+fn write_fixed_float(f: &mut Formatter<'_>, v: f64) -> fmt::Result {
     let shortest = format!("{v}");
     if looks_like_integer(&shortest) {
         write!(f, "{shortest}.0")

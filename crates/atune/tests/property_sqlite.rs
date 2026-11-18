@@ -79,9 +79,10 @@ use atune_core::storage::{
 };
 use atune_core::study::{Direction, StudyConfig};
 use atune_core::trial::{TrialState, TrialTemplate};
-use proptest::prelude::*;
-use std::fmt;
-use std::fmt::Write as _;
+use proptest::prelude::{
+    ProptestConfig, Strategy, any, prop, prop_assert_eq, prop_oneof, proptest,
+};
+use std::fmt::{Debug, Write as _};
 use std::sync::Arc;
 
 const MAX_STUDIES: u64 = 8;
@@ -148,7 +149,7 @@ fn outcome<T>(result: Result<T, Error>, ok: impl FnOnce(T) -> Outcome) -> Outcom
     }
 }
 
-fn rendered<T: fmt::Debug>(result: Result<T, Error>) -> Outcome {
+fn rendered<T: Debug>(result: Result<T, Error>) -> Outcome {
     match result {
         Ok(value) => Outcome::Rendered(format!("{value:?}")),
         Err(error) => Outcome::Err(label(&error)),
@@ -286,11 +287,11 @@ fn apply(storage: &dyn Storage, ctx: &mut Ctx, op: &Op) -> Outcome {
                 .into_iter()
                 .filter(|next| current.can_transition_to(*next))
                 .collect();
-            if legal.is_empty() {
+            let Some(&first) = legal.first() else {
                 return Outcome::Skipped;
-            }
+            };
             let next = if choice < 128 {
-                legal[0]
+                first
             } else {
                 legal[usize::from(choice) % legal.len()]
             };
@@ -301,7 +302,7 @@ fn apply(storage: &dyn Storage, ctx: &mut Ctx, op: &Op) -> Outcome {
                 return Outcome::Skipped;
             };
             outcome(
-                storage.write_params(trial, &[param_entry(param, raw)]),
+                storage.write_params(trial, &[lifecycle_param_write(param, raw)]),
                 |()| Outcome::Unit,
             )
         }
@@ -765,8 +766,8 @@ fn identities(storage: &dyn Storage) -> (Vec<u64>, Vec<u64>) {
             continue;
         }
         studies.push(raw);
-        let (deltas, _) = storage.sync(study, Cursor::BEGIN).expect("sync succeeds");
-        trials.extend(deltas.iter().map(|delta| delta.trial.id.get()));
+        let page = storage.sync(study, Cursor::BEGIN).expect("sync succeeds");
+        trials.extend(page.deltas.iter().map(|delta| delta.trial.id.get()));
     }
     trials.sort_unstable();
     trials.dedup();
@@ -782,16 +783,16 @@ fn render(storage: &dyn Storage, deep: bool) -> String {
         let Ok(cfg) = storage.study_config(study) else {
             continue;
         };
-        let (mut deltas, cursor) = storage
+        let mut page = storage
             .sync(study, Cursor::BEGIN)
             .expect("sync of a study that has a config must succeed");
-        deltas.sort_by_key(|delta| delta.trial.number.get());
+        page.deltas.sort_by_key(|delta| delta.trial.number.get());
         let _ = writeln!(
             out,
             "[#{rank}] {cfg:?} cursor_present={}",
-            cursor != Cursor::BEGIN
+            page.cursor != Cursor::BEGIN
         );
-        for delta in deltas {
+        for delta in page.deltas {
             let trial = delta.trial.id;
             let mut frozen = delta.trial;
             frozen.worker = None;
@@ -810,7 +811,7 @@ fn render(storage: &dyn Storage, deep: bool) -> String {
                 out,
                 "    state = {:?}",
                 storage
-                    .get_state(Scope::Trial(trial))
+                    .get_state(&Scope::Trial(trial))
                     .map_err(|error| label(&error))
             );
         }
@@ -826,7 +827,7 @@ fn render(storage: &dyn Storage, deep: bool) -> String {
     for raw in &studies {
         let study = StudyId::new(*raw);
         for scope in [Scope::Sampler(study), Scope::Scheduler(study)] {
-            if let Ok(Some(blob)) = storage.get_state(scope.clone()) {
+            if let Ok(Some(blob)) = storage.get_state(&scope) {
                 let _ = writeln!(out, "  {scope:?} = {blob:?}");
             }
         }
@@ -850,8 +851,8 @@ fn worker_field(storage: &dyn Storage) -> Vec<(u64, Option<u64>)> {
         if storage.study_config(study).is_err() {
             continue;
         }
-        let (deltas, _) = storage.sync(study, Cursor::BEGIN).expect("sync succeeds");
-        for delta in deltas {
+        let page = storage.sync(study, Cursor::BEGIN).expect("sync succeeds");
+        for delta in page.deltas {
             out.push((
                 delta.trial.number.get(),
                 delta.trial.worker.map(WorkerId::get),

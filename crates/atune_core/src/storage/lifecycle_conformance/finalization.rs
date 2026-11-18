@@ -168,7 +168,7 @@ pub fn check_outbox_atomic_intent(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     );
     assert_eq!(
         storage
-            .get_state(Scope::Sampler(study))
+            .get_state(&Scope::Sampler(study))
             .expect("sampler state")
             .expect("sampler blob")
             .data,
@@ -226,14 +226,14 @@ pub fn check_outbox_fault_order_and_replay(new_storage: &dyn Fn() -> Box<dyn Sto
         .expect("terminal intent");
     assert_eq!(
         storage
-            .get_state(Scope::Sampler(study))
+            .get_state(&Scope::Sampler(study))
             .expect("baseline sampler read"),
         Some(baseline_sampler),
         "terminal intent commits baseline sampler state"
     );
     assert_eq!(
         storage
-            .get_state(Scope::Scheduler(study))
+            .get_state(&Scope::Scheduler(study))
             .expect("baseline scheduler read"),
         Some(baseline_scheduler),
         "terminal intent commits baseline scheduler state"
@@ -301,7 +301,7 @@ pub fn check_outbox_fault_order_and_replay(new_storage: &dyn Fn() -> Box<dyn Sto
     );
     assert_eq!(
         storage
-            .get_state(Scope::Sampler(study))
+            .get_state(&Scope::Sampler(study))
             .expect("post-callback sampler read")
             .expect("post-callback sampler")
             .data,
@@ -310,7 +310,7 @@ pub fn check_outbox_fault_order_and_replay(new_storage: &dyn Fn() -> Box<dyn Sto
     );
     assert_eq!(
         storage
-            .get_state(Scope::Scheduler(study))
+            .get_state(&Scope::Scheduler(study))
             .expect("post-callback scheduler read")
             .expect("post-callback scheduler")
             .data,
@@ -368,13 +368,13 @@ pub fn check_outbox_fault_order_and_replay(new_storage: &dyn Fn() -> Box<dyn Sto
         storage
             .sync(study, Cursor::BEGIN)
             .expect("trial count sync")
-            .0
+            .deltas
             .len(),
         2,
         "replacement creation adds exactly one trial"
     );
     let lineage = storage
-        .get_state(storage::replacement_scope(study, created.trial_id()))
+        .get_state(&storage::replacement_scope(study, created.trial_id()))
         .expect("replacement metadata")
         .expect("replacement metadata blob");
     assert_eq!(
@@ -493,7 +493,7 @@ pub fn check_finalized_state(new_storage: &dyn Fn() -> Box<dyn Storage>) {
         .expect("replace finalized state");
     assert_eq!(
         storage
-            .get_state(Scope::Trial(trial))
+            .get_state(&Scope::Trial(trial))
             .expect("finalized read"),
         Some(replacement),
         "a finalized-state update replaces the prior blob"

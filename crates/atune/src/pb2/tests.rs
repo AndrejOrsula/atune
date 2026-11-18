@@ -23,7 +23,7 @@ use atune_core::objective::{Outcome, TrialCtx};
 use atune_core::seed_protocol::SeedProtocol;
 use atune_core::space::{Distribution, ParamValue};
 use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyView};
-use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
+use atune_core::trial::{FrozenTrial, Intermediate, TrialMeta, TrialState};
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -40,7 +40,10 @@ fn member(number: u64, step: u64, value: f64, lr: f64, parent: Option<u64>) -> F
         0,
     );
     trial.state = TrialState::Complete;
-    trial.intermediates = vec![(step, vec![value])];
+    trial.intermediates = vec![Intermediate {
+        step,
+        values: vec![value],
+    }];
     trial.params.insert("lr", ParamValue::F64(lr));
     trial.distributions.insert(
         "lr".into(),
@@ -604,7 +607,10 @@ fn multi_objective_is_never_forked() {
     let mut v = StudyView::new(STUDY, vec![Direction::Minimize, Direction::Maximize], None);
     for n in 0..5 {
         let mut m = member(n, 2, 9.0, 0.1, None);
-        m.intermediates = vec![(2, vec![9.0, 9.0])];
+        m.intermediates = vec![Intermediate {
+            step: 2,
+            values: vec![9.0, 9.0],
+        }];
         v.upsert(m);
     }
     assert_eq!(
@@ -722,7 +728,19 @@ fn pb2_executes_the_real_aligned_two_seed_report_path() {
     let view = study.view().unwrap();
     let trial = view.all().next().unwrap();
     assert_eq!(trial.state, TrialState::Complete);
-    assert_eq!(trial.intermediates, vec![(1, vec![3.0]), (2, vec![3.0])]);
+    assert_eq!(
+        trial.intermediates,
+        vec![
+            Intermediate {
+                step: 1,
+                values: vec![3.0]
+            },
+            Intermediate {
+                step: 2,
+                values: vec![3.0]
+            }
+        ]
+    );
     assert_eq!(study.trial_fan(trial.id).unwrap().unwrap().tune.len(), 2);
 }
 
@@ -790,7 +808,13 @@ fn extreme_finite_improvements_use_the_gp_fit_fallback() {
 /// `parent`.
 fn trajectory(number: u64, reports: &[(u64, f64)], lr: f64, parent: Option<u64>) -> FrozenTrial {
     let mut trial = member(number, 0, 0.0, lr, parent);
-    trial.intermediates = reports.iter().map(|&(s, v)| (s, vec![v])).collect();
+    trial.intermediates = reports
+        .iter()
+        .map(|&(s, v)| Intermediate {
+            step: s,
+            values: vec![v],
+        })
+        .collect();
     trial
 }
 
@@ -1050,27 +1074,31 @@ fn integer_batch() -> (StudyView, Vec<PopulationReport>) {
 /// [`integer_batch`] with the members' seeds counted from `seed`.
 fn integer_batch_seeded(seed: u64) -> (StudyView, Vec<PopulationReport>) {
     let mut study = view(Direction::Minimize);
-    let reports = [(1.0, 50_i64), (2.0, 40), (3.0, 70), (8.0, 10), (9.0, 20)]
-        .iter()
-        .enumerate()
-        .map(|(number, &(value, k))| {
-            let mut trial = FrozenTrial::new(
-                TrialId::new(100 + number as u64),
-                TrialNumber::new(number as u64),
-                STUDY,
-                0,
-            );
-            trial.state = TrialState::Running;
-            trial.intermediates = vec![(2, vec![value])];
-            trial.params.insert("k", ParamValue::I64(k));
-            trial
-                .distributions
-                .insert("k".into(), Distribution::try_new_with_int(0, 100).unwrap());
-            let meta = trial.meta(seed + number as u64);
-            study.upsert(trial);
-            PopulationReport::new(meta, 2, vec![value])
-        })
-        .collect();
+    let reports: Vec<PopulationReport> =
+        [(1.0, 50_i64), (2.0, 40), (3.0, 70), (8.0, 10), (9.0, 20)]
+            .iter()
+            .enumerate()
+            .map(|(number, &(value, k))| {
+                let mut trial = FrozenTrial::new(
+                    TrialId::new(100 + number as u64),
+                    TrialNumber::new(number as u64),
+                    STUDY,
+                    0,
+                );
+                trial.state = TrialState::Running;
+                trial.intermediates = vec![Intermediate {
+                    step: 2,
+                    values: vec![value],
+                }];
+                trial.params.insert("k", ParamValue::I64(k));
+                trial
+                    .distributions
+                    .insert("k".into(), Distribution::try_new_with_int(0, 100).unwrap());
+                let meta = trial.meta(seed + number as u64);
+                study.upsert(trial);
+                PopulationReport::new(meta, 2, vec![value])
+            })
+            .collect();
     (study, reports)
 }
 

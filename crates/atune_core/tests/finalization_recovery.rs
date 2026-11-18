@@ -8,17 +8,16 @@ use atune_core::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use atune_core::storage::{
     AbandonRequest, ClaimRequest, Cursor, FailStaleRequest, FencedMutationRequest,
     FinalizationAcquireRequest, FinalizationObservation, FinalizationToken, JournalOptions,
-    JournalStorage, LeaseObservation, OutboxPhase, RenewRequest, ReservationOutcome,
-    ReserveAndCreateRequest, Scope, StateBlob, Storage, TerminalRequest, TrialLifecycleStorage,
-    TrialOwnerToken,
+    JournalStorage, LeaseObservation, OutboxPhase, ParamWrite, RenewRequest, ReservationOutcome,
+    ReserveAndCreateRequest, Scope, StateBlob, Storage, SyncPage, TerminalRequest,
+    TrialLifecycleStorage, TrialOwnerToken,
 };
 use atune_core::study::{Budget, Study, StudyConfig, StudyView};
-use atune_core::trial::{
-    FrozenTrial, TrialDelta, TrialMeta, TrialRecord, TrialState, TrialTemplate,
-};
+use atune_core::trial::{FrozenTrial, TrialMeta, TrialRecord, TrialState, TrialTemplate};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use std::{env, io, process, thread};
@@ -119,11 +118,7 @@ impl Storage for RecoveryRaceStorage {
         self.inner.try_transition(trial, from, to)
     }
 
-    fn write_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
         self.inner.write_params(trial, batch)
     }
 
@@ -147,7 +142,7 @@ impl Storage for RecoveryRaceStorage {
         self.inner.put_state(scope, blob)
     }
 
-    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+    fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
         self.inner.get_state(scope)
     }
 
@@ -155,7 +150,7 @@ impl Storage for RecoveryRaceStorage {
         Some(&self.lifecycle)
     }
 
-    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
         self.inner.sync(study, cursor)
     }
 
@@ -373,12 +368,12 @@ fn wait_for_callback(child: &mut ChildGuard) -> Result<()> {
                 Ok(Err(error)) => {
                     return Err(Error::Storage(format!("reading child stdout: {error}")));
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(RecvTimeoutError::Disconnected) => {
                     return Err(Error::Storage(
                         "child exited before entering finalization callback".into(),
                     ));
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err(RecvTimeoutError::Timeout) => {
                     if let Some(status) = child.0.try_wait().map_err(io_error)? {
                         return Err(Error::Storage(format!(
                             "child exited before callback: {status}"
@@ -504,14 +499,19 @@ fn exercise_abandoned_claim(load_after_crash: bool) -> Result<()> {
         .trial_lifecycle()
         .ok_or_else(|| Error::Unsupported("lifecycle".into()))?;
     let outboxes = lifecycle.list_outbox()?;
-    assert_eq!(outboxes.len(), 1, "terminal commit must have one outbox");
-    assert_eq!(outboxes[0].phase, OutboxPhase::Done);
+    let [outbox] = outboxes.as_slice() else {
+        return Err(Error::Storage(format!(
+            "terminal commit must have one outbox (expected length 1, got {})",
+            outboxes.len()
+        )));
+    };
+    assert_eq!(outbox.phase, OutboxPhase::Done);
     assert_eq!(
-        storage.get_trial(outboxes[0].key.trial_id())?.state,
+        storage.get_trial(outbox.key.trial_id())?.state,
         TrialState::Complete
     );
     let sampler_state = storage
-        .get_state(Scope::Sampler(study_id))?
+        .get_state(&Scope::Sampler(study_id))?
         .ok_or_else(|| Error::Storage("recovery did not persist sampler state".into()))?;
     assert_eq!(sampler_state.kind, "finalization-recovery-test");
     assert_eq!(sampler_state.data["after_trial_calls"], 1);

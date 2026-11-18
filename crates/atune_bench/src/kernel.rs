@@ -74,10 +74,10 @@ mod tests {
 
     #[test]
     fn problem_and_landscape_evaluate_the_shared_kernels() {
-        for x in points()
+        let finite_points = points()
             .into_iter()
-            .filter(|x| x.iter().all(|v| v.is_finite()))
-        {
+            .filter(|x| x.iter().all(|v| v.is_finite()));
+        for x in finite_points {
             let dim = x.len();
             #[expect(
                 clippy::cast_precision_loss,
@@ -98,7 +98,7 @@ mod tests {
             let frame = |landscape: &Landscape| -> (Assignment, Vec<f64>) {
                 let shift = landscape.shift();
                 let moved: Vec<f64> = shift.iter().zip(&x).map(|(c, v)| c + v).collect();
-                let frame = moved.iter().zip(shift).map(|(m, c)| m - c).collect();
+                let frame: Vec<f64> = moved.iter().zip(shift).map(|(m, c)| m - c).collect();
                 (assignment(&moved), frame)
             };
             let landscape = Landscape::try_new_with_sphere(dim).unwrap();

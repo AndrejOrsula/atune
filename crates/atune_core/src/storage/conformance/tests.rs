@@ -1,7 +1,6 @@
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId};
-use crate::space::{Distribution, ParamValue};
-use crate::storage::{Cursor, MemStorage, Scope, StateBlob, Storage};
+use crate::storage::{Cursor, MemStorage, ParamWrite, Scope, StateBlob, Storage, SyncPage};
 use crate::study::StudyConfig;
 use crate::trial::{TrialState, TrialTemplate};
 use std::sync::Arc;
@@ -13,13 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(test)]
 use crate::attrs::UserAttrs;
-#[cfg(test)]
-use crate::storage::SyncPage;
 use crate::storage::conformance;
 #[cfg(test)]
 use crate::trial::FrozenTrial;
-#[cfg(test)]
-use crate::trial::TrialDelta;
 #[cfg(test)]
 use crate::trial::TrialRecord;
 #[cfg(test)]
@@ -408,11 +403,7 @@ impl Storage for BrokenStorage {
         Ok(outcome)
     }
 
-    fn write_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
         match self.defect {
             Defect::WritesParamsOneByOne => {
                 for entry in batch {
@@ -433,7 +424,7 @@ impl Storage for BrokenStorage {
     fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
         if self.defect == Defect::IgnoresARepeatedReportStep
             && let Ok(frozen) = self.inner.get_trial(trial)
-            && frozen.intermediates.iter().any(|(seen, _)| *seen == step)
+            && frozen.intermediates.iter().any(|seen| seen.step == step)
         {
             return Ok(());
         }
@@ -478,16 +469,19 @@ impl Storage for BrokenStorage {
         self.inner.put_state(scope, blob)
     }
 
-    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+    fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
         self.inner.get_state(scope)
     }
 
-    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
         match self.defect {
             Defect::IgnoresTheSyncCursor => self.inner.sync(study, Cursor::BEGIN),
             Defect::MovesTheCursorBackwards => {
-                let (deltas, _) = self.inner.sync(study, cursor)?;
-                Ok((deltas, Cursor::BEGIN))
+                let page = self.inner.sync(study, cursor)?;
+                Ok(SyncPage {
+                    cursor: Cursor::BEGIN,
+                    ..page
+                })
             }
             _ => self.inner.sync(study, cursor),
         }
@@ -503,7 +497,11 @@ impl Storage for BrokenStorage {
 
     fn sync_limited(&self, study: StudyId, cursor: Cursor, max_trials: usize) -> Result<SyncPage> {
         if self.defect == Defect::LosesDeltasWhenPaging {
-            let (mut deltas, next) = self.inner.sync(study, cursor)?;
+            let SyncPage {
+                mut deltas,
+                cursor: next,
+                ..
+            } = self.inner.sync(study, cursor)?;
             let more = max_trials != 0 && deltas.len() > max_trials;
             if more {
                 deltas.truncate(max_trials);

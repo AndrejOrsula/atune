@@ -8,6 +8,7 @@
 
 use crate::app;
 use crate::observation::StudyObservation;
+use egui::Ui;
 
 /// Paints a [`StudyObservation`] with the viewer's egui charts. Each chart's
 /// geometry is derived on its first paint and kept until an
@@ -15,21 +16,21 @@ use crate::observation::StudyObservation;
 pub trait EguiChartsExt {
     /// Paints the optimization-history chart (objective values and the
     /// best-so-far curve against trial number) into `rect`.
-    fn paint_history(&self, ui: &egui::Ui, rect: egui::Rect);
+    fn paint_history(&self, ui: &Ui, rect: egui::Rect);
 
     /// Paints the Pareto chart (every trial's two objective values, with the
     /// non-dominated front highlighted) into `rect`. A study without exactly
     /// two objectives shows a note instead.
-    fn paint_pareto(&self, ui: &egui::Ui, rect: egui::Rect);
+    fn paint_pareto(&self, ui: &Ui, rect: egui::Rect);
 }
 
 impl EguiChartsExt for StudyObservation {
-    fn paint_history(&self, ui: &egui::Ui, rect: egui::Rect) {
+    fn paint_history(&self, ui: &Ui, rect: egui::Rect) {
         let (data, derived) = self.charted();
         app::paint_history(ui, rect, data, derived);
     }
 
-    fn paint_pareto(&self, ui: &egui::Ui, rect: egui::Rect) {
+    fn paint_pareto(&self, ui: &Ui, rect: egui::Rect) {
         let (data, derived) = self.charted();
         app::paint_pareto(ui, rect, data, derived);
     }

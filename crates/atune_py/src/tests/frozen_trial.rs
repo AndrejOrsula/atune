@@ -1,12 +1,12 @@
 //! `FrozenTrial` record accessors and value semantics.
 
-use pyo3::prelude::*;
+use pyo3::prelude::{Bound, Py, PyAnyMethods, Python};
 
 use super::support;
 use crate::frozen::FrozenTrial;
 use atune_facade::space::Assignment;
 use atune_facade::trial;
-use atune_facade::trial::TrialState;
+use atune_facade::trial::{Intermediate, TrialState};
 
 #[test]
 fn categorical_labels_preserve_custom_rust_labels_and_selected_index() {
@@ -64,9 +64,18 @@ fn fabricated_trial() -> trial::FrozenTrial {
     core.values = Some(vec![0.25, 0.75]);
     // Deliberately out of step order, and with one step reported twice.
     core.intermediates = vec![
-        (20, vec![0.4, 0.6]),
-        (10, vec![0.7, 0.3]),
-        (20, vec![0.5, 0.5]),
+        Intermediate {
+            step: 20,
+            values: vec![0.4, 0.6],
+        },
+        Intermediate {
+            step: 10,
+            values: vec![0.7, 0.3],
+        },
+        Intermediate {
+            step: 20,
+            values: vec![0.5, 0.5],
+        },
     ];
     let mut distributions = BTreeMap::new();
     distributions.insert(

@@ -1024,11 +1024,11 @@ mod tests {
                 0,
             );
             let params = Qmc::new().sample_relative(&view, &meta, space).unwrap();
-            let value = params
+            let value: f64 = params
                 .iter()
                 .filter_map(|(_, v)| ParamValue::as_f64(v))
                 .map(|v| v * v)
-                .sum::<f64>();
+                .sum();
             let mut trial =
                 FrozenTrial::new(TrialId::new(number + 1), TrialNumber::new(number), study, 0);
             trial.state = TrialState::Complete;

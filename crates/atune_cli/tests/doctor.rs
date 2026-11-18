@@ -22,7 +22,7 @@
 use assert_cmd::Command;
 use atune::atune_core::id::StudyId;
 use atune::atune_core::space::{Distribution, ParamValue};
-use atune::atune_core::storage::{JournalStorage, Storage};
+use atune::atune_core::storage::{JournalStorage, ParamWrite, Storage};
 use atune::atune_core::study::StudyConfig;
 use atune::atune_core::trial::TrialState;
 use serde_json::Value;
@@ -49,12 +49,10 @@ fn write_point(storage: &JournalStorage, study: StudyId, point: &[(&str, f64)], 
     );
     let params: Vec<_> = point
         .iter()
-        .map(|&(name, value)| {
-            (
-                name.to_owned(),
-                Distribution::try_new_with_float(0.0, 100.0).unwrap(),
-                ParamValue::F64(value),
-            )
+        .map(|&(name, value)| ParamWrite {
+            name: name.to_owned(),
+            distribution: Distribution::try_new_with_float(0.0, 100.0).unwrap(),
+            value: ParamValue::F64(value),
         })
         .collect();
     storage.write_params(record.id, &params).unwrap();

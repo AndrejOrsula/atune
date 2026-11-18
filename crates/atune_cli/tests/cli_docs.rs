@@ -66,6 +66,7 @@
 //! a case's input files.
 use std::path::PathBuf;
 use std::{env, fs};
+use trycmd::TestCases;
 
 /// The documentation directory, relative to this package's root — which is the
 /// working directory `cargo test` gives an integration test.
@@ -145,7 +146,7 @@ fn refuse_a_leaking_environment() {
 fn cli_docs() {
     refuse_a_leaking_environment();
     let cases = documented_cases();
-    let suite = trycmd::TestCases::new();
+    let suite = TestCases::new();
     for case in cases {
         suite.case(case);
     }

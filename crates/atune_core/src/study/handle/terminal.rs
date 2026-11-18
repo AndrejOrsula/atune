@@ -1,15 +1,16 @@
-use super::outbox_group::{DrainGroup, keep_first_error};
+use super::outbox_group::DrainGroup;
 use super::{
     Error, FencedMutation, FinalizationIntent, FrozenTrial, Ordering, OutboxAdvanceRequest,
     OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent, OutboxKey, OutboxPhase, Outcome,
     ReplacementOutcome, ReplacementSpec, Result, Scope, Study, StudyEvent, TerminalOutcome,
     TerminalRequest, TrialCtx, TrialId, TrialLifecycleStorage, TrialNumber, TrialOwnerToken,
-    TrialState, TrialTemplate,
+    TrialState, TrialStateSpec, TrialTemplate, outbox_group,
 };
-use crate::storage::{OutboxRecord, StateBlob};
+use crate::storage::{FinalizedStateRequest, OutboxRecord, StateBlob};
 use crate::study::finalization::FinalizationLease;
-use crate::telemetry;
-use crate::telemetry::{Metric, OperationId};
+use crate::telemetry::{self, Metric, OperationId};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 /// The trial state committed by a terminal lifecycle outcome.
 const fn terminal_state(outcome: &TerminalOutcome) -> TrialState {
@@ -876,32 +877,7 @@ impl Study {
         ctx: &TrialCtx<'_>,
         retry: Option<(TrialId, u32)>,
     ) -> Result<FinalizationIntent> {
-        let mut intent = FinalizationIntent::new();
-        let mut next_id = 0_u32;
-        for fork in ctx.forks() {
-            let replacement = self.build_fork_replacement(fork)?;
-            intent = intent.with_effect(OutboxEffectIntent::new_with_replacement(
-                next_id,
-                replacement,
-            ));
-            next_id = next_id.checked_add(1).ok_or_else(|| Error::OutOfRange {
-                param: "forks".into(),
-                detail: "more than u32::MAX finalization effects".into(),
-            })?;
-        }
-        if let Some((source, attempt)) = retry {
-            let replacement = ReplacementSpec::new(
-                TrialTemplate::new_with_fixed_params(ctx.configuration_snapshot()),
-                attempt,
-                Some(source),
-            )
-            .with_max_trials(self.budget.max_trials);
-            intent = intent.with_effect(OutboxEffectIntent::new_with_replacement(
-                next_id,
-                replacement,
-            ));
-        }
-        Ok(intent)
+        self.append_fork_retry_effects(FinalizationIntent::new(), ctx, retry)
     }
 
     /// Builds state and effects that must commit with the terminal outcome.
@@ -918,6 +894,16 @@ impl Study {
         if let Some(state) = self.capture_scheduler_state(admission)? {
             intent = intent.with_scheduler_state(state);
         }
+        self.append_fork_retry_effects(intent, ctx, retry)
+    }
+
+    /// Appends fork and retry replacement effects to `intent`.
+    fn append_fork_retry_effects(
+        &self,
+        mut intent: FinalizationIntent,
+        ctx: &TrialCtx<'_>,
+        retry: Option<(TrialId, u32)>,
+    ) -> Result<FinalizationIntent> {
         let mut next_id = 0_u32;
         for fork in ctx.forks() {
             let replacement = self.build_fork_replacement(fork)?;
@@ -952,7 +938,7 @@ impl Study {
         admission: &FinalizationLease<'_>,
     ) -> Result<Option<StateBlob>> {
         self.restore_unrestored_seams_owned(admission)?;
-        let baseline_present = self.storage.get_state(Scope::Sampler(self.id))?.is_some();
+        let baseline_present = self.storage.get_state(&Scope::Sampler(self.id))?.is_some();
         admission.call_with_baseline(baseline_present, || self.sampler.state())
     }
 
@@ -963,7 +949,10 @@ impl Study {
         admission: &FinalizationLease<'_>,
     ) -> Result<Option<StateBlob>> {
         self.restore_unrestored_seams_owned(admission)?;
-        let baseline_present = self.storage.get_state(Scope::Scheduler(self.id))?.is_some();
+        let baseline_present = self
+            .storage
+            .get_state(&Scope::Scheduler(self.id))?
+            .is_some();
         admission.call_with_baseline(baseline_present, || self.scheduler.state())
     }
 
@@ -1078,7 +1067,7 @@ impl Study {
         let mut group = DrainGroup::default();
         let walked = self.walk_outbox_pages(&mut group, admission);
         let finished = self.finish_group(&mut group, admission);
-        keep_first_error(walked, finished, "finalization group commit")
+        outbox_group::keep_first_error(walked, finished, "finalization group commit")
     }
 
     /// Drives one outbox while the caller owns local finalization admission.
@@ -1336,5 +1325,26 @@ impl Study {
 fn record_outbox_lag(lag: u64, operation: OperationId) {
     if lag != 0 {
         telemetry::record(Metric::OutboxLag, telemetry::Outcome::Ok, lag, operation);
+    }
+}
+
+impl Study {
+    /// Encodes `value` under `spec` and persists it on a terminal trial via
+    /// [`TrialLifecycleStorage::put_finalized_state_with_operation`].
+    pub(super) fn store_finalized_state<T>(
+        &self,
+        trial: TrialId,
+        spec: TrialStateSpec,
+        value: &T,
+        operation: OperationId,
+    ) -> Result<()>
+    where
+        T: Serialize + DeserializeOwned,
+    {
+        let (scope, blob) = spec.prepare_write(self.storage.as_ref(), self.id, trial, value)?;
+        self.lifecycle()?.put_finalized_state_with_operation(
+            FinalizedStateRequest::new(trial, scope, blob),
+            operation,
+        )
     }
 }

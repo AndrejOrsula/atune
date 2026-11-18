@@ -154,13 +154,13 @@ impl FidelityTally {
         // Resolve every fallible read before committing charges. A failed
         // read leaves the total and the marks untouched; successful base reads
         // may stay cached because lineage is immutable after claim.
-        let charges = self
+        let charges: Vec<_> = self
             .marked
             .values()
             .filter_map(|number| view.get(*number))
             .filter(|trial| !trial.intermediates.is_empty())
             .map(|trial| Ok((trial.id, ledger::trained(trial, base_of(trial.id)?))))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<_>>()?;
         for (trial, charge) in charges {
             let previous = self.charges.insert(trial, charge).unwrap_or(0);
             self.total = self.total - u128::from(previous) + u128::from(charge);
@@ -181,9 +181,8 @@ mod tests {
     use crate::error::Error;
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::storage::{Cursor, MemStorage, Storage};
-    use crate::study::handle::fidelity_used;
-    use crate::study::{Budget, Direction, Study, StudyConfig, StudyView};
-    use crate::trial::{FrozenTrial, TrialDelta};
+    use crate::study::{Budget, Direction, Study, StudyConfig, StudyView, handle};
+    use crate::trial::{FrozenTrial, Intermediate, TrialDelta};
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -194,7 +193,13 @@ mod tests {
             StudyId::new(1),
             0,
         );
-        trial.intermediates = steps.iter().map(|step| (*step, vec![1.0])).collect();
+        trial.intermediates = steps
+            .iter()
+            .map(|step| Intermediate {
+                step: *step,
+                values: vec![1.0],
+            })
+            .collect();
         trial
     }
 
@@ -280,7 +285,7 @@ mod tests {
                     Ok(base(id))
                 })
                 .unwrap();
-            assert_eq!(used, fidelity_used(&full, base));
+            assert_eq!(used, handle::fidelity_used(&full, base));
             let mut load_reads = 0;
             let mut loaded = CachedView::new(full.clone(), true);
             let loaded_used = loaded
@@ -409,15 +414,18 @@ mod tests {
         assert_eq!(study.fidelity_used().unwrap(), 4);
         first.report(8, &[1.0]).unwrap();
         let new = study.view().unwrap();
-        assert_eq!(study.fidelity_used().unwrap(), fidelity_used(&new, |_| 0));
+        assert_eq!(
+            study.fidelity_used().unwrap(),
+            handle::fidelity_used(&new, |_| 0)
+        );
         assert_eq!(study.fidelity_used().unwrap(), 8);
-        assert_eq!(fidelity_used(&old, |_| 0), 4);
+        assert_eq!(handle::fidelity_used(&old, |_| 0), 4);
 
         // Builder::load really syncs from BEGIN. Its first unchanged view
         // must keep the initialized tally instead of dropping old charges.
         let loaded = builder().load(study.id()).unwrap();
         assert_eq!(loaded.fidelity_used().unwrap(), 8);
-        assert_eq!(fidelity_used(&loaded.view().unwrap(), |_| 0), 8);
+        assert_eq!(handle::fidelity_used(&loaded.view().unwrap(), |_| 0), 8);
         let mut second = loaded.ask().unwrap().unwrap();
         second.report(4, &[1.0]).unwrap();
         assert!(loaded.ask().unwrap().is_none());

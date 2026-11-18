@@ -202,7 +202,7 @@ fn the_in_process_asha_loop_reports_a_curve_records_checkpoints_and_prunes() {
             .intermediates
             .last()
             .expect("a pruned trial reported")
-            .0;
+            .step;
         assert!(
             last_step < 12,
             "a prune stops before the finish, got {last_step}"
@@ -214,7 +214,7 @@ fn the_in_process_asha_loop_reports_a_curve_records_checkpoints_and_prunes() {
         // A pruned trial's objective value is its last intermediate report.
         assert_eq!(
             trial.single_objective_value().unwrap(),
-            trial.intermediates.last().unwrap().1[0]
+            trial.intermediates.last().unwrap().values[0]
         );
     }
 
@@ -306,9 +306,11 @@ fn the_multi_seed_protocol_fans_the_objective_and_reevaluates_on_test_seeds() {
             .trial_fan(trial.id)
             .unwrap()
             .expect("a fanned trial stores its replicate fan");
-        assert_eq!(fan.tune.len(), 3, "k=3 tune replicates");
+        let [first, second, _] = fan.tune.as_slice() else {
+            panic!("k=3 tune replicates");
+        };
         assert_ne!(
-            fan.tune[0].values[0], fan.tune[1].values[0],
+            first.values[0], second.values[0],
             "the per-replicate CRN seed must reach the objective"
         );
     }
@@ -325,13 +327,11 @@ fn the_multi_seed_protocol_fans_the_objective_and_reevaluates_on_test_seeds() {
         "reevaluate runs top_k=2 configs on 5 test seeds each"
     );
     assert_eq!(report.entries.len(), 2);
-    assert!(
-        report.best.is_some(),
-        "the study's honest answer is test-seed-ranked"
-    );
+    let best_number = report
+        .best
+        .expect("the study's honest answer is test-seed-ranked");
     assert!(report.best_entry().is_some());
     // Each re-evaluated trial now also carries its 5 test replicates.
-    let best_number = report.best.unwrap();
     let best = trials_of(&study)
         .into_iter()
         .find(|t| t.number == best_number)
@@ -420,7 +420,7 @@ fn pbt_forks_a_trial_and_the_child_reads_its_parent_checkpoint() {
         );
         // And its first report landed past step 0 — it continued the parent's
         // resource axis via `parent_step`, not restarted it.
-        let first_step = child.intermediates.first().unwrap().0;
+        let first_step = child.intermediates.first().unwrap().step;
         assert!(
             first_step > 0,
             "a fork continues the parent's axis, got {first_step}"
@@ -1457,7 +1457,7 @@ fn the_oniro_facade_v2_additions_drive_a_located_constrained_study() {
         assert!(matches!(trial.params.get("lr"), Some(ParamValue::F64(_))));
         assert!(trial.distributions.contains_key("lr"));
         assert_eq!(trial.values.as_ref().map(Vec::len), Some(1));
-        assert_eq!(trial.intermediates, Vec::<(u64, Vec<f64>)>::new());
+        assert!(trial.intermediates.is_empty());
         assert_eq!(
             resumed.trial_constraints(trial.id).unwrap().as_deref(),
             Some(&[-1.0][..])
@@ -1466,7 +1466,9 @@ fn the_oniro_facade_v2_additions_drive_a_located_constrained_study() {
 
     // The held-out stage reranks on test constraints and reports per entry.
     let report = resumed.reevaluate(objective, 4).unwrap();
-    assert_eq!(report.entries.len(), 4);
+    let [_, _, _, _] = report.entries.as_slice() else {
+        panic!("expected exactly four report entries");
+    };
     for entry in &report.entries {
         assert!(entry.number.get() < 4);
         assert!(entry.tune_value.is_finite() && entry.test_value.is_finite());
@@ -1567,7 +1569,7 @@ fn the_oniro_facade_v2_later_additions_are_usable() {
 #[cfg(feature = "pb2")]
 #[test]
 fn the_in_run_population_round_trips_through_the_facade_as_oniro_uses_it() {
-    use atune::pb2::{Exploit, Explore, InRunPopulation};
+    use atune::pb2::{Exploit, Explore, Feasibility, InRunPopulation};
     use atune::space::ParamSpec;
     use atune::storage::StateBlob;
 
@@ -1595,7 +1597,7 @@ fn the_in_run_population_round_trips_through_the_facade_as_oniro_uses_it() {
             for member in 0..population.members() {
                 let fitness = f64::from(round) * (member as f64 + 1.0);
                 population
-                    .report(member, f64::from(round), fitness, true)
+                    .report(member, f64::from(round), fitness, Feasibility::Feasible)
                     .unwrap();
             }
             exploits.extend(population.decide().unwrap());

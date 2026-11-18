@@ -197,7 +197,7 @@ impl Study {
         let mut sorted: Vec<&str> = widened.names().collect();
         sorted.sort_unstable();
         let decisions = replay.decisions();
-        let events = decisions
+        let events: Vec<StudyEvent> = decisions
             .iter()
             .skip(*emitted)
             .map(|decision| StudyEvent::SpaceGrowthDecided {

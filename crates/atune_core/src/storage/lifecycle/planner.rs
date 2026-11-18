@@ -630,12 +630,12 @@ pub fn plan_lifecycle(
             if let Some(state) = &request.scheduler_state {
                 validate_scope_state(facts, &Scope::Scheduler(facts.trial.study), state)?;
             }
-            let existing_ids = record
+            let existing_ids: BTreeSet<_> = record
                 .intent
                 .effects
                 .iter()
                 .map(|effect| effect.id)
-                .collect::<BTreeSet<_>>();
+                .collect();
             let mut new_ids = BTreeSet::new();
             let mut added = false;
             for effect in &request.effects {
@@ -799,7 +799,7 @@ pub fn plan_lifecycle(
 mod planner_tests {
     use super::{
         ClaimRequest, ClaimTarget, LifecycleFacts, LifecyclePlan, LifecycleRequest,
-        LifecycleTrialFacts, plan_lifecycle,
+        LifecycleTrialFacts, TrialReservation, plan_lifecycle,
     };
     use crate::error::Error;
     use crate::id::{StudyId, TrialId, WorkerId};
@@ -834,7 +834,7 @@ mod planner_tests {
             &[],
         );
         let request = ClaimRequest::new(
-            ClaimTarget::Reservation(super::TrialReservation::new(trial)),
+            ClaimTarget::Reservation(TrialReservation::new(trial)),
             WorkerId::new(11),
             1,
         )

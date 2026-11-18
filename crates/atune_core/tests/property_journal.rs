@@ -75,16 +75,19 @@ use atune_core::storage::{
     Cursor, Durability, FinalizationIntent, JournalOptions, JournalStorage, MemStorage,
     OutboxAdvanceRequest, OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey, OutboxKey,
     OutboxPhase, ReplacementOutcome, ReplacementSpec, ReservationOutcome, Scope, StateBlob,
-    Storage,
+    Storage, SyncPage,
 };
 use atune_core::study::{Direction, StudyConfig};
 use atune_core::trial::{TrialState, TrialTemplate};
-use proptest::prelude::*;
+use proptest::prelude::{
+    Just, ProptestConfig, Strategy, TestCaseError, any, prop, prop_assert, prop_assert_eq,
+    prop_assert_ne, prop_oneof, proptest,
+};
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
+use std::fmt::{Debug, Write as _};
+use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::{fmt, fs};
 use support::TempDir;
 
 // =========================================================================
@@ -220,10 +223,10 @@ const ATTR_KEYS: [&str; 3] = ["dataset", "commit", "notes"];
 /// file needs from `write_params` is a *record on disk* carrying all four value
 /// kinds — float, log-float, int and categorical — so that a corruption can
 /// land in each of their encodings.
-fn param_entry(param: u8, raw: u8) -> (String, Distribution, ParamValue) {
+fn param_entry(param: u8, raw: u8) -> ParamWrite {
     let index = usize::from(param) % PARAMS.len();
     let unit = f64::from(raw) / 255.0;
-    let (dist, value) = match index {
+    let (distribution, value) = match index {
         0 => (
             Distribution::try_new_with_float(0.0, 1.0).unwrap(),
             ParamValue::F64(unit),
@@ -241,7 +244,11 @@ fn param_entry(param: u8, raw: u8) -> (String, Distribution, ParamValue) {
             ParamValue::Cat(u32::from(raw % 3)),
         ),
     };
-    (PARAMS[index].to_owned(), dist, value)
+    ParamWrite {
+        name: PARAMS[index].to_owned(),
+        distribution,
+        value,
+    }
 }
 
 fn op_strategy() -> impl Strategy<Value = Op> {
@@ -327,7 +334,7 @@ fn outcome<T>(result: Result<T, Error>, ok: impl FnOnce(T) -> Outcome) -> Outcom
 
 /// [`outcome`] for the lifecycle returns, which have no shared shape to project
 /// onto — see [`Outcome::Rendered`].
-fn rendered<T: fmt::Debug>(result: Result<T, Error>) -> Outcome {
+fn rendered<T: Debug>(result: Result<T, Error>) -> Outcome {
     match result {
         Ok(value) => Outcome::Rendered(format!("{value:?}")),
         Err(error) => Outcome::Err(label(&error)),
@@ -600,7 +607,7 @@ fn canonical(storage: &dyn Storage) -> String {
         let Ok(cfg) = storage.study_config(study) else {
             continue;
         };
-        let (mut deltas, _) = storage
+        let SyncPage { mut deltas, .. } = storage
             .sync(study, Cursor::BEGIN)
             .expect("sync of a study that has a config must succeed");
         deltas.sort_by_key(|delta| delta.trial.number.get());
@@ -630,7 +637,7 @@ fn self_consistent(storage: &dyn Storage) -> Result<(), String> {
         let Ok(cfg) = storage.study_config(study) else {
             continue;
         };
-        let (deltas, _) = storage
+        let SyncPage { deltas, .. } = storage
             .sync(study, Cursor::BEGIN)
             .map_err(|err| format!("sync of study {raw} failed: {err}"))?;
 
@@ -730,7 +737,7 @@ fn self_consistent(storage: &dyn Storage) -> Result<(), String> {
             if storage.study_config(study).is_err() {
                 continue;
             }
-            let (deltas, _) = storage
+            let SyncPage { deltas, .. } = storage
                 .sync(study, Cursor::BEGIN)
                 .map_err(|err| format!("sync of study {raw} failed: {err}"))?;
             known.extend(deltas.iter().map(|delta| delta.trial.id));
@@ -966,8 +973,8 @@ proptest! {
                 Scope::Named(study, "prop-blob".to_owned()),
             ] {
                 prop_assert_eq!(
-                    format!("{:?}", recovered.get_state(scope.clone())?),
-                    format!("{:?}", model.get_state(scope.clone())?),
+                    format!("{:?}", recovered.get_state(&scope)?),
+                    format!("{:?}", model.get_state(&scope)?),
                     "state blob at {:?} did not survive replay",
                     scope
                 );
@@ -975,8 +982,8 @@ proptest! {
         }
         for &trial in &model_ctx.trials {
             prop_assert_eq!(
-                format!("{:?}", recovered.get_state(Scope::Trial(trial))?),
-                format!("{:?}", model.get_state(Scope::Trial(trial))?),
+                format!("{:?}", recovered.get_state(&Scope::Trial(trial))?),
+                format!("{:?}", model.get_state(&Scope::Trial(trial))?),
                 "per-trial state blob for {:?} did not survive replay",
                 trial
             );
@@ -1155,12 +1162,9 @@ proptest! {
             // The sidecar only exists when the generator emitted a `Snapshot`;
             // when it did not, the fault falls back to the log rather than
             // silently doing nothing.
-            let target_sidecar = *hit_sidecar && sidecar.is_some();
-            let source = if target_sidecar {
-                sidecar.as_ref().unwrap()
-            } else {
-                &log
-            };
+            let sidecar_source = sidecar.as_ref().filter(|_| *hit_sidecar);
+            let target_sidecar = sidecar_source.is_some();
+            let source = sidecar_source.unwrap_or(&log);
             if source.is_empty() {
                 continue;
             }
@@ -1487,12 +1491,7 @@ impl LifeCtx {
 
 /// A lifecycle parameter write, always inside its own distribution.
 fn life_param(param: u8, raw: u8) -> ParamWrite {
-    let (name, distribution, value) = param_entry(param, raw);
-    ParamWrite {
-        name,
-        distribution,
-        value,
-    }
+    param_entry(param, raw)
 }
 
 fn life_blob(tag: &str, version: u8) -> StateBlob {
@@ -1777,7 +1776,9 @@ fn render_lifecycle(storage: &dyn Storage, deep: bool) -> String {
         let Ok(cfg) = storage.study_config(study) else {
             continue;
         };
-        let (mut deltas, cursor) = storage
+        let SyncPage {
+            mut deltas, cursor, ..
+        } = storage
             .sync(study, Cursor::BEGIN)
             .expect("sync of a study that has a config must succeed");
         deltas.sort_by_key(|delta| delta.trial.number.get());
@@ -1799,7 +1800,7 @@ fn render_lifecycle(storage: &dyn Storage, deep: bool) -> String {
                 out,
                 "    state = {:?}",
                 storage
-                    .get_state(Scope::Trial(trial))
+                    .get_state(&Scope::Trial(trial))
                     .map_err(|error| label(&error))
             );
         }
@@ -1814,7 +1815,7 @@ fn render_lifecycle(storage: &dyn Storage, deep: bool) -> String {
     for raw in 0..MAX_STUDIES {
         let study = StudyId::new(raw);
         for scope in [Scope::Sampler(study), Scope::Scheduler(study)] {
-            if let Ok(Some(blob)) = storage.get_state(scope.clone()) {
+            if let Ok(Some(blob)) = storage.get_state(&scope) {
                 let _ = writeln!(out, "  {scope:?} = {blob:?}");
             }
         }

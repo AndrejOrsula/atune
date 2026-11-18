@@ -77,7 +77,7 @@ impl StudySummary {
     #[cfg(test)]
     pub(crate) fn new(config: &StudyConfig, view: &StudyView) -> Self {
         let best = view.best().cloned();
-        let pareto_front = view.pareto_front().into_iter().cloned().collect();
+        let pareto_front: Vec<FrozenTrial> = view.pareto_front().into_iter().cloned().collect();
         Self::new_with_rankings(config, view, best, pareto_front)
     }
 

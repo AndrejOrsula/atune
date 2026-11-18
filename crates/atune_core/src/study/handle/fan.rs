@@ -1,7 +1,6 @@
 use super::{
-    BTreeMap, CONSTRAINT_STATE, Error, FAN_STATE, FencedMutation, FinalizedStateRequest,
-    FrozenTrial, Objective, ReplicateFan, ReplicateResult, Result, Study, TrialConstraints,
-    TrialCtx, TrialId,
+    BTreeMap, CONSTRAINT_STATE, Error, FAN_STATE, FencedMutation, FrozenTrial, Objective,
+    ReplicateFan, ReplicateResult, Result, Study, TrialConstraints, TrialCtx, TrialId,
 };
 use crate::pareto::constraint;
 use crate::seed_protocol;
@@ -175,12 +174,9 @@ impl Study {
     /// A fan cut short at a sync step stores no fan and no constraint
     /// aggregate, as a sequential fan pruned mid-replicate does: there is no
     /// complete replicate set to aggregate.
-    fn run_synced_fan(&self, objective: &dyn Objective, mut ctx: TrialCtx<'_>) -> Result<()> {
+    fn run_synced_fan(&self, objective: &dyn Objective, ctx: TrialCtx<'_>) -> Result<()> {
         let attempt = ctx.attempt();
         let trial = ctx.meta().id;
-        let number = ctx.meta().number.get();
-        let expected = self.config.directions().len();
-        let k = self.protocol.effective_tune_seeds();
         let base = match self.fork_base(trial) {
             Ok(base) => base,
             Err(error) => {
@@ -188,7 +184,21 @@ impl Study {
                 return self.fail(ctx, &message, trial, attempt);
             }
         };
+        self.run_synced_fan_from_base(objective, ctx, base, trial, attempt)
+    }
 
+    /// Runs the synchronized fan after resolving its fidelity charge base.
+    fn run_synced_fan_from_base(
+        &self,
+        objective: &dyn Objective,
+        mut ctx: TrialCtx<'_>,
+        base: u64,
+        trial: TrialId,
+        attempt: u32,
+    ) -> Result<()> {
+        let number = ctx.meta().number.get();
+        let expected = self.config.directions().len();
+        let k = self.protocol.effective_tune_seeds();
         let mut lanes: Vec<SyncLane> = (0..k)
             .map(|replicate| {
                 let index = u32::try_from(replicate).unwrap_or(u32::MAX);
@@ -210,34 +220,22 @@ impl Study {
         let mut last_aligned = None;
         let boundaries = self.fan_sync.iter().copied().map(Some).chain([None]);
         for boundary in boundaries {
-            let mut exit = None;
-            for lane in lanes.iter_mut().filter(|lane| lane.values.is_none()) {
-                exit = lane.run_segment(objective, &mut ctx, boundary, expected);
-                if exit.is_some() {
-                    break;
-                }
-            }
-            match exit {
-                Some(LaneExit::Pruned) => {
-                    if let Err(error) = Self::charge_pruned_fan_fidelity(&ctx, consumed(&lanes)) {
-                        let message = format!("could not persist pruned fan fidelity: {error}");
-                        return self.fail(ctx, &message, trial, attempt);
-                    }
-                    return self.tell_pruned(ctx);
-                }
-                Some(LaneExit::Failed(message)) => {
-                    Self::charge_fan_fidelity(&ctx, consumed(&lanes), expected);
-                    return self.fail(ctx, &message, trial, attempt);
-                }
-                None => {}
+            let exit = run_synced_boundary(objective, &mut ctx, &mut lanes, boundary, expected);
+            if let Some(exit) = exit {
+                return self.finish_synced_lane_exit(
+                    ctx,
+                    exit,
+                    consumed(&lanes),
+                    expected,
+                    trial,
+                    attempt,
+                );
             }
             let Some(through) = boundary else {
                 break;
             };
-            let rows: Vec<ReplicateResult> = lanes.iter().map(SyncLane::progress).collect();
-            match self.report_aligned_fan(&mut ctx, &rows, reported_through, Some(through)) {
-                Ok(Some(aggregate)) => last_aligned = Some(aggregate),
-                Ok(None) => {}
+            match self.report_synced_boundary(&mut ctx, &lanes, reported_through, through) {
+                Ok(aggregate) => last_aligned = aggregate.or(last_aligned),
                 Err(err) => {
                     let message = err.to_string();
                     Self::charge_fan_fidelity(&ctx, consumed(&lanes), expected);
@@ -245,8 +243,9 @@ impl Study {
                 }
             }
             reported_through = Some(through);
-            if ctx.is_pruned() || ctx.is_paused() {
-                if lanes.iter().any(|lane| lane.values.is_none()) {
+            match synced_scheduler_action(&ctx, &lanes) {
+                SyncedSchedulerAction::Continue => {}
+                SyncedSchedulerAction::Stop => {
                     return self.stop_synced_fan(
                         ctx,
                         consumed(&lanes),
@@ -255,13 +254,51 @@ impl Study {
                         attempt,
                     );
                 }
-                break;
+                SyncedSchedulerAction::End => break,
             }
         }
 
         let consumed = consumed(&lanes);
         let replicates: Vec<ReplicateResult> = lanes.into_iter().map(SyncLane::finish).collect();
         self.conclude_fan(ctx, &replicates, consumed, reported_through, last_aligned)
+    }
+
+    /// Persists a terminal lane exit and ends the fan.
+    fn finish_synced_lane_exit(
+        &self,
+        ctx: TrialCtx<'_>,
+        exit: LaneExit,
+        consumed: u64,
+        expected: usize,
+        trial: TrialId,
+        attempt: u32,
+    ) -> Result<()> {
+        match exit {
+            LaneExit::Pruned => {
+                if let Err(error) = Self::charge_pruned_fan_fidelity(&ctx, consumed) {
+                    let message = format!("could not persist pruned fan fidelity: {error}");
+                    self.fail(ctx, &message, trial, attempt)
+                } else {
+                    self.tell_pruned(ctx)
+                }
+            }
+            LaneExit::Failed(message) => {
+                Self::charge_fan_fidelity(&ctx, consumed, expected);
+                self.fail(ctx, &message, trial, attempt)
+            }
+        }
+    }
+
+    /// Reports the aligned aggregate at one sync boundary.
+    fn report_synced_boundary(
+        &self,
+        ctx: &mut TrialCtx<'_>,
+        lanes: &[SyncLane],
+        reported_through: Option<u64>,
+        through: u64,
+    ) -> Result<Option<Vec<f64>>> {
+        let rows: Vec<ReplicateResult> = lanes.iter().map(SyncLane::progress).collect();
+        self.report_aligned_fan(ctx, &rows, reported_through, Some(through))
     }
 
     /// Ends a rung-synchronous fan the scheduler pruned or paused at a sync
@@ -416,7 +453,7 @@ impl Study {
         let Some(first) = rows.first() else {
             return Ok(None);
         };
-        let aligned_steps = first.keys().copied().collect::<Vec<_>>();
+        let aligned_steps: Vec<_> = first.keys().copied().collect();
         if rows
             .iter()
             .skip(1)
@@ -428,14 +465,14 @@ impl Study {
         }
         let mut last_aggregate = None;
         for step in aligned_steps {
-            let values = rows
+            let values: Vec<_> = rows
                 .iter()
                 .map(|row| {
                     row.get(&step).map(|values| values.to_vec()).ok_or_else(|| {
                         Error::Conflict("fan alignment changed during aggregation".into())
                     })
                 })
-                .collect::<Result<Vec<_>>>()?;
+                .collect::<Result<_>>()?;
             let aggregate = seed_protocol::aggregate_columns(&values, self.protocol.aggregate())?;
             last_aggregate = Some(aggregate.clone());
             match ctx.report_fan_aggregate(step, &aggregate) {
@@ -534,11 +571,7 @@ impl Study {
         fan: &ReplicateFan,
         operation: OperationId,
     ) -> Result<()> {
-        let (scope, blob) = FAN_STATE.prepare_write(self.storage.as_ref(), self.id, trial, fan)?;
-        self.lifecycle()?.put_finalized_state_with_operation(
-            FinalizedStateRequest::new(trial, scope, blob),
-            operation,
-        )
+        self.store_finalized_state(trial, FAN_STATE, fan, operation)
     }
 }
 
@@ -592,6 +625,48 @@ enum LaneExit {
     Pruned,
     /// The objective failed or returned the wrong arity; the message says how.
     Failed(String),
+}
+
+/// The scheduler action at a synchronized fan boundary.
+enum SyncedSchedulerAction {
+    Continue,
+    Stop,
+    End,
+}
+
+/// Runs unfinished lanes in order until each yields or one ends the fan.
+fn run_synced_boundary(
+    objective: &dyn Objective,
+    ctx: &mut TrialCtx<'_>,
+    lanes: &mut [SyncLane],
+    boundary: Option<u64>,
+    expected: usize,
+) -> Option<LaneExit> {
+    let unfinished = lanes.iter_mut().filter(|lane| lane.values.is_none());
+    for lane in unfinished {
+        if let Some(exit) = lane.run_segment(objective, ctx, boundary, expected) {
+            return Some(exit);
+        }
+    }
+    None
+}
+
+/// Whether any replicate remains unfinished at a scheduler decision.
+fn has_unfinished_synced_lane(lanes: &[SyncLane]) -> bool {
+    lanes.iter().any(|lane| lane.values.is_none())
+}
+
+/// Resolves whether the fan continues, stops early, or has no lanes left.
+fn synced_scheduler_action(ctx: &TrialCtx<'_>, lanes: &[SyncLane]) -> SyncedSchedulerAction {
+    if ctx.is_pruned() || ctx.is_paused() {
+        if has_unfinished_synced_lane(lanes) {
+            SyncedSchedulerAction::Stop
+        } else {
+            SyncedSchedulerAction::End
+        }
+    } else {
+        SyncedSchedulerAction::Continue
+    }
 }
 
 impl SyncLane {

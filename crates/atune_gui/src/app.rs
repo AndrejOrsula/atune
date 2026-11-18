@@ -14,12 +14,13 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke};
 
 use crate::data::StudyData;
 use crate::derived::{Derived, History};
-use crate::geometry;
-use crate::geometry::{P, bands, importance};
+use crate::geometry::{self, P, bands, importance};
 use crate::selection::{Selection, ViewKind};
 use atune_core::id::TrialNumber;
 use atune_core::storage::{OutboxRecord, SnapshotConsistency};
 use atune_core::trial::FrozenTrial;
+use eframe::App;
+use egui::{CentralPanel, ComboBox, Painter, Panel, RichText, Ui};
 
 /// Resolved theme colours, pulled from the viewer's egui visuals each frame so
 /// the charts follow light/dark mode.
@@ -32,7 +33,7 @@ struct Palette {
 }
 
 impl Palette {
-    fn new(ui: &egui::Ui) -> Self {
+    fn new(ui: &Ui) -> Self {
         let visuals = ui.visuals();
         Self {
             fg: visuals.text_color(),
@@ -103,13 +104,13 @@ impl GuiApp {
     /// [`eframe::App::ui`] so it can be driven headless by
     /// [`egui::Context::run_ui`] in tests (no window, no GPU, no
     /// `eframe::Frame`).
-    pub(crate) fn render(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn render(&mut self, ui: &mut Ui) {
         let palette = Palette::new(ui);
-        egui::Panel::left("controls")
+        Panel::left("controls")
             .resizable(false)
             .default_size(214.0)
             .show(ui, |ui| self.sidebar(ui));
-        egui::CentralPanel::default().show(ui, |ui| {
+        CentralPanel::default().show(ui, |ui| {
             let rect = ui.available_rect_before_wrap();
             ui.allocate_rect(rect, Sense::hover());
             let painter = ui.painter_at(rect);
@@ -122,13 +123,13 @@ impl GuiApp {
 
     /// Fills the left control panel: study selector, view list and per-view
     /// controls.
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
+    fn sidebar(&mut self, ui: &mut Ui) {
         ui.add_space(6.0);
         ui.heading("atune");
         ui.label("study viewer");
         ui.separator();
 
-        egui::ComboBox::from_id_salt("study")
+        ComboBox::from_id_salt("study")
             .selected_text(self.active().name.clone())
             .width(190.0)
             .show_ui(ui, |ui| {
@@ -151,99 +152,51 @@ impl GuiApp {
     }
 
     /// The per-view control (a trial picker for bands, a parameter picker for
-    /// slices); nothing for the views that need no selection.
-    fn view_controls(&mut self, ui: &mut egui::Ui) {
+    /// slices and growth); nothing for the views that need no selection.
+    fn view_controls(&mut self, ui: &mut Ui) {
         match self.view {
-            ViewKind::Bands => {
-                let fanned = self.active_derived().fanned_trials(self.active()).to_vec();
-                if fanned.is_empty() {
-                    ui.label("no multi-seed trials");
-                    return;
-                }
-                if !fanned.contains(&self.band_trial) {
-                    self.band_trial = fanned[0];
-                }
-                ui.label("trial (multi-seed)");
-                egui::ComboBox::from_id_salt("band_trial")
-                    .selected_text(format!("trial {}", self.band_trial))
-                    .show_ui(ui, |ui| {
-                        for number in fanned {
-                            ui.selectable_value(
-                                &mut self.band_trial,
-                                number,
-                                format!("trial {number}"),
-                            );
-                        }
-                    });
-            }
+            ViewKind::Bands => self.band_trial_control(ui),
             ViewKind::Slice => {
-                let params = self
-                    .active_derived()
-                    .parameter_names(self.active())
-                    .to_vec();
-                if params.is_empty() {
-                    ui.label("no parameters");
-                    return;
-                }
-                if self.slice_param.is_empty() {
-                    self.slice_param.clone_from(&params[0]);
-                }
-                if !params.contains(&self.slice_param) {
-                    ui.label(format!(
-                        "parameter `{}` unavailable in this study",
-                        self.slice_param
-                    ));
-                }
-                ui.label("parameter");
-                egui::ComboBox::from_id_salt("slice_param")
-                    .selected_text(if params.contains(&self.slice_param) {
-                        self.slice_param.clone()
-                    } else {
-                        format!("unavailable: {}", self.slice_param)
-                    })
-                    .show_ui(ui, |ui| {
-                        for name in params {
-                            ui.selectable_value(&mut self.slice_param, name.clone(), name);
-                        }
-                    });
+                let params = self.active_parameter_names();
+                parameter_control(ui, params, &mut self.slice_param, "slice_param");
             }
             ViewKind::Growth => {
-                let params = self
-                    .active_derived()
-                    .parameter_names(self.active())
-                    .to_vec();
-                if params.is_empty() {
-                    ui.label("no parameters");
-                    return;
-                }
-                if self.growth_param.is_empty() {
-                    self.growth_param.clone_from(&params[0]);
-                }
-                if !params.contains(&self.growth_param) {
-                    ui.label(format!(
-                        "parameter `{}` unavailable in this study",
-                        self.growth_param
-                    ));
-                }
-                ui.label("parameter");
-                egui::ComboBox::from_id_salt("growth_param")
-                    .selected_text(if params.contains(&self.growth_param) {
-                        self.growth_param.clone()
-                    } else {
-                        format!("unavailable: {}", self.growth_param)
-                    })
-                    .show_ui(ui, |ui| {
-                        for name in params {
-                            ui.selectable_value(&mut self.growth_param, name.clone(), name);
-                        }
-                    });
+                let params = self.active_parameter_names();
+                parameter_control(ui, params, &mut self.growth_param, "growth_param");
             }
             _ => {}
         }
     }
 
+    /// The multi-seed trial picker of the bands view.
+    fn band_trial_control(&mut self, ui: &mut Ui) {
+        let fanned = self.active_derived().fanned_trials(self.active()).to_vec();
+        let Some(&first) = fanned.first() else {
+            ui.label("no multi-seed trials");
+            return;
+        };
+        if !fanned.contains(&self.band_trial) {
+            self.band_trial = first;
+        }
+        ui.label("trial (multi-seed)");
+        ComboBox::from_id_salt("band_trial")
+            .selected_text(format!("trial {}", self.band_trial))
+            .show_ui(ui, |ui| {
+                for number in fanned {
+                    ui.selectable_value(&mut self.band_trial, number, format!("trial {number}"));
+                }
+            });
+    }
+
+    /// The active study's parameter names, owned so a picker can mutate `self`.
+    fn active_parameter_names(&self) -> Vec<String> {
+        self.active_derived()
+            .parameter_names(self.active())
+            .to_vec()
+    }
+
     /// A short textual summary of the active study.
-    fn summary(&self, ui: &mut egui::Ui) {
+    fn summary(&self, ui: &mut Ui) {
         let data = self.active();
         ui.label(format!("objectives: {}", data.view.directions().len()));
         ui.label(format!("completed: {}", data.view.completed().count()));
@@ -256,14 +209,14 @@ impl GuiApp {
             ui.label(format!("best: {best:.4}"));
         }
         for line in summary_status_lines(data) {
-            ui.label(egui::RichText::new(line).small().weak());
+            ui.label(RichText::new(line).small().weak());
         }
         ui.add_space(4.0);
-        ui.label(egui::RichText::new(source_caption(data)).small().weak());
+        ui.label(RichText::new(source_caption(data)).small().weak());
     }
 
     /// Dispatches to the active view's drawing routine.
-    fn draw_view(&self, painter: &egui::Painter, plot: Rect, palette: &Palette) {
+    fn draw_view(&self, painter: &Painter, plot: Rect, palette: &Palette) {
         frame(painter, plot, palette);
         let data = self.active();
         let derived = self.active_derived();
@@ -280,7 +233,7 @@ impl GuiApp {
         }
     }
 
-    fn draw_bands(&self, painter: &egui::Painter, plot: Rect, palette: &Palette, data: &StudyData) {
+    fn draw_bands(&self, painter: &Painter, plot: Rect, palette: &Palette, data: &StudyData) {
         let Some(trial) = data.view.get(TrialNumber::new(self.band_trial)) else {
             note(painter, plot, palette, "select a multi-seed trial");
             return;
@@ -324,7 +277,7 @@ impl GuiApp {
 
     fn draw_slice(
         &self,
-        painter: &egui::Painter,
+        painter: &Painter,
         plot: Rect,
         palette: &Palette,
         data: &StudyData,
@@ -383,7 +336,7 @@ impl GuiApp {
     /// per-segment so the strip reads as the search box itself.
     fn draw_growth(
         &self,
-        painter: &egui::Painter,
+        painter: &Painter,
         plot: Rect,
         palette: &Palette,
         data: &StudyData,
@@ -444,7 +397,7 @@ impl GuiApp {
 
 /// Paints the optimization-history chart for `data` into `rect`, with the same
 /// axis insets, palette and geometry the viewer's history view uses.
-pub(crate) fn paint_history(ui: &egui::Ui, rect: Rect, data: &StudyData, derived: &Derived) {
+pub(crate) fn paint_history(ui: &Ui, rect: Rect, data: &StudyData, derived: &Derived) {
     let palette = Palette::new(ui);
     let painter = ui.painter_at(rect);
     let plot = chart_plot_rect(rect);
@@ -456,7 +409,7 @@ pub(crate) fn paint_history(ui: &egui::Ui, rect: Rect, data: &StudyData, derived
 
 /// Paints the two-objective Pareto chart for `data` into `rect`, with the same
 /// axis insets, palette and geometry the viewer's Pareto view uses.
-pub(crate) fn paint_pareto(ui: &egui::Ui, rect: Rect, data: &StudyData, derived: &Derived) {
+pub(crate) fn paint_pareto(ui: &Ui, rect: Rect, data: &StudyData, derived: &Derived) {
     let palette = Palette::new(ui);
     let painter = ui.painter_at(rect);
     let plot = chart_plot_rect(rect);
@@ -466,10 +419,38 @@ pub(crate) fn paint_pareto(ui: &egui::Ui, rect: Rect, data: &StudyData, derived:
     }
 }
 
-impl eframe::App for GuiApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl App for GuiApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.render(ui);
     }
+}
+
+/// A parameter picker that defaults an empty `selected` to the first name
+/// and labels a selection the active study does not have as unavailable.
+fn parameter_control(ui: &mut Ui, params: Vec<String>, selected: &mut String, id: &str) {
+    let Some(first) = params.first() else {
+        ui.label("no parameters");
+        return;
+    };
+    if selected.is_empty() {
+        selected.clone_from(first);
+    }
+    let available = params.contains(selected);
+    if !available {
+        ui.label(format!("parameter `{selected}` unavailable in this study"));
+    }
+    ui.label("parameter");
+    ComboBox::from_id_salt(id)
+        .selected_text(if available {
+            selected.clone()
+        } else {
+            format!("unavailable: {selected}")
+        })
+        .show_ui(ui, |ui| {
+            for name in params {
+                ui.selectable_value(selected, name.clone(), name);
+            }
+        });
 }
 
 // ------------------------------------------------------- per-view drawing ---
@@ -479,7 +460,7 @@ impl eframe::App for GuiApp {
 /// foreground colour, the `fix:`/`try:` continuation lines and the closing
 /// caption weak. Text only on purpose — this is `atune doctor` in a window,
 /// not a chart.
-fn draw_findings(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &StudyData) {
+fn draw_findings(painter: &Painter, plot: Rect, palette: &Palette, data: &StudyData) {
     if data.findings.is_empty() {
         note(painter, plot, palette, "no findings for this study");
         return;
@@ -513,7 +494,7 @@ fn draw_findings(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &
 }
 
 fn draw_history(
-    painter: &egui::Painter,
+    painter: &Painter,
     plot: Rect,
     palette: &Palette,
     data: &StudyData,
@@ -555,7 +536,7 @@ fn draw_history(
 }
 
 fn draw_parallel(
-    painter: &egui::Painter,
+    painter: &Painter,
     plot: Rect,
     palette: &Palette,
     data: &StudyData,
@@ -601,7 +582,7 @@ fn draw_parallel(
     }
 }
 
-fn draw_importance(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &StudyData) {
+fn draw_importance(painter: &Painter, plot: Rect, palette: &Palette, data: &StudyData) {
     let bars = importance::importance_bars(&data.importances);
     if bars.is_empty() {
         note(
@@ -647,7 +628,7 @@ fn draw_importance(painter: &egui::Painter, plot: Rect, palette: &Palette, data:
 }
 
 fn draw_pareto(
-    painter: &egui::Painter,
+    painter: &Painter,
     plot: Rect,
     palette: &Palette,
     data: &StudyData,
@@ -691,7 +672,7 @@ fn draw_pareto(
 }
 
 fn draw_lineage(
-    painter: &egui::Painter,
+    painter: &Painter,
     plot: Rect,
     palette: &Palette,
     data: &StudyData,
@@ -743,7 +724,7 @@ fn screen(plot: Rect, points: &[P]) -> Vec<Pos2> {
 }
 
 /// Draws the plot's left and bottom axes plus a faint border.
-fn frame(painter: &egui::Painter, plot: Rect, palette: &Palette) {
+fn frame(painter: &Painter, plot: Rect, palette: &Palette) {
     let stroke = Stroke::new(1.0, palette.fg);
     painter.line_segment([plot.left_bottom(), plot.right_bottom()], stroke);
     painter.line_segment([plot.left_top(), plot.left_bottom()], stroke);
@@ -751,7 +732,7 @@ fn frame(painter: &egui::Painter, plot: Rect, palette: &Palette) {
 
 /// Writes semantic axis titles and the `x`/`y` min-max values.
 fn axis_labels(
-    painter: &egui::Painter,
+    painter: &Painter,
     plot: Rect,
     palette: &Palette,
     x_title: &str,
@@ -790,13 +771,7 @@ fn axis_labels(
     axis_titles(painter, plot, palette, x_title, y_title);
 }
 
-fn axis_titles(
-    painter: &egui::Painter,
-    plot: Rect,
-    palette: &Palette,
-    x_title: &str,
-    y_title: &str,
-) {
+fn axis_titles(painter: &Painter, plot: Rect, palette: &Palette, x_title: &str, y_title: &str) {
     let (x_title_pos, y_title_pos) = axis_title_positions(plot);
     painter.text(
         x_title_pos,
@@ -832,7 +807,7 @@ fn axis_title_positions(plot: Rect) -> (Pos2, Pos2) {
 }
 
 /// Centres a short message in the plot area.
-fn note(painter: &egui::Painter, plot: Rect, palette: &Palette, text: &str) {
+fn note(painter: &Painter, plot: Rect, palette: &Palette, text: &str) {
     painter.text(
         plot.center(),
         Align2::CENTER_CENTER,
@@ -1178,13 +1153,12 @@ mod tests {
     #[cfg(all(feature = "system", not(target_arch = "wasm32")))]
     #[test]
     fn canonical_loaded_studies_render_constrained_views_headlessly() {
-        use crate::data::StudyData;
-        use crate::data::test_support::copy_fixture;
+        use crate::data::{StudyData, test_support};
         use crate::geometry::{history, importance, pareto};
         use atune_core::id::TrialNumber;
 
-        let single_fixture = copy_fixture("single.atj");
-        let multi_fixture = copy_fixture("multi.atj");
+        let single_fixture = test_support::copy_fixture("single.atj");
+        let multi_fixture = test_support::copy_fixture("multi.atj");
         let single = StudyData::load(single_fixture.spec()).expect("load canonical single");
         let multi = StudyData::load(multi_fixture.spec()).expect("load canonical multi");
         let findings_text = single
@@ -1254,6 +1228,103 @@ mod tests {
                     .iter()
                     .any(|clipped| painted_text(&clipped.shape, expected_text)),
                 "canonical study {study} view {view:?} must paint `{expected_text}`"
+            );
+        }
+    }
+
+    /// One headless frame of `app` at a desktop size, as a user first sees it.
+    fn render_frame(app: &mut GuiApp) -> FullOutput {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        run_headless(&Context::default(), input, app)
+    }
+
+    fn painted(output: &FullOutput, needle: &str) -> bool {
+        output
+            .shapes
+            .iter()
+            .any(|clipped| painted_text(&clipped.shape, needle))
+    }
+
+    /// The bands picker replaces a trial the study did not fan out with its
+    /// first fanned trial, and keeps one it did.
+    #[test]
+    fn the_bands_picker_keeps_a_fanned_trial_and_replaces_any_other() {
+        let studies = demo::demo_studies();
+        let (study, first, last) = studies
+            .iter()
+            .map(StudyData::fanned_trials)
+            .enumerate()
+            .find_map(|(study, fanned)| match fanned.as_slice() {
+                &[first, .., last] => Some((study, first, last)),
+                _ => None,
+            })
+            .expect("a demo study fans out at least two trials");
+        for (selected, shown) in [(u64::MAX, first), (last, last)] {
+            let mut app = GuiApp::new(studies.clone());
+            app.study = study;
+            app.view = ViewKind::Bands;
+            app.band_trial = selected;
+            let output = render_frame(&mut app);
+            assert_eq!(
+                app.band_trial, shown,
+                "band trial after selecting {selected}"
+            );
+            assert!(
+                painted(&output, "trial (multi-seed)"),
+                "the bands view shows its trial picker"
+            );
+        }
+    }
+
+    /// Both parameter pickers default an empty selection to the study's first
+    /// parameter, which is available, so no unavailable warning is shown.
+    #[test]
+    fn the_parameter_pickers_default_to_the_first_parameter() {
+        let studies = demo::demo_studies();
+        let first = studies[0]
+            .parameter_names()
+            .first()
+            .cloned()
+            .expect("the first demo study has parameters");
+        for view in [ViewKind::Slice, ViewKind::Growth] {
+            let mut app = GuiApp::new(studies.clone());
+            app.view = view;
+            let output = render_frame(&mut app);
+            let selected = match view {
+                ViewKind::Slice => &app.slice_param,
+                _ => &app.growth_param,
+            };
+            assert_eq!(selected, &first, "{view:?} defaults to the first parameter");
+            assert!(
+                !painted(&output, "unavailable in this study"),
+                "{view:?} warns about an available parameter"
+            );
+        }
+    }
+
+    /// Both parameter pickers keep a selection the study does not have and say
+    /// so in the sidebar, rather than silently switching.
+    #[test]
+    fn the_parameter_pickers_label_an_unavailable_selection() {
+        for view in [ViewKind::Slice, ViewKind::Growth] {
+            let mut app = GuiApp::new(demo::demo_studies());
+            app.view = view;
+            app.slice_param = String::from("missing");
+            app.growth_param = String::from("missing");
+            let output = render_frame(&mut app);
+            assert!(
+                painted(&output, "parameter `missing` unavailable in this study"),
+                "{view:?} labels the unavailable selection"
+            );
+            assert!(
+                painted(&output, "unavailable: missing"),
+                "{view:?} shows the unavailable selection in its picker"
             );
         }
     }

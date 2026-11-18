@@ -26,11 +26,11 @@ use atune::error::Error;
 use atune::id::StudyId;
 use atune::space::{Distribution, ParamValue};
 use atune::storage::{
-    ClaimRequest, ClaimTarget, Cursor, FailoverPolicy, ReservationOutcome, ReserveAndCreateRequest,
-    Scope, SqliteOptions, SqliteStorage, StateBlob, Storage,
+    ClaimRequest, ClaimTarget, Cursor, FailoverPolicy, ParamWrite, ReservationOutcome,
+    ReserveAndCreateRequest, Scope, SqliteOptions, SqliteStorage, StateBlob, Storage,
 };
 use atune::study::StudyConfig;
-use atune::trial::TrialState;
+use atune::trial::{Intermediate, TrialState};
 use atune_core::storage::StudyCreateOutcome;
 use atune_core::study::StudyLocator;
 use std::path::{Path, PathBuf};
@@ -50,8 +50,8 @@ use std::f64::consts;
 #[cfg(unix)]
 use std::fs::Permissions;
 use std::sync::Barrier;
-use std::time::SystemTime;
-use std::{env, fs, process, thread, time};
+use std::time::{Duration, Instant, SystemTime};
+use std::{env, fs, process, thread};
 use support::TempDir;
 
 // =========================================================================
@@ -92,7 +92,7 @@ fn conformance_root() -> &'static Path {
 /// a tidy-up must never be able to fail a test.
 fn sweep_stale_temp_dirs() {
     /// Older than this and no run can still be using it.
-    const STALE: time::Duration = time::Duration::from_mins(10);
+    const STALE: Duration = Duration::from_mins(10);
 
     let Ok(entries) = fs::read_dir(env::temp_dir()) else {
         return;
@@ -271,8 +271,10 @@ fn generic_lifecycle_failover_requeues_through_the_durable_outbox() {
         [] as [FailedOver; 0]
     );
     let failed = storage::fail_over_stale(&storage, study, 101, &policy).unwrap();
-    assert_eq!(failed.len(), 1);
-    let replacement = failed[0].replacement.expect("replacement is durable");
+    let [failed_over] = failed.as_slice() else {
+        panic!("expected exactly one failed-over trial");
+    };
+    let replacement = failed_over.replacement.expect("replacement is durable");
     assert_eq!(
         storage.get_trial(reservation.trial_id()).unwrap().state,
         TrialState::Failed
@@ -280,9 +282,11 @@ fn generic_lifecycle_failover_requeues_through_the_durable_outbox() {
     assert_eq!(storage.get_trial(replacement).unwrap().retries, 1);
 
     let records = lifecycle.list_outbox().unwrap();
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].key.epoch(), token.epoch());
-    assert_eq!(records[0].completed_effects.len(), 1);
+    let [record] = records.as_slice() else {
+        panic!("expected exactly one outbox record");
+    };
+    assert_eq!(record.key.epoch(), token.epoch());
+    assert_eq!(record.completed_effects.len(), 1);
 
     // The next sweep replays the effect key but creates no second trial.
     assert_eq!(
@@ -313,13 +317,13 @@ fn sqlite_catalog_worker_child() {
     let result = PathBuf::from(env::var("ATUNE_SQLITE_CATALOG_RESULT").unwrap());
 
     fs::write(&ready, b"ready").unwrap();
-    let deadline = time::Instant::now() + time::Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !start.exists() {
         assert!(
-            time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "parent did not release the catalog race"
         );
-        thread::sleep(time::Duration::from_millis(1));
+        thread::sleep(Duration::from_millis(1));
     }
 
     let storage =
@@ -363,13 +367,13 @@ fn independent_processes_create_exactly_one_catalog_study() {
         );
     }
 
-    let deadline = time::Instant::now() + time::Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !ready_paths.iter().all(|path| path.exists()) {
         assert!(
-            time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "not all catalog workers reached the barrier"
         );
-        thread::sleep(time::Duration::from_millis(1));
+        thread::sleep(Duration::from_millis(1));
     }
     fs::write(&start, b"go").unwrap();
 
@@ -377,10 +381,10 @@ fn independent_processes_create_exactly_one_catalog_study() {
         assert!(child.wait().unwrap().success());
     }
 
-    let outcomes = result_paths
+    let outcomes: Vec<_> = result_paths
         .iter()
         .map(|path| fs::read_to_string(path).unwrap())
-        .collect::<Vec<_>>();
+        .collect();
     let created = outcomes
         .iter()
         .filter(|outcome| outcome.starts_with("created:"))
@@ -403,9 +407,11 @@ fn independent_processes_create_exactly_one_catalog_study() {
         .study_catalog()
         .expect("SQLite exposes StudyCatalog");
     let listed = catalog.list_studies().unwrap();
-    assert_eq!(listed.len(), 1, "durable catalog: {listed:?}");
-    assert_eq!(listed[0].id, StudyId::new(1));
-    assert_eq!(listed[0].name(), "process-catalog");
+    let [study] = listed.as_slice() else {
+        panic!("durable catalog: {listed:?}");
+    };
+    assert_eq!(study.id, StudyId::new(1));
+    assert_eq!(study.name(), "process-catalog");
     assert_eq!(
         catalog.find_by_name("process-catalog").unwrap(),
         StudyLoadOutcome::Loaded(StudyId::new(1))
@@ -471,7 +477,7 @@ fn independent_processes_cannot_overshoot_the_sqlite_trial_budget() {
     drop(storage);
 
     let executable = env::current_exe().unwrap();
-    let mut children = (0..PROCESS_BUDGET_WORKERS)
+    let mut children: Vec<_> = (0..PROCESS_BUDGET_WORKERS)
         .map(|worker| {
             Command::new(&executable)
                 .args(["--exact", "sqlite_budget_worker_child", "--quiet"])
@@ -481,16 +487,16 @@ fn independent_processes_cannot_overshoot_the_sqlite_trial_budget() {
                 .spawn()
                 .unwrap()
         })
-        .collect::<Vec<_>>();
+        .collect();
     for child in &mut children {
         assert!(child.wait().unwrap().success());
     }
 
     let storage = SqliteStorage::try_new(&path).unwrap();
-    let (trials, _) = storage.sync(study, Cursor::BEGIN).unwrap();
-    assert_eq!(trials.len() as u64, PROCESS_BUDGET);
+    let page = storage.sync(study, Cursor::BEGIN).unwrap();
+    assert_eq!(page.deltas.len() as u64, PROCESS_BUDGET);
     assert_eq!(
-        trials
+        page.deltas
             .iter()
             .map(|delta| delta.trial.number.get())
             .collect::<Vec<_>>(),
@@ -577,10 +583,10 @@ fn separate_handles_on_one_file_number_trials_contiguously() {
 
     // A seventh handle reads the whole study back through `sync`.
     let reader = SqliteStorage::try_new(&path).unwrap();
-    let (deltas, _) = reader.sync(study, Cursor::BEGIN).unwrap();
-    assert_eq!(deltas.len(), HANDLES * PER_HANDLE as usize);
+    let page = reader.sync(study, Cursor::BEGIN).unwrap();
+    assert_eq!(page.deltas.len(), HANDLES * PER_HANDLE as usize);
     assert!(
-        deltas
+        page.deltas
             .iter()
             .all(|delta| delta.trial.state == TrialState::Complete)
     );
@@ -721,16 +727,19 @@ fn a_dropped_database_reopens_to_the_same_state() {
             .write_params(
                 trial.id,
                 &[
-                    (
-                        "lr".into(),
-                        Distribution::try_new_with_float(0.0, 1.0).unwrap(),
-                        ParamValue::F64(0.5),
-                    ),
-                    (
-                        "opt".into(),
-                        Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap(),
-                        ParamValue::Cat(1),
-                    ),
+                    ParamWrite {
+                        name: "lr".into(),
+                        distribution: Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+                        value: ParamValue::F64(0.5),
+                    },
+                    ParamWrite {
+                        name: "opt".into(),
+                        distribution: Distribution::try_new_with_categorical_labels([
+                            "adam", "sgd",
+                        ])
+                        .unwrap(),
+                        value: ParamValue::Cat(1),
+                    },
                 ],
             )
             .unwrap();
@@ -763,12 +772,24 @@ fn a_dropped_database_reopens_to_the_same_state() {
         frozen.distributions.get("lr"),
         Some(&Distribution::try_new_with_float(0.0, 1.0).unwrap())
     );
-    assert_eq!(frozen.intermediates, vec![(1, vec![0.9]), (2, vec![0.7])]);
+    assert_eq!(
+        frozen.intermediates,
+        vec![
+            Intermediate {
+                step: 1,
+                values: vec![0.9]
+            },
+            Intermediate {
+                step: 2,
+                values: vec![0.7]
+            }
+        ]
+    );
     assert_eq!(frozen.heartbeat_millis, Some(4_242));
     assert_eq!(frozen.values, Some(vec![0.42]));
     assert_eq!(frozen.objective_value(), Some(&[0.42][..]));
 
-    let blob = resumed.get_state(Scope::Sampler(study)).unwrap().unwrap();
+    let blob = resumed.get_state(&Scope::Sampler(study)).unwrap().unwrap();
     assert!(blob.is("tpe", 3));
 
     // Numbering continues where the file left off.
@@ -788,7 +809,7 @@ fn a_state_write_produces_no_delta() {
     let study = storage.create_study(StudyConfig::new("quiet")).unwrap();
     let trial = storage.create_trial(study, None).unwrap();
 
-    let (_, before) = storage.sync(study, Cursor::BEGIN).unwrap();
+    let before = storage.sync(study, Cursor::BEGIN).unwrap().cursor;
     for scope in [
         Scope::Study(study),
         Scope::Sampler(study),
@@ -800,9 +821,9 @@ fn a_state_write_produces_no_delta() {
             .put_state(scope, StateBlob::new("k", 1, serde_json::json!(1)))
             .unwrap();
     }
-    let (deltas, after) = storage.sync(study, before).unwrap();
-    assert!(deltas.is_empty(), "{deltas:?}");
-    assert_eq!(after, before);
+    let page = storage.sync(study, before).unwrap();
+    assert!(page.deltas.is_empty(), "{:?}", page.deltas);
+    assert_eq!(page.cursor, before);
 }
 
 /// A **lost** race is not a mutation: it must produce no delta and must not
@@ -823,7 +844,7 @@ fn a_lost_race_does_not_move_the_cursor() {
             .unwrap()
     );
 
-    let (_, before) = storage.sync(study, Cursor::BEGIN).unwrap();
+    let before = storage.sync(study, Cursor::BEGIN).unwrap().cursor;
     // Every shape of loss: a stale `from`, and a stale `from` whose requested
     // transition could never have been legal either.
     for (from, to) in [
@@ -836,9 +857,13 @@ fn a_lost_race_does_not_move_the_cursor() {
             "{from:?} -> {to:?} should have been a lost race"
         );
     }
-    let (deltas, after) = storage.sync(study, before).unwrap();
-    assert!(deltas.is_empty(), "a lost race produced {deltas:?}");
-    assert_eq!(after, before, "a lost race moved the cursor");
+    let page = storage.sync(study, before).unwrap();
+    assert!(
+        page.deltas.is_empty(),
+        "a lost race produced {:?}",
+        page.deltas
+    );
+    assert_eq!(page.cursor, before, "a lost race moved the cursor");
 }
 
 /// The worker stamp records who **claimed** the trial, not who touched it last:
@@ -933,11 +958,11 @@ fn floats_round_trip_bit_for_bit_through_the_file() {
         storage
             .write_params(
                 trial.id,
-                &[(
-                    "x".into(),
-                    Distribution::try_new_with_float(-1e308, 1e308).unwrap(),
-                    ParamValue::F64(-0.0),
-                )],
+                &[ParamWrite {
+                    name: "x".into(),
+                    distribution: Distribution::try_new_with_float(-1e308, 1e308).unwrap(),
+                    value: ParamValue::F64(-0.0),
+                }],
             )
             .unwrap();
         (study, trial.id)
@@ -946,7 +971,7 @@ fn floats_round_trip_bit_for_bit_through_the_file() {
     let reopened = SqliteStorage::try_new(&path).unwrap();
     let frozen = reopened.get_trial(trial).unwrap();
     for (index, expected) in values.iter().enumerate() {
-        let (step, got) = &frozen.intermediates[index];
+        let Intermediate { step, values: got } = &frozen.intermediates[index];
         assert_eq!(*step, index as u64);
         assert_eq!(
             got[0].to_bits(),
@@ -969,9 +994,9 @@ fn floats_round_trip_bit_for_bit_through_the_file() {
     );
 
     // …and through `sync`, which assembles the snapshot by a different query.
-    let (deltas, _) = reopened.sync(study, Cursor::BEGIN).unwrap();
-    assert_eq!(deltas[0].trial.intermediates.len(), values.len());
-    assert!(deltas[0].trial.values.as_ref().unwrap()[0].is_nan());
+    let page = reopened.sync(study, Cursor::BEGIN).unwrap();
+    assert_eq!(page.deltas[0].trial.intermediates.len(), values.len());
+    assert!(page.deltas[0].trial.values.as_ref().unwrap()[0].is_nan());
 }
 
 // =========================================================================
@@ -1195,13 +1220,13 @@ fn a_study_is_queryable_as_ordinary_sql() {
             .write_params(
                 trial.id,
                 &[
-                    (
-                        "lr".into(),
+                    param_write(
+                        "lr",
                         Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
                         ParamValue::F64(0.001 * (index as f64 + 1.0)),
                     ),
-                    (
-                        "opt".into(),
+                    param_write(
+                        "opt",
                         Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap(),
                         ParamValue::Cat(u32::from(index % 2 == 0)),
                     ),
@@ -1317,21 +1342,24 @@ fn build_documented_study(path: &Path) -> Vec<i64> {
             .write_params(
                 trial.id,
                 &[
-                    (
-                        "lr".into(),
-                        Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
-                        ParamValue::F64(0.01),
-                    ),
-                    (
-                        "layers".into(),
-                        Distribution::try_new_with_int(1, 8).unwrap(),
-                        ParamValue::I64(4),
-                    ),
-                    (
-                        "opt".into(),
-                        Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap(),
-                        ParamValue::Cat(0),
-                    ),
+                    ParamWrite {
+                        name: "lr".into(),
+                        distribution: Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
+                        value: ParamValue::F64(0.01),
+                    },
+                    ParamWrite {
+                        name: "layers".into(),
+                        distribution: Distribution::try_new_with_int(1, 8).unwrap(),
+                        value: ParamValue::I64(4),
+                    },
+                    ParamWrite {
+                        name: "opt".into(),
+                        distribution: Distribution::try_new_with_categorical_labels([
+                            "adam", "sgd",
+                        ])
+                        .unwrap(),
+                        value: ParamValue::Cat(0),
+                    },
                 ],
             )
             .unwrap();
@@ -1496,8 +1524,11 @@ fn a_read_only_study_file_can_still_be_read() {
     assert_eq!(reader.study_config(study).unwrap().name(), "archived");
     let frozen = reader.get_trial(trial).unwrap();
     assert_eq!(frozen.values, Some(vec![0.25]));
-    assert_eq!(frozen.intermediates, vec![(1, vec![0.5])]);
-    assert_eq!(reader.sync(study, Cursor::BEGIN).unwrap().0.len(), 1);
+    assert_eq!(
+        frozen.intermediates,
+        vec![Intermediate::from((1, vec![0.5]))]
+    );
+    assert_eq!(reader.sync(study, Cursor::BEGIN).unwrap().deltas.len(), 1);
 
     // 2. …and a mutation through it is a clean typed error, not a panic and not
     //    a raw SQLite message.
@@ -1633,7 +1664,7 @@ fn an_unconvertible_read_only_file_fails_at_once_and_says_why() {
     }
     let previous = set_mode(&path, 0o444);
 
-    let start = time::Instant::now();
+    let start = Instant::now();
     let outcome = SqliteStorage::try_new_with_options(
         &path,
         // A budget long enough that spinning it out would be unmistakable.
@@ -1651,7 +1682,16 @@ fn an_unconvertible_read_only_file_fails_at_once_and_says_why() {
         "the failure must point at the door that works: {err}"
     );
     assert!(
-        elapsed < time::Duration::from_secs(5),
+        elapsed < Duration::from_secs(5),
         "a read-only fault must be terminal, not retried for the whole budget ({elapsed:?})"
     );
+}
+
+/// One [`ParamWrite`] for a `write_params` batch.
+fn param_write(name: &str, distribution: Distribution, value: ParamValue) -> ParamWrite {
+    ParamWrite {
+        name: name.into(),
+        distribution,
+        value,
+    }
 }

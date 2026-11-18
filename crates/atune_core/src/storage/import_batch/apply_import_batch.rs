@@ -31,14 +31,14 @@ pub fn apply_import_batch(storage: &dyn Storage, batch: &ImportBatch) -> Result<
     })?;
 
     let study_ids = create_studies(storage, batch)?;
-    let outcomes = batch
+    let outcomes: Vec<_> = batch
         .trials
         .iter()
         .enumerate()
         .map(|(index, trial)| {
             reconstruct_trial(lifecycle, *study_of(&study_ids, index, trial)?, trial)
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<_>>()?;
 
     Ok(ImportBatchResult {
         study_ids,

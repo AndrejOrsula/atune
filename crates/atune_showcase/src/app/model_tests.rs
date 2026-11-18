@@ -4,12 +4,13 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use super::{Pace, Session};
-use crate::belief::{self, ModelMap};
+use crate::belief::{self, Belief, ModelMap, Prediction};
 use crate::controller::{Controller, RunConfig, SamplerChoice, SchedulerChoice};
 use crate::heatmap::Field;
 use crate::model_job::{self, ModelKey, ModelReply, ModelRequest, ModelService};
 use crate::problem::Problem;
 use core::mem;
+use egui::RawInput;
 
 #[derive(Debug, Default)]
 struct FakeState {
@@ -181,7 +182,7 @@ fn hover_coalesces_to_latest_pointer_and_requires_exact_key_and_unit() {
     fake.borrow_mut().replies.push(ModelReply::Hover {
         key,
         unit: first,
-        prediction: Some(belief::Prediction {
+        prediction: Some(Prediction {
             mean: 1.0,
             deviation: 2.0,
         }),
@@ -198,7 +199,7 @@ fn hover_coalesces_to_latest_pointer_and_requires_exact_key_and_unit() {
     fake.borrow_mut().replies.push(ModelReply::Hover {
         key,
         unit: latest,
-        prediction: Some(belief::Prediction {
+        prediction: Some(Prediction {
             mean: 3.0,
             deviation: 4.0,
         }),
@@ -206,7 +207,7 @@ fn hover_coalesces_to_latest_pointer_and_requires_exact_key_and_unit() {
     session.refresh_model(&ctx, &|| 0.0);
     assert_eq!(
         session.model_prediction(latest),
-        Some(belief::Prediction {
+        Some(Prediction {
             mean: 3.0,
             deviation: 4.0,
         })
@@ -248,9 +249,7 @@ fn worker_poll_and_send_failures_resume_the_inline_path() {
 #[test]
 fn pure_job_refuses_missing_or_mismatched_pairs() {
     assert!(model_job::fit(ModelMap::Mean, 64, &[], &[]).is_none());
-    assert!(
-        belief::Belief::new_with_training_data(&vec![vec![0.0, 0.0]; 3], &[1.0, 2.0]).is_none()
-    );
+    assert!(Belief::new_with_training_data(&vec![vec![0.0, 0.0]; 3], &[1.0, 2.0]).is_none());
     assert!(model_job::fit(ModelMap::Mean, 0, &[], &[]).is_none());
 }
 
@@ -261,7 +260,7 @@ fn worker_failure_is_observed_while_the_map_is_off() {
     let fake = attach(&mut session);
     session.view.map = ModelMap::Off;
     fake.borrow_mut().failed = true;
-    crate::run_headless(&ctx, egui::RawInput::default(), |ui| {
+    crate::run_headless(&ctx, RawInput::default(), |ui| {
         session.show(ui);
     });
     assert_eq!(session.model_source(), "inline");

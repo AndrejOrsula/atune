@@ -74,7 +74,7 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
         check_resumed_protocol_flags(args, stored)?;
         let space = cfg.space().cloned().ok_or_else(|| {
             CliError::usage(
-                "the stored study has no declared search space; it cannot be resumed with `atune run`",
+                "the stored study has no declared search space; it cannot be resumed with `atune run`".to_owned(),
             )
         })?;
         if let Some(declared) = &supplied_schema
@@ -88,7 +88,7 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
         (None, space, stored)
     } else {
         let schema = supplied_schema.ok_or_else(|| {
-            CliError::usage("no parameters to tune: pass at least one --param name=spec")
+            CliError::usage("no parameters to tune: pass at least one --param name=spec".to_owned())
         })?;
         let protocol = build_protocol(args)?;
         let cfg = StudyConfig::new(common::study_name(&args.study, args.name.as_deref()))
@@ -128,7 +128,7 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
             }
         },
         None => builder.load(existing_id.ok_or_else(|| {
-            CliError::usage("the study disappeared while preparing its resume")
+            CliError::usage("the study disappeared while preparing its resume".to_owned())
         })?)?,
     };
 
@@ -415,7 +415,7 @@ fn build_executor(
 fn build_template(command: &[String]) -> CliResult<CommandTemplate> {
     let (program, args) = command
         .split_first()
-        .ok_or_else(|| CliError::usage("no program to run after `--`"))?;
+        .ok_or_else(|| CliError::usage("no program to run after `--`".to_owned()))?;
     Ok(CommandTemplate::try_new(program, args)?)
 }
 

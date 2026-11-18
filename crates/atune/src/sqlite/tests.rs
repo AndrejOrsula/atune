@@ -13,6 +13,7 @@
 
 use super::encode::{TAG_NAN, TAG_NEG_ZERO};
 use super::schema::SCHEMA_VERSION;
+use super::snapshot::SnapshotStatement;
 use super::{MAX_BUSY_TIMEOUT_MILLIS, SqliteOptions, SqliteStorage, encode};
 use crate::checkpoint;
 #[cfg(feature = "importance")]
@@ -32,7 +33,7 @@ use atune_core::space::{
     Distribution, Open, ParamSpec, ParamValue, Scale, SpacePolicy, SpaceSchema,
 };
 use atune_core::storage::finalization::{
-    FinalizationAcquireRequest, FinalizationObservation, FinalizationToken,
+    FinalizationAcquireRequest, FinalizationHold, FinalizationObservation, FinalizationToken,
 };
 use atune_core::storage::{
     AtomicImportStorage, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FencedMutation,
@@ -45,21 +46,22 @@ use atune_core::storage::{
 };
 use atune_core::study::{Direction, StudyBuilder, StudyConfig, StudyReader};
 use atune_core::telemetry::{Metric, Outcome};
-use atune_core::trial::{TrialDelta, TrialState, TrialTemplate};
+use atune_core::trial::{Intermediate, TrialDelta, TrialState, TrialTemplate};
 use atune_core::{OperationId, error, pareto, seed_protocol, storage, telemetry};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension};
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::fmt::Debug;
 #[cfg(feature = "optuna-compat")]
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier, Mutex};
-use std::{fmt, fs, thread};
+use std::{fs, thread};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Record};
-use tracing::{span, subscriber};
+use tracing::{Metadata, Subscriber, span, subscriber};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct SnapshotMetric {
@@ -70,7 +72,7 @@ struct SnapshotMetric {
 }
 
 impl Visit for SnapshotMetric {
-    fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
+    fn record_debug(&mut self, _field: &Field, _value: &dyn Debug) {}
 
     fn record_str(&mut self, field: &Field, value: &str) {
         match field.name() {
@@ -92,8 +94,8 @@ impl Visit for SnapshotMetric {
 #[derive(Debug, Clone)]
 struct SnapshotMetricCapture(Arc<Mutex<Vec<SnapshotMetric>>>);
 
-impl tracing::Subscriber for SnapshotMetricCapture {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+impl Subscriber for SnapshotMetricCapture {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         metadata.target() == telemetry::METRICS_TARGET
     }
 
@@ -738,10 +740,19 @@ fn a_long_curve_keeps_dense_ordinals_and_overwrites_repeats() {
     let points = usize::from(POINTS);
     let frozen = storage.get_trial(trial).unwrap();
     assert_eq!(frozen.intermediates.len(), points, "a repeat grew");
-    assert_eq!(frozen.intermediates[0], (u64::from(POINTS), vec![-1.0]));
+    assert_eq!(
+        frozen.intermediates[0],
+        Intermediate {
+            step: u64::from(POINTS),
+            values: vec![-1.0],
+        }
+    );
     assert_eq!(
         frozen.intermediates[points - 1],
-        (1, vec![-2.0]),
+        Intermediate {
+            step: 1,
+            values: vec![-2.0],
+        },
         "an overwrite must not move a report"
     );
 
@@ -2199,7 +2210,7 @@ fn lifecycle_metadata_and_ownership_survive_reopen() {
         ))
         .unwrap();
     assert_eq!(reopened.get_trial(trial).unwrap().values, Some(vec![0.75]));
-    assert_eq!(reopened.sync(study, Cursor::BEGIN).unwrap().0.len(), 1);
+    assert_eq!(reopened.sync(study, Cursor::BEGIN).unwrap().deltas.len(), 1);
 
     let metadata: (Option<i64>, i64, i64) = {
         let conn = reopened.lock().unwrap();
@@ -2398,10 +2409,7 @@ fn lifecycle_constraints_persist_arity_and_blob_across_reopen() {
                 },
             ))
             .unwrap();
-        assert_eq!(
-            storage.get_state(scope.clone()).unwrap(),
-            Some(blob.clone())
-        );
+        assert_eq!(storage.get_state(&scope).unwrap(), Some(blob.clone()));
         let arity: i64 = storage
             .lock()
             .unwrap()
@@ -2433,15 +2441,12 @@ fn lifecycle_constraints_persist_arity_and_blob_across_reopen() {
                 )),
             Err(Error::Conflict(_))
         ));
-        assert_eq!(
-            storage.get_state(scope.clone()).unwrap(),
-            Some(blob.clone())
-        );
+        assert_eq!(storage.get_state(&scope).unwrap(), Some(blob.clone()));
         (study, trial, scope, blob)
     };
 
     let reopened = SqliteStorage::try_new(&path).unwrap();
-    let stored = reopened.get_state(scope).unwrap().unwrap();
+    let stored = reopened.get_state(&scope).unwrap().unwrap();
     assert_eq!(stored, blob);
     assert_eq!(
         stored.decode::<TrialConstraints>().unwrap().values,
@@ -2726,12 +2731,12 @@ fn read_snapshot_is_atomic_hydrated_and_study_scoped() {
     assert_eq!(hydrated.replicates, fan.tune);
     assert_eq!(reader.trial_fan(trial.id).unwrap(), Some(fan));
     assert_eq!(reader.policy_for("lr").unwrap(), Some(policy_open));
-    assert_eq!(reader.pending_finalizations().len(), 1);
-    assert_eq!(reader.pending_finalizations()[0].key, primary_outbox);
-    assert_eq!(
-        reader.pending_finalizations()[0].phase,
-        OutboxPhase::Initial
-    );
+    let pending_finalizations = reader.pending_finalizations();
+    let [pending_finalization] = pending_finalizations else {
+        panic!("expected exactly one pending finalization");
+    };
+    assert_eq!(pending_finalization.key, primary_outbox);
+    assert_eq!(pending_finalization.phase, OutboxPhase::Initial);
 }
 
 #[test]
@@ -2764,11 +2769,11 @@ fn sqlite_snapshot_batches_state_and_outbox_reads() {
     assert_eq!(
         probe.statements,
         [
-            super::snapshot::SnapshotStatement::StateBatch {
+            SnapshotStatement::StateBatch {
                 scope_count: scopes.len(),
                 bind_count: scopes.len() * 3,
             },
-            super::snapshot::SnapshotStatement::OutboxPayload,
+            SnapshotStatement::OutboxPayload,
         ]
     );
 }
@@ -2795,11 +2800,11 @@ fn sqlite_snapshot_chunks_large_state_requests() {
     assert_eq!(
         probe.statements,
         [
-            super::snapshot::SnapshotStatement::StateBatch {
+            SnapshotStatement::StateBatch {
                 scope_count: super::snapshot::SNAPSHOT_STATE_SCOPES_PER_QUERY,
                 bind_count: super::snapshot::SNAPSHOT_STATE_SCOPES_PER_QUERY * 3,
             },
-            super::snapshot::SnapshotStatement::StateBatch {
+            SnapshotStatement::StateBatch {
                 scope_count: 1,
                 bind_count: 3,
             },
@@ -2964,9 +2969,10 @@ fn reader_refresh_observes_state_only_writes_without_advancing_cursor() {
         )
         .unwrap();
 
-    let (deltas, after_state_writes) = storage.sync(study_id, cursor).unwrap();
-    assert_eq!(deltas, [] as [TrialDelta; 0]);
-    assert_eq!(after_state_writes, cursor);
+    let page = storage.sync(study_id, cursor).unwrap();
+    assert_eq!(page.deltas, [] as [TrialDelta; 0]);
+    assert_eq!(page.cursor, cursor);
+    assert!(!page.more);
 
     reader.refresh().unwrap();
     let refreshed = reader
@@ -3007,13 +3013,13 @@ fn read_only_reader_does_not_mutate_and_coexists_with_live_writer() {
             .unwrap()
     );
 
-    let before = writer.sync(study, Cursor::BEGIN).unwrap().1;
+    let before = writer.sync(study, Cursor::BEGIN).unwrap().cursor;
     let read_only = Arc::new(SqliteStorage::try_new_read_only(&path).unwrap());
     let read_only_storage: Arc<dyn Storage> = Arc::<SqliteStorage>::clone(&read_only);
     let mut reader = StudyReader::try_new(read_only_storage, study).unwrap();
     assert_eq!(reader.consistency(), SnapshotConsistency::Atomic);
     assert_eq!(reader.view().len(), 1);
-    assert_eq!(writer.sync(study, Cursor::BEGIN).unwrap().1, before);
+    assert_eq!(writer.sync(study, Cursor::BEGIN).unwrap().cursor, before);
 
     let _ = read_only.create_trial(study, None).unwrap_err();
 
@@ -3023,7 +3029,7 @@ fn read_only_reader_does_not_mutate_and_coexists_with_live_writer() {
             StateBlob::new("observer-test", 1, serde_json::json!({"write": true})),
         )
         .unwrap_err();
-    assert_eq!(writer.sync(study, Cursor::BEGIN).unwrap().1, before);
+    assert_eq!(writer.sync(study, Cursor::BEGIN).unwrap().cursor, before);
 
     let second = writer.create_trial(study, None).unwrap();
     assert!(
@@ -3113,20 +3119,20 @@ fn sqlite_reader_refreshes_pending_outbox_without_mutating_database() {
 
     let read_only = Arc::new(SqliteStorage::try_new_read_only(&path).unwrap());
     let mut reader = StudyReader::try_new(read_only, study).unwrap();
-    assert_eq!(reader.pending_finalizations().len(), 1);
-    assert_eq!(reader.pending_finalizations()[0].key, key);
-    assert_eq!(
-        reader.pending_finalizations()[0].phase,
-        OutboxPhase::Initial
-    );
+    let pending_finalizations = reader.pending_finalizations();
+    let [pending_finalization] = pending_finalizations else {
+        panic!("expected exactly one pending finalization");
+    };
+    assert_eq!(pending_finalization.key, key);
+    assert_eq!(pending_finalization.phase, OutboxPhase::Initial);
 
     reader.refresh().unwrap();
-    assert_eq!(reader.pending_finalizations().len(), 1);
-    assert_eq!(reader.pending_finalizations()[0].key, key);
-    assert_eq!(
-        reader.pending_finalizations()[0].phase,
-        OutboxPhase::Initial
-    );
+    let pending_finalizations = reader.pending_finalizations();
+    let [pending_finalization] = pending_finalizations else {
+        panic!("expected exactly one pending finalization");
+    };
+    assert_eq!(pending_finalization.key, key);
+    assert_eq!(pending_finalization.phase, OutboxPhase::Initial);
     assert_eq!(sqlite_table_dump(&writer), before);
     assert_eq!(
         writer
@@ -3435,7 +3441,13 @@ fn sqlite_atomic_import_rolls_back_a_late_failure() {
     assert_eq!(imported.study, StudyId::new(2));
     assert_eq!(imported.state, TrialState::Complete);
     assert_eq!(imported.values, Some(vec![0.5]));
-    assert_eq!(imported.intermediates, vec![(2, vec![0.75])]);
+    assert_eq!(
+        imported.intermediates,
+        vec![Intermediate {
+            step: 2,
+            values: vec![0.75],
+        }]
+    );
     assert_eq!(imported.user_attrs["note"], serde_json::json!("kept"));
 }
 
@@ -3449,11 +3461,11 @@ fn sqlite_finalization_claim_fences_legacy_and_stale_writes() {
 
     assert_eq!(
         lifecycle.observe_finalization(study).unwrap(),
-        FinalizationObservation::new(study, 0, 0, false)
+        FinalizationObservation::new(study, 0, 0, FinalizationHold::Vacant)
     );
     assert!(
         storage
-            .get_state(finalization::finalization_scope(study))
+            .get_state(&finalization::finalization_scope(study))
             .unwrap()
             .is_none()
     );
@@ -3673,12 +3685,22 @@ fn sqlite_finalization_claim_survives_reopen_and_takeover() {
     ));
     assert_eq!(
         lifecycle.observe_finalization(study).unwrap(),
-        FinalizationObservation::new(study, takeover.fence(), observed.heartbeat_seq(), true)
+        FinalizationObservation::new(
+            study,
+            takeover.fence(),
+            observed.heartbeat_seq(),
+            FinalizationHold::Held
+        )
     );
     lifecycle.release_finalization(takeover).unwrap();
     assert_eq!(
         lifecycle.observe_finalization(study).unwrap(),
-        FinalizationObservation::new(study, takeover.fence(), observed.heartbeat_seq(), false)
+        FinalizationObservation::new(
+            study,
+            takeover.fence(),
+            observed.heartbeat_seq(),
+            FinalizationHold::Vacant
+        )
     );
     assert!(matches!(
         reopened.put_state(
@@ -3706,7 +3728,11 @@ fn sqlite_study_reader_excludes_malformed_objectives_from_importance() {
         storage
             .write_params(
                 trial.id,
-                &[("x".to_owned(), distribution.clone(), ParamValue::F64(x))],
+                &[ParamWrite {
+                    name: "x".to_owned(),
+                    distribution: distribution.clone(),
+                    value: ParamValue::F64(x),
+                }],
             )
             .unwrap();
         assert!(
@@ -3730,15 +3756,21 @@ fn sqlite_study_reader_excludes_malformed_objectives_from_importance() {
     let reader_storage: Arc<dyn Storage> = Arc::<SqliteStorage>::clone(&storage);
     let mut reader = StudyReader::try_new(reader_storage, study).unwrap();
     let before = importance::param_importances_snapshot(reader.snapshot(), 0).unwrap();
-    assert_eq!(before.len(), 1);
-    assert_eq!(before[0].0, "x");
+    let [first] = before.as_slice() else {
+        panic!("expected exactly one importance");
+    };
+    assert_eq!(first.name, "x");
 
     let nan = add_complete(6.0, f64::NAN);
     let wrong_arity = storage.create_trial(study, None).unwrap();
     storage
         .write_params(
             wrong_arity.id,
-            &[("x".to_owned(), distribution.clone(), ParamValue::F64(7.0))],
+            &[ParamWrite {
+                name: "x".to_owned(),
+                distribution: distribution.clone(),
+                value: ParamValue::F64(7.0),
+            }],
         )
         .unwrap();
     assert!(
@@ -3866,17 +3898,17 @@ fn write_pruned_terminal(
     study: StudyId,
     values: Option<Vec<f64>>,
     owned: bool,
-    intermediates: &[(u64, Vec<f64>)],
+    intermediates: &[Intermediate],
 ) -> TrialId {
     let token = sqlite_claim(storage, sqlite_reservation(storage, study, 100));
     let lifecycle = storage.trial_lifecycle().unwrap();
-    for (step, values) in intermediates {
+    for report in intermediates {
         lifecycle
             .fenced_mutate(FencedMutationRequest::new(
                 token,
                 FencedMutation::Report {
-                    step: *step,
-                    values: values.clone(),
+                    step: report.step,
+                    values: report.values.clone(),
                 },
             ))
             .unwrap();
@@ -3909,7 +3941,10 @@ fn assert_pruned_terminal_reopens(values: Option<&[f64]>) {
         for has_intermediates in [false, true] {
             let (_dir, path) = lifecycle_temp_path("pruned-values");
             let intermediates = if has_intermediates {
-                vec![(2, vec![0.55, 4.0])]
+                vec![Intermediate {
+                    step: 2,
+                    values: vec![0.55, 4.0],
+                }]
             } else {
                 vec![]
             };
@@ -3999,7 +4034,10 @@ fn optuna_pruned_vectors_survive_sqlite_reopen_with_and_without_intermediates() 
                 assert_eq!(
                     trial.intermediates,
                     if has_intermediates {
-                        vec![(2, vec![0.55])]
+                        vec![Intermediate {
+                            step: 2,
+                            values: vec![0.55],
+                        }]
                     } else {
                         vec![]
                     }
@@ -4091,4 +4129,34 @@ fn v7_version_gate_refuses_a_v8_database_without_writing() {
         if message.contains("version 8") && message.contains("version 7")));
     drop(conn);
     assert_eq!(sqlite_table_dump(&storage), before);
+}
+
+#[test]
+fn poisoned_sqlite_locks_report_storage_error_with_resource_name() {
+    /// Poisons `mutex` by panicking on a joined thread while holding it.
+    fn poison<T: Send>(mutex: &Mutex<T>) {
+        thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = mutex.lock().unwrap();
+                    panic!("poison test lock");
+                })
+                .join()
+                .unwrap_err();
+        });
+    }
+
+    let conn_poisoned = SqliteStorage::try_new_in_memory().unwrap();
+    poison(&conn_poisoned.conn);
+    assert!(matches!(
+        conn_poisoned.lock().unwrap_err(),
+        Error::Storage(message) if message == "sqlite :memory:: connection lock poisoned"
+    ));
+
+    let op_poisoned = SqliteStorage::try_new_in_memory().unwrap();
+    poison(&op_poisoned.operation_gate);
+    assert!(matches!(
+        op_poisoned.operation_lock().unwrap_err(),
+        Error::Storage(message) if message == "sqlite :memory:: operation lock poisoned"
+    ));
 }

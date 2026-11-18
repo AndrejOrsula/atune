@@ -2,7 +2,7 @@
 
 use super::super::TvGp;
 use super::controller::TrainingRow;
-use crate::gp::{self, linalg};
+use crate::gp::{self, Posterior, linalg};
 
 #[derive(Debug)]
 pub(super) struct ProposalModel {
@@ -61,7 +61,7 @@ impl ProposalModel {
         for point in pending {
             let mut theta = point.clone();
             theta.push(query_context);
-            targets.push(gp.posterior_standardized(query_time, &theta).0);
+            targets.push(gp.posterior_standardized(query_time, &theta).mean);
             inputs.push(theta);
             times.push(query_time);
         }
@@ -85,7 +85,7 @@ impl ProposalModel {
     pub(super) fn acquisition(&self, theta: &[f64]) -> f64 {
         let mut input = theta.to_vec();
         input.push(self.context);
-        let (mean, variance) = self.gp.posterior_standardized(self.time, &input);
+        let Posterior { mean, variance } = self.gp.posterior_standardized(self.time, &input);
         -mean + 3.0 * (variance + self.gp.noise_variance()).sqrt()
     }
 }

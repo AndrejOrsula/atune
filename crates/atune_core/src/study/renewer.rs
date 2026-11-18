@@ -38,6 +38,7 @@
 //! ordinary [`Renewal::Failed`] attempt under the loss rule.
 
 use core::fmt;
+use core::fmt::Formatter;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
@@ -167,7 +168,7 @@ pub(crate) struct Renewer {
 }
 
 impl fmt::Debug for Renewer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Renewer")
             .field("lost", &self.is_lost())
             .field("running", &self.is_running())

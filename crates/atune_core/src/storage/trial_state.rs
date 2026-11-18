@@ -64,7 +64,7 @@ impl TrialStateSpec {
         T: Serialize + DeserializeOwned,
     {
         let scope = self.scope(study, trial);
-        if let Some(existing) = storage.get_state(scope.clone())? {
+        if let Some(existing) = storage.get_state(&scope)? {
             self.decode::<T>(&existing)?;
         }
         Ok((scope, self.encode(value)?))
@@ -102,13 +102,13 @@ impl TrialStateSpec {
     where
         T: DeserializeOwned,
     {
-        if let Some(blob) = storage.get_state(self.scope(study, trial))? {
+        if let Some(blob) = storage.get_state(&self.scope(study, trial))? {
             return self.decode(&blob).map(Some);
         }
         if !self.legacy_shared_scope {
             return Ok(None);
         }
-        let Some(blob) = storage.get_state(Scope::Trial(trial))? else {
+        let Some(blob) = storage.get_state(&Scope::Trial(trial))? else {
             return Ok(None);
         };
         if blob.kind == self.kind {
@@ -181,7 +181,7 @@ mod tests {
             FAN.prepare_write(&storage, study, trial, &vec![1_u64]),
             Err(Error::Incompatible { .. })
         ));
-        assert_eq!(storage.get_state(scope).unwrap(), Some(existing));
+        assert_eq!(storage.get_state(&scope).unwrap(), Some(existing));
     }
 
     #[test]
@@ -193,7 +193,7 @@ mod tests {
         let malformed = StateBlob::new(FAN.kind, FAN.version, serde_json::json!("not-a-fan"));
 
         storage.put_state(scope.clone(), malformed.clone()).unwrap();
-        assert_eq!(storage.get_state(scope).unwrap(), Some(malformed));
+        assert_eq!(storage.get_state(&scope).unwrap(), Some(malformed));
         assert!(matches!(
             FAN.read::<Vec<u64>>(&storage, study, trial),
             Err(Error::Storage(_))

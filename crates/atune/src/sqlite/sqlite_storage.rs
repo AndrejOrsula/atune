@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{connection, encode, schema};
-use std::time;
+use std::time::Duration;
 
 /// How long a worker waits for `SQLite`'s write lock before giving up.
 pub const DEFAULT_BUSY_TIMEOUT_MILLIS: u64 = 5_000;
@@ -92,8 +92,8 @@ impl SqliteOptions {
     /// Clamped to [`MAX_BUSY_TIMEOUT_MILLIS`]: `rusqlite`'s
     /// `Connection::busy_timeout` converts to `i32` with an `expect`, so an
     /// unclamped value would abort the caller's thread from a library path.
-    fn busy_timeout(&self) -> time::Duration {
-        time::Duration::from_millis(self.busy_timeout_millis.min(MAX_BUSY_TIMEOUT_MILLIS))
+    fn busy_timeout(&self) -> Duration {
+        Duration::from_millis(self.busy_timeout_millis.min(MAX_BUSY_TIMEOUT_MILLIS))
     }
 }
 
@@ -391,30 +391,29 @@ impl SqliteStorage {
         })
     }
 
+    /// Formats a storage error for a poisoned internal mutex.
+    fn poisoned_lock_error(&self, resource: &str) -> Error {
+        Error::Storage(format!(
+            "sqlite {}: {resource} lock poisoned",
+            self.path
+                .as_deref()
+                .unwrap_or_else(|| Path::new(":memory:"))
+                .display()
+        ))
+    }
+
     /// Takes the connection, reporting poisoning as a storage fault.
     pub(super) fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
-        self.conn.lock().map_err(|_| {
-            Error::Storage(format!(
-                "sqlite {}: connection lock poisoned",
-                self.path
-                    .as_deref()
-                    .unwrap_or_else(|| Path::new(":memory:"))
-                    .display()
-            ))
-        })
+        self.conn
+            .lock()
+            .map_err(|_| self.poisoned_lock_error("connection"))
     }
 
     /// Takes the operation gate, reporting poisoning as a storage fault.
     pub(super) fn operation_lock(&self) -> Result<MutexGuard<'_, ()>> {
-        self.operation_gate.lock().map_err(|_| {
-            Error::Storage(format!(
-                "sqlite {}: operation lock poisoned",
-                self.path
-                    .as_deref()
-                    .unwrap_or_else(|| Path::new(":memory:"))
-                    .display()
-            ))
-        })
+        self.operation_gate
+            .lock()
+            .map_err(|_| self.poisoned_lock_error("operation"))
     }
 
     /// Runs a mutation inside one `BEGIN IMMEDIATE` transaction.

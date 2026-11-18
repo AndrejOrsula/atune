@@ -959,7 +959,7 @@ mod tests {
         ] {
             for position in positions {
                 let f = problem.eval(&point(&padded(&position, 0.5, 12)));
-                let norm_sq = f.iter().map(|v| v * v).sum::<f64>();
+                let norm_sq: f64 = f.iter().map(|v| v * v).sum();
                 assert!((norm_sq - 1.0).abs() < 1e-12, "{}: {f:?}", problem.name());
                 assert!(problem.distance_to_front(&f) < 1e-12);
             }
@@ -977,7 +977,7 @@ mod tests {
         ] {
             for position in positions {
                 let f = problem.eval(&point(&padded(&position, fill, 12)));
-                let norm_sq = f.iter().map(|v| v * v).sum::<f64>();
+                let norm_sq: f64 = f.iter().map(|v| v * v).sum();
                 assert!((f[0] - f[1]).abs() < 1e-12, "{}: {f:?}", problem.name());
                 assert!((norm_sq - 1.0).abs() < 1e-12, "{}: {f:?}", problem.name());
                 assert!(
@@ -1085,11 +1085,11 @@ mod tests {
                 );
             }
             for sample in problem.true_front() {
-                for ((v, tight), wide) in sample
+                let bounds = sample
                     .iter()
                     .zip(problem.reference())
-                    .zip(problem.wide_reference())
-                {
+                    .zip(problem.wide_reference());
+                for ((v, tight), wide) in bounds {
                     assert!(v < tight && *tight <= wide, "{name}: {sample:?}");
                 }
             }

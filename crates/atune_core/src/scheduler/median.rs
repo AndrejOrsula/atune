@@ -400,7 +400,7 @@ mod tests {
     use super::{Decision, Dispersion, MedianPruner, Scheduler, percentile_sorted};
     use crate::direction::Direction;
     use crate::id::{StudyId, TrialId, TrialNumber};
-    use crate::trial::{FrozenTrial, TrialState};
+    use crate::trial::{FrozenTrial, Intermediate, TrialState};
     use crate::view::StudyView;
 
     const STUDY: StudyId = StudyId::new(1);
@@ -418,7 +418,13 @@ mod tests {
         );
         trial.state = TrialState::Complete;
         trial.values = curve.last().map(|&(_, v)| vec![v]);
-        trial.intermediates = curve.iter().map(|&(s, v)| (s, vec![v])).collect();
+        trial.intermediates = curve
+            .iter()
+            .map(|&(s, v)| Intermediate {
+                step: s,
+                values: vec![v],
+            })
+            .collect();
         trial
     }
 

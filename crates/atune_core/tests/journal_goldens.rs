@@ -73,6 +73,7 @@ use atune_core::seed_protocol::SeedProtocol;
 use atune_core::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use atune_core::storage::{
     Cursor, Durability, JournalOptions, JournalStorage, ParamWrite, Scope, StateBlob, Storage,
+    SyncPage,
 };
 use atune_core::study::{Direction, StudyConfig, StudyLoadOutcome};
 use atune_core::trial::{TrialDelta, TrialState, TrialTemplate};
@@ -152,26 +153,27 @@ fn build_full_study(path: &Path, clock: &Arc<ManualClock>) {
         .write_params(
             t0,
             &[
-                (
-                    "lr".to_owned(),
-                    Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
-                    ParamValue::F64(0.01),
-                ),
-                (
-                    "opt".to_owned(),
-                    Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap(),
-                    ParamValue::Cat(0),
-                ),
-                (
-                    "layers".to_owned(),
-                    Distribution::try_new_with_int(1, 8).unwrap(),
-                    ParamValue::I64(4),
-                ),
-                (
-                    "use_bn".to_owned(),
-                    Distribution::new_with_boolean(),
-                    ParamValue::Bool(true),
-                ),
+                ParamWrite {
+                    name: "lr".to_owned(),
+                    distribution: Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
+                    value: ParamValue::F64(0.01),
+                },
+                ParamWrite {
+                    name: "opt".to_owned(),
+                    distribution: Distribution::try_new_with_categorical_labels(["adam", "sgd"])
+                        .unwrap(),
+                    value: ParamValue::Cat(0),
+                },
+                ParamWrite {
+                    name: "layers".to_owned(),
+                    distribution: Distribution::try_new_with_int(1, 8).unwrap(),
+                    value: ParamValue::I64(4),
+                },
+                ParamWrite {
+                    name: "use_bn".to_owned(),
+                    distribution: Distribution::new_with_boolean(),
+                    value: ParamValue::Bool(true),
+                },
             ],
         )
         .unwrap();
@@ -200,11 +202,11 @@ fn build_full_study(path: &Path, clock: &Arc<ManualClock>) {
     storage
         .write_params(
             t1,
-            &[(
-                "lr".to_owned(),
-                Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
-                ParamValue::F64(0.05),
-            )],
+            &[ParamWrite {
+                name: "lr".to_owned(),
+                distribution: Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
+                value: ParamValue::F64(0.05),
+            }],
         )
         .unwrap();
     storage.report(t1, 1, &[1.2, 0.05]).unwrap();
@@ -374,7 +376,7 @@ fn the_golden_is_a_replayable_journal() {
         Some(&serde_json::json!("control"))
     );
 
-    let (deltas, _) = resumed.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage { deltas, .. } = resumed.sync(study, Cursor::BEGIN).unwrap();
     // Five trials: 0 complete, 1 pruned, 2 failed, 3 enqueued (waiting), 4
     // complete with non-finite values.
     assert_eq!(deltas.len(), 5);
@@ -401,7 +403,7 @@ fn the_golden_is_a_replayable_journal() {
     assert_eq!(final_values[1], f64::NEG_INFINITY);
 
     // The persisted state blob survived too.
-    let blob = resumed.get_state(Scope::Sampler(study)).unwrap().unwrap();
+    let blob = resumed.get_state(&Scope::Sampler(study)).unwrap().unwrap();
     assert!(blob.is("tpe", 1));
 }
 
@@ -453,7 +455,7 @@ fn a_v6_journal_keeps_its_header_until_it_compacts() {
     let writer = JournalStorage::try_new(&path).expect("a v6 journal opens writable");
     assert_eq!(fs::read(&path).unwrap(), before, "opening rewrites nothing");
     let study = StudyId::new(0);
-    let (deltas, _) = writer.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage { deltas, .. } = writer.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(deltas.len(), 5, "the five trials replay");
     writer
         .set_study_user_attr(study, "after", serde_json::json!(6))
@@ -472,7 +474,7 @@ fn a_v6_journal_keeps_its_header_until_it_compacts() {
 
     let resumed = JournalStorage::try_new_read_only(&path).expect("the compacted journal opens");
     assert_eq!(resumed.ops().unwrap(), 1, "only the base is live");
-    let (after, _) = resumed.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage { deltas: after, .. } = resumed.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(after.len(), 5);
     // Debug text, because trial 4's `NaN` is unequal to itself.
     let trials = |deltas: &[TrialDelta]| {
@@ -490,7 +492,7 @@ fn a_v6_journal_keeps_its_header_until_it_compacts() {
         resumed.study_user_attrs(study).unwrap().get("after"),
         Some(&serde_json::json!(6))
     );
-    let blob = resumed.get_state(Scope::Sampler(study)).unwrap().unwrap();
+    let blob = resumed.get_state(&Scope::Sampler(study)).unwrap().unwrap();
     assert!(blob.is("tpe", 1));
 }
 
@@ -529,7 +531,7 @@ fn a_v1_journal_opens_under_the_v5_reader() {
     );
     assert!(resumed.study_user_attrs(study).unwrap().is_empty());
 
-    let (deltas, _) = resumed.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage { deltas, .. } = resumed.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(deltas.len(), 5, "the five trials replay");
     for delta in &deltas {
         assert!(
@@ -539,7 +541,7 @@ fn a_v1_journal_opens_under_the_v5_reader() {
         assert!(delta.trial.user_attrs.is_empty());
     }
     // The v1 sampler state blob still reads back too.
-    let blob = resumed.get_state(Scope::Sampler(study)).unwrap().unwrap();
+    let blob = resumed.get_state(&Scope::Sampler(study)).unwrap().unwrap();
     assert!(blob.is("tpe", 1));
 }
 
@@ -591,7 +593,7 @@ fn a_v4_journal_opens_under_the_v5_reader_with_empty_attrs() {
         JournalStorage::try_new_read_only(&path).expect("a v4 journal must open under v5");
     let study = StudyId::new(0);
     assert!(resumed.study_user_attrs(study).unwrap().is_empty());
-    let (deltas, _) = resumed.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage { deltas, .. } = resumed.sync(study, Cursor::BEGIN).unwrap();
     assert!(deltas.iter().all(|delta| delta.trial.user_attrs.is_empty()));
 }
 
@@ -812,7 +814,11 @@ fn committed_v6_and_v7_fixtures_replay_without_migration() {
             "golden"
         );
         assert_eq!(
-            reader.sync(StudyId::new(0), Cursor::BEGIN).unwrap().0.len(),
+            reader
+                .sync(StudyId::new(0), Cursor::BEGIN)
+                .unwrap()
+                .deltas
+                .len(),
             5
         );
     }

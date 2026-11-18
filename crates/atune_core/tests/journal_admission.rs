@@ -16,13 +16,16 @@ use atune_core::storage::lifecycle::{
     ClaimRequest, ClaimTarget, RenewRequest, ReserveAndCreateRequest, TrialLifecycleStorage,
     TrialOwnerToken,
 };
-use atune_core::storage::{Cursor, JournalOptions, JournalStorage, ReservationOutcome, Storage};
+use atune_core::storage::{
+    Cursor, JournalOptions, JournalStorage, ReservationOutcome, Storage, SyncPage,
+};
 use atune_core::study::StudyConfig;
 use serde_json::Value;
+use std::fs;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
-use std::{fs, time};
+use std::time::Instant;
 use support::TempDir;
 
 fn options() -> JournalOptions {
@@ -384,11 +387,12 @@ fn truncated_record_below_cap_keeps_committed_prefix_recovery() {
 
 // ---------------------------------------------------------------- compaction
 //
+// The record and byte caps used to count a journal's whole
 // lifetime, so a study that renewed leases long enough became unwritable.
 // Compaction folds the replayed state into one `base` record and restarts the
 // counted totals there.
 
-/// A count cap small enough to cross many times in one test. The regression
+/// A count cap small enough to cross many times in one test. This regression
 /// is 10⁶ one-second renewals against the 1,048,576-record default; this is
 /// the same ratio of renewals to cap, at a size that runs in seconds.
 const RENEWAL_CAP: usize = 64;
@@ -543,7 +547,7 @@ fn batched_renewals_far_past_the_record_cap_stay_admitted() {
     }
 }
 
-/// A soak: 64 live trials renewing once a second for 4.5 hours,
+/// The soak: 64 live trials renewing once a second for 4.5 hours,
 /// the load that once spent the lifetime record cap, stay admitted under the
 /// default caps; the live journal stays under them, compaction stays rare
 /// rather than churning, and the result reopens under the same options.
@@ -601,7 +605,7 @@ fn renewal_soak(name: &str, tick: impl Fn(&dyn TrialLifecycleStorage, &[TrialOwn
         .collect();
     let lifecycle = storage.trial_lifecycle().expect("journal lifecycle");
 
-    let started = time::Instant::now();
+    let started = Instant::now();
     for second in 1..=RENEWALS_PER_TRIAL {
         tick(lifecycle, &tokens, 1_000 * (1 + second));
     }
@@ -756,7 +760,7 @@ fn every_compacted_journal_reopens_under_the_options_that_wrote_it() {
     drop(storage);
 
     let reopened = JournalStorage::try_new_read_only_with_options(&path, capped).expect("reopen");
-    let (trials, _) = reopened.sync(study, Cursor::BEGIN).expect("whole study");
+    let SyncPage { deltas: trials, .. } = reopened.sync(study, Cursor::BEGIN).expect("whole study");
     assert_eq!(
         trials.len(),
         created + 1,
@@ -775,7 +779,11 @@ fn a_reader_follows_a_compaction_it_did_not_see() {
     writer.create_trial(study, None).expect("trial 0");
     let reader =
         JournalStorage::try_new_read_only_with_options(&path, options()).expect("open reader");
-    let (seen, cursor) = reader.sync(study, Cursor::BEGIN).expect("first page");
+    let SyncPage {
+        deltas: seen,
+        cursor,
+        ..
+    } = reader.sync(study, Cursor::BEGIN).expect("first page");
     assert_eq!(seen.len(), 1);
 
     // The reader has not seen trial 1 when the extent holding it is collected.
@@ -790,7 +798,7 @@ fn a_reader_follows_a_compaction_it_did_not_see() {
     assert_eq!(header(&path)["compaction"]["generation"], 1);
     writer.create_trial(study, None).expect("trial 2");
 
-    let (later, _) = reader.sync(study, cursor).expect("page after compaction");
+    let SyncPage { deltas: later, .. } = reader.sync(study, cursor).expect("page after compaction");
     let numbers: Vec<u64> = later.iter().map(|delta| delta.trial.number.get()).collect();
     assert_eq!(
         numbers,
@@ -798,7 +806,7 @@ fn a_reader_follows_a_compaction_it_did_not_see() {
         "a cursor from before the compaction pages on"
     );
     assert_eq!(reader.ops().expect("reader live records"), 2);
-    let (all, _) = reader.sync(study, Cursor::BEGIN).expect("whole study");
+    let SyncPage { deltas: all, .. } = reader.sync(study, Cursor::BEGIN).expect("whole study");
     assert_eq!(all.len(), 3);
 }
 
@@ -842,7 +850,7 @@ fn a_snapshot_from_before_a_compaction_is_ignored() {
 
     let reopened =
         JournalStorage::try_new_read_only_with_options(&path, options()).expect("reopen");
-    let (all, _) = reopened.sync(study, Cursor::BEGIN).expect("whole study");
+    let SyncPage { deltas: all, .. } = reopened.sync(study, Cursor::BEGIN).expect("whole study");
     assert_eq!(all.len(), 2);
     assert_eq!(reopened.ops().expect("live records"), 2);
 }

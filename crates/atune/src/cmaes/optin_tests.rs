@@ -12,7 +12,8 @@
 
 #![expect(clippy::float_cmp, reason = "tests compare exact values")]
 
-use super::{Cmaes, Constants, Settings, WARM_START_ALPHA, linalg, margin};
+use super::margin::Corrected;
+use super::{Cmaes, CmaesState, Constants, Settings, WARM_START_ALPHA, linalg, margin};
 use atune_core::error::Error;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::sampler::{Random, Sampler};
@@ -452,7 +453,7 @@ fn optuna_separable_clips_final_draw_after_resampling_limit() {
     let mut config = super::Config::default();
     config.settings.optuna_init = true;
     config.settings.separable = true;
-    let mut state = super::CmaesState::default();
+    let mut state = CmaesState::default();
     state.ensure_initialised(&config, &["x".into(), "y".into()]);
     // A deliberately infeasible mean makes every candidate fail the bounds
     // test, independently of the seed and normal draw.
@@ -555,14 +556,14 @@ fn optuna_separable_resamples_before_clipping() {
     let mut config = super::Config::default();
     config.settings.optuna_init = true;
     config.settings.separable = true;
-    let mut resampling = super::CmaesState::default();
+    let mut resampling = CmaesState::default();
     resampling.ensure_initialised(&config, &["x".into(), "y".into()]);
     resampling.mean = vec![0.02, 0.8];
     resampling.sigma = 0.7;
 
     let mut clipped_config = config.clone();
     clipped_config.settings.optuna_init = false;
-    let mut clipped = super::CmaesState::default();
+    let mut clipped = CmaesState::default();
     clipped.ensure_initialised(&clipped_config, &["x".into(), "y".into()]);
     clipped.mean = resampling.mean.clone();
     clipped.sigma = resampling.sigma;
@@ -750,7 +751,7 @@ fn the_active_covariance_term_matches_a_hand_computation() {
         vec![0.38, 0.35],
     ];
     let advance = |active| {
-        let mut state = super::CmaesState::default();
+        let mut state = CmaesState::default();
         state.ensure_initialised(&config(active), &names);
         for (rank, x) in members.iter().enumerate() {
             state.admit(as_f64(rank), x.clone());
@@ -905,7 +906,7 @@ fn separable_diagonal_update_matches_reference_formula() {
     ];
     let pc = [0.15, -0.25];
     let delta_h = 0.12;
-    let state = super::CmaesState {
+    let state = CmaesState {
         dim: 2,
         cov: linalg::identity(2),
         p_c: pc.to_vec(),
@@ -914,17 +915,17 @@ fn separable_diagonal_update_matches_reference_formula() {
             separable: true,
             ..Settings::default()
         },
-        ..super::CmaesState::default()
+        ..CmaesState::default()
     };
     let got = state.updated_covariance(&constants, &steps, delta_h);
     let decay = 1.0 + constants.c_1 * delta_h - constants.c_1 - constants.c_mu;
     for i in 0..2 {
-        let rank_mu = constants
+        let rank_mu: f64 = constants
             .weights
             .iter()
             .zip(&steps)
             .map(|(weight, step)| weight * step[i] * step[i])
-            .sum::<f64>();
+            .sum();
         let want = decay + constants.c_1 * pc[i] * pc[i] + constants.c_mu * rank_mu;
         assert!((linalg::at(&got, 2, i, i) - want).abs() < 1e-15);
         assert_eq!(linalg::at(&got, 2, i, 1 - i), 0.0);
@@ -1072,7 +1073,7 @@ fn margin_correction_uses_original_middle_probability() {
     let up = up.clamp(1e-10, 0.5 - 1e-10);
     let chi_low = margin::norm_upper_quantile(low);
     let chi_up = margin::norm_upper_quantile(up);
-    let want = margin::Corrected {
+    let want = Corrected {
         mean: (low_limit * chi_up + up_limit * chi_low) / (chi_low + chi_up),
         scale: (up_limit - low_limit) / ((chi_low + chi_up) * base_sd),
     };

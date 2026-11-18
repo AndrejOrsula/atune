@@ -2,14 +2,16 @@
 
 use atune_facade::online::{
     DEFAULT_EXPLORATION, DEFAULT_PERTURB_DOWN, DEFAULT_PERTURB_UP, DEFAULT_WINDOW,
+    OnlineTunerBuilder,
 };
-use atune_facade::study::Direction;
 use atune_facade::{Mabc as CoreMabc, OnlineTuner as CoreOnlineTuner, PbtLite as CorePbtLite};
-use pyo3::prelude::*;
+use pyo3::prelude::{
+    Bound, PyAny, PyAnyMethods, PyDictMethods, PyRef, PyResult, Python, pyclass, pymethods,
+};
 use pyo3::types::{PyBytes, PyDict};
 
 use crate::errors::{self, AtuneError};
-use crate::{enums, state_blob};
+use crate::{convert, enums, state_blob};
 
 /// The clustered sliding-window UCB policy for `OnlineTuner`.
 #[pyclass(module = "atune")]
@@ -139,24 +141,12 @@ fn build_tuner(
     policy: Option<&Bound<'_, PyAny>>,
     flush_every: Option<u64>,
 ) -> PyResult<OnlineTuner> {
-    let mut builder = CoreOnlineTuner::builder()
+    let builder = CoreOnlineTuner::builder()
         .seed(seed)
-        .direction(parse_direction(direction)?);
-    let entries = clusters.call_method0("items")?.try_iter()?;
-    for entry in entries {
-        let (name, values) = entry?.extract::<(String, Vec<f64>)>()?;
-        builder = builder.cluster(name, &values);
-    }
+        .direction(convert::direction_from_str(direction)?);
+    let mut builder = with_clusters(builder, clusters)?;
     if let Some(policy) = policy {
-        if let Ok(mabc) = policy.extract::<PyRef<'_, Mabc>>() {
-            builder = builder.policy(mabc.inner);
-        } else if let Ok(pbt_lite) = policy.extract::<PyRef<'_, PbtLite>>() {
-            builder = builder.policy(pbt_lite.inner);
-        } else {
-            return Err(AtuneError::new_err(
-                "policy must be an atune.Mabc or atune.PbtLite",
-            ));
-        }
+        builder = with_policy(builder, policy)?;
     }
     if let Some(interval) = flush_every {
         builder = builder.flush_every(interval);
@@ -166,12 +156,32 @@ fn build_tuner(
     })
 }
 
-fn parse_direction(direction: &str) -> PyResult<Direction> {
-    match direction {
-        "maximize" => Ok(Direction::Maximize),
-        "minimize" => Ok(Direction::Minimize),
-        other => Err(AtuneError::new_err(format!(
-            "unknown direction {other:?}: expected \"minimize\" or \"maximize\""
-        ))),
+/// Adds each `(name, values)` item of the Python mapping `clusters` to
+/// `builder`, in the mapping's iteration order.
+fn with_clusters(
+    mut builder: OnlineTunerBuilder,
+    clusters: &Bound<'_, PyAny>,
+) -> PyResult<OnlineTunerBuilder> {
+    let entries = clusters.call_method0("items")?.try_iter()?;
+    for entry in entries {
+        let (name, values) = entry?.extract::<(String, Vec<f64>)>()?;
+        builder = builder.cluster(name, &values);
+    }
+    Ok(builder)
+}
+
+/// Applies a Python `Mabc` or `PbtLite` policy object to `builder`.
+fn with_policy(
+    builder: OnlineTunerBuilder,
+    policy: &Bound<'_, PyAny>,
+) -> PyResult<OnlineTunerBuilder> {
+    if let Ok(mabc) = policy.extract::<PyRef<'_, Mabc>>() {
+        Ok(builder.policy(mabc.inner))
+    } else if let Ok(pbt_lite) = policy.extract::<PyRef<'_, PbtLite>>() {
+        Ok(builder.policy(pbt_lite.inner))
+    } else {
+        Err(AtuneError::new_err(
+            "policy must be an atune.Mabc or atune.PbtLite",
+        ))
     }
 }

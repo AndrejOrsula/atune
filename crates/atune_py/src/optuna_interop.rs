@@ -17,10 +17,11 @@ use std::path::{Path, PathBuf};
 
 use atune_facade::optuna_compat::{self, ImportOptions, ImportReport};
 use atune_facade::output::OutputPlan;
-use pyo3::prelude::*;
+use pyo3::prelude::{PyResult, Python, pyclass, pyfunction, pymethods};
 
 use crate::errors::{self, AtuneError};
 use crate::study_factory;
+use atune_facade::Study;
 
 /// Writes `study` as an Optuna journal file at `path`.
 ///
@@ -28,7 +29,7 @@ use crate::study_factory;
 /// the study's own backing files, written to a staged temporary file and
 /// published only once complete, so a failed export leaves `path` untouched
 /// and an export can never replace the study it reads.
-pub(crate) fn export_journal(study: &atune_facade::Study, path: &Path) -> atune_facade::Result<()> {
+pub(crate) fn export_journal(study: &Study, path: &Path) -> atune_facade::Result<()> {
     let plan = OutputPlan::try_new(study.backing_paths(), &[path])?;
     let mut staged = plan.stage(path)?;
     optuna_compat::export_study(study, staged.file_mut())?;

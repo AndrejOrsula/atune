@@ -88,7 +88,7 @@ fn append_owned(
     trial: &FrozenTrial,
     clock: &dyn Clock,
 ) -> Result<()> {
-    let params = trial
+    let params: Vec<_> = trial
         .params
         .iter()
         .map(|(name, value)| {
@@ -101,7 +101,7 @@ fn append_owned(
                 value: *value,
             })
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<_>>()?;
     let reservation =
         match lifecycle.reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))? {
             ReservationOutcome::Created(reservation) => reservation,
@@ -196,14 +196,14 @@ fn write_history(
             ),
         )?;
     }
-    for (step, values) in &trial.intermediates {
+    for intermediate in &trial.intermediates {
         lifecycle.mutate_owned(
             owner,
             FencedMutationRequest::new(
                 token,
                 FencedMutation::Report {
-                    step: *step,
-                    values: values.clone(),
+                    step: intermediate.step,
+                    values: intermediate.values.clone(),
                 },
             ),
         )?;
@@ -267,6 +267,7 @@ mod tests {
     use crate::study::StudyConfig;
     #[cfg(feature = "system")]
     use crate::test_support::TempDir;
+    use crate::trial::Intermediate;
 
     fn source(state: TrialState) -> FrozenTrial {
         let mut trial =
@@ -277,7 +278,16 @@ mod tests {
             Distribution::try_new_with_float(0.0, 1.0).unwrap(),
         );
         trial.params.insert("x", ParamValue::F64(0.25));
-        trial.intermediates = vec![(1, vec![0.5]), (3, vec![0.375])];
+        trial.intermediates = vec![
+            Intermediate {
+                step: 1,
+                values: vec![0.5],
+            },
+            Intermediate {
+                step: 3,
+                values: vec![0.375],
+            },
+        ];
         trial
             .user_attrs
             .insert("note".into(), serde_json::json!("kept"));
@@ -303,7 +313,7 @@ mod tests {
         assert_eq!(stored.intermediates, trial.intermediates);
         assert_eq!(stored.user_attrs["note"], serde_json::json!("kept"));
         let constraints = storage
-            .get_state(pareto::constraint_scope(study, TrialId::new(0)))
+            .get_state(&pareto::constraint_scope(study, TrialId::new(0)))
             .unwrap()
             .expect("constraint blob");
         assert!(constraints.is(CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION));
@@ -313,8 +323,10 @@ mod tests {
         );
         let lifecycle = storage.trial_lifecycle().unwrap();
         let outbox = lifecycle.list_outbox().unwrap();
-        assert_eq!(outbox.len(), 1);
-        assert_eq!(outbox[0].phase, OutboxPhase::Done);
+        let [only_outbox] = outbox.as_slice() else {
+            panic!("expected `outbox` to have length 1, got {}", outbox.len());
+        };
+        assert_eq!(only_outbox.phase, OutboxPhase::Done);
         assert!(!lifecycle.observe_finalization(study).unwrap().held());
         stored
     }
@@ -408,7 +420,7 @@ mod tests {
         assert_eq!(stored.intermediates, trial.intermediates);
         assert!(
             reopened
-                .get_state(pareto::constraint_scope(stored.study, TrialId::new(0)))
+                .get_state(&pareto::constraint_scope(stored.study, TrialId::new(0)))
                 .unwrap()
                 .is_some()
         );

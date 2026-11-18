@@ -1,6 +1,6 @@
 //! The storage-free in-run population controllers.
 
-use pyo3::prelude::*;
+use pyo3::prelude::{Bound, PyAny, PyAnyMethods, Python};
 
 use super::support;
 use crate::dto;
@@ -167,7 +167,7 @@ for explore in ['pb2', 'perturb']:
 
 #[test]
 fn inrun_python_loop_matches_rust_and_snapshot_continuation() {
-    use atune_facade::pb2::{Explore, InRunPopulation};
+    use atune_facade::pb2::{Explore, Feasibility, InRunPopulation};
     crate::init_python();
     Python::attach(|py| {
         let module = support::run(py, c"inrun_python_parity", INRUN_PYTHON_LOOP);
@@ -185,7 +185,7 @@ fn inrun_python_loop_matches_rust_and_snapshot_continuation() {
                         member,
                         f64::from(boundary),
                         f64::from(u32::try_from(member).unwrap()) + f64::from(boundary) * 0.1,
-                        member != 0 || boundary != 3,
+                        Feasibility::from_feasible(member != 0 || boundary != 3),
                     )
                     .unwrap();
                 }
@@ -293,7 +293,7 @@ if p.best()['kind'] == 'archived':
 
 #[test]
 fn ipbt_python_loop_applies_actions_matches_rust_and_restores() {
-    use atune_facade::pb2::{Action, Ipbt};
+    use atune_facade::pb2::{Action, Feasibility, Ipbt};
     use serde_json::json;
     crate::init_python();
     Python::attach(|py| {
@@ -318,7 +318,7 @@ fn ipbt_python_loop_applies_actions_matches_rust_and_restores() {
                 if interval.evaluate_start {
                     rust.report_start(slot, fitness).unwrap();
                 }
-                rust.report(slot, fitness, true).unwrap();
+                rust.report(slot, fitness, Feasibility::Feasible).unwrap();
             }
             let actions = rust.decide().unwrap();
             let expected: Vec<_> = actions.into_iter().map(|action| match action {

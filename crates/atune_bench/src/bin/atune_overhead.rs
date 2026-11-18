@@ -276,7 +276,7 @@ fn run_row(
     }
     let total_wall_ns = wall.elapsed().as_nanos();
     // Read storage itself, outside timing; an exit-0 no-op cannot pass.
-    let (stored, _) = storage.sync(study.id(), Cursor::BEGIN)?;
+    let stored = storage.sync(study.id(), Cursor::BEGIN)?.deltas;
     let stored_trials = stored.len();
     let completed_trials = stored
         .iter()

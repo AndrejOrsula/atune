@@ -12,6 +12,7 @@ use super::{
 };
 use crate::storage::journal::record;
 use crate::storage::{FinalizedStateRequest, lifecycle};
+use crate::trial::Intermediate;
 use crate::{attrs, storage};
 
 impl JournalState {
@@ -482,11 +483,13 @@ impl JournalState {
                 if let Some(slot) = updated
                     .intermediates
                     .iter_mut()
-                    .find(|(existing, _)| existing == step)
+                    .find(|existing| existing.step == *step)
                 {
-                    slot.1 = values;
+                    slot.values = values;
                 } else {
-                    updated.intermediates.push((*step, values));
+                    updated
+                        .intermediates
+                        .push(Intermediate::from((*step, values)));
                 }
                 false
             }

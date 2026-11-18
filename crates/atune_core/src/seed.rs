@@ -251,6 +251,7 @@ pub fn rng_from_seed(seed: u64) -> ChaCha8Rng {
 mod tests {
     use super::Stream;
     use rand::RngExt;
+    use rand_chacha::ChaCha8Rng;
     use std::collections::HashSet;
 
     /// GOLDEN VALUES — DO NOT EDIT TO MAKE A CHANGED IMPLEMENTATION PASS.
@@ -408,7 +409,7 @@ mod tests {
     /// The RNG stream must be reproducible and must depend on the seed.
     #[test]
     fn rng_is_pinned_and_reproducible() {
-        let draw = |rng: &mut rand_chacha::ChaCha8Rng| -> [u64; 4] {
+        let draw = |rng: &mut ChaCha8Rng| -> [u64; 4] {
             [rng.random(), rng.random(), rng.random(), rng.random()]
         };
         let a = draw(&mut super::rng_for(7, 2, Stream::Sampler));

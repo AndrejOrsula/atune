@@ -8,7 +8,7 @@ use crate::id::{StudyId, TrialId};
 use crate::seed_protocol::{Aggregate, Pairing, SeedProtocol};
 use crate::space::{Distribution, ParamSpec, SpaceSchema};
 use crate::storage::{
-    Cursor, Scope, StateBlob, Storage, StudyCreateOutcome, StudyLoadOutcome, StudySummary,
+    Cursor, Scope, StateBlob, Storage, StudyCreateOutcome, StudyLoadOutcome, StudySummary, SyncPage,
 };
 use crate::study::StudyLocator;
 use crate::study_data::{ResourceUnit, StudyConfig};
@@ -314,7 +314,7 @@ pub fn check_study_creation_and_config_round_trip(new_storage: &dyn Fn() -> Box<
         &format!("second study reads back as {other_cfg:?}"),
     );
 
-    let (deltas, cursor) = support::expect_ok(
+    let SyncPage { deltas, cursor, .. } = support::expect_ok(
         CHECK,
         "sync of a fresh study must succeed",
         storage.sync(study, Cursor::BEGIN),
@@ -412,7 +412,7 @@ pub fn check_unknown_ids_are_not_found(new_storage: &dyn Fn() -> Box<dyn Storage
     let absent = support::expect_ok(
         CHECK,
         "get_state of an unknown scope must not be an error",
-        storage.get_state(Scope::Study(ghost_study)),
+        storage.get_state(&Scope::Study(ghost_study)),
     );
     support::expect_true(
         CHECK,

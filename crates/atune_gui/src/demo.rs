@@ -23,9 +23,9 @@ use atune_core::space::Open;
 use atune_core::space::{Distribution, ParamValue, SpacePolicy};
 use atune_core::storage::SnapshotConsistency;
 use atune_core::study::{Direction, StudyView};
-use atune_core::trial::{FrozenTrial, TrialState};
+use atune_core::trial::{FrozenTrial, Intermediate, TrialState};
 
-use crate::data::StudyData;
+use crate::data::{self, StudyData};
 use crate::findings;
 use atune::importance;
 
@@ -71,6 +71,7 @@ fn running_only_visual_fixture() -> StudyData {
     );
     trial.intermediates = [(1, vec![1.0]), (2, vec![0.5]), (3, vec![0.2])]
         .into_iter()
+        .map(Intermediate::from)
         .collect();
     view.upsert(trial);
     let findings = findings::finding_lines(&view);
@@ -172,12 +173,18 @@ fn pbt_demo() -> StudyData {
         let mut trial = base_trial(study, number, Some(parent));
         trial.state = TrialState::Running;
         set_pbt_params(&mut trial, lr, momentum, adam, dropout);
-        trial.intermediates = reports.iter().map(|(step, v)| (*step, vec![*v])).collect();
+        trial.intermediates = reports
+            .iter()
+            .map(|&(step, v)| Intermediate {
+                step,
+                values: vec![v],
+            })
+            .collect();
         view.upsert(trial);
     }
 
     let raw = importance::param_importances(&view, 0).unwrap_or_default();
-    let importances = importance::normalized(&raw);
+    let importances = data::normalized_pairs(&raw);
 
     let findings = findings::finding_lines(&view);
     StudyData {
@@ -241,7 +248,7 @@ fn fan(loss: f64) -> Vec<ReplicateResult> {
     (0..3u32)
         .map(|seed| {
             let factor = SEED_FACTOR[seed as usize];
-            let intermediates = (1..=5u64)
+            let intermediates: Vec<(u64, Vec<f64>)> = (1..=5u64)
                 .map(|step| {
                     let gap = 1.6 * step_gap(step);
                     (step, vec![loss + gap * factor])
@@ -393,10 +400,11 @@ mod tests {
     #[test]
     fn the_bundled_studies_have_the_expected_shape() {
         let studies = demo_studies();
-        assert_eq!(studies.len(), 3);
+        let [pbt, pareto, grown] = studies.as_slice() else {
+            panic!("expected three demo studies");
+        };
 
         // Single-objective PBT study: completed + running trials, a fork tree.
-        let pbt = &studies[0];
         assert_eq!(pbt.view.directions(), [Direction::Minimize]);
         assert_eq!(pbt.view.completed().count(), PBT_TRIALS.len());
         assert_eq!(pbt.view.running().count(), 2);
@@ -407,7 +415,6 @@ mod tests {
         );
 
         // Two-objective study for the Pareto view.
-        let pareto = &studies[1];
         assert_eq!(pareto.view.directions().len(), 2);
         assert_eq!(
             pareto.view.pareto_front().len(),
@@ -417,7 +424,6 @@ mod tests {
 
         // The open-range study: recorded upper bounds actually widen, so the
         // bounds-over-time view has something true to draw.
-        let grown = &studies[2];
         assert_eq!(grown.name, "demo · open range (grown 10 to 80)");
         let highs: Vec<f64> = grown
             .view

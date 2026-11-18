@@ -76,9 +76,9 @@ const MIN_N_TRIALS_IN_REGIME: usize = 2;
 /// let conditional = PedAnova::new()
 ///     .with_conditional(true)
 ///     .param_importances(&view, 0)?;
-/// assert_eq!(conditional[0].0, "sub");
-/// assert!((conditional[0].1 - 1.0 / 72.0).abs() < 1e-9);
-/// assert!((conditional[1].1 - 1.0 / 144.0).abs() < 1e-9);
+/// assert_eq!(conditional[0].name, "sub");
+/// assert!((conditional[0].importance - 1.0 / 72.0).abs() < 1e-9);
+/// assert!((conditional[1].importance - 1.0 / 144.0).abs() < 1e-9);
 /// # Ok::<(), atune::Error>(())
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -126,7 +126,7 @@ impl PedAnova {
         &self,
         view: &StudyView,
         objective: usize,
-    ) -> Result<Vec<(String, f64)>> {
+    ) -> Result<Vec<ParamImportance>> {
         if self.conditional {
             evaluate_conditional(view, objective, true)
         } else {
@@ -144,7 +144,7 @@ impl PedAnova {
         &self,
         snapshot: &StudySnapshot,
         objective: usize,
-    ) -> Result<Vec<(String, f64)>> {
+    ) -> Result<Vec<ParamImportance>> {
         self.param_importances(snapshot.view(), objective)
     }
 
@@ -159,16 +159,25 @@ impl PedAnova {
         &self,
         study: &Study,
         objective: usize,
-    ) -> Result<Vec<(String, f64)>> {
+    ) -> Result<Vec<ParamImportance>> {
         let snapshot = study.snapshot()?;
         self.param_importances_snapshot(&snapshot, objective)
     }
 }
 
+/// One parameter's importance, as the importance functions return it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParamImportance {
+    /// The parameter name.
+    pub name: String,
+    /// Its importance: raw, or a share of one after [`normalized`].
+    pub importance: f64,
+}
+
 /// Raw (un-normalized) PED-ANOVA importances for one objective, most important
 /// first.
 ///
-/// Returns one `(name, importance)` pair per parameter of the study's
+/// Returns one [`ParamImportance`] per parameter of the study's
 /// **intersection search space** — the parameters present, with an identical
 /// recorded distribution, in every completed trial. A parameter that is
 /// single-valued, or absent from some trial, or whose distribution drifted
@@ -194,7 +203,7 @@ impl PedAnova {
 ///
 /// [`Error::OutOfRange`] if `objective` is not a valid objective index for the
 /// study.
-pub fn param_importances(view: &StudyView, objective: usize) -> Result<Vec<(String, f64)>> {
+pub fn param_importances(view: &StudyView, objective: usize) -> Result<Vec<ParamImportance>> {
     evaluate(view, objective, true)
 }
 
@@ -211,7 +220,7 @@ pub fn param_importances(view: &StudyView, objective: usize) -> Result<Vec<(Stri
 pub fn param_importances_snapshot(
     snapshot: &StudySnapshot,
     objective: usize,
-) -> Result<Vec<(String, f64)>> {
+) -> Result<Vec<ParamImportance>> {
     param_importances(snapshot.view(), objective)
 }
 
@@ -221,7 +230,7 @@ pub fn param_importances_snapshot(
 ///
 /// Returns a storage error when the snapshot cannot be read, or an
 /// [`Error::OutOfRange`] when `objective` is not present.
-pub fn param_importances_study(study: &Study, objective: usize) -> Result<Vec<(String, f64)>> {
+pub fn param_importances_study(study: &Study, objective: usize) -> Result<Vec<ParamImportance>> {
     let snapshot = study.snapshot()?;
     param_importances_snapshot(&snapshot, objective)
 }
@@ -234,22 +243,22 @@ pub fn param_importances_study(study: &Study, objective: usize) -> Result<Vec<(S
 /// mass is spread uniformly, `1 / n` per parameter, rather than dividing by
 /// zero. Order (most important first) is preserved.
 #[must_use]
-pub fn normalized(importances: &[(String, f64)]) -> Vec<(String, f64)> {
-    let total: f64 = importances.iter().map(|(_, value)| value).sum();
+pub fn normalized(importances: &[ParamImportance]) -> Vec<ParamImportance> {
+    let total: f64 = importances.iter().map(|entry| entry.importance).sum();
     let count = importances.len();
     importances
         .iter()
-        .map(|(name, value)| {
+        .map(|entry| {
+            // Only reached with at least one entry, so `count` is positive.
             let normalized = if total == 0.0 {
-                if count == 0 {
-                    0.0
-                } else {
-                    1.0 / usize_to_f64(count)
-                }
+                1.0 / usize_to_f64(count)
             } else {
-                value / total
+                entry.importance / total
             };
-            (name.clone(), normalized)
+            ParamImportance {
+                name: entry.name.clone(),
+                importance: normalized,
+            }
         })
         .collect()
 }
@@ -261,7 +270,7 @@ pub(super) fn evaluate(
     view: &StudyView,
     objective: usize,
     evaluate_on_local: bool,
-) -> Result<Vec<(String, f64)>> {
+) -> Result<Vec<ParamImportance>> {
     let (direction, trials) = population(view, objective)?;
 
     // The intersection search space: parameters common to every such trial with
@@ -325,7 +334,7 @@ pub(super) fn evaluate_conditional(
     view: &StudyView,
     objective: usize,
     evaluate_on_local: bool,
-) -> Result<Vec<(String, f64)>> {
+) -> Result<Vec<ParamImportance>> {
     let (direction, trials) = population(view, objective)?;
 
     // Every parameter any trial recorded (Optuna's `_resolve_params`), each
@@ -413,7 +422,7 @@ fn population(view: &StudyView, objective: usize) -> Result<(Direction, Vec<(&Fr
             directions.len()
         ),
     })?;
-    let trials = view
+    let trials: Vec<(&FrozenTrial, f64)> = view
         .completed()
         .filter_map(|trial| {
             objective_value(trial, objective, directions.len()).map(|value| (trial, value))
@@ -595,10 +604,15 @@ fn pearson_divergence(
 
 /// Order by importance descending, breaking ties by name ascending — a total,
 /// deterministic order.
-fn sort_descending(importances: BTreeMap<String, f64>) -> Vec<(String, f64)> {
-    let mut ranked: Vec<(String, f64)> = importances.into_iter().collect();
-    ranked.sort_by(|(a_name, a_value), (b_name, b_value)| {
-        b_value.total_cmp(a_value).then_with(|| a_name.cmp(b_name))
+fn sort_descending(importances: BTreeMap<String, f64>) -> Vec<ParamImportance> {
+    let mut ranked: Vec<ParamImportance> = importances
+        .into_iter()
+        .map(|(name, importance)| ParamImportance { name, importance })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.importance
+            .total_cmp(&a.importance)
+            .then_with(|| a.name.cmp(&b.name))
     });
     ranked
 }

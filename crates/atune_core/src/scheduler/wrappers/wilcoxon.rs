@@ -1,13 +1,16 @@
 //! The in-house Wilcoxon signed-rank statistic and the [`WilcoxonPruner`]
 //! built on it.
 
+use super::FanReportMode;
 use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::id::TrialId;
 use crate::scheduler::{Command, Decision, Scheduler, SchedulerState, rung};
-use crate::special::norm_cdf;
+use crate::special;
 use crate::trial::{FrozenTrial, TrialMeta};
 use crate::view::StudyView;
+use core::borrow::Borrow;
+use core::fmt::{Debug, Formatter};
 use core::{cmp, fmt};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -54,22 +57,21 @@ impl WilcoxonReport {
 
     /// The one-sided `p`-value that the candidate is **worse** than the baseline.
     ///
-    /// `positive_is_worse` says which sign of difference counts as "worse": for a
-    /// minimizing study a positive `candidate − incumbent` (candidate larger)
-    /// is worse, so pass `true`; for a maximizing study, `false`. The test is the
-    /// upper tail of the corresponding rank sum with a continuity correction; a
-    /// degenerate sample (no variance) returns `1.0` (no evidence).
+    /// `direction` is the study's: when minimizing, a positive
+    /// `candidate − incumbent` (candidate larger) is worse; when maximizing, a
+    /// negative one. The test is the upper tail of the corresponding rank sum
+    /// with a continuity correction; a degenerate sample (no variance) returns
+    /// `1.0` (no evidence).
     #[must_use]
-    pub fn one_sided_p(&self, positive_is_worse: bool) -> f64 {
+    pub fn one_sided_p(&self, direction: Direction) -> f64 {
         let variance = self.variance();
         if variance > 0.0 {
-            let w_worse = if positive_is_worse {
-                self.w_plus
-            } else {
-                self.w_minus
+            let w_worse = match direction {
+                Direction::Minimize => self.w_plus,
+                Direction::Maximize => self.w_minus,
             };
             let z = (w_worse - self.mean() - 0.5) / variance.sqrt();
-            1.0 - norm_cdf(z)
+            1.0 - special::norm_cdf(z)
         } else {
             // A degenerate sample (no ranks, or fully tied) carries no evidence.
             1.0
@@ -90,18 +92,19 @@ impl WilcoxonReport {
 ///
 /// // Differences with distinct magnitudes 0.1..0.9; two are negative (0.1, 0.2).
 /// let d = [0.5, 0.7, -0.2, 0.9, 0.3, -0.1, 0.4, 0.8];
-/// let report = wilcoxon_signed_rank(&d);
+/// let report = wilcoxon_signed_rank(d);
 /// assert_eq!(report.pairs, 8);
 /// assert_eq!(report.w_minus, 3.0); // ranks 1 + 2 of the two negatives
 /// assert_eq!(report.w_plus, 33.0); // 36 total − 3
 /// ```
 #[must_use]
-pub fn wilcoxon_signed_rank(differences: &[f64]) -> WilcoxonReport {
+pub fn wilcoxon_signed_rank(differences: impl IntoIterator<Item: Borrow<f64>>) -> WilcoxonReport {
     // Keep finite, non-zero differences as (magnitude, is_positive).
     let mut mags: Vec<(f64, bool)> = differences
-        .iter()
-        .filter(|d| d.is_finite() && **d != 0.0)
-        .map(|&d| (d.abs(), d > 0.0))
+        .into_iter()
+        .map(|d| *d.borrow())
+        .filter(|d| d.is_finite() && *d != 0.0)
+        .map(|d| (d.abs(), d > 0.0))
         .collect();
     mags.sort_by(|a, b| a.0.total_cmp(&b.0));
 
@@ -145,8 +148,8 @@ pub fn wilcoxon_signed_rank(differences: &[f64]) -> WilcoxonReport {
 /// signed-rank test at level `alpha`, requiring at least `min_pairs` effective
 /// (non-zero) pairs.
 ///
-/// The two slices are paired positionally (element *i* against element *i*),
-/// truncated to the shorter one. This is the honest home of a **fan-level**
+/// The two sequences are paired positionally (element *i* against element
+/// *i*), truncated to the shorter one. This is the honest home of a **fan-level**
 /// statistical prune: pass a candidate trial's per-seed tune column and the
 /// incumbent's — read through
 /// [`Study::trial_fan`](crate::study::Study::trial_fan) — and, because
@@ -163,24 +166,22 @@ pub fn wilcoxon_signed_rank(differences: &[f64]) -> WilcoxonReport {
 /// (`NaN` included): at `alpha <= 0` no `p`-value could fall below it, and at
 /// `alpha >= 1` almost every one would.
 pub fn wilcoxon_worse(
-    candidate: &[f64],
-    incumbent: &[f64],
+    candidate: impl IntoIterator<Item: Borrow<f64>>,
+    incumbent: impl IntoIterator<Item: Borrow<f64>>,
     direction: Direction,
     alpha: f64,
     min_pairs: usize,
 ) -> Result<bool> {
     validate_alpha(alpha)?;
-    let differences: Vec<f64> = candidate
-        .iter()
+    let differences = candidate
+        .into_iter()
         .zip(incumbent)
-        .map(|(c, i)| c - i)
-        .collect();
-    let report = wilcoxon_signed_rank(&differences);
+        .map(|(c, i)| c.borrow() - i.borrow());
+    let report = wilcoxon_signed_rank(differences);
     if report.pairs < min_pairs {
         return Ok(false);
     }
-    let positive_is_worse = matches!(direction, Direction::Minimize);
-    Ok(report.one_sided_p(positive_is_worse) < alpha)
+    Ok(report.one_sided_p(direction) < alpha)
 }
 
 /// Checks a significance level against the open interval `(0, 1)`; `NaN` fails
@@ -274,8 +275,8 @@ pub struct WilcoxonPruner {
     tracked: Mutex<BTreeMap<TrialId, Vec<(u64, f64)>>>,
 }
 
-impl fmt::Debug for WilcoxonPruner {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for WilcoxonPruner {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("WilcoxonPruner")
             .field("alpha", &self.alpha)
             .field("min_pairs", &self.min_pairs)
@@ -349,8 +350,8 @@ impl WilcoxonPruner {
 }
 
 impl Scheduler for WilcoxonPruner {
-    fn fan_report_mode(&self) -> super::FanReportMode {
-        super::FanReportMode::AlignedAggregate
+    fn fan_report_mode(&self) -> FanReportMode {
+        FanReportMode::AlignedAggregate
     }
 
     fn on_report(

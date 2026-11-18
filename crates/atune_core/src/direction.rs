@@ -6,6 +6,7 @@
 //! unchanged: `study::Direction` re-exports it.
 
 use core::fmt;
+use core::fmt::{Display, Formatter};
 use serde::{Deserialize, Serialize};
 
 /// Which way is better for one objective.
@@ -57,8 +58,8 @@ impl Direction {
 }
 
 /// Writes [`as_str`](Direction::as_str).
-impl fmt::Display for Direction {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Direction {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.pad(self.as_str())
     }
 }

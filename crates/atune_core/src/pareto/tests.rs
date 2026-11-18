@@ -1145,9 +1145,9 @@ fn an_empty_constraint_list_is_not_a_declaration() {
 /// for undeclared, satisfied, violated, ragged, `NaN`, infinite and
 /// overflowing constraint vectors alike.
 mod constraint_front_property {
-    use crate::pareto::{Point, constraint_front_indices, pareto_front_indices};
+    use crate::pareto::{self, Point};
     use crate::study::Direction::Minimize;
-    use proptest::prelude::*;
+    use proptest::prelude::{prop, prop_assert_eq, proptest};
 
     /// Values that reach every branch of the constraint layer: satisfied,
     /// on the boundary, violated, finite sums that overflow `f64`, and the
@@ -1173,7 +1173,7 @@ mod constraint_front_property {
             .iter()
             .map(|values| Point::new(&neutral_objective, values))
             .collect();
-        pareto_front_indices(&points, &[Minimize])
+        pareto::pareto_front_indices(&points, &[Minimize])
     }
 
     proptest! {
@@ -1186,7 +1186,7 @@ mod constraint_front_property {
         ) {
             let constraints: Vec<&[f64]> = rows.iter().map(Vec::as_slice).collect();
             prop_assert_eq!(
-                constraint_front_indices(&constraints),
+                pareto::constraint_front_indices(&constraints),
                 pairwise_front(&constraints)
             );
         }
@@ -1198,11 +1198,11 @@ mod constraint_front_property {
 /// answer, antisymmetric, and transitive in both its strict and its equal
 /// answers, which is what a sort needs.
 mod quality_order_property {
-    use crate::pareto::{Point, quality_cmp};
+    use crate::pareto::{self, Point};
     use crate::study::Direction;
     use core::cmp::Ordering;
     use core::slice;
-    use proptest::prelude::*;
+    use proptest::prelude::{Strategy, any, prop, prop_assert_eq, proptest};
 
     /// Objectives with ties, signed zeros, infinities and `NaN`.
     const OBJECTIVES: [f64; 7] = [
@@ -1248,7 +1248,7 @@ mod quality_order_property {
             let directions = [if maximize { Direction::Maximize } else { Direction::Minimize }];
             let cmp = |i: usize, j: usize| {
                 let ((a, a_row, a_trial), (b, b_row, b_trial)) = (&candidates[i], &candidates[j]);
-                quality_cmp(
+                pareto::quality_cmp(
                     Point::new(slice::from_ref(a), a_row),
                     *a_trial,
                     Point::new(slice::from_ref(b), b_row),

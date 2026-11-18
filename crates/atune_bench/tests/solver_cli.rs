@@ -81,13 +81,15 @@ fn the_binary_speaks_the_protocol_end_to_end() {
     assert_eq!(ask0["trial"]["id"], 0);
     assert_eq!(ask0["next_trial_id"], 1);
     let params = ask0["trial"]["params"].as_array().unwrap();
-    assert_eq!(params.len(), 3, "one value per domain variable");
+    let [x, n, opt] = params.as_slice() else {
+        panic!("one value per domain variable");
+    };
     // x is a continuous float in range; n is one of {0,1,2,3}; opt is {0,1}.
-    let x = params[0].as_f64().unwrap();
+    let x = x.as_f64().unwrap();
     assert!((-5.0..=5.0).contains(&x), "x = {x} out of range");
-    let n = params[1].as_f64().unwrap();
+    let n = n.as_f64().unwrap();
     assert!((0.0..=3.0).contains(&n) && n.fract() == 0.0, "n = {n}");
-    let opt = params[2].as_f64().unwrap();
+    let opt = opt.as_f64().unwrap();
     assert!(opt == 0.0 || opt == 1.0, "opt index = {opt}");
 
     // Line 2: tell acknowledged.

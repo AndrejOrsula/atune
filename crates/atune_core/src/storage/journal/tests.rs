@@ -23,13 +23,14 @@ use crate::storage;
 use crate::storage::lifecycle::{
     ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest, RenewRequest,
     ReservationOutcome, ReserveAndCreateRequest, TerminalOutcome, TerminalRequest,
+    TrialReservation,
 };
 use crate::storage::{
     Cursor, DEFAULT_OUTBOX_PAGE_MAX_BYTES, FinalizationIntent, FinalizedStateRequest, ImportBatch,
     ImportOutcome, ImportStudy, ImportTrial, ImportTrialOutcome, OutboxAdvanceRequest,
     OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey, OutboxPageRequest,
-    OutboxPhase, ReplacementSpec, Scope, StateBlob, Storage, StudyCatalog, StudyCreateOutcome,
-    StudyLoadOutcome, StudySummary,
+    OutboxPhase, ParamWrite, ReplacementSpec, Scope, StateBlob, Storage, StudyCatalog,
+    StudyCreateOutcome, StudyLoadOutcome, StudySummary,
 };
 use crate::study::runtime::LeaseGuard;
 use crate::study::{Direction, StudyConfig};
@@ -48,7 +49,7 @@ struct CapturedMetric {
 }
 
 impl Visit for CapturedMetric {
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
         if field.name() == "value" {
             self.value = format!("{value:?}").parse().ok();
         }
@@ -74,7 +75,7 @@ struct MetricCapture {
     events: Arc<Mutex<Vec<CapturedMetric>>>,
 }
 
-impl tracing::Subscriber for MetricCapture {
+impl Subscriber for MetricCapture {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         metadata.target() == METRICS_TARGET
     }
@@ -131,6 +132,7 @@ use crate::trial::TrialDelta;
 use std::cell::RefCell;
 #[cfg(unix)]
 use std::ffi::OsString;
+use std::fmt::Debug;
 use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::fs::Permissions;
@@ -140,11 +142,11 @@ use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::AtomicU64;
 use std::sync::{OnceLock, atomic};
-use std::time::SystemTime;
-use std::{env, fmt, fs, io, process, thread, time};
+use std::time::{Duration, SystemTime};
+use std::{env, fs, io, process, thread};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Record};
-use tracing::{span, subscriber};
+use tracing::{Subscriber, span, subscriber};
 
 /// Creates a fresh temp directory whose name carries `journal-<tag>`.
 pub(super) fn temp_dir(tag: &str) -> TempDir {
@@ -189,7 +191,7 @@ fn conformance_root() -> &'static Path {
 /// ignored, because a tidy-up must never be able to fail a test.
 fn sweep_stale_conformance_dirs() {
     /// Older than this and no run can still be using it.
-    const STALE: time::Duration = time::Duration::from_mins(10);
+    const STALE: Duration = Duration::from_mins(10);
 
     let Ok(entries) = fs::read_dir(env::temp_dir()) else {
         return;
@@ -420,11 +422,11 @@ fn a_dropped_journal_reopens_to_the_same_state() {
         storage
             .write_params(
                 trial.id,
-                &[(
-                    "lr".into(),
-                    Distribution::try_new_with_float(0.0, 1.0).unwrap(),
-                    ParamValue::F64(0.5),
-                )],
+                &[ParamWrite {
+                    name: "lr".into(),
+                    distribution: Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+                    value: ParamValue::F64(0.5),
+                }],
             )
             .unwrap();
         storage.report(trial.id, 1, &[0.9]).unwrap();
@@ -545,7 +547,7 @@ fn lifecycle_metadata_replays_through_snapshot_and_stale_tokens_are_fenced() {
     assert_eq!(observed.heartbeat_seq(), 2);
     assert_eq!(
         resumed
-            .get_state(Scope::Trial(trial))
+            .get_state(&Scope::Trial(trial))
             .unwrap()
             .unwrap()
             .data,
@@ -553,11 +555,7 @@ fn lifecycle_metadata_replays_through_snapshot_and_stale_tokens_are_fenced() {
     );
     let constraint_scope = constraint::constraint_scope(study, trial);
     assert_eq!(
-        resumed
-            .get_state(constraint_scope.clone())
-            .unwrap()
-            .unwrap()
-            .data,
+        resumed.get_state(&constraint_scope).unwrap().unwrap().data,
         serde_json::json!({"values": [0.1, -0.2]})
     );
     assert!(matches!(
@@ -660,7 +658,7 @@ fn lifecycle_metadata_replays_through_snapshot_and_stale_tokens_are_fenced() {
     assert_eq!(final_observation.epoch(), second.epoch());
     assert_eq!(final_observation.heartbeat_seq(), 3);
     assert_eq!(
-        reopened.get_state(constraint_scope).unwrap().unwrap().data,
+        reopened.get_state(&constraint_scope).unwrap().unwrap().data,
         serde_json::json!({"values": [0.1, -0.2]})
     );
     assert_eq!(
@@ -1185,7 +1183,7 @@ fn finalization_claim_replays_and_fences_canonical_writes() {
     );
     assert_eq!(
         reopened
-            .get_state(Scope::Sampler(study))
+            .get_state(&Scope::Sampler(study))
             .unwrap()
             .unwrap()
             .data,
@@ -1301,7 +1299,7 @@ fn outbox_replay_preserves_phases_effects_and_finalized_state() {
             .contains(&OutboxEffectKey::new(key, 9))
     );
     assert_eq!(
-        resumed.get_state(Scope::Sampler(study)).unwrap(),
+        resumed.get_state(&Scope::Sampler(study)).unwrap(),
         Some(StateBlob::new(
             "sampler",
             1,
@@ -1309,7 +1307,7 @@ fn outbox_replay_preserves_phases_effects_and_finalized_state() {
         ))
     );
     assert_eq!(
-        resumed.get_state(Scope::Trial(trial)).unwrap(),
+        resumed.get_state(&Scope::Trial(trial)).unwrap(),
         Some(StateBlob::new(
             "final",
             1,
@@ -1498,8 +1496,13 @@ fn bounded_outbox_page_counts_encoded_bytes_before_clone() {
     let page = lifecycle
         .list_outbox_page(OutboxPageRequest::new(study, 1, encoded))
         .unwrap();
-    assert_eq!(page.items.len(), 1);
-    assert_eq!(page.items[0].record.key, key);
+    let [item] = page.items.as_slice() else {
+        panic!(
+            "expected `page.items` to have length 1, got {}",
+            page.items.len()
+        );
+    };
+    assert_eq!(item.record.key, key);
     assert!(!page.more);
 }
 
@@ -1555,7 +1558,7 @@ fn pause_with_state_replays_both_seams_and_releases_the_owner() {
     let lifecycle = resumed.trial_lifecycle().unwrap();
     assert_eq!(resumed.get_trial(trial).unwrap().state, TrialState::Paused);
     assert_eq!(
-        resumed.get_state(Scope::Sampler(study)).unwrap(),
+        resumed.get_state(&Scope::Sampler(study)).unwrap(),
         Some(StateBlob::new(
             "sampler",
             2,
@@ -1563,7 +1566,7 @@ fn pause_with_state_replays_both_seams_and_releases_the_owner() {
         ))
     );
     assert_eq!(
-        resumed.get_state(Scope::Scheduler(study)).unwrap(),
+        resumed.get_state(&Scope::Scheduler(study)).unwrap(),
         Some(StateBlob::new(
             "scheduler",
             2,
@@ -1595,7 +1598,7 @@ fn non_finite_values_survive_the_file() {
     };
     let resumed = JournalStorage::try_new(&path).unwrap();
     let frozen = resumed.get_trial(trial).unwrap();
-    let (_, reported) = &frozen.intermediates[0];
+    let reported = &frozen.intermediates[0].values;
     assert!(reported[0].is_nan());
     assert_eq!(reported[1], f64::INFINITY);
     assert_eq!(reported[2], f64::NEG_INFINITY);
@@ -1938,7 +1941,7 @@ fn a_state_with_more_entries_than_records_still_snapshots_compacts_and_reopens()
     storage.compact().unwrap();
     drop(storage);
     let reopened = JournalStorage::try_new_with_options(&path, options()).unwrap();
-    let (deltas, _) = reopened.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage { deltas, .. } = reopened.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(deltas.len(), TRIALS);
 }
 
@@ -2140,7 +2143,7 @@ fn a_reader_learns_what_another_handle_wrote() {
     let study = writer.create_study(StudyConfig::new("shared")).unwrap();
 
     // The reader was opened before the study existed; it still finds it.
-    let (deltas, cursor) = reader.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage { deltas, cursor, .. } = reader.sync(study, Cursor::BEGIN).unwrap();
     assert!(deltas.is_empty(), "no trials yet");
 
     let trial = writer.create_trial(study, None).unwrap();
@@ -2148,16 +2151,26 @@ fn a_reader_learns_what_another_handle_wrote() {
         .try_transition(trial.id, TrialState::Waiting, TrialState::Running)
         .unwrap();
 
-    let (deltas, cursor2) = reader.sync(study, cursor).unwrap();
-    assert_eq!(deltas.len(), 1);
-    assert_eq!(deltas[0].trial.id, trial.id);
-    assert_eq!(deltas[0].trial.state, TrialState::Running);
+    let SyncPage {
+        deltas,
+        cursor: cursor2,
+        ..
+    } = reader.sync(study, cursor).unwrap();
+    let [delta] = deltas.as_slice() else {
+        panic!("expected `deltas` to have length 1, got {}", deltas.len());
+    };
+    assert_eq!(delta.trial.id, trial.id);
+    assert_eq!(delta.trial.state, TrialState::Running);
     assert!(cursor2 > cursor);
 
     // A fresh handle opened now derives the very same cursor from the file:
     // the cursor means a position in the log, identical across processes.
     let latecomer = JournalStorage::try_new(&path).unwrap();
-    let (all, cursor3) = latecomer.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage {
+        deltas: all,
+        cursor: cursor3,
+        ..
+    } = latecomer.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(all.len(), 1);
     assert_eq!(cursor3, cursor2);
 }
@@ -2178,20 +2191,19 @@ fn the_worker_id_is_stamped_onto_created_trials() {
 // heartbeat + stale fail-over
 // =========================================================================
 
-#[test]
-fn a_stale_trial_is_failed_over() {
-    let clock = Arc::new(ManualClock::new(1_000));
-    let (storage, _dir) = journal_with("failover", |o| {
-        o.clock(Arc::clone(&clock) as Arc<dyn Clock>)
-            .heartbeat_interval_millis(1_000)
-    });
-    let study = storage.create_study(StudyConfig::new("f")).unwrap();
-
-    // A lifecycle owner atomically claims a trial and then goes quiet.
-    let lifecycle = storage.trial_lifecycle().unwrap();
+/// Reserves one trial from `request` against an unbounded budget and claims it
+/// for worker 1 with its first heartbeat at `heartbeat_millis`.
+fn reserve_and_claim(
+    storage: &JournalStorage,
+    request: ReserveAndCreateRequest,
+    heartbeat_millis: u64,
+) -> TrialReservation {
+    let lifecycle = storage
+        .trial_lifecycle()
+        .expect("the journal supports the trial lifecycle");
     let reservation = match lifecycle
-        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
-        .unwrap()
+        .reserve_and_create_if_budget(request)
+        .expect("reserve a trial")
     {
         ReservationOutcome::Created(reservation) => reservation,
         ReservationOutcome::Exhausted => panic!("unbounded budget exhausted"),
@@ -2200,22 +2212,63 @@ fn a_stale_trial_is_failed_over() {
         .claim(ClaimRequest::new(
             ClaimTarget::Reservation(reservation),
             WorkerId::new(1),
-            1_000,
+            heartbeat_millis,
         ))
-        .unwrap();
+        .expect("claim the reserved trial");
+    reservation
+}
 
-    // The first sighting starts the local unchanged-observation grace.
+/// A journal whose manual clock starts at `start_millis`, with a 1 s heartbeat
+/// interval and one study.
+fn clocked_failover_journal(tag: &str, start_millis: u64) -> (JournalStorage, TempDir, StudyId) {
+    let clock = Arc::new(ManualClock::new(start_millis));
+    let (storage, dir) = journal_with(tag, |o| {
+        o.clock(clock as Arc<dyn Clock>)
+            .heartbeat_interval_millis(1_000)
+    });
+    let study = storage
+        .create_study(StudyConfig::new("f"))
+        .expect("create the study");
+    (storage, dir, study)
+}
+
+/// Sweeps at `first_sighting`, which only starts the local grace and fails
+/// nothing over, then at `after_grace`, which must fail exactly one trial over.
+fn the_one_failed_over(
+    storage: &JournalStorage,
+    study: StudyId,
+    first_sighting: u64,
+    after_grace: u64,
+) -> FailedOver {
     assert_eq!(
-        storage.fail_over_stale(study, 2_000).unwrap(),
-        [] as [FailedOver; 0]
+        storage
+            .fail_over_stale(study, first_sighting)
+            .expect("sweep at the first sighting"),
+        [] as [FailedOver; 0],
+        "the first sighting only starts the local grace"
     );
+    let failed = storage
+        .fail_over_stale(study, after_grace)
+        .expect("sweep after the grace");
+    let [failure] = failed.as_slice() else {
+        panic!("expected one trial failed over, got {}", failed.len());
+    };
+    *failure
+}
 
-    // Past that local grace: any worker may fail it over.
-    let failed = storage.fail_over_stale(study, 5_000).unwrap();
-    assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].trial, reservation.trial_id());
-    assert_eq!(failed[0].previous_owner, Some(WorkerId::new(1)));
-    assert_eq!(failed[0].replacement, None);
+#[test]
+fn a_stale_trial_is_failed_over() {
+    let (storage, _dir, study) = clocked_failover_journal("failover", 1_000);
+
+    // A lifecycle owner atomically claims a trial and then goes quiet.
+    let reservation = reserve_and_claim(&storage, ReserveAndCreateRequest::new(study, None), 1_000);
+
+    // The first sighting starts the local unchanged-observation grace; past
+    // it, any worker may fail the trial over.
+    let failure = the_one_failed_over(&storage, study, 2_000, 5_000);
+    assert_eq!(failure.trial, reservation.trial_id());
+    assert_eq!(failure.previous_owner, Some(WorkerId::new(1)));
+    assert_eq!(failure.replacement, None);
     let frozen = storage.get_trial(reservation.trial_id()).unwrap();
     assert_eq!(frozen.state, TrialState::Failed);
     assert!(frozen.error.as_deref().unwrap().contains("failed over"));
@@ -2236,32 +2289,14 @@ fn fail_over_can_re_enqueue_the_configuration() {
 
     let mut fixed = Assignment::new();
     fixed.insert("lr", ParamValue::F64(0.25));
-    let lifecycle = storage.trial_lifecycle().unwrap();
-    let reservation = match lifecycle
-        .reserve_and_create_if_budget(
-            ReserveAndCreateRequest::new(study, None)
-                .with_template(TrialTemplate::new_with_fixed_params(fixed)),
-        )
-        .unwrap()
-    {
-        ReservationOutcome::Created(reservation) => reservation,
-        ReservationOutcome::Exhausted => panic!("unbounded budget exhausted"),
-    };
-    lifecycle
-        .claim(ClaimRequest::new(
-            ClaimTarget::Reservation(reservation),
-            WorkerId::new(1),
-            0,
-        ))
-        .unwrap();
-
-    assert_eq!(
-        storage.fail_over_stale(study, 8_000).unwrap(),
-        [] as [FailedOver; 0]
+    reserve_and_claim(
+        &storage,
+        ReserveAndCreateRequest::new(study, None)
+            .with_template(TrialTemplate::new_with_fixed_params(fixed)),
+        0,
     );
-    let failed = storage.fail_over_stale(study, 10_000).unwrap();
-    assert_eq!(failed.len(), 1);
-    let FailedOver { replacement, .. } = failed[0];
+
+    let FailedOver { replacement, .. } = the_one_failed_over(&storage, study, 8_000, 10_000);
     let replacement = replacement.expect("a re-enqueued trial");
     // The replacement carries the failed configuration forward.
     assert_eq!(
@@ -2272,36 +2307,12 @@ fn fail_over_can_re_enqueue_the_configuration() {
 
 #[test]
 fn an_unchanged_claimed_lease_is_failed_after_the_local_grace() {
-    let clock = Arc::new(ManualClock::new(0));
-    let (storage, _dir) = journal_with("failover-nobeat", |o| {
-        o.clock(Arc::clone(&clock) as Arc<dyn Clock>)
-            .heartbeat_interval_millis(1_000)
-    });
-    let study = storage.create_study(StudyConfig::new("f")).unwrap();
-    let lifecycle = storage.trial_lifecycle().unwrap();
-    let reservation = match lifecycle
-        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
-        .unwrap()
-    {
-        ReservationOutcome::Created(reservation) => reservation,
-        ReservationOutcome::Exhausted => panic!("unbounded budget exhausted"),
-    };
+    let (storage, _dir, study) = clocked_failover_journal("failover-nobeat", 0);
     // Claim writes the required initial heartbeat atomically; the sweeper then
     // proves that the complete lease stays unchanged for one local grace.
-    lifecycle
-        .claim(ClaimRequest::new(
-            ClaimTarget::Reservation(reservation),
-            WorkerId::new(1),
-            0,
-        ))
-        .unwrap();
-    assert_eq!(
-        storage.fail_over_stale(study, 8_000).unwrap(),
-        [] as [FailedOver; 0]
-    );
-    let failed = storage.fail_over_stale(study, 10_000).unwrap();
-    assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].trial, reservation.trial_id());
+    let reservation = reserve_and_claim(&storage, ReserveAndCreateRequest::new(study, None), 0);
+    let failure = the_one_failed_over(&storage, study, 8_000, 10_000);
+    assert_eq!(failure.trial, reservation.trial_id());
 }
 
 // =========================================================================
@@ -2405,7 +2416,7 @@ fn legacy_catch_up_keeps_the_records_it_applied_before_a_failing_one() {
     // or rejecting the already-applied trial.
     fs::write(&path, [base.as_slice(), valid, late].concat()).unwrap();
     assert_eq!(reader.ops().unwrap(), base_ops + 2);
-    let (trials, _) = reader.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage { deltas: trials, .. } = reader.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(trials.len(), 3);
 }
 
@@ -2425,7 +2436,7 @@ fn state_blobs_survive_the_file() {
         study
     };
     let resumed = JournalStorage::try_new(&path).unwrap();
-    let blob = resumed.get_state(Scope::Sampler(study)).unwrap().unwrap();
+    let blob = resumed.get_state(&Scope::Sampler(study)).unwrap().unwrap();
     assert!(blob.is("tpe", 2));
     assert_eq!(blob.data, serde_json::json!({"gamma": 0.25}));
 }
@@ -2824,9 +2835,14 @@ fn canonical_size_failure_after_publish_is_a_failed_metric() {
         .iter()
         .filter(|event| event.metric == "journal_canonical_size")
         .collect();
-    assert_eq!(canonical.len(), 1);
-    assert_eq!(canonical[0].outcome, "failed");
-    assert_eq!(canonical[0].value, Some(0));
+    let [metric] = canonical.as_slice() else {
+        panic!(
+            "expected `canonical` to have length 1, got {}",
+            canonical.len()
+        );
+    };
+    assert_eq!(metric.outcome, "failed");
+    assert_eq!(metric.value, Some(0));
 }
 
 #[test]
@@ -3145,9 +3161,14 @@ fn refresh_failure_reconciles_or_reports_a_committed_unknown_publication() {
         .iter()
         .filter(|event| event.metric == "journal_canonical_size")
         .collect();
-    assert_eq!(canonical.len(), 1);
-    assert_eq!(canonical[0].outcome, "ok");
-    assert_eq!(canonical[0].value, Some(fs::metadata(&path).unwrap().len()));
+    let [metric] = canonical.as_slice() else {
+        panic!(
+            "expected `canonical` to have length 1, got {}",
+            canonical.len()
+        );
+    };
+    assert_eq!(metric.outcome, "ok");
+    assert_eq!(metric.value, Some(fs::metadata(&path).unwrap().len()));
 
     // A FileLock owns one generation-bound append ticket. The first publish
     // consumed it, so the next append must acquire a fresh lease/ticket just
@@ -3197,9 +3218,14 @@ fn refresh_failure_reconciles_or_reports_a_committed_unknown_publication() {
         .iter()
         .filter(|event| event.metric == "journal_canonical_size")
         .collect();
-    assert_eq!(canonical.len(), 1);
-    assert_eq!(canonical[0].outcome, "failed");
-    assert_eq!(canonical[0].value, Some(0));
+    let [metric] = canonical.as_slice() else {
+        panic!(
+            "expected `canonical` to have length 1, got {}",
+            canonical.len()
+        );
+    };
+    assert_eq!(metric.outcome, "failed");
+    assert_eq!(metric.value, Some(0));
 
     // The documented recovery is to reopen/replay before retrying. It sees
     // exactly the two committed records, so retrying is not needed and cannot
@@ -3274,7 +3300,7 @@ fn journal_lease_guard_renews_with_the_real_worker() {
     )
     .unwrap();
 
-    let deadline = Instant::now() + time::Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while storage
         .trial_lifecycle()
         .unwrap()
@@ -3311,7 +3337,7 @@ fn journal_with_live_trials(path: &Path, trials: u64) -> (JournalStorage, Vec<Tr
             .unwrap();
     let study = storage.create_study(StudyConfig::new("batched")).unwrap();
     let lifecycle = storage.trial_lifecycle().unwrap();
-    let tokens = (1..=trials)
+    let tokens: Vec<TrialOwnerToken> = (1..=trials)
         .map(|worker| {
             let ReservationOutcome::Created(reservation) = lifecycle
                 .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
@@ -3500,9 +3526,11 @@ fn lock_wait_metric_records_success_and_timeout() {
         .iter()
         .filter(|event| event.metric == "journal_lock_wait")
         .collect();
-    assert_eq!(success.len(), 1);
-    assert_eq!(success[0].outcome, "ok");
-    assert!(success[0].value.is_some());
+    let [metric] = success.as_slice() else {
+        panic!("expected `success` to have length 1, got {}", success.len());
+    };
+    assert_eq!(metric.outcome, "ok");
+    assert!(metric.value.is_some());
 
     let lock_path = dir.join("study.jsonl.lock");
     plant_lock(&lock_path, 999, u64::MAX / 2);
@@ -3515,12 +3543,14 @@ fn lock_wait_metric_records_success_and_timeout() {
         .iter()
         .filter(|event| event.metric == "journal_lock_wait")
         .collect();
-    assert_eq!(failure.len(), 1);
+    let [metric] = failure.as_slice() else {
+        panic!("expected `failure` to have length 1, got {}", failure.len());
+    };
     assert_eq!(
-        failure[0].outcome, "failed",
+        metric.outcome, "failed",
         "terminal timeout is failed even though acquisition was contended"
     );
-    assert!(failure[0].value.is_some());
+    assert!(metric.value.is_some());
     fs::remove_file(lock_path).unwrap();
 }
 
@@ -3558,7 +3588,7 @@ fn journal_metric_child() {
             );
             let _ = contended.expect_err("parent must hold the append lease");
             fs::write(&attempted, b"attempted").unwrap();
-            let deadline = Instant::now() + time::Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(5);
             while !Path::new(&release).exists() {
                 assert!(
                     Instant::now() < deadline,
@@ -3647,7 +3677,7 @@ fn spawned_journal_worker_emits_contention_and_publish_metrics() {
         .spawn()
         .unwrap();
 
-    let attempted_deadline = Instant::now() + time::Duration::from_secs(5);
+    let attempted_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if attempted.exists() {
             break;
@@ -3664,7 +3694,7 @@ fn spawned_journal_worker_emits_contention_and_publish_metrics() {
     drop(held);
     fs::write(&release, b"release").unwrap();
 
-    let deadline = Instant::now() + time::Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
@@ -3721,19 +3751,26 @@ fn spawned_journal_worker_emits_contention_and_publish_metrics() {
         1,
         "one child mutation stages one complete image"
     );
-    assert_eq!(canonical.len(), 1, "one child mutation publishes one image");
-    assert!(staged[0].value.is_some());
-    assert!(canonical[0].value.is_some());
+    let [canonical_metric] = canonical.as_slice() else {
+        panic!(
+            "one child mutation publishes one image (expected length 1, got {})",
+            canonical.len()
+        );
+    };
+    let staged_value = staged[0].value.expect("the staged image has a size");
+    let canonical_value = canonical_metric
+        .value
+        .expect("the canonical image has a size");
     assert!(
-        staged[0].value.unwrap() > before,
+        staged_value > before,
         "staged image grows beyond the pre-child canonical image"
     );
     assert!(
-        canonical[0].value.unwrap() <= 2 * super::extent::METADATA_BYTES as u64,
+        canonical_value <= 2 * super::extent::METADATA_BYTES as u64,
         "canonical-size event proves the head remains bounded"
     );
     assert_eq!(
-        canonical[0].value,
+        canonical_metric.value,
         Some(fs::metadata(&path).unwrap().len()),
         "canonical-size event matches the published file"
     );
@@ -3763,7 +3800,7 @@ fn plant_lock(path: &Path, worker: u64, at_millis: u64) {
 /// Plants a legacy lock owned by `worker`, stamped at `at_millis`.
 #[cfg(not(unix))]
 fn plant_lock(path: &Path, worker: u64, at_millis: u64) {
-    std::fs::write(
+    fs::write(
         path,
         format!("atune-journal-lock worker={worker} at={at_millis}"),
     )
@@ -4227,11 +4264,8 @@ fn v6_snapshot_resume_accepts_a_position_inside_an_import_extent() {
     let limits = super::admission::JournalLimits::default();
     let mut state = super::state::JournalState::default();
     let mut offset = 0;
-    for (index, line) in stream
-        .split_inclusive(|byte| *byte == b'\n')
-        .take(3)
-        .enumerate()
-    {
+    let first_three = stream.split_inclusive(|byte| *byte == b'\n').take(3);
+    for (index, line) in first_three.enumerate() {
         if index > 0 {
             let super::record::Line::Op(record) =
                 super::record::decode_limited(line, offset, limits).unwrap()
@@ -4376,7 +4410,7 @@ fn journal_sync_visits_only_changed_trials() {
             )
             .unwrap();
     }
-    let (_, cursor) = state.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage { cursor, .. } = state.sync(study, Cursor::BEGIN).unwrap();
     state
         .apply(
             &Op::Heartbeat {
@@ -4388,9 +4422,11 @@ fn journal_sync_visits_only_changed_trials() {
         )
         .unwrap();
     super::state::take_sync_visits();
-    let (deltas, _) = state.sync(study, cursor).unwrap();
-    assert_eq!(deltas.len(), 1);
-    assert_eq!(deltas[0].trial.id, TrialId::new(7));
+    let SyncPage { deltas, .. } = state.sync(study, cursor).unwrap();
+    let [delta] = deltas.as_slice() else {
+        panic!("expected `deltas` to have length 1, got {}", deltas.len());
+    };
+    assert_eq!(delta.trial.id, TrialId::new(7));
     assert_eq!(
         super::state::take_sync_visits(),
         1,
@@ -4414,7 +4450,11 @@ fn journal_sync_visits_only_changed_trials() {
     )
     .unwrap();
     super::state::take_sync_visits();
-    let (deltas, next) = restored.sync(study, cursor).unwrap();
+    let SyncPage {
+        deltas,
+        cursor: next,
+        ..
+    } = restored.sync(study, cursor).unwrap();
     assert_eq!(
         deltas.len(),
         1,
@@ -4423,7 +4463,11 @@ fn journal_sync_visits_only_changed_trials() {
     assert_eq!(deltas[0].trial.heartbeat_millis, Some(9));
     assert_eq!(super::state::take_sync_visits(), 1);
     let future = Cursor::new(u64::MAX);
-    let (deltas, next_future) = restored.sync(study, future).unwrap();
+    let SyncPage {
+        deltas,
+        cursor: next_future,
+        ..
+    } = restored.sync(study, future).unwrap();
     assert_eq!(deltas.len(), 0);
     assert_eq!(next_future, future);
     assert!(next.get() > cursor.get());
@@ -4517,7 +4561,11 @@ fn journal_sync_limited_pages_fold_to_one_full_sync() {
     for (at_millis, index) in heartbeat_times_and_indices {
         storage.heartbeat(trials[index], at_millis).unwrap();
     }
-    let (full, head) = storage.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage {
+        deltas: full,
+        cursor: head,
+        ..
+    } = storage.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(full.len(), TRIALS);
 
     let unbounded = storage.sync_limited(study, Cursor::BEGIN, 0).unwrap();
@@ -4572,7 +4620,11 @@ fn journal_sync_limited_marks_more_only_when_truncated() {
     for _ in 0..TRIALS {
         storage.create_trial(study, None).unwrap();
     }
-    let (full, head) = storage.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage {
+        deltas: full,
+        cursor: head,
+        ..
+    } = storage.sync(study, Cursor::BEGIN).unwrap();
 
     // Exactly full: the page is the whole remainder, so it is not truncated
     // and lands on the head like a full sync.
@@ -4610,7 +4662,11 @@ fn journal_sync_limited_marks_more_only_when_truncated() {
 #[test]
 fn journal_sync_limited_visits_one_page_and_one_look_ahead() {
     let (state, study) = journal_state_with_trials(10_000);
-    let (full, head) = state.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage {
+        deltas: full,
+        cursor: head,
+        ..
+    } = state.sync(study, Cursor::BEGIN).unwrap();
     super::state::take_sync_visits();
 
     let first = state.sync_limited(study, Cursor::BEGIN, 10).unwrap();
@@ -4652,9 +4708,15 @@ fn journal_sync_limited_never_splits_a_legacy_sequence_tie() {
         super::admission::JournalLimits::default(),
     )
     .unwrap();
-    let (full, head) = tied.sync(study, Cursor::BEGIN).unwrap();
-    assert_eq!(full.len(), 4);
-    assert_eq!(full[1].seq, full[2].seq, "the fixture carries a tie");
+    let SyncPage {
+        deltas: full,
+        cursor: head,
+        ..
+    } = tied.sync(study, Cursor::BEGIN).unwrap();
+    let [first, tied_before, tied_after, _last] = full.as_slice() else {
+        panic!("expected `full` to have length 4, got {}", full.len());
+    };
+    assert_eq!(tied_before.seq, tied_after.seq, "the fixture carries a tie");
 
     let page_of = |cursor, size| tied.sync_limited(study, cursor, size).unwrap();
     for page_size in 1..=5 {
@@ -4667,14 +4729,12 @@ fn journal_sync_limited_never_splits_a_legacy_sequence_tie() {
     let before = tied.sync_limited(study, Cursor::BEGIN, 2).unwrap();
     assert_eq!(before.deltas, full[..1]);
     assert!(before.more);
-    assert_eq!(before.cursor, Cursor::new(full[0].seq));
+    assert_eq!(before.cursor, Cursor::new(first.seq));
     // ...unless the tie alone fills the page, which then carries all of it.
-    let whole = tied
-        .sync_limited(study, Cursor::new(full[0].seq), 1)
-        .unwrap();
+    let whole = tied.sync_limited(study, Cursor::new(first.seq), 1).unwrap();
     assert_eq!(whole.deltas, full[1..3]);
     assert!(whole.more);
-    assert_eq!(whole.cursor, Cursor::new(full[2].seq));
+    assert_eq!(whole.cursor, Cursor::new(tied_after.seq));
 }
 
 /// A snapshot holding the same state scope twice, with different blobs.
@@ -4705,10 +4765,12 @@ fn snapshot_with_a_duplicate_scope(tag: &str) -> (PathBuf, TempDir, Scope) {
     };
     rewrite_snapshot(&snapshot_path, |snapshot| {
         let states = snapshot["state"]["states"].as_array_mut().unwrap();
-        assert_eq!(states.len(), 2);
+        let [first, second] = states.as_slice() else {
+            panic!("expected `states` to have length 2, got {}", states.len());
+        };
         // The first entry's scope again, carrying the second entry's blob: a
         // map built from this list would keep whichever came last.
-        let forged = serde_json::json!([states[0][0].clone(), states[1][1].clone()]);
+        let forged = serde_json::json!([first[0].clone(), second[1].clone()]);
         states.push(forged);
     });
     (path, dir, scope)
@@ -4780,7 +4842,7 @@ fn a_snapshot_with_unique_scopes_still_round_trips() {
     );
     let resumed = JournalStorage::try_new(&path).unwrap();
     for (scope, blob) in blobs {
-        assert_eq!(resumed.get_state(scope).unwrap(), Some(blob));
+        assert_eq!(resumed.get_state(&scope).unwrap(), Some(blob));
     }
 }
 
@@ -5015,7 +5077,7 @@ fn a_catch_up_whose_extents_a_compaction_collected_follows_it() {
     // the data file that head names, before the reader walks it.
     let compactor = Rc::clone(&writer);
     super::log::after_next_refresh(move || compactor.compact().unwrap());
-    let (deltas, _) = reader.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage { deltas, .. } = reader.sync(study, Cursor::BEGIN).unwrap();
     assert!(!collected.exists(), "the walk raced a collected data file");
     assert_eq!(deltas.len(), 1);
     assert_eq!(
@@ -5034,7 +5096,7 @@ fn a_legacy_reader_follows_a_migration_and_compaction() {
     fs::copy(fixture, &path).unwrap();
     let reader = JournalStorage::try_new_read_only(&path).unwrap();
     let study = StudyId::new(0);
-    let (before, _) = reader.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage { deltas: before, .. } = reader.sync(study, Cursor::BEGIN).unwrap();
 
     let writer = JournalStorage::try_new(&path).unwrap();
     writer.compact().unwrap();
@@ -5043,7 +5105,7 @@ fn a_legacy_reader_follows_a_migration_and_compaction() {
         .unwrap();
     drop(writer);
 
-    let (after, _) = reader.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage { deltas: after, .. } = reader.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(after.len(), before.len());
     assert_eq!(reader.ops().unwrap(), 2, "base and one record");
     assert_eq!(
@@ -5125,8 +5187,13 @@ fn a_base_record_anywhere_but_a_compacted_journals_first_record_is_corruption() 
     drop(storage);
     let stream = String::from_utf8(super::test_support::virtual_bytes(&path)).unwrap();
     let lines: Vec<&str> = stream.lines().collect();
-    assert_eq!(lines.len(), 3, "header, base and trial");
-    assert!(lines[1].contains("\"kind\":\"base\""));
+    let [_, base, _] = lines.as_slice() else {
+        panic!(
+            "header, base and trial (expected length 3, got {})",
+            lines.len()
+        );
+    };
+    assert!(base.contains("\"kind\":\"base\""));
     let refused = |stream: String| {
         let path = dir.join(&format!("forged-{}.jsonl", stream.len()));
         super::test_support::write_v6(&path, stream.as_bytes());

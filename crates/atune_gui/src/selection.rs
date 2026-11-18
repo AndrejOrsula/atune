@@ -2,12 +2,17 @@
 
 use crate::data::StudyData;
 use std::collections::BTreeMap;
-use std::{env, error, fmt};
+#[cfg(not(target_arch = "wasm32"))]
+use std::env;
+use std::fmt::{Display, Formatter};
+use std::str::FromStr;
+use std::{error, fmt};
 
 /// Which chart is on screen, in the order used by the sidebar and harness.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum ViewKind {
     /// Optimization history and running trials.
+    #[default]
     History,
     /// Per-seed replicate bands.
     Bands,
@@ -89,7 +94,7 @@ impl ViewKind {
 }
 
 /// A fully validated visual selection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Selection {
     /// Active bundled/loaded study index.
     pub(crate) study: usize,
@@ -101,23 +106,12 @@ pub(crate) struct Selection {
     pub(crate) parameter: String,
 }
 
-impl Default for Selection {
-    fn default() -> Self {
-        Self {
-            study: 0,
-            view: ViewKind::History,
-            band_trial: 0,
-            parameter: String::new(),
-        }
-    }
-}
-
 /// Invalid visual route input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SelectionError(String);
 
-impl fmt::Display for SelectionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for SelectionError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
@@ -151,7 +145,7 @@ impl Selection {
                 .ok_or_else(|| SelectionError(format!("unknown view slug `{slug}`")))?,
             None => ViewKind::History,
         };
-        let study = parse_usize(one(map, "study")?, "study")?.unwrap_or(0);
+        let study = parse_unsigned(one(map, "study")?, "study")?.unwrap_or(0);
         if study >= studies.len() {
             return Err(SelectionError(format!(
                 "study index {study} is out of range ({} bundled/loaded studies)",
@@ -159,7 +153,7 @@ impl Selection {
             )));
         }
 
-        let trial = parse_u64(one(map, "trial")?, "trial")?;
+        let trial = parse_unsigned(one(map, "trial")?, "trial")?;
         let parameter = one(map, "param")?.map(str::to_owned);
         let fanned = studies[study].fanned_trials();
         let parameters = studies[study].parameter_names();
@@ -237,21 +231,12 @@ fn one<'a>(
     }
 }
 
-fn parse_usize(value: Option<&str>, key: &str) -> Result<Option<usize>, SelectionError> {
+/// Parses an optional query parameter as an unsigned integer `T`.
+fn parse_unsigned<T: FromStr>(value: Option<&str>, key: &str) -> Result<Option<T>, SelectionError> {
     value
         .map(|value| {
             value
-                .parse()
-                .map_err(|_| SelectionError(format!("`{key}` must be a non-negative integer")))
-        })
-        .transpose()
-}
-
-fn parse_u64(value: Option<&str>, key: &str) -> Result<Option<u64>, SelectionError> {
-    value
-        .map(|value| {
-            value
-                .parse()
+                .parse::<T>()
                 .map_err(|_| SelectionError(format!("`{key}` must be a non-negative integer")))
         })
         .transpose()

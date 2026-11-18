@@ -1,6 +1,8 @@
 //! Embedding-page ready and startup-error protocol.
 
+use js_sys::{Object, Reflect};
 use wasm_bindgen::JsValue;
+use web_sys::console;
 
 /// The id the portfolio embed expects in its `wasm-demo-*` messages.
 pub(super) const DEMO_ID: &str = "atune";
@@ -18,9 +20,9 @@ pub(super) fn post_to_parent(fields: &[(&str, &str)]) {
     if JsValue::from(parent.clone()) == JsValue::from(window) {
         return;
     }
-    let message = js_sys::Object::new();
+    let message = Object::new();
     let set = |key: &str, value: JsValue| {
-        let _ = js_sys::Reflect::set(&message, &key.into(), &value);
+        let _ = Reflect::set(&message, &key.into(), &value);
     };
     set("protocol", JsValue::from(1));
     set("id", DEMO_ID.into());
@@ -31,7 +33,7 @@ pub(super) fn post_to_parent(fields: &[(&str, &str)]) {
 }
 
 pub(super) fn report_startup_error(message: &str) {
-    web_sys::console::error_1(&format!("atune showcase failed to start: {message}").into());
+    console::error_1(&format!("atune showcase failed to start: {message}").into());
     if let Some(document) = web_sys::window().and_then(|window| window.document()) {
         if let Some(root) = document.get_element_by_id("atune-showcase") {
             let _ = root.set_attribute("data-atune-startup-failed", "true");

@@ -7,6 +7,7 @@ use crate::chart::ChartKind;
 use crate::controller::{MIN_BUDGET, RunConfig, SamplerChoice, SchedulerChoice};
 use crate::landscape::Landscape;
 use crate::problem::Problem;
+use web_sys::UrlSearchParams;
 
 /// What the page's query asked for, with a sentence for each value it could
 /// not use.
@@ -28,7 +29,7 @@ pub(super) struct Requested {
 pub(super) fn requested(search: &str) -> Requested {
     // `URLSearchParams` reads `+` as a space, as the form encoding that
     // shared links may use does; the page's own links escape it.
-    let query = web_sys::UrlSearchParams::new_with_str(search).ok();
+    let query = UrlSearchParams::new_with_str(search).ok();
     let first = |key: &str| query.as_ref().and_then(|query| query.get(key));
     let mut problems = Vec::new();
     let mut formula_problem = None;

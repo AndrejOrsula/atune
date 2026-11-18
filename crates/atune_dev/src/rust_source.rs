@@ -70,7 +70,7 @@ fn parse(generator: &'static str, directory: &str, skip_tests: bool) -> Result<V
     let mut parsed = Vec::with_capacity(relative.len());
     for path in relative {
         let source = fs::read_to_string(generated_doc::repo_root().join(&path))
-            .map_err(|io| Error::io(&path, io))?;
+            .map_err(|io| Error::io(Path::new(&path), io))?;
         let file = syn::parse_file(&source).map_err(|error| {
             Error::unclassifiable(generator, format!("{path} does not parse: {error}"))
         })?;
@@ -86,12 +86,14 @@ fn collect(
     skip_tests: bool,
     into: &mut Vec<String>,
 ) -> Result<()> {
-    let entries = fs::read_dir(absolute).map_err(|io| Error::io(relative, io))?;
+    let entries = fs::read_dir(absolute).map_err(|io| Error::io(Path::new(relative), io))?;
     for entry in entries {
-        let entry = entry.map_err(|io| Error::io(relative, io))?;
+        let entry = entry.map_err(|io| Error::io(Path::new(relative), io))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let child = format!("{relative}/{name}");
-        let kind = entry.file_type().map_err(|io| Error::io(&child, io))?;
+        let kind = entry
+            .file_type()
+            .map_err(|io| Error::io(Path::new(&child), io))?;
         if kind.is_dir() {
             // `target/` under a crate is build output, not source, and parsing a
             // few thousand generated files would be slow and meaningless.
@@ -196,7 +198,8 @@ pub fn has_cfg(attrs: &[Attribute]) -> bool {
 #[must_use]
 pub fn doc_lines(attrs: &[Attribute]) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
-    for attr in attrs.iter().filter(|attr| attr.path().is_ident("doc")) {
+    let doc_attrs = attrs.iter().filter(|attr| attr.path().is_ident("doc"));
+    for attr in doc_attrs {
         let Meta::NameValue(pair) = &attr.meta else {
             continue;
         };
@@ -238,6 +241,7 @@ pub fn doc_summary(generator: &'static str, attrs: &[Attribute]) -> Result<Optio
 #[cfg(test)]
 mod tests {
     use super::{cfg_feature, doc_summary, items, walk};
+    use syn::ImplItem;
 
     #[test]
     fn the_walk_is_sorted_and_skips_test_modules() {
@@ -325,7 +329,7 @@ mod tests {
                         if path.path.is_ident("ParkedTrial")) =>
             {
                 implementation.items.iter().find_map(|item| match item {
-                    syn::ImplItem::Fn(method) if method.sig.ident == "try_new" => {
+                    ImplItem::Fn(method) if method.sig.ident == "try_new" => {
                         Some(method.sig.ident.to_string())
                     }
                     _ => None,

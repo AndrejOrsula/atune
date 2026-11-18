@@ -63,10 +63,13 @@ impl Tpe {
     /// objective (every violation is zero unless constraints are on, which
     /// leaves the plain objective order); the opt-in MOTPE split ranks by
     /// nondomination instead.
-    fn split_good_bad<T: Borrow<Obs>>(&self, mut group_obs: Vec<T>) -> Result<(Vec<T>, Vec<T>)> {
+    fn split_good_bad<T: Borrow<Observation>>(
+        &self,
+        mut group_obs: Vec<T>,
+    ) -> Result<(Vec<T>, Vec<T>)> {
         let n_ranked = group_obs
             .iter()
-            .filter(|obs| !Borrow::<Obs>::borrow(*obs).pending)
+            .filter(|obs| !Borrow::<Observation>::borrow(*obs).pending)
             .count();
         let n_good = if self.linear_split {
             linear_split_point(n_ranked)
@@ -96,7 +99,7 @@ impl Tpe {
     /// Assumes every observation in `group_obs` carries all of `params` and
     /// that there are at least [`startup_trials`](Tpe::startup_trials) completed
     /// ones — the caller checks both.
-    fn model_group<T: Borrow<Obs>>(
+    fn model_group<T: Borrow<Observation>>(
         &self,
         params: &[Param<'_>],
         group_obs: Vec<T>,
@@ -194,7 +197,7 @@ impl Tpe {
     /// Takes the recency-ordered sets and weights the caller already built, and
     /// the same candidate RNG, so the split, the liar and the seeding are the
     /// per-parameter path's.
-    fn model_joint<T: Borrow<Obs>>(
+    fn model_joint<T: Borrow<Observation>>(
         &self,
         params: &[Param<'_>],
         good: (&[T], &[f64]),
@@ -296,7 +299,7 @@ pub(super) type Param<'parameter> = (&'parameter str, &'parameter Distribution);
 
 /// One observation feeding the density models.
 #[derive(Debug, Clone)]
-pub(super) struct Obs {
+pub(super) struct Observation {
     /// The trial number, for recency ordering.
     pub(super) number: u64,
     /// Direction-normalized objective (smaller is better); the liar's is the
@@ -388,7 +391,7 @@ impl ParamEstimator {
         bandwidth: impl Into<Bandwidth>,
         discrete_kernels: bool,
     ) -> Self {
-        let bandwidth = bandwidth.into();
+        let bandwidth: Bandwidth = bandwidth.into();
         if discrete_kernels && (categories(dist).is_some() || is_discrete_numeric(dist)) {
             let spec = [dim_spec(dist, true)];
             let rows = |set: &[(Draw, f64)]| -> Vec<(Vec<Draw>, f64)> {
@@ -573,7 +576,7 @@ impl Sampler for Tpe {
                 .filter_map(|name| space.distribution(name).map(|dist| (name.as_str(), dist)))
                 .collect();
 
-            let group_obs: Vec<&Obs> = observations
+            let group_obs: Vec<&Observation> = observations
                 .iter()
                 .filter(|obs| group.iter().all(|name| obs.coords.contains_key(name)))
                 .collect();
@@ -635,7 +638,7 @@ impl Sampler for Tpe {
 
         let params = [(name, dist)];
         let observations = self.gather(study, direction, &params);
-        let group_obs: Vec<Obs> = observations
+        let group_obs: Vec<Observation> = observations
             .into_iter()
             .filter(|obs| obs.coords.contains_key(name))
             .collect();
@@ -765,7 +768,7 @@ fn dim_spec(dist: &Distribution, discrete_kernels: bool) -> DimSpec {
 
 /// One `(draws, weight)` row per observation carrying every one of `params`,
 /// draws in `params` order, for a [`JointParzen`].
-fn joint_rows<T: Borrow<Obs>>(
+fn joint_rows<T: Borrow<Observation>>(
     params: &[Param<'_>],
     set: &[T],
     weights: &[f64],
@@ -875,7 +878,7 @@ pub(super) fn sigma_floor(n: usize) -> f64 {
 
 /// Splits observations by trial number (oldest first) and attaches the recency
 /// weight ramp Optuna's `default_weights` produces.
-fn weighted_by_recency<T: Borrow<Obs>>(mut ordered: Vec<T>) -> (Vec<T>, Vec<f64>) {
+fn weighted_by_recency<T: Borrow<Observation>>(mut ordered: Vec<T>) -> (Vec<T>, Vec<f64>) {
     ordered.sort_by_key(|obs| obs.borrow().number);
     let weights = recency_weights(ordered.len());
     (ordered, weights)
@@ -913,7 +916,7 @@ pub(super) fn recency_weights(n: usize) -> Vec<f64> {
 }
 
 /// The `(draw, weight)` pairs of `name` across a weighted observation set.
-fn draws_for<T: Borrow<Obs>>(name: &str, set: &[T], weights: &[f64]) -> Vec<(Draw, f64)> {
+fn draws_for<T: Borrow<Observation>>(name: &str, set: &[T], weights: &[f64]) -> Vec<(Draw, f64)> {
     set.iter()
         .zip(weights)
         .filter_map(|(obs, &weight)| obs.borrow().coords.get(name).map(|&draw| (draw, weight)))

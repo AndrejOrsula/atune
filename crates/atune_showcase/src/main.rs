@@ -12,6 +12,8 @@
 //! once or more, runs only those combinations.
 #[cfg(not(target_arch = "wasm32"))]
 use atune_showcase::controller;
+#[cfg(target_arch = "wasm32")]
+use atune_showcase::web;
 #[cfg(not(target_arch = "wasm32"))]
 use std::env;
 #[cfg(not(target_arch = "wasm32"))]
@@ -19,7 +21,7 @@ use std::process::ExitCode;
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
-    atune_showcase::web::start();
+    web::start();
 }
 
 #[cfg(not(target_arch = "wasm32"))]

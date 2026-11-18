@@ -150,7 +150,7 @@ fn non_finite_values_round_trip_over_the_wire() {
     storage.set_values(trial.id, &[f64::NAN]).unwrap();
 
     let frozen = storage.get_trial(trial.id).unwrap();
-    let (_step, reported) = &frozen.intermediates[0];
+    let reported = &frozen.intermediates[0].values;
     assert!(reported[0].is_nan(), "NaN must survive: {reported:?}");
     assert_eq!(reported[1], f64::INFINITY);
     assert_eq!(reported[2], f64::NEG_INFINITY);
@@ -160,8 +160,8 @@ fn non_finite_values_round_trip_over_the_wire() {
     );
 
     // …and through `sync`, which assembles the snapshot by a different payload.
-    let (deltas, _) = storage.sync(study, Cursor::BEGIN).unwrap();
-    assert!(deltas[0].trial.values.as_ref().unwrap()[0].is_nan());
+    let page = storage.sync(study, Cursor::BEGIN).unwrap();
+    assert!(page.deltas[0].trial.values.as_ref().unwrap()[0].is_nan());
 }
 
 /// The v5 snapshot request carries every selector and returns the backend's
@@ -480,7 +480,7 @@ fn lifecycle_non_finite_report_and_terminal_values_round_trip() {
     let trial = storage.get_trial(reservation.trial_id()).unwrap();
     assert_eq!(trial.state, TrialState::Complete);
     assert!(trial.values.unwrap()[0].is_nan());
-    let values = &trial.intermediates[0].1;
+    let values = &trial.intermediates[0].values;
     assert!(values[0].is_nan());
     assert_eq!(values[1], f64::INFINITY);
     assert_eq!(values[2], f64::NEG_INFINITY);
@@ -488,9 +488,12 @@ fn lifecycle_non_finite_report_and_terminal_values_round_trip() {
     let snapshot = storage
         .read_snapshot(&SnapshotRequest::new(study).with_outbox())
         .unwrap();
-    assert_eq!(snapshot.outboxes().len(), 1);
-    assert_eq!(snapshot.outboxes()[0].key, key);
-    let TerminalOutcome::Complete(values) = &snapshot.outboxes()[0].terminal else {
+    let outboxes = snapshot.outboxes();
+    let [outbox] = outboxes else {
+        panic!("expected exactly one outbox");
+    };
+    assert_eq!(outbox.key, key);
+    let TerminalOutcome::Complete(values) = &outbox.terminal else {
         panic!("the snapshot must retain the terminal outcome");
     };
     assert!(
@@ -537,7 +540,7 @@ fn lifecycle_constraints_preserve_atomic_scope_and_arity_rules() {
         storage.put_state(canonical.clone(), blob.clone()),
         Err(atune_core::Error::Unsupported(_))
     ));
-    assert!(storage.get_state(canonical.clone()).unwrap().is_none());
+    assert!(storage.get_state(&canonical).unwrap().is_none());
 
     assert!(matches!(
         lifecycle.fenced_mutate(FencedMutationRequest::new(
@@ -549,7 +552,7 @@ fn lifecycle_constraints_preserve_atomic_scope_and_arity_rules() {
         )),
         Err(atune_core::Error::Conflict(_))
     ));
-    assert!(storage.get_state(canonical.clone()).unwrap().is_none());
+    assert!(storage.get_state(&canonical).unwrap().is_none());
 
     lifecycle
         .fenced_mutate(FencedMutationRequest::new(
@@ -561,10 +564,7 @@ fn lifecycle_constraints_preserve_atomic_scope_and_arity_rules() {
             },
         ))
         .unwrap();
-    assert_eq!(
-        storage.get_state(canonical.clone()).unwrap(),
-        Some(blob.clone())
-    );
+    assert_eq!(storage.get_state(&canonical).unwrap(), Some(blob.clone()));
 
     let replacement = StateBlob::new("atune.constraints", 1, serde_json::json!({"values": [1.0]}));
     assert!(matches!(
@@ -578,7 +578,7 @@ fn lifecycle_constraints_preserve_atomic_scope_and_arity_rules() {
         )),
         Err(atune_core::Error::Conflict(_))
     ));
-    assert_eq!(storage.get_state(canonical).unwrap(), Some(blob));
+    assert_eq!(storage.get_state(&canonical).unwrap(), Some(blob));
 
     assert!(matches!(
         lifecycle.fenced_mutate(FencedMutationRequest::new(
@@ -641,11 +641,11 @@ fn pause_with_state_is_atomic_and_stale_tokens_write_nothing() {
         TrialState::Paused
     );
     assert_eq!(
-        storage.get_state(Scope::Sampler(study)).unwrap(),
+        storage.get_state(&Scope::Sampler(study)).unwrap(),
         Some(sampler.clone())
     );
     assert_eq!(
-        storage.get_state(Scope::Scheduler(study)).unwrap(),
+        storage.get_state(&Scope::Scheduler(study)).unwrap(),
         Some(scheduler.clone())
     );
 
@@ -673,11 +673,11 @@ fn pause_with_state_is_atomic_and_stale_tokens_write_nothing() {
         TrialState::Running
     );
     assert_eq!(
-        storage.get_state(Scope::Sampler(study)).unwrap(),
+        storage.get_state(&Scope::Sampler(study)).unwrap(),
         Some(sampler)
     );
     assert_eq!(
-        storage.get_state(Scope::Scheduler(study)).unwrap(),
+        storage.get_state(&Scope::Scheduler(study)).unwrap(),
         Some(scheduler)
     );
     assert_eq!(
@@ -766,7 +766,7 @@ fn stale_failure_intent_is_atomic_and_race_loss_is_empty() {
     );
     assert_eq!(
         winner
-            .get_state(Scope::Sampler(study))
+            .get_state(&Scope::Sampler(study))
             .unwrap()
             .unwrap()
             .data["generation"],
@@ -1037,13 +1037,13 @@ fn raw_crud_response_loss_is_ambiguous_without_a_duplicate() {
     // The first request committed, but the poisoned data connection cannot be
     // used to guess whether a second request is needed. The backend has one
     // trial, never two.
-    let (deltas, _) = backend.sync(study, Cursor::BEGIN).unwrap();
-    assert_eq!(deltas.len(), 1);
+    let page = backend.sync(study, Cursor::BEGIN).unwrap();
+    assert_eq!(page.deltas.len(), 1);
     let second = remote.create_trial(study, None);
     assert!(matches!(second, Err(Error::Storage(message)) if message.contains("broken")));
-    let (deltas, _) = backend.sync(study, Cursor::BEGIN).unwrap();
+    let page = backend.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(
-        deltas.len(),
+        page.deltas.len(),
         1,
         "raw CRUD ambiguity must not auto-reexecute"
     );
@@ -1250,9 +1250,9 @@ fn outbox_context_response_loss_replays_without_duplicate_mutation() {
             .unwrap(),
         ReplacementOutcome::Created(_)
     ));
-    let (deltas, _) = backend.sync(study, Cursor::BEGIN).unwrap();
+    let page = backend.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(
-        deltas.len(),
+        page.deltas.len(),
         2,
         "the replay must not create a second replacement"
     );
@@ -1283,7 +1283,7 @@ fn outbox_context_response_loss_replays_without_duplicate_mutation() {
             OperationId::new(81_004),
         )
         .unwrap();
-    assert_eq!(backend.get_state(scope).unwrap(), Some(blob));
+    assert_eq!(backend.get_state(&scope).unwrap(), Some(blob));
     assert_eq!(
         proxy.correlations(),
         vec![81_004, 81_004],
@@ -1313,8 +1313,12 @@ fn reserve_response_drop_after_commit_replays_one_reservation() {
         ReservationOutcome::Created(reservation) => reservation,
         ReservationOutcome::Exhausted => panic!("fresh budget must have capacity"),
     };
-    let (deltas, _) = backend.sync(study, Cursor::BEGIN).unwrap();
-    assert_eq!(deltas.len(), 1, "a replay must not create a second trial");
+    let page = backend.sync(study, Cursor::BEGIN).unwrap();
+    assert_eq!(
+        page.deltas.len(),
+        1,
+        "a replay must not create a second trial"
+    );
     assert_eq!(
         backend.get_trial(reservation.trial_id()).unwrap().state,
         TrialState::Waiting
@@ -1546,10 +1550,9 @@ fn old_peer_without_lifecycle_capability_fails_safe() {
 fn backend_without_lifecycle_capability_stays_none() {
     use atune_core::error::Result;
     use atune_core::id::{StudyId, TrialId};
-    use atune_core::space::{Distribution, ParamValue};
-    use atune_core::storage::{Cursor, Scope, StateBlob, Storage};
+    use atune_core::storage::{Cursor, ParamWrite, Scope, StateBlob, Storage, SyncPage};
     use atune_core::study::StudyConfig;
-    use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+    use atune_core::trial::{FrozenTrial, TrialRecord, TrialState, TrialTemplate};
 
     struct CrudOnly(MemStorage);
 
@@ -1570,11 +1573,7 @@ fn backend_without_lifecycle_capability_stays_none() {
         fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
             self.0.try_transition(trial, from, to)
         }
-        fn write_params(
-            &self,
-            trial: TrialId,
-            batch: &[(String, Distribution, ParamValue)],
-        ) -> Result<()> {
+        fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
             self.0.write_params(trial, batch)
         }
         fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
@@ -1592,10 +1591,10 @@ fn backend_without_lifecycle_capability_stays_none() {
         fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
             self.0.put_state(scope, blob)
         }
-        fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+        fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
             self.0.get_state(scope)
         }
-        fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+        fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
             self.0.sync(study, cursor)
         }
         fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {

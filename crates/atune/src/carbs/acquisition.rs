@@ -49,7 +49,7 @@
 //! (`carbs.py:562`) is deferred in v1 (its factor is a constant `1`), so the
 //! acquisition is `EI × ball-weight`.
 
-use crate::gp::{self, Gp};
+use crate::gp::{self, Gp, Posterior};
 use crate::normal;
 use atune_core::study::Direction;
 use rand_chacha::ChaCha8Rng;
@@ -126,7 +126,7 @@ impl Surrogates<'_> {
                 baseline_gp,
                 frontier_log_cost: (lowest, highest),
             }) => {
-                let predicted_log_cost = cost_gp.posterior(theta).0;
+                let predicted_log_cost = cost_gp.posterior(theta).mean;
                 // A NaN prediction stays NaN, so its candidate scores
                 // non-finite and is skipped, as `torch.clamp` leaves it.
                 let at = if predicted_log_cost.is_nan() {
@@ -134,7 +134,7 @@ impl Surrogates<'_> {
                 } else {
                     predicted_log_cost.max(lowest).min(highest)
                 };
-                baseline_gp.posterior(&[at]).0
+                baseline_gp.posterior(&[at]).mean
             }
             None => self.global_best_oriented,
         }
@@ -142,7 +142,7 @@ impl Surrogates<'_> {
 
     /// The stable `log(EI × ball-weight)` acquisition score at `theta`.
     fn score(&self, theta: &[f64], origins: &[Vec<f64>], search_radius: f64) -> f64 {
-        let (mean, variance) = self.perf_gp.posterior(theta);
+        let Posterior { mean, variance } = self.perf_gp.posterior(theta);
         let sigma = variance.max(0.0).sqrt();
         let best_mu = self.best_mu(theta);
         let ei_log = gp::log_ei(
@@ -261,7 +261,7 @@ mod tests {
 
         let theta = [0.35, 0.4];
         // The intermediate the chain hinges on: the cost GP's predicted log-cost.
-        let predicted_log_cost = cost_gp.posterior(&theta).0;
+        let predicted_log_cost = cost_gp.posterior(&theta).mean;
         assert!(
             (predicted_log_cost - 0.584_036_533_971_091_160_09).abs() < 1e-9,
             "predicted log-cost {predicted_log_cost:.18e}"
@@ -324,13 +324,13 @@ mod tests {
         };
 
         let theta = [1.0];
-        let predicted_log_cost = cost_gp.posterior(&theta).0;
+        let predicted_log_cost = cost_gp.posterior(&theta).mean;
         let incumbent = surrogates.best_mu(&theta);
-        let best_frontier_mean = baseline_gp.posterior(&[1.0]).0;
+        let best_frontier_mean = baseline_gp.posterior(&[1.0]).mean;
 
         assert!(predicted_log_cost > 1.0, "prediction {predicted_log_cost}");
         assert!(
-            baseline_gp.posterior(&[predicted_log_cost]).0 < best_frontier_mean,
+            baseline_gp.posterior(&[predicted_log_cost]).mean < best_frontier_mean,
             "the case needs an extrapolation below the frontier's end"
         );
         assert_eq!(incumbent, best_frontier_mean);
@@ -350,7 +350,7 @@ mod tests {
         );
         assert_eq!(
             dearer_frontier.best_mu(&theta),
-            baseline_gp.posterior(&[200.0]).0
+            baseline_gp.posterior(&[200.0]).mean
         );
     }
 }

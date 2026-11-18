@@ -4,8 +4,8 @@
 use std::net::TcpListener;
 use std::sync::Arc;
 
-use atune_facade::{Storage, remote};
-use pyo3::prelude::*;
+use atune_facade::{MemStorage, Storage, StudyReader, remote};
+use pyo3::prelude::{PyAnyMethods, PyDictMethods, Python};
 use pyo3::types::PyDict;
 use std::thread;
 
@@ -19,7 +19,7 @@ use std::thread;
 /// test process exits; it listens on an ephemeral loopback port only.
 #[test]
 fn a_python_study_runs_on_an_atune_server() {
-    let served: Arc<dyn Storage> = Arc::new(atune_facade::MemStorage::new());
+    let served: Arc<dyn Storage> = Arc::new(MemStorage::new());
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let spec = format!("atune://{}", listener.local_addr().unwrap());
     let backend = Arc::clone(&served);
@@ -64,7 +64,7 @@ except atune.AtuneError as error:
     });
     assert_eq!(refused, "AtuneError");
 
-    let reader = atune_facade::StudyReader::try_new_with_storage(served).unwrap();
+    let reader = StudyReader::try_new_with_storage(served).unwrap();
     let trials: Vec<_> = reader.snapshot().view().all().collect();
     let stored: Vec<f64> = trials
         .iter()

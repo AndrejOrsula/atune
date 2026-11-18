@@ -3,7 +3,7 @@
 //! Renderer-neutral: nothing here names an egui type. The viewer's charts
 //! paint an observation through [`EguiChartsExt`](crate::EguiChartsExt).
 
-use crate::data;
+use crate::data::StudyData;
 use crate::derived::Derived;
 use atune_core::id::TrialNumber;
 use atune_core::study::{StudySnapshot, StudyView};
@@ -25,7 +25,7 @@ use core::mem;
 /// it.
 #[derive(Debug)]
 pub struct StudyObservation {
-    data: data::StudyData,
+    data: StudyData,
     derived: Derived,
 }
 
@@ -33,13 +33,9 @@ impl StudyObservation {
     /// Builds the display model from one snapshot. `name` labels the study and
     /// `source` describes where the observation came from.
     #[must_use]
-    pub fn new(
-        name: impl Into<String>,
-        source: impl Into<String>,
-        snapshot: &StudySnapshot,
-    ) -> Self {
+    pub fn new(name: String, source: String, snapshot: &StudySnapshot) -> Self {
         Self {
-            data: data::StudyData::observed(name.into(), source.into(), snapshot),
+            data: StudyData::observed(name, source, snapshot),
             derived: Derived::default(),
         }
     }
@@ -81,7 +77,7 @@ impl StudyObservation {
 
     /// The display model and the chart geometry kept for it, which the
     /// viewer's charts paint.
-    pub(crate) fn charted(&self) -> (&data::StudyData, &Derived) {
+    pub(crate) fn charted(&self) -> (&StudyData, &Derived) {
         (&self.data, &self.derived)
     }
 }
@@ -104,8 +100,7 @@ impl PartialEq for StudyObservation {
 #[cfg(all(test, not(target_arch = "wasm32"), feature = "system"))]
 mod tests {
     use super::StudyObservation;
-    use crate::data::StudyData;
-    use crate::data::test_support::copy_fixture;
+    use crate::data::{StudyData, test_support};
     use atune_core::id::StudyId;
     use atune_core::storage::{JournalStorage, Storage};
     use atune_core::study::StudyReader;
@@ -116,7 +111,7 @@ mod tests {
     /// recompute on every snapshot.
     #[test]
     fn an_observation_skips_the_analysis_it_never_paints() {
-        let fixture = copy_fixture("single.atj");
+        let fixture = test_support::copy_fixture("single.atj");
         let storage = Arc::new(
             JournalStorage::try_new_read_only(fixture.path()).expect("open copied fixture"),
         );
@@ -128,7 +123,7 @@ mod tests {
             .expect("the viewer's own model");
         assert!(!loaded.importances.is_empty() && !loaded.findings.is_empty());
 
-        let observation = StudyObservation::new("s", "f", snapshot);
+        let observation = StudyObservation::new("s".to_owned(), "f".to_owned(), snapshot);
         assert!(observation.data.importances.is_empty());
         assert!(observation.data.findings.is_empty());
         assert_eq!(observation.view(), &loaded.view);
@@ -146,7 +141,7 @@ mod update_tests {
     use crate::geometry::pareto::ParetoGeometry;
     use atune_core::error::Result;
     use atune_core::id::TrialNumber;
-    use atune_core::objective::TrialCtx;
+    use atune_core::objective::{Outcome, TrialCtx};
     use atune_core::space::Scale;
     use atune_core::storage::MemStorage;
     use atune_core::study::{Direction, Study, StudyConfig, StudySnapshot};
@@ -172,7 +167,7 @@ mod update_tests {
     }
 
     fn observe(snapshot: &StudySnapshot) -> StudyObservation {
-        StudyObservation::new("update", "test", snapshot)
+        StudyObservation::new("update".to_owned(), "test".to_owned(), snapshot)
     }
 
     /// The charts' geometry as a painted observation holds it.
@@ -249,7 +244,7 @@ mod update_tests {
         kind: u64,
         values: &[f64],
     ) -> Result<Option<TrialCtx<'a>>> {
-        let outcome = || values.to_vec().into();
+        let outcome = || -> Outcome { values.to_vec().into() };
         match kind {
             0 => ctx.report(2, values).map(|()| Some(ctx)),
             1 => ctx

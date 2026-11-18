@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, ThreadId};
 
 use atune_facade::objective::TrialCtx;
-use pyo3::prelude::*;
+use pyo3::prelude::{PyErr, PyResult};
 
 use crate::errors::AtuneError;
 use core::mem;

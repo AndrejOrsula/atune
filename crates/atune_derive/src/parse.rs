@@ -5,8 +5,8 @@ use syn::meta::ParseNestedMeta;
 use syn::punctuated::Punctuated;
 use syn::token::Comma;
 use syn::{
-    Data, DataStruct, DeriveInput, Expr, ExprArray, ExprRange, Field, Fields, FieldsNamed, Meta,
-    RangeLimits, Type,
+    Data, DataStruct, DeriveInput, Expr, ExprArray, ExprRange, Field, Fields, FieldsNamed, Ident,
+    Meta, RangeLimits, Type,
 };
 
 /// The path the generated code reaches the facade through.
@@ -154,7 +154,7 @@ pub(super) enum SpreadPlan {
 
 /// One field's fully-resolved plan.
 pub(super) struct FieldPlan {
-    pub(super) ident: syn::Ident,
+    pub(super) ident: Ident,
     pub(super) name: String,
     pub(super) kind: PlanKind,
     pub(super) openness: Option<Openness>,
@@ -305,7 +305,7 @@ impl RawSpace {
             // Bare `open` means both sides — the same peek `fixed` uses for
             // its own bare-versus-`= value` split.
             self.open = Some(if meta.input.peek(syn::Token![=]) {
-                let side: syn::Ident = meta.value()?.parse()?;
+                let side: Ident = meta.value()?.parse()?;
                 match side.to_string().as_str() {
                     "up" => SidesSpec::Up,
                     "down" => SidesSpec::Down,
@@ -403,7 +403,7 @@ fn range_bounds(range: &ExprRange) -> syn::Result<(Expr, Expr)> {
 /// Resolves a field's growth declaration, consuming the openness keys out of
 /// `raw` — every rejected combination fails at compile time with a span.
 fn resolve_openness(
-    ident: &syn::Ident,
+    ident: &Ident,
     _ty: &Type,
     raw: &mut RawSpace,
 ) -> syn::Result<Option<Openness>> {
@@ -490,7 +490,7 @@ fn resolve_openness(
 /// The limit-side rule at compile time: a limit on a side `sides` never lets
 /// move is refused with a span rather than at the first run.
 fn reject_limit_on_a_closed_side(
-    ident: &syn::Ident,
+    ident: &Ident,
     sides: SidesSpec,
     limit: &(Option<Expr>, Option<Expr>),
 ) -> syn::Result<()> {
@@ -510,7 +510,7 @@ fn reject_limit_on_a_closed_side(
 }
 
 /// Resolves a validated [`PlanKind`] from a field's type and raw attributes.
-fn resolve_kind(ident: &syn::Ident, ty: &Type, raw: RawSpace) -> syn::Result<PlanKind> {
+fn resolve_kind(ident: &Ident, ty: &Type, raw: RawSpace) -> syn::Result<PlanKind> {
     let kind = TyKind::classify(ty);
 
     if let Some(source) = raw.fixed {

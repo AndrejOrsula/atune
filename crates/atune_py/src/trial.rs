@@ -15,12 +15,15 @@ use atune_facade::scheduler::RestartMode;
 use atune_facade::seed::Stream;
 use atune_facade::space::{CatChoices, Distribution, Open, Scale, Spread};
 use atune_facade::study::Evaluation;
-use pyo3::prelude::*;
+use pyo3::prelude::{
+    Bound, Py, PyAnyMethods, PyDictMethods, PyErr, PyResult, Python, pyclass, pymethods,
+};
 use pyo3::types::{PyAny, PyDict};
 
 use crate::errors::{self, AtuneError};
 use crate::ownership::{BorrowedCtx, ParkedTrial};
 use crate::{constraints, convert, dto, ownership};
+use atune_facade::Study;
 
 /// The handle a Python objective receives for the trial under evaluation.
 ///
@@ -30,7 +33,7 @@ use crate::{constraints, convert, dto, ownership};
 #[derive(Debug)]
 pub(crate) struct Trial {
     source: TrialSource,
-    study: Arc<atune_facade::Study>,
+    study: Arc<Study>,
     constraints: Mutex<BTreeMap<String, f64>>,
 }
 
@@ -39,18 +42,12 @@ enum TrialSource {
     /// The study-owned ask/tell context.
     Parked(Arc<ParkedTrial>),
     /// The core loop-owned context used during `optimize` and re-evaluation.
-    Borrowed {
-        ctx: BorrowedCtx,
-        study: Arc<atune_facade::Study>,
-    },
+    Borrowed { ctx: BorrowedCtx, study: Arc<Study> },
 }
 
 impl Trial {
     /// Builds a handle over a core loop-owned context.
-    pub(crate) fn new(
-        ctx: &mut TrialCtx<'_>,
-        study: Arc<atune_facade::Study>,
-    ) -> (Self, Arc<AtomicBool>) {
+    pub(crate) fn new(ctx: &mut TrialCtx<'_>, study: Arc<Study>) -> (Self, Arc<AtomicBool>) {
         let (ctx, active) = BorrowedCtx::new(ctx);
         (
             Self {
@@ -66,10 +63,7 @@ impl Trial {
     }
 
     /// Builds a handle over a study-owned parked context.
-    pub(crate) fn new_with_parked(
-        owner: Arc<ParkedTrial>,
-        study: Arc<atune_facade::Study>,
-    ) -> Self {
+    pub(crate) fn new_with_parked(owner: Arc<ParkedTrial>, study: Arc<Study>) -> Self {
         Self {
             source: TrialSource::Parked(owner),
             study,
@@ -459,10 +453,10 @@ impl Trial {
                 "parameter `{name}` has no choices to suggest from"
             )));
         }
-        let typed = choices
+        let typed: Vec<_> = choices
             .iter()
             .map(|choice| convert::categorical_choice(choice.bind(py)))
-            .collect::<PyResult<Vec<_>>>()?;
+            .collect::<PyResult<_>>()?;
         let distribution = Distribution::new_with_categorical_choices(
             CatChoices::try_new_with_typed_choices(typed).map_err(errors::err_to_py)?,
         );

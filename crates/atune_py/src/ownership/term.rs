@@ -1,7 +1,7 @@
 //! Parse and validate terminal actions for Python `tell()`.
 
 use atune_facade::objective::Outcome;
-use pyo3::prelude::*;
+use pyo3::prelude::{Bound, PyAnyMethods, PyResult};
 use pyo3::types::PyAny;
 
 use crate::convert;

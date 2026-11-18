@@ -17,6 +17,7 @@ use std::sync::Mutex;
 
 /// The result of failing over one stale trial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FailedOver {
     /// The trial that was found stale and moved to [`TrialState::Failed`].
     pub trial: TrialId,
@@ -223,7 +224,7 @@ pub fn fail_over_stale(
     let grace = policy.grace_millis();
     // Enumerate through the trait, not through journal internals. Coalesce the
     // full sync because a conforming backend may expose historical mutations.
-    let (deltas, _) = storage.sync(study, Cursor::BEGIN)?;
+    let deltas = storage.sync(study, Cursor::BEGIN)?.deltas;
     let terminal_sequences = latest_terminal_sequences(&deltas);
     let snapshots: Vec<FrozenTrial> = latest_snapshots(deltas)
         .into_iter()
@@ -264,10 +265,7 @@ pub fn fail_over_stale(
     // created.
     let recovery_effects =
         collect_recovery_effects(storage, lifecycle, study, &terminal_sequences)?;
-    let candidate_ids = candidates
-        .iter()
-        .map(|(trial, _)| trial.id)
-        .collect::<BTreeSet<_>>();
+    let candidate_ids: BTreeSet<_> = candidates.iter().map(|(trial, _)| trial.id).collect();
     policy.retain_candidates(study, &candidate_ids)?;
 
     // Re-read every selected key immediately before replay. The page payload
@@ -689,10 +687,11 @@ mod tests {
     use crate::study::StudyConfig;
     use crate::telemetry::tests;
     use crate::trial::{TrialDelta, TrialState, TrialTemplate};
-    use std::fmt;
+
+    use std::fmt::Debug;
     use tracing::field::{Field, Visit};
     use tracing::span::{Attributes, Record};
-    use tracing::{span, subscriber};
+    use tracing::{Subscriber, span, subscriber};
 
     fn running(
         storage: &MemStorage,
@@ -735,8 +734,13 @@ mod tests {
 
         let snapshots =
             latest_snapshots(vec![TrialDelta::new(1, stale), TrialDelta::new(2, fresh)]);
-        assert_eq!(snapshots.len(), 1);
-        assert_eq!(snapshots[0].heartbeat_millis, Some(1_900));
+        let [snapshot] = snapshots.as_slice() else {
+            panic!(
+                "expected `snapshots` to have length 1, got {}",
+                snapshots.len()
+            );
+        };
+        assert_eq!(snapshot.heartbeat_millis, Some(1_900));
     }
 
     #[test]
@@ -757,10 +761,12 @@ mod tests {
         );
 
         let failed = fail_over_stale(backend, study, 2_000, &policy).unwrap();
-        assert_eq!(failed.len(), 1);
-        assert_eq!(failed[0].trial, trial);
-        assert_eq!(failed[0].previous_owner, Some(WorkerId::new(4)));
-        assert_eq!(failed[0].replacement, None);
+        let [failure] = failed.as_slice() else {
+            panic!("expected `failed` to have length 1, got {}", failed.len());
+        };
+        assert_eq!(failure.trial, trial);
+        assert_eq!(failure.previous_owner, Some(WorkerId::new(4)));
+        assert_eq!(failure.replacement, None);
         let frozen = storage.get_trial(trial).unwrap();
         assert_eq!(frozen.state, TrialState::Failed);
         assert!(
@@ -794,9 +800,11 @@ mod tests {
         let exclusive = FailoverPolicy::new(60_000, WorkerId::new(7)).with_exclusive_owner(true);
         assert!(exclusive.exclusive_owner());
         let failed = fail_over_stale(backend, study, 5, &exclusive).unwrap();
-        assert_eq!(failed.len(), 1);
-        assert_eq!(failed[0].trial, second);
-        assert_eq!(failed[0].previous_owner, Some(WorkerId::new(5)));
+        let [failure] = failed.as_slice() else {
+            panic!("expected `failed` to have length 1, got {}", failed.len());
+        };
+        assert_eq!(failure.trial, second);
+        assert_eq!(failure.previous_owner, Some(WorkerId::new(5)));
         for trial in [first, second] {
             assert_eq!(storage.get_trial(trial).unwrap().state, TrialState::Failed);
         }
@@ -827,7 +835,7 @@ mod tests {
         assert_eq!(frozen.state, TrialState::Running);
         assert_eq!(frozen.error, None);
         assert_eq!(
-            storage.sync(study, Cursor::BEGIN).unwrap().0.len(),
+            storage.sync(study, Cursor::BEGIN).unwrap().deltas.len(),
             1,
             "fail-closed refusal creates no replacement or partial error write"
         );
@@ -882,10 +890,15 @@ mod tests {
         );
         assert_eq!(storage.get_trial(raw).unwrap().state, TrialState::Running);
         let outboxes = storage.trial_lifecycle().unwrap().list_outbox().unwrap();
-        assert_eq!(outboxes.len(), 1);
-        assert_eq!(outboxes[0].completed_effects, [] as [OutboxEffectKey; 0]);
+        let [outbox] = outboxes.as_slice() else {
+            panic!(
+                "expected `outboxes` to have length 1, got {}",
+                outboxes.len()
+            );
+        };
+        assert_eq!(outbox.completed_effects, [] as [OutboxEffectKey; 0]);
         assert_eq!(
-            storage.sync(study, Cursor::BEGIN).unwrap().0.len(),
+            storage.sync(study, Cursor::BEGIN).unwrap().deltas.len(),
             3,
             "preflight refusal creates neither terminal nor replacement deltas"
         );
@@ -913,8 +926,10 @@ mod tests {
             .unwrap();
         let failed = fail_over_stale(&storage, study, 1_010, &policy).unwrap();
 
-        assert_eq!(failed.len(), 1);
-        assert_eq!(failed[0].trial, abandoned);
+        let [failure] = failed.as_slice() else {
+            panic!("expected `failed` to have length 1, got {}", failed.len());
+        };
+        assert_eq!(failure.trial, abandoned);
         assert_eq!(
             storage.get_trial(healthy).unwrap().state,
             TrialState::Running
@@ -946,8 +961,10 @@ mod tests {
             [] as [FailedOver; 0]
         );
         let failed = fail_over_stale(&storage, study, 1_000, &policy).unwrap();
-        assert_eq!(failed.len(), 1);
-        let replacement = failed[0].replacement.expect("a replacement trial");
+        let [failure] = failed.as_slice() else {
+            panic!("expected `failed` to have length 1, got {}", failed.len());
+        };
+        let replacement = failure.replacement.expect("a replacement trial");
         assert_eq!(
             storage.get_trial(replacement).unwrap().params.get("lr"),
             Some(&ParamValue::F64(0.25))
@@ -1006,7 +1023,7 @@ mod tests {
         }
 
         impl Visit for Row {
-            fn record_debug(&mut self, _: &Field, _: &dyn fmt::Debug) {}
+            fn record_debug(&mut self, _: &Field, _: &dyn Debug) {}
 
             fn record_str(&mut self, field: &Field, value: &str) {
                 if field.name() == "event" && value == "stale_trial_failed_over" {
@@ -1021,7 +1038,7 @@ mod tests {
             }
         }
 
-        impl tracing::Subscriber for FailedOverEvents {
+        impl Subscriber for FailedOverEvents {
             fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
                 metadata.target() == "atune_core::storage"
             }
@@ -1075,7 +1092,7 @@ mod tests {
         }
 
         fail_over_stale(&storage, study, 2_000, &policy).unwrap();
-        let (history, _) = storage.sync(study, Cursor::BEGIN).unwrap();
+        let history = storage.sync(study, Cursor::BEGIN).unwrap().deltas;
         let replacements = latest_snapshots(history)
             .into_iter()
             .filter(|trial| trial.state == TrialState::Waiting)

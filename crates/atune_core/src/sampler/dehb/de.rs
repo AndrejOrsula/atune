@@ -27,25 +27,19 @@ use serde::{Deserialize, Serialize};
 /// treat an overshoot, which changes the exploration behaviour at the edges of
 /// the space.
 /// This enum may gain variants; downstream matches must handle unknown variants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum BoundaryFix {
     /// Clamp to the nearer bound (`< 0 → 0`, `> 1 → 1`). The default: cheap,
     /// deterministic, and it never draws randomness, but it piles probability
     /// mass on the bounds.
+    #[default]
     Clamp,
     /// Reflect across the violated bound (`−0.2 → 0.2`, `1.2 → 0.8`), folding
     /// across the bounds as often as the overshoot needs (`3.3 → 0.7`). Keeps
     /// the interior density smoother than [`Clamp`](BoundaryFix::Clamp) at the
     /// edges.
     Reflect,
-}
-
-impl Default for BoundaryFix {
-    /// [`BoundaryFix::Clamp`].
-    fn default() -> Self {
-        Self::Clamp
-    }
 }
 
 impl BoundaryFix {
@@ -231,6 +225,11 @@ mod tests {
         );
         let below = mutation_rand1(&[0.1], &[0.1], &[0.9], 0.5);
         assert!(below[0] < 0.0, "…and below it");
+    }
+
+    #[test]
+    fn the_default_boundary_fix_clamps() {
+        assert_eq!(BoundaryFix::default(), BoundaryFix::Clamp);
     }
 
     #[test]
@@ -424,8 +423,10 @@ mod tests {
         // what it can (the whole pool), still distinct.
         let mut rng = ChaCha8Rng::seed_from_u64(3);
         let picked = sample_distinct(&mut rng, 2, 3);
-        assert_eq!(picked.len(), 2);
-        assert_ne!(picked[0], picked[1]);
+        let [first, second] = picked.as_slice() else {
+            panic!("expected two distinct indices");
+        };
+        assert_ne!(first, second);
         assert_eq!(sample_distinct(&mut rng, 0, 3), [] as [usize; 0]);
     }
 

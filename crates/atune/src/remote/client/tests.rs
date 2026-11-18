@@ -3,16 +3,14 @@
 use super::paging::{MAX_WALK_PAGES, PageWalkKey, TRIAL_REPORT_BYTES_RESOURCE, WalkProgress};
 use super::{Connection, RemoteStorage, atomic_import};
 use crate::remote::server::DEFAULT_MAX_PAGE_SESSION_BYTES;
-use crate::remote::wire;
 use crate::remote::wire::{
-    AtomicImportCapability, AtomicImportRequestEnvelope, AtomicImportResponseEnvelope,
+    self, AtomicImportCapability, AtomicImportRequestEnvelope, AtomicImportResponseEnvelope,
     AtomicImportToken, AtomicImportV1Request, AtomicImportV1Response, ClientHello, ClientRole,
     DEFAULT_IMPORT_CHUNK_BYTES, FrozenTrialRepr, LifecycleAttempt, LifecycleCapability,
     LifecycleRequestEnvelope, MAX_FRAME_BYTES, PageLimit, PageToken, Payload, REQUEST_ID_FIRST,
     Request, RequestEnvelope, RequestEnvelopeRef, ResponseEnvelopeRef, ServerHello,
     SnapshotPageRepr, StorageErrorEscapingCapability, TrialChunkRepr, TrialDeltaChunkRepr,
-    WIRE_VERSION, WireError, WireF64, WireResult, encoded_len, encoded_len_frozen_trial,
-    read_frame, write_frame,
+    WIRE_VERSION, WireError, WireF64, WireResult,
 };
 use atune_core::error::Error;
 use atune_core::id::{StudyId, TrialId, TrialNumber, WorkerId};
@@ -21,13 +19,14 @@ use atune_core::storage::{
     SnapshotConsistency, SnapshotRequest, StateBlob, Storage, TrialLifecycleStorage,
 };
 use atune_core::study::StudyConfig;
-use atune_core::trial::FrozenTrial;
+use atune_core::trial::{FrozenTrial, Intermediate};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufReader;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Mutex, atomic, mpsc};
 use std::thread;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// How many requests a scripted peer answers before it hangs up. A walk
@@ -51,7 +50,7 @@ fn poison<T: Send>(mutex: &Mutex<T>) {
 /// how many requests it answered.
 fn scripted_peer(
     answer: impl Fn(&Request) -> WireResult + Send + 'static,
-) -> (SocketAddr, thread::JoinHandle<usize>) {
+) -> (SocketAddr, JoinHandle<usize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let peer = thread::spawn(move || {
@@ -59,12 +58,12 @@ fn scripted_peer(
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut answered = 0;
         while answered < SCRIPTED_ANSWERS {
-            let Ok(Some(bytes)) = read_frame(&mut reader, MAX_FRAME_BYTES) else {
+            let Ok(Some(bytes)) = wire::read_frame(&mut reader, MAX_FRAME_BYTES) else {
                 break;
             };
             let request: RequestEnvelope = serde_json::from_slice(&bytes).unwrap();
             let result = answer(&request.request);
-            if write_frame(
+            if wire::write_frame(
                 &mut stream,
                 &ResponseEnvelopeRef {
                     seq: request.seq,
@@ -94,13 +93,15 @@ fn new_client_keeps_legacy_error_decoding_when_old_server_omits_capability() {
     let peer = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let bytes = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+        let bytes = wire::read_frame(&mut reader, MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
         let hello: ClientHello = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
             hello.storage_error_escaping,
             Some(StorageErrorEscapingCapability::CURRENT)
         );
-        write_frame(
+        wire::write_frame(
             &mut stream,
             &ServerHello {
                 atune_wire: WIRE_VERSION,
@@ -117,12 +118,14 @@ fn new_client_keeps_legacy_error_decoding_when_old_server_omits_capability() {
             },
         )
         .unwrap();
-        let bytes = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+        let bytes = wire::read_frame(&mut reader, MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
         let request: RequestEnvelope = serde_json::from_slice(&bytes).unwrap();
         let response = WireResult::Err(WireError::Storage(format!(
             "{BACKPRESSURE_PREFIX}legacy backend quota"
         )));
-        write_frame(
+        wire::write_frame(
             &mut stream,
             &ResponseEnvelopeRef {
                 seq: request.seq,
@@ -153,9 +156,11 @@ fn client_rejects_an_unknown_server_storage_error_escaping_version() {
     let peer = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let bytes = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+        let bytes = wire::read_frame(&mut reader, MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
         let hello: ClientHello = serde_json::from_slice(&bytes).unwrap();
-        write_frame(
+        wire::write_frame(
             &mut stream,
             &ServerHello {
                 atune_wire: WIRE_VERSION,
@@ -412,7 +417,10 @@ fn get_trial_refuses_a_declared_total_past_the_admission_bound() {
             panic!("only trial windows are requested: {request:?}");
         };
         let mut trial = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), StudyId::new(1), 0);
-        trial.intermediates = vec![(*from, vec![1.0])];
+        trial.intermediates = vec![Intermediate {
+            step: *from,
+            values: vec![1.0],
+        }];
         WireResult::Ok(Payload::Trial(TrialChunkRepr {
             trial: FrozenTrialRepr::from(trial),
             from: *from,
@@ -479,13 +487,26 @@ fn walk_progress_caps_pages_per_walk() {
 #[test]
 fn admit_reports_charges_what_the_server_charges_and_refuses_past_the_limit() {
     let mut trial = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), StudyId::new(1), 0);
-    let head = encoded_len_frozen_trial(&trial).unwrap();
-    trial.intermediates = vec![(0, vec![1.0]), (1, vec![2.5, -0.0]), (7, vec![f64::NAN])];
-    let charged = encoded_len_frozen_trial(&trial).unwrap() - head;
+    let head = wire::encoded_len_frozen_trial(&trial).unwrap();
+    trial.intermediates = vec![
+        Intermediate {
+            step: 0,
+            values: vec![1.0],
+        },
+        Intermediate {
+            step: 1,
+            values: vec![2.5, -0.0],
+        },
+        Intermediate {
+            step: 7,
+            values: vec![f64::NAN],
+        },
+    ];
+    let charged = wire::encoded_len_frozen_trial(&trial).unwrap() - head;
     let rows: Vec<_> = trial
         .intermediates
         .iter()
-        .map(|(step, values)| (*step, WireF64::wrap_all(values)))
+        .map(|report| (report.step, WireF64::wrap_all(&report.values)))
         .collect();
     let (first, second) = rows.split_at(2);
 
@@ -523,7 +544,9 @@ fn semantic_commit_mismatch_is_unknown_without_poisoning_connection() {
                 AtomicImportResponseEnvelope::AtomicImportV1(AtomicImportV1Response::Unit),
             )),
         ] {
-            let bytes = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+            let bytes = wire::read_frame(&mut reader, MAX_FRAME_BYTES)
+                .unwrap()
+                .unwrap();
             let request: RequestEnvelope = serde_json::from_slice(&bytes).unwrap();
             assert!(matches!(
                 &request.request,
@@ -533,7 +556,7 @@ fn semantic_commit_mismatch_is_unknown_without_poisoning_connection() {
                     )
                 }
             ));
-            write_frame(
+            wire::write_frame(
                 &mut stream,
                 &ResponseEnvelopeRef {
                     seq: request.seq,
@@ -592,21 +615,25 @@ fn semantic_commit_mismatch_is_unknown_without_poisoning_connection() {
 /// handshake as a restarted server, incarnation 8, and returns how many
 /// requests reached that new incarnation. Each is refused, so a client that
 /// wrongly replays one fails instead of waiting for an answer.
-fn restarting_peer() -> (SocketAddr, thread::JoinHandle<usize>) {
+fn restarting_peer() -> (SocketAddr, JoinHandle<usize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let peer = thread::spawn(move || {
         let (first, _) = listener.accept().unwrap();
         let mut first = BufReader::new(first);
-        let bytes = read_frame(&mut first, MAX_FRAME_BYTES).unwrap().unwrap();
+        let bytes = wire::read_frame(&mut first, MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
         let _: RequestEnvelope = serde_json::from_slice(&bytes).unwrap();
         drop(first);
 
         let (mut second, _) = listener.accept().unwrap();
         let mut reader = BufReader::new(second.try_clone().unwrap());
-        let bytes = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+        let bytes = wire::read_frame(&mut reader, MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
         let hello: ClientHello = serde_json::from_slice(&bytes).unwrap();
-        write_frame(
+        wire::write_frame(
             &mut second,
             &ServerHello {
                 atune_wire: WIRE_VERSION,
@@ -624,11 +651,11 @@ fn restarting_peer() -> (SocketAddr, thread::JoinHandle<usize>) {
         )
         .unwrap();
         let mut reached = 0;
-        while let Ok(Some(bytes)) = read_frame(&mut reader, MAX_FRAME_BYTES) {
+        while let Ok(Some(bytes)) = wire::read_frame(&mut reader, MAX_FRAME_BYTES) {
             reached += 1;
             let request: RequestEnvelope = serde_json::from_slice(&bytes).unwrap();
             let refused = WireResult::Err(WireError::Storage("restarted peer refuses".to_owned()));
-            let _ = write_frame(
+            let _ = wire::write_frame(
                 &mut second,
                 &ResponseEnvelopeRef {
                     seq: request.seq,
@@ -783,12 +810,12 @@ fn packed_import_chunks_are_exact_ordered_and_within_budget() {
             let (same_lane_open, first_next) = if next.studies.is_empty() {
                 (
                     !plan.trials.is_empty(),
-                    encoded_len(&batch.trials[next.trials.start]).unwrap(),
+                    wire::encoded_len(&batch.trials[next.trials.start]).unwrap(),
                 )
             } else {
                 (
                     !plan.studies.is_empty(),
-                    encoded_len(&batch.studies[next.studies.start]).unwrap(),
+                    wire::encoded_len(&batch.studies[next.studies.start]).unwrap(),
                 )
             };
             assert!(
@@ -879,13 +906,13 @@ enum ReplayPeerReply {
     WrongSequence(WireError),
 }
 
-fn uncertain_replay_peer(reply: ReplayPeerReply) -> (SocketAddr, thread::JoinHandle<usize>) {
+fn uncertain_replay_peer(reply: ReplayPeerReply) -> (SocketAddr, JoinHandle<usize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let peer = thread::spawn(move || {
         let (first, _) = listener.accept().unwrap();
         let mut first_reader = BufReader::new(first.try_clone().unwrap());
-        let bytes = read_frame(&mut first_reader, MAX_FRAME_BYTES)
+        let bytes = wire::read_frame(&mut first_reader, MAX_FRAME_BYTES)
             .unwrap()
             .unwrap();
         let initial: RequestEnvelope = serde_json::from_slice(&bytes).unwrap();
@@ -902,9 +929,11 @@ fn uncertain_replay_peer(reply: ReplayPeerReply) -> (SocketAddr, thread::JoinHan
 
         let (mut second, _) = listener.accept().unwrap();
         let mut reader = BufReader::new(second.try_clone().unwrap());
-        let bytes = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+        let bytes = wire::read_frame(&mut reader, MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
         let hello: ClientHello = serde_json::from_slice(&bytes).unwrap();
-        write_frame(
+        wire::write_frame(
             &mut second,
             &ServerHello {
                 atune_wire: WIRE_VERSION,
@@ -921,7 +950,9 @@ fn uncertain_replay_peer(reply: ReplayPeerReply) -> (SocketAddr, thread::JoinHan
             },
         )
         .unwrap();
-        let bytes = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+        let bytes = wire::read_frame(&mut reader, MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
         let retry_request: RequestEnvelope = serde_json::from_slice(&bytes).unwrap();
         let Request::Lifecycle {
             envelope: LifecycleRequestEnvelope::LifecycleV1(retried_lifecycle),
@@ -937,7 +968,7 @@ fn uncertain_replay_peer(reply: ReplayPeerReply) -> (SocketAddr, thread::JoinHan
         match reply {
             ReplayPeerReply::Error(replay_error) => {
                 let response = WireResult::Err(replay_error);
-                write_frame(
+                wire::write_frame(
                     &mut second,
                     &ResponseEnvelopeRef {
                         seq: 1,
@@ -950,7 +981,7 @@ fn uncertain_replay_peer(reply: ReplayPeerReply) -> (SocketAddr, thread::JoinHan
             ReplayPeerReply::Drop => {}
             ReplayPeerReply::WrongSequence(replay_error) => {
                 let response = WireResult::Err(replay_error);
-                write_frame(
+                wire::write_frame(
                     &mut second,
                     &ResponseEnvelopeRef {
                         seq: 2,
@@ -966,13 +997,15 @@ fn uncertain_replay_peer(reply: ReplayPeerReply) -> (SocketAddr, thread::JoinHan
     (addr, peer)
 }
 
-fn failed_reconnect_peer() -> (SocketAddr, thread::JoinHandle<()>) {
+fn failed_reconnect_peer() -> (SocketAddr, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let peer = thread::spawn(move || {
         let (first, _) = listener.accept().unwrap();
         let mut reader = BufReader::new(first.try_clone().unwrap());
-        let bytes = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+        let bytes = wire::read_frame(&mut reader, MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
         let request: RequestEnvelope = serde_json::from_slice(&bytes).unwrap();
         assert!(matches!(request.request, Request::Lifecycle { .. }));
         drop(reader);
@@ -1175,9 +1208,11 @@ fn a_server_hello_with_an_unselectable_atomic_import_version_is_refused() {
         let peer = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let bytes = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+            let bytes = wire::read_frame(&mut reader, MAX_FRAME_BYTES)
+                .unwrap()
+                .unwrap();
             let hello: ClientHello = serde_json::from_slice(&bytes).unwrap();
-            write_frame(
+            wire::write_frame(
                 &mut stream,
                 &ServerHello {
                     atune_wire: WIRE_VERSION,

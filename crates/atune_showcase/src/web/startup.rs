@@ -7,15 +7,20 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{Document, HtmlCanvasElement};
 
-use super::{Dom, Shared, events, model, query};
+use super::model::WorkerService;
+use super::{Dom, Shared, ShowcaseApp, events, query};
 use crate::app::{self, Pace, Session};
 use crate::controller::Controller;
+use eframe::{App, WebLogger, WebOptions, WebRunner};
+use egui::Theme;
+use log::LevelFilter;
+use web_sys::Window;
 
 /// Starts the browser showcase and reports asynchronous startup errors on the page.
 pub fn start() {
     console_error_panic_hook::set_once();
     // An existing logger is kept; a repeated start's SetLoggerError is ignored.
-    let _ = eframe::WebLogger::init(log::LevelFilter::Warn);
+    let _ = WebLogger::init(LevelFilter::Warn);
     wasm_bindgen_futures::spawn_local(async {
         if let Err(message) = run().await {
             super::status::report_startup_error(&message);
@@ -51,7 +56,7 @@ async fn run() -> Result<(), String> {
     }
     let session = Rc::new(RefCell::new(session));
     let egui_ctx: Shared<Option<egui::Context>> = Rc::new(RefCell::new(None));
-    if let Some(worker) = model::WorkerService::new(Rc::clone(&egui_ctx)) {
+    if let Some(worker) = WorkerService::new(Rc::clone(&egui_ctx)) {
         session.borrow_mut().set_model_service(Box::new(worker));
     }
 
@@ -62,10 +67,10 @@ async fn run() -> Result<(), String> {
     let app_session = Rc::clone(&session);
     let app_dom = Rc::clone(&dom);
     let app_ctx = Rc::clone(&egui_ctx);
-    eframe::WebRunner::new()
+    WebRunner::new()
         .start(
             canvas.clone(),
-            eframe::WebOptions::default(),
+            WebOptions::default(),
             Box::new(move |cc| {
                 // Hover readings answer at once; the canvas has no other
                 // tooltips to delay.
@@ -75,17 +80,17 @@ async fn run() -> Result<(), String> {
                 // system's: `theme.js` also follows an embedding portfolio
                 // page and a `#light` or `#dark` fragment.
                 cc.egui_ctx
-                    .style_mut_of(egui::Theme::Dark, |style| app::apply_kit(style, true));
+                    .style_mut_of(Theme::Dark, |style| app::apply_kit(style, Theme::Dark));
                 cc.egui_ctx
-                    .style_mut_of(egui::Theme::Light, |style| app::apply_kit(style, false));
+                    .style_mut_of(Theme::Light, |style| app::apply_kit(style, Theme::Light));
                 // The kit's Inter, as on the page's chrome.
                 app::install_fonts(&cc.egui_ctx);
                 super::frame::follow_kit_theme(&cc.egui_ctx);
                 app_ctx.replace(Some(cc.egui_ctx.clone()));
-                Ok(Box::new(super::ShowcaseApp {
+                Ok(Box::new(ShowcaseApp {
                     session: app_session,
                     dom: app_dom,
-                }) as Box<dyn eframe::App>)
+                }) as Box<dyn App>)
             }),
         )
         .await
@@ -126,7 +131,7 @@ pub(super) fn element<T: JsCast>(document: &Document, id: &str) -> Result<T, Str
 }
 
 pub(super) fn after_two_frames(
-    window: &web_sys::Window,
+    window: &Window,
     then: impl FnOnce() + 'static,
 ) -> Result<(), String> {
     let window_inner = window.clone();

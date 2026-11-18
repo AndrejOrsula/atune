@@ -1,12 +1,13 @@
 //! Run control: timeouts, stop, callbacks, `catch`, targets and re-entry.
 
 use pyo3::exceptions::PyRuntimeError;
-use pyo3::prelude::*;
+use pyo3::prelude::{Bound, Py, PyAny, PyAnyMethods, PyStringMethods, Python};
 use std::sync::{Arc, Barrier};
 
 use super::support;
 use crate::objective::ErrSlot;
 use crate::study::{HandleSettings, Study};
+use atune_facade::Random;
 use std::thread;
 
 #[test]
@@ -15,9 +16,9 @@ fn callback_error_slot_first_record_wins_under_race() {
     Python::attach(|py| {
         let slot = Arc::new(ErrSlot::default());
         let start = Arc::new(Barrier::new(8));
-        let errors = (0..8)
+        let errors: Vec<_> = (0..8)
             .map(|index| PyRuntimeError::new_err(format!("race-{index}")))
-            .collect::<Vec<_>>();
+            .collect();
         thread::scope(|scope| {
             for error in errors {
                 let slot = Arc::clone(&slot);
@@ -363,15 +364,17 @@ study.optimize(objective, n_trials=5)
         .unwrap();
     let view = study.view().unwrap();
     let trials: Vec<_> = view.all().collect();
-    assert_eq!(trials.len(), 1, "stop() ends the run after one trial");
-    let heartbeat = trials[0]
+    let [trial] = trials.as_slice() else {
+        panic!("stop() ends the run after one trial");
+    };
+    let heartbeat = trial
         .heartbeat_millis
         .expect("a renewed trial records a heartbeat");
     assert!(
-        heartbeat >= trials[0].created_at_millis && heartbeat <= finished,
+        heartbeat >= trial.created_at_millis && heartbeat <= finished,
         "heartbeat {heartbeat} must be a wall-clock time between the trial's creation ({}) and \
          the end of the run ({finished})",
-        trials[0].created_at_millis
+        trial.created_at_millis
     );
     drop(study);
     Python::attach(|py| tmp.call_method0(py, "cleanup").unwrap());
@@ -945,7 +948,7 @@ fn optimize_reuses_the_poisoned_seam_runtime() {
 
     impl Sampler for FailsOnceAfterTrial {
         fn infer_relative_space(&self, study: &StudyView) -> Result<SpaceSchema> {
-            atune_facade::Random::new().infer_relative_space(study)
+            Random::new().infer_relative_space(study)
         }
 
         fn sample_relative(
@@ -954,7 +957,7 @@ fn optimize_reuses_the_poisoned_seam_runtime() {
             trial: &TrialMeta,
             space: &SpaceSchema,
         ) -> Result<Assignment> {
-            atune_facade::Random::new().sample_relative(study, trial, space)
+            Random::new().sample_relative(study, trial, space)
         }
 
         fn sample_independent(
@@ -964,7 +967,7 @@ fn optimize_reuses_the_poisoned_seam_runtime() {
             name: &str,
             dist: &Distribution,
         ) -> Result<ParamValue> {
-            atune_facade::Random::new().sample_independent(study, trial, name, dist)
+            Random::new().sample_independent(study, trial, name, dist)
         }
 
         fn after_trial(&self, _study: &StudyView, _trial: &FrozenTrial) -> Result<()> {
@@ -1489,14 +1492,15 @@ defaults = [atune.create_study(resource_unit=name).resource_unit
             "a reopen without resource_unit= keeps the stored unit"
         );
         let errors: Vec<String> = module.getattr("errors").unwrap().extract().unwrap();
-        assert_eq!(errors.len(), 3);
+        let [first, second, third] = errors.as_slice() else {
+            panic!("expected three resource-unit errors");
+        };
         assert!(
-            errors[0].contains("resource_unit=\"steps\"") && errors[0].contains("\"episodes\""),
-            "a conflicting unit names both, got {:?}",
-            errors[0]
+            first.contains("resource_unit=\"steps\"") && first.contains("\"episodes\""),
+            "a conflicting unit names both, got {first:?}"
         );
-        assert!(errors[1].contains("resource_unit="), "got {:?}", errors[1]);
-        assert!(errors[2].contains("max_resource="), "got {:?}", errors[2]);
+        assert!(second.contains("resource_unit="), "got {second:?}");
+        assert!(third.contains("max_resource="), "got {third:?}");
         let defaults: Vec<String> = module.getattr("defaults").unwrap().extract().unwrap();
         assert_eq!(
             defaults,

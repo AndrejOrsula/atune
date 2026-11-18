@@ -24,7 +24,7 @@
 //! The event is deliberately thin. Its fields and privacy boundary are
 //! documented beside the parked owner implementation.
 
-use pyo3::prelude::*;
+use pyo3::prelude::PyErr;
 
 use crate::errors::AtuneError;
 

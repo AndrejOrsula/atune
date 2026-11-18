@@ -136,7 +136,8 @@ mod tests {
         FinalizationIntent, OutboxCursor, OutboxKey, OutboxPageItem, OutboxPhase, OutboxRecord,
         TerminalOutcome,
     };
-    use std::fmt;
+
+    use std::fmt::Debug;
 
     const STUDY: StudyId = StudyId::new(1);
 
@@ -159,7 +160,7 @@ mod tests {
         OutboxPageItem::new(cursor, record)
     }
 
-    fn refusal<T: fmt::Debug>(outcome: error::Result<T>) -> String {
+    fn refusal<T: Debug>(outcome: error::Result<T>) -> String {
         match outcome {
             Err(Error::Conflict(message)) => message,
             other => panic!("expected a conflict, got {other:?}"),

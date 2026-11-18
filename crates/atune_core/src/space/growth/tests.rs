@@ -1,6 +1,6 @@
 use super::{GrowthReplay, widen};
 use crate::id::{StudyId, TrialId, TrialNumber};
-use crate::space::growth::proposal::{Proposal, clamp_to_limit, propose};
+use crate::space::growth::proposal::{self, Proposal};
 use crate::space::growth::{GrowthReason, Open, Side, SpacePolicy};
 use crate::space::{Distribution, ParamSpec, ParamValue, SpaceSchema};
 use crate::study::{Direction, StudyView};
@@ -77,9 +77,11 @@ fn a_pressed_bound_grows_by_the_factor_and_widen_reports_it() {
         }),
         "span 100 doubles on the pressed side"
     );
-    assert_eq!(replay.decisions().len(), 1);
-    assert_eq!(replay.decisions()[0].reason, GrowthReason::Crowding);
-    assert_eq!(replay.decisions()[0].side, Side::High);
+    let [decision] = replay.decisions() else {
+        panic!("expected one growth decision");
+    };
+    assert_eq!(decision.reason, GrowthReason::Crowding);
+    assert_eq!(decision.side, Side::High);
 
     // widen() carries the live range into a declared schema, in
     // declaration order, and injects nothing that is already there.
@@ -483,7 +485,7 @@ fn stepped_growth_keeps_every_recorded_grid_point_supported() {
 fn stepped_limit_clamp_preserves_the_seed_grid() {
     let seed = Distribution::try_new_with_stepped_int(0, 10, 3).unwrap();
     let grown = Distribution::try_new_with_stepped_int(-6, 10, 3).unwrap();
-    let clamped = clamp_to_limit(&grown, Side::Low, Some(-4.0)).unwrap();
+    let clamped = proposal::clamp_to_limit(&grown, Side::Low, Some(-4.0)).unwrap();
     assert!(clamped.is_expansion_of(&seed), "{clamped:?} vs {seed:?}");
     for point in [0_i64, 3, 6, 9] {
         assert!(
@@ -497,7 +499,7 @@ fn stepped_limit_clamp_preserves_the_seed_grid() {
     );
 
     let grown = Distribution::try_new_with_stepped_int(0, 15, 3).unwrap();
-    let clamped = clamp_to_limit(&grown, Side::High, Some(10.0)).unwrap();
+    let clamped = proposal::clamp_to_limit(&grown, Side::High, Some(10.0)).unwrap();
     assert!(clamped.is_expansion_of(&seed), "{clamped:?} vs {seed:?}");
     assert_eq!(
         clamped,
@@ -511,7 +513,7 @@ fn stepped_limit_clamp_preserves_the_seed_grid() {
 fn stepped_float_limit_clamp_preserves_the_seed_grid() {
     let seed = Distribution::try_new_with_stepped_float(0.0, 9.0, 3.0).unwrap();
     let grown = Distribution::try_new_with_stepped_float(-9.0, 9.0, 3.0).unwrap();
-    let clamped = clamp_to_limit(&grown, Side::Low, Some(-4.0)).unwrap();
+    let clamped = proposal::clamp_to_limit(&grown, Side::Low, Some(-4.0)).unwrap();
     assert_eq!(
         clamped,
         Distribution::try_new_with_stepped_float(-3.0, 9.0, 3.0).unwrap()
@@ -524,14 +526,14 @@ fn stepped_float_limit_clamp_preserves_the_seed_grid() {
         );
     }
     // A limit exactly on a grid point is attainable.
-    let clamped = clamp_to_limit(&grown, Side::Low, Some(-6.0)).unwrap();
+    let clamped = proposal::clamp_to_limit(&grown, Side::Low, Some(-6.0)).unwrap();
     assert_eq!(
         clamped,
         Distribution::try_new_with_stepped_float(-6.0, 9.0, 3.0).unwrap()
     );
 
     let grown = Distribution::try_new_with_stepped_float(0.0, 18.0, 3.0).unwrap();
-    let clamped = clamp_to_limit(&grown, Side::High, Some(13.0)).unwrap();
+    let clamped = proposal::clamp_to_limit(&grown, Side::High, Some(13.0)).unwrap();
     assert_eq!(
         clamped,
         Distribution::try_new_with_stepped_float(0.0, 12.0, 3.0).unwrap()
@@ -595,7 +597,7 @@ fn every_growth_shape_preserves_its_seed_support() {
     ];
     for seed in seeds {
         for side in [Side::Low, Side::High] {
-            let live = match propose(&seed, side, 2.0) {
+            let live = match proposal::propose(&seed, side, 2.0) {
                 Proposal::Grow(live, _) | Proposal::AtSignBarrier(live) => live,
                 Proposal::Brake(reason) => panic!("{seed:?} {side:?}: {reason:?}"),
             };
@@ -613,7 +615,7 @@ fn every_growth_shape_preserves_its_seed_support() {
 fn stepped_sign_barrier_without_a_new_point_brakes_without_growth() {
     let seed = Distribution::try_new_with_stepped_float(0.2, 1.2, 0.5).unwrap();
     assert_eq!(
-        propose(&seed, Side::Low, 2.0),
+        proposal::propose(&seed, Side::Low, 2.0),
         Proposal::Brake(GrowthReason::SignBarrier)
     );
 }
@@ -627,34 +629,34 @@ fn an_integer_side_stops_at_the_sign_barrier() {
         |low, high, step| Distribution::try_new_with_stepped_int(low, high, step).unwrap();
     // Crossing (3 - 7 = -4) and landing exactly on zero (5 - 5 = 0).
     assert_eq!(
-        propose(&int(3, 10), Side::Low, 2.0),
+        proposal::propose(&int(3, 10), Side::Low, 2.0),
         Proposal::AtSignBarrier(int(0, 10))
     );
     assert_eq!(
-        propose(&int(5, 10), Side::Low, 2.0),
+        proposal::propose(&int(5, 10), Side::Low, 2.0),
         Proposal::AtSignBarrier(int(0, 10))
     );
     assert_eq!(
-        propose(&int(-10, -3), Side::High, 2.0),
+        proposal::propose(&int(-10, -3), Side::High, 2.0),
         Proposal::AtSignBarrier(int(-10, 0))
     );
     // A stepped side keeps its grid: the last point at or short of zero.
     assert_eq!(
-        propose(&stepped(4, 10, 3), Side::Low, 2.0),
+        proposal::propose(&stepped(4, 10, 3), Side::Low, 2.0),
         Proposal::AtSignBarrier(stepped(1, 10, 3))
     );
     assert_eq!(
-        propose(&stepped(-10, -4, 3), Side::High, 2.0),
+        proposal::propose(&stepped(-10, -4, 3), Side::High, 2.0),
         Proposal::AtSignBarrier(stepped(-10, -1, 3))
     );
     // No grid point left before zero: freeze without moving.
     assert_eq!(
-        propose(&stepped(1, 7, 3), Side::Low, 2.0),
+        proposal::propose(&stepped(1, 7, 3), Side::Low, 2.0),
         Proposal::Brake(GrowthReason::SignBarrier)
     );
     // A seed that already touches zero grows across it.
     assert!(matches!(
-        propose(&int(0, 10), Side::Low, 2.0),
+        proposal::propose(&int(0, 10), Side::Low, 2.0),
         Proposal::Grow(..)
     ));
 }
@@ -667,24 +669,24 @@ fn an_overflowing_move_across_zero_stops_at_the_sign_barrier() {
     let int = |low, high| Distribution::try_new_with_int(low, high).unwrap();
     let float = |low, high| Distribution::try_new_with_float(low, high).unwrap();
     assert_eq!(
-        propose(&int(1, i64::MAX), Side::Low, 3.0),
+        proposal::propose(&int(1, i64::MAX), Side::Low, 3.0),
         Proposal::AtSignBarrier(int(0, i64::MAX))
     );
     assert_eq!(
-        propose(&int(i64::MIN, -1), Side::High, 3.0),
+        proposal::propose(&int(i64::MIN, -1), Side::High, 3.0),
         Proposal::AtSignBarrier(int(i64::MIN, 0))
     );
     assert_eq!(
-        propose(&float(1.0, f64::MAX), Side::Low, 3.0),
+        proposal::propose(&float(1.0, f64::MAX), Side::Low, 3.0),
         Proposal::AtSignBarrier(float(0.0, f64::MAX))
     );
     assert_eq!(
-        propose(&float(-f64::MAX, -1.0), Side::High, 3.0),
+        proposal::propose(&float(-f64::MAX, -1.0), Side::High, 3.0),
         Proposal::AtSignBarrier(float(-f64::MAX, 0.0))
     );
     // A side that does not cross zero still brakes on the overflow.
     assert_eq!(
-        propose(&int(-1, i64::MAX), Side::High, 3.0),
+        proposal::propose(&int(-1, i64::MAX), Side::High, 3.0),
         Proposal::Brake(GrowthReason::NotRepresentable)
     );
 }
@@ -695,11 +697,11 @@ fn an_overflowing_move_across_zero_stops_at_the_sign_barrier() {
 fn a_float_side_landing_on_zero_freezes_there() {
     let float = |low, high| Distribution::try_new_with_float(low, high).unwrap();
     assert_eq!(
-        propose(&float(2.0, 4.0), Side::Low, 2.0),
+        proposal::propose(&float(2.0, 4.0), Side::Low, 2.0),
         Proposal::AtSignBarrier(float(0.0, 4.0))
     );
     assert_eq!(
-        propose(&float(-4.0, -2.0), Side::High, 2.0),
+        proposal::propose(&float(-4.0, -2.0), Side::High, 2.0),
         Proposal::AtSignBarrier(float(-4.0, 0.0))
     );
 }
@@ -770,8 +772,8 @@ fn a_limit_is_attainable_and_freezes_at_the_ceiling() {
 /// limit, stays an expansion of its seed, and every value the seed supported
 /// stays supported. The fixed seed list above missed; this samples shapes.
 mod expansion_property {
-    use super::{Distribution, ParamValue, Proposal, Side, clamp_to_limit, propose};
-    use proptest::prelude::*;
+    use super::{Distribution, ParamValue, Proposal, Side, proposal};
+    use proptest::prelude::{Strategy, any, prop, prop_assert, prop_oneof, proptest};
 
     /// A seed with the raw bounds a limit is placed beyond, and the values it
     /// supports that growth must keep: bounds, a midpoint, every grid point.
@@ -838,7 +840,7 @@ mod expansion_property {
                     let low = f64::from(cell) * step;
                     let high = low + f64::from(cells) * step;
                     let seed = Distribution::try_new_with_stepped_float(low, high, step).ok()?;
-                    let points = (0..=cells)
+                    let points: Vec<ParamValue> = (0..=cells)
                         .map(|index| ParamValue::F64(low + f64::from(index) * step))
                         .collect();
                     Some(Case {
@@ -903,8 +905,8 @@ mod expansion_property {
                 }
                 // The replay's sequence (`GrowthReplay::fire`): propose, clamp
                 // to the limit, and freeze a capped, braked or barred side.
-                match propose(&live, side, factor) {
-                    Proposal::Grow(grown, _) => match clamp_to_limit(&grown, side, limit) {
+                match proposal::propose(&live, side, factor) {
+                    Proposal::Grow(grown, _) => match proposal::clamp_to_limit(&grown, side, limit) {
                         Some(clamped) => {
                             live = clamped;
                             *frozen = true;
@@ -912,7 +914,7 @@ mod expansion_property {
                         None => live = grown,
                     },
                     Proposal::AtSignBarrier(barred) => {
-                        live = clamp_to_limit(&barred, side, limit).unwrap_or(barred);
+                        live = proposal::clamp_to_limit(&barred, side, limit).unwrap_or(barred);
                         *frozen = true;
                     }
                     Proposal::Brake(_) => *frozen = true,
@@ -1044,15 +1046,17 @@ fn a_cold_replay_ranks_each_candidate_in_bounded_work() {
 mod top_set_property {
     use super::super::{Candidate, GrowthReplay};
     use super::{STUDY, complete};
-    use crate::pareto::{Point, pareto_front_indices, quality_cmp};
+    use crate::pareto::{self, Point};
     use crate::space::ParamValue;
-    use crate::space::growth::measurement::top_set_size;
-    use crate::space::growth::{Open, SpacePolicy};
+    use crate::space::growth::{Open, SpacePolicy, measurement};
     use crate::study::{Direction, StudyView};
     use crate::trial::TrialState;
     use core::ops::Range;
     use core::slice;
-    use proptest::prelude::*;
+    use proptest::prelude::{
+        Just, ProptestConfig, Strategy, TestCaseError, any, prop, prop_assert_eq, prop_oneof,
+        proptest,
+    };
 
     /// Constraint values reaching every branch of the constraint layer.
     const CONSTRAINTS: [f64; 10] = [
@@ -1104,10 +1108,10 @@ mod top_set_property {
             .iter()
             .map(|candidate| Point::new(&neutral, &candidate.constraints))
             .collect();
-        let mut order = pareto_front_indices(&points, &[Direction::Minimize]);
+        let mut order = pareto::pareto_front_indices(&points, &[Direction::Minimize]);
         order.sort_by(|&a, &b| {
             let (a, b) = (&candidates[a], &candidates[b]);
-            quality_cmp(
+            pareto::quality_cmp(
                 Point::new(slice::from_ref(&a.value), &a.constraints),
                 a.number,
                 Point::new(slice::from_ref(&b.value), &b.constraints),
@@ -1115,7 +1119,7 @@ mod top_set_property {
                 &[direction],
             )
         });
-        order.truncate(top_set_size(order.len()));
+        order.truncate(measurement::top_set_size(order.len()));
         order
     }
 

@@ -105,7 +105,7 @@ where
 {
     let mut schema = SpaceSchema::new();
     for (name, spec) in entries {
-        let name = name.into();
+        let name: String = name.into();
         let dist = parse(spec.as_ref()).map_err(|err| with_param(&name, &err))?;
         schema.declare(name, dist)?;
     }
@@ -232,7 +232,7 @@ where
     let mut schema = SpaceSchema::new();
     let mut policy = SpacePolicy::new();
     for (name, spec) in entries {
-        let name = name.into();
+        let name: String = name.into();
         let parsed = parse_growing(spec.as_ref()).map_err(|err| with_param(&name, &err))?;
         schema.declare(name.clone(), parsed.distribution)?;
         let open = parsed.open;
@@ -615,7 +615,7 @@ fn split_growth_suffix<'argument, 'arguments>(
         peeled += 1;
     }
     let split = args.len().saturating_sub(peeled);
-    let tokens = args[split..]
+    let tokens: Vec<GrowthToken<'_>> = args[split..]
         .iter()
         .filter_map(|arg| classify_growth_token(arg))
         .collect();

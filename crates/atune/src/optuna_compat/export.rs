@@ -2,17 +2,14 @@ use std::io::{self, Write};
 
 use atune_core::error::{Error, Result};
 use atune_core::seed_protocol::{Aggregate, Pairing, ReplicateFan, ReplicateResult, SeedProtocol};
-use atune_core::study::{Study, StudyConfig, StudyReader};
-use atune_core::trial::FrozenTrial;
+use atune_core::study::{Study, StudyConfig, StudyReader, StudySnapshot};
+use atune_core::trial::{FrozenTrial, Intermediate};
 use atune_core::{UserAttrs, attrs};
 
 use super::json::Json;
 use super::mapping::{
-    OP_CREATE_STUDY, OP_CREATE_TRIAL, OP_SET_STUDY_USER_ATTR, exported_intermediates,
-    exported_objective, exported_params, exported_state, nan_objective_degrade,
+    self, EXPORT_WORKER_ID, OP_CREATE_STUDY, OP_CREATE_TRIAL, OP_SET_STUDY_USER_ATTR,
 };
-
-use super::mapping::EXPORT_WORKER_ID;
 
 /// One trial to export, paired with its multi-seed fan (if it has one).
 ///
@@ -53,6 +50,16 @@ impl<'trial_data> ExportTrial<'trial_data> {
     }
 }
 
+/// Borrows every trial in `snapshot`, ordered by trial number, alongside its
+/// stored replicate fan (if any).
+pub(super) fn export_trials(snapshot: &StudySnapshot) -> Vec<ExportTrial<'_>> {
+    snapshot
+        .view()
+        .all()
+        .map(|trial| ExportTrial::new(trial, snapshot.trial_fan(trial.id)))
+        .collect()
+}
+
 /// Reads a study through its handle and writes it as an Optuna journal file.
 ///
 /// Loads the study's configuration and one canonical hydrated snapshot (each
@@ -68,14 +75,7 @@ pub fn export_study<W: Write>(study: &Study, writer: W) -> Result<()> {
     let config = study.config();
     let user_attrs = study.user_attrs()?;
     let snapshot = study.snapshot()?;
-    let view = snapshot.view();
-
-    // `all()` is already ordered by trial number; the writer borrows each trial
-    // and its fan straight from the snapshot.
-    let exports: Vec<ExportTrial<'_>> = view
-        .all()
-        .map(|trial| ExportTrial::new(trial, snapshot.trial_fan(trial.id)))
-        .collect();
+    let exports = export_trials(&snapshot);
 
     write_journal_with_attrs(writer, config, &user_attrs, &exports)
         .map_err(|err| Error::Storage(format!("optuna export write failed: {err}")))
@@ -93,12 +93,7 @@ pub fn export_study<W: Write>(study: &Study, writer: W) -> Result<()> {
 pub fn export_reader<W: Write>(reader: &StudyReader, writer: W) -> Result<()> {
     let config = reader.config();
     let user_attrs = reader.user_attrs()?;
-    let snapshot = reader.snapshot();
-    let view = snapshot.view();
-    let exports: Vec<ExportTrial<'_>> = view
-        .all()
-        .map(|trial| ExportTrial::new(trial, snapshot.trial_fan(trial.id)))
-        .collect();
+    let exports = export_trials(reader.snapshot());
 
     write_journal_with_attrs(writer, config, &user_attrs, &exports)
         .map_err(|err| Error::Storage(format!("optuna export write failed: {err}")))
@@ -163,10 +158,10 @@ fn write_line<W: Write>(writer: &mut W, op: &Json) -> io::Result<()> {
 
 /// The `CREATE_STUDY` op.
 fn create_study_op(config: &StudyConfig) -> Json {
-    let directions = config
+    let directions: Vec<Json> = config
         .directions()
         .iter()
-        .map(|direction| Json::Int(super::mapping::direction_code(*direction)))
+        .map(|direction| Json::Int(mapping::direction_code(*direction)))
         .collect();
     Json::Object(vec![
         ("op_code".into(), Json::Int(OP_CREATE_STUDY)),
@@ -191,10 +186,10 @@ pub(super) fn study_user_attrs(
     config: &StudyConfig,
     user_attrs: &UserAttrs,
 ) -> Vec<(String, Json)> {
-    let mut attrs = user_attrs
+    let mut attrs: Vec<_> = user_attrs
         .iter()
         .map(|(key, value)| (key.clone(), serde_value_to_json(value)))
-        .collect::<Vec<_>>();
+        .collect();
     attrs.extend([
         (
             "atune:exported_by".into(),
@@ -226,11 +221,8 @@ fn create_trial_op(config: &StudyConfig, export: &ExportTrial<'_>) -> Json {
 
     let mut distributions = Vec::new();
     let mut params = Vec::new();
-    for (name, dist, internal) in exported_params(trial) {
-        distributions.push((
-            name.clone(),
-            Json::Str(super::mapping::distribution_json(dist)),
-        ));
+    for (name, dist, internal) in mapping::exported_params(trial) {
+        distributions.push((name.clone(), Json::Str(mapping::distribution_json(dist))));
         params.push((name.clone(), Json::Float(internal)));
     }
 
@@ -246,7 +238,7 @@ fn create_trial_op(config: &StudyConfig, export: &ExportTrial<'_>) -> Json {
         ),
         (
             "state".into(),
-            Json::Int(super::mapping::state_code(exported_state(trial))),
+            Json::Int(mapping::state_code(mapping::exported_state(trial))),
         ),
         ("value".into(), value),
         ("values".into(), values),
@@ -282,10 +274,10 @@ fn create_trial_op(config: &StudyConfig, export: &ExportTrial<'_>) -> Json {
 /// `value` is `null`, `values` is the vector. A trial with no objective value
 /// (running, waiting, failed, or a pruned trial with no intermediate) gets two
 /// `null`s, as does a trial degraded for a `NaN` objective. The value itself
-/// is [`exported_objective`], so a pruned trial contributes its last
+/// is [`mapping::exported_objective`], so a pruned trial contributes its last
 /// intermediate value.
 fn objective_fields(trial: &FrozenTrial, multi: bool) -> (Json, Json) {
-    match exported_objective(trial) {
+    match mapping::exported_objective(trial) {
         None => (Json::Null, Json::Null),
         // Exactly one value in a single-objective study: Optuna's `value`.
         Some([single]) if !multi => (Json::Float(*single), Json::Null),
@@ -295,10 +287,10 @@ fn objective_fields(trial: &FrozenTrial, multi: bool) -> (Json, Json) {
     }
 }
 
-/// A trial's intermediate values ([`exported_intermediates`]) as Optuna's
+/// A trial's intermediate values ([`mapping::exported_intermediates`]) as Optuna's
 /// `{step_string: value}` map.
-fn intermediate_values(intermediates: &[(u64, Vec<f64>)]) -> Vec<(String, Json)> {
-    exported_intermediates(intermediates)
+fn intermediate_values(intermediates: &[Intermediate]) -> Vec<(String, Json)> {
+    mapping::exported_intermediates(intermediates)
         .map(|(step, value)| (step.to_string(), Json::Float(value)))
         .collect()
 }
@@ -318,11 +310,11 @@ pub(super) fn trial_user_attrs(
     export: &ExportTrial<'_>,
 ) -> Vec<(String, Json)> {
     let trial = export.trial;
-    let mut attrs = trial
+    let mut attrs: Vec<_> = trial
         .user_attrs
         .iter()
         .map(|(key, value)| (key.clone(), serde_value_to_json(value)))
-        .collect::<Vec<_>>();
+        .collect();
     attrs.push((
         // atune's storage-global id (distinct from the per-study number Optuna
         // uses as its own trial id), for cross-referencing the source journal.
@@ -346,7 +338,7 @@ pub(super) fn trial_user_attrs(
         ));
     }
 
-    if let Some(original_state) = nan_objective_degrade(trial) {
+    if let Some(original_state) = mapping::nan_objective_degrade(trial) {
         attrs.push((
             "atune:original_state".into(),
             Json::Str(original_state.into()),

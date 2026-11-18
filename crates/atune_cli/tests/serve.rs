@@ -235,7 +235,7 @@ fn two_workers_share_one_study_over_loopback() {
 
     // A third connection reads the whole study back.
     let reader = atune::open_storage(&server.url()).expect("reader connects");
-    let (deltas, _) = reader.sync(study, Cursor::BEGIN).unwrap();
+    let deltas = reader.sync(study, Cursor::BEGIN).unwrap().deltas;
     assert_eq!(deltas.len(), (2 * PER_WORKER) as usize);
     assert!(
         deltas

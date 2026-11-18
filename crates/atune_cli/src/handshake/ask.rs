@@ -6,6 +6,7 @@ use atune::atune_core::storage::{
 };
 use atune::id::StudyId;
 use atune::sampler::Sampler;
+use atune::space::dsl::GrowingDistribution;
 use atune::space::{Distribution, Open, ParamSpec, ParamValue, SpacePolicy, SpaceSchema, dsl};
 use atune::storage::{JournalStorage, Storage};
 use atune::study::{Study, StudyConfig, StudyCreateOutcome, StudyLocator, StudyView};
@@ -101,12 +102,12 @@ fn open_study(
     storage: &Arc<JournalStorage>,
     joining: bool,
     sampler: &Arc<dyn Sampler>,
-    parsed: &dsl::GrowingDistribution,
+    parsed: &GrowingDistribution,
 ) -> CliResult<Study> {
     let existing_id = common::locate_study(storage.as_ref())?;
     if joining && existing_id.is_none() {
         return Err(CliError::usage(
-            "scripted handoff names a study that does not exist in this journal",
+            "scripted handoff names a study that does not exist in this journal".to_owned(),
         ));
     }
     let id = study_id(args, path, storage, existing_id, parsed)?;
@@ -126,7 +127,7 @@ fn study_id(
     path: &Path,
     storage: &JournalStorage,
     existing_id: Option<StudyId>,
-    parsed: &dsl::GrowingDistribution,
+    parsed: &GrowingDistribution,
 ) -> CliResult<StudyId> {
     match existing_id {
         Some(id) => {
@@ -143,7 +144,7 @@ fn create_study(
     args: &AskArgs,
     path: &Path,
     storage: &JournalStorage,
-    parsed: &dsl::GrowingDistribution,
+    parsed: &GrowingDistribution,
 ) -> CliResult<StudyId> {
     let mut cfg = StudyConfig::new(common::study_name(path, args.study_name.as_deref()))
         .with_seed(args.seed)
@@ -282,7 +283,7 @@ fn create_and_sample(
 ) -> CliResult<String> {
     let mut ctx = study
         .ask()?
-        .ok_or_else(|| CliError::usage("could not create a trial for this study"))?;
+        .ok_or_else(|| CliError::usage("could not create a trial for this study".to_owned()))?;
 
     // The claim is now followed immediately by a complete, durable handoff.
     // Everything before this point can safely return without an addressable

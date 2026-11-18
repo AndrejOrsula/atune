@@ -414,97 +414,9 @@ impl JointParzen {
         prior_weight: f64,
         bandwidth: impl Into<Bandwidth>,
     ) -> Self {
-        let bandwidth = bandwidth.into();
-        let n = observations.len();
-        let mut weights: Vec<f64> = observations.iter().map(|(_, w)| w.max(0.0)).collect();
-        weights.push(prior_weight.max(0.0));
-        let total: f64 = weights.iter().sum();
-        if total > 0.0 {
-            for weight in &mut weights {
-                *weight /= total;
-            }
-        } else if let Some((prior, rest)) = weights.split_last_mut() {
-            // Unreachable for a validated (positive) prior weight; the prior
-            // alone keeps the mixture a distribution regardless.
-            rest.fill(0.0);
-            *prior = 1.0;
-        }
-        let log_weights = weights.iter().map(|w| w.ln()).collect();
-
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "observation counts are far below 2^53"
-        )]
-        let n_kernels = (n + 1) as f64;
-        let dims = specs
-            .iter()
-            .enumerate()
-            .map(|(d, spec)| {
-                let draw_at = |row: &(Vec<Draw>, f64)| row.0.get(d).copied();
-                match spec {
-                    DimSpec::Categorical {
-                        count,
-                        aitchison_aitken,
-                    } => {
-                        let mut choices: Vec<Option<u32>> = observations
-                            .iter()
-                            .map(|row| match draw_at(row) {
-                                Some(Draw::Cat(c)) if c < *count => Some(c),
-                                _ => None,
-                            })
-                            .collect();
-                        choices.push(None);
-                        Dim::Categorical {
-                            count: (*count).max(1),
-                            smoothing: aitchison_aitken.then(|| prior_weight.max(0.0) / n_kernels),
-                            choices,
-                        }
-                    }
-                    DimSpec::Continuous | DimSpec::Discrete(_) => {
-                        let grid = match spec {
-                            DimSpec::Discrete(dist) => Grid::new(dist),
-                            _ => None,
-                        };
-                        let (lo, hi) = grid.as_ref().map_or((0.0, 1.0), |g| (g.lo, g.hi));
-                        let prior_mu = 0.5 * (lo + hi);
-                        let width = hi - lo;
-                        let mut mus: Vec<f64> = observations
-                            .iter()
-                            .map(|row| match draw_at(row) {
-                                Some(Draw::Unit(u)) => u.clamp(0.0, 1.0),
-                                _ => prior_mu,
-                            })
-                            .collect();
-                        let mut sigmas = match bandwidth {
-                            Bandwidth::Floor(floor) => {
-                                adaptive_sigmas(&mus, prior_mu, floor, width)
-                            }
-                            Bandwidth::Optuna => parzen::optuna_sigmas(&mus, lo, hi),
-                            Bandwidth::Sharpened(dims) => {
-                                parzen::sharpened_sigmas(&mus, lo, hi, dims)
-                            }
-                        };
-                        mus.push(prior_mu);
-                        sigmas.push(width);
-                        let log_mass = mus
-                            .iter()
-                            .zip(&sigmas)
-                            .map(|(&mu, &sigma)| {
-                                math::log_gauss_mass((lo - mu) / sigma, (hi - mu) / sigma)
-                            })
-                            .collect();
-                        let ln_sigmas = sigmas.iter().map(|sigma| sigma.ln()).collect();
-                        Dim::Numeric {
-                            grid,
-                            mus,
-                            sigmas,
-                            log_mass,
-                            ln_sigmas,
-                        }
-                    }
-                }
-            })
-            .collect();
+        let bandwidth: Bandwidth = bandwidth.into();
+        let (weights, log_weights) = normalized_weights(observations, prior_weight);
+        let dims = build_dims(specs, observations, prior_weight, bandwidth);
 
         Self {
             weights,
@@ -564,6 +476,125 @@ impl JointParzen {
             }
         }
         self.weights.len().saturating_sub(1)
+    }
+}
+
+/// Normalizes observation weights and appends the prior component.
+fn normalized_weights(
+    observations: &[(Vec<Draw>, f64)],
+    prior_weight: f64,
+) -> (Vec<f64>, Vec<f64>) {
+    let mut weights: Vec<f64> = observations.iter().map(|(_, w)| w.max(0.0)).collect();
+    weights.push(prior_weight.max(0.0));
+    let total: f64 = weights.iter().sum();
+    if total > 0.0 {
+        for weight in &mut weights {
+            *weight /= total;
+        }
+    } else if let Some((prior, rest)) = weights.split_last_mut() {
+        // Unreachable for a validated (positive) prior weight; the prior
+        // alone keeps the mixture a distribution regardless.
+        rest.fill(0.0);
+        *prior = 1.0;
+    }
+    let log_weights: Vec<f64> = weights.iter().map(|w| w.ln()).collect();
+    (weights, log_weights)
+}
+
+/// Builds one kernel for each dimension, preserving specification order.
+fn build_dims(
+    specs: &[DimSpec],
+    observations: &[(Vec<Draw>, f64)],
+    prior_weight: f64,
+    bandwidth: Bandwidth,
+) -> Vec<Dim> {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "observation counts are far below 2^53"
+    )]
+    let n_kernels = (observations.len() + 1) as f64;
+    specs
+        .iter()
+        .enumerate()
+        .map(|(d, spec)| match spec {
+            DimSpec::Categorical {
+                count,
+                aitchison_aitken,
+            } => {
+                let smoothing = aitchison_aitken.then(|| prior_weight.max(0.0) / n_kernels);
+                categorical_dim(observations, d, *count, smoothing)
+            }
+            DimSpec::Continuous | DimSpec::Discrete(_) => {
+                numeric_dim(observations, d, spec, bandwidth)
+            }
+        })
+        .collect()
+}
+
+/// The categorical kernel of dimension `d`: each observation's in-range
+/// choice, then the prior's `None`.
+fn categorical_dim(
+    observations: &[(Vec<Draw>, f64)],
+    d: usize,
+    count: u32,
+    smoothing: Option<f64>,
+) -> Dim {
+    let mut choices: Vec<Option<u32>> = observations
+        .iter()
+        .map(|row| match row.0.get(d).copied() {
+            Some(Draw::Cat(c)) if c < count => Some(c),
+            _ => None,
+        })
+        .collect();
+    choices.push(None);
+    Dim::Categorical {
+        count: count.max(1),
+        smoothing,
+        choices,
+    }
+}
+
+/// The numeric kernel of dimension `d`: one Gaussian per observation, then
+/// the prior's full-width Gaussian at the centre of the range.
+fn numeric_dim(
+    observations: &[(Vec<Draw>, f64)],
+    d: usize,
+    spec: &DimSpec,
+    bandwidth: Bandwidth,
+) -> Dim {
+    let grid = match spec {
+        DimSpec::Discrete(dist) => Grid::new(dist),
+        _ => None,
+    };
+    let (lo, hi) = grid.as_ref().map_or((0.0, 1.0), |g| (g.lo, g.hi));
+    let prior_mu = 0.5 * (lo + hi);
+    let width = hi - lo;
+    let mut mus: Vec<f64> = observations
+        .iter()
+        .map(|row| match row.0.get(d).copied() {
+            Some(Draw::Unit(u)) => u.clamp(0.0, 1.0),
+            _ => prior_mu,
+        })
+        .collect();
+    let mut sigmas = match bandwidth {
+        Bandwidth::Floor(floor) => adaptive_sigmas(&mus, prior_mu, floor, width),
+        Bandwidth::Optuna => parzen::optuna_sigmas(&mus, lo, hi),
+        Bandwidth::Sharpened(dims) => parzen::sharpened_sigmas(&mus, lo, hi, dims),
+    };
+    mus.push(prior_mu);
+    sigmas.push(width);
+    let log_mass: Vec<f64> = mus
+        .iter()
+        .zip(&sigmas)
+        .map(|(&mu, &sigma)| math::log_gauss_mass((lo - mu) / sigma, (hi - mu) / sigma))
+        .collect();
+    let ln_sigmas: Vec<f64> = sigmas.iter().map(|sigma| sigma.ln()).collect();
+    Dim::Numeric {
+        grid,
+        mus,
+        sigmas,
+        log_mass,
+        ln_sigmas,
     }
 }
 
@@ -674,6 +705,21 @@ mod tests {
         let on = joint.log_density(&[unit(0.2), unit(0.2)], true);
         let off = joint.log_density(&[unit(0.2), unit(0.8)], true);
         assert!(on > off, "on {on}, off {off}");
+    }
+
+    #[test]
+    fn zero_weights_fall_back_to_the_prior_component() {
+        let rows = vec![(vec![unit(0.25)], 0.0), (vec![unit(0.75)], -1.0)];
+        let joint = JointParzen::new(&[DimSpec::Continuous], &rows, 0.0, 0.05);
+
+        assert_eq!(joint.weights, [0.0, 0.0, 1.0]);
+        assert_eq!(joint.log_weights[0], f64::NEG_INFINITY);
+        assert_eq!(joint.log_weights[1], f64::NEG_INFINITY);
+        assert_eq!(joint.log_weights[2], 0.0);
+        assert_eq!(
+            joint.log_density(&[unit(0.5)], true),
+            joint.dims[0].log_kernel(2, joint.dims[0].query(unit(0.5)))
+        );
     }
 
     /// A discrete kernel puts probability mass on grid points: the masses
@@ -788,5 +834,73 @@ mod tests {
             floor,
             "and cannot tell the two points apart"
         );
+    }
+
+    /// An out-of-range categorical choice, the count itself included, is no
+    /// evidence: the estimator matches one whose row lacks the dimension.
+    #[test]
+    fn an_out_of_range_choice_counts_as_missing() {
+        let spec = [DimSpec::Categorical {
+            count: 3,
+            aitchison_aitken: false,
+        }];
+        let missing = JointParzen::new(&spec, &[(vec![], 1.0)], 1.0, 0.05);
+        for c in [3, 4] {
+            let joint = JointParzen::new(&spec, &[(vec![Draw::Cat(c)], 1.0)], 1.0, 0.05);
+            for query in 0..3 {
+                let draw = [Draw::Cat(query)];
+                assert_eq!(
+                    joint.log_density(&draw, true).to_bits(),
+                    missing.log_density(&draw, true).to_bits(),
+                    "observed {c}, queried {query}"
+                );
+            }
+        }
+    }
+
+    /// A categorical dimension with no choices still has the one choice its
+    /// sampler draws, and that choice carries all the mass.
+    #[test]
+    fn a_choiceless_categorical_dimension_scores_its_samples() {
+        let spec = [DimSpec::Categorical {
+            count: 0,
+            aitchison_aitken: false,
+        }];
+        let joint = JointParzen::new(&spec, &[(vec![Draw::Cat(0)], 1.0)], 1.0, 0.05);
+        let mut rng = rng(5);
+        for _ in 0..20 {
+            let draw = joint.sample(&mut rng);
+            assert!(matches!(draw[..], [Draw::Cat(0)]), "{draw:?}");
+            for log_space in [true, false] {
+                assert_eq!(joint.log_density(&draw, log_space), 0.0, "{draw:?}");
+            }
+        }
+    }
+
+    /// The prior is a Gaussian centred on the support with the support's
+    /// full width as its sigma, for every grid shape.
+    #[test]
+    fn the_prior_spans_the_grid_support() {
+        for dist in [
+            Distribution::try_new_with_int(-3, 4).unwrap(),
+            Distribution::try_new_with_log_int(1, 20).unwrap(),
+        ] {
+            let grid = super::Grid::new(&dist).unwrap();
+            let joint = JointParzen::new(&[DimSpec::Discrete(dist.clone())], &[], 1.0, 0.05);
+            let super::Dim::Numeric { mus, sigmas, .. } = &joint.dims[0] else {
+                panic!("a numeric dimension");
+            };
+            assert_eq!(mus.len(), 1, "{dist:?}");
+            assert_eq!(
+                mus[0].to_bits(),
+                (0.5 * (grid.lo + grid.hi)).to_bits(),
+                "{dist:?}"
+            );
+            assert_eq!(
+                sigmas[0].to_bits(),
+                (grid.hi - grid.lo).to_bits(),
+                "{dist:?}"
+            );
+        }
     }
 }

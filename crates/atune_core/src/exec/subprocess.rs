@@ -8,8 +8,7 @@ use crate::id::StudyId;
 use crate::objective::{Objective, Outcome, TrialCtx};
 use crate::space::{ParamValue, SpaceSchema};
 use crate::study::Study;
-use crate::telemetry;
-use crate::telemetry::{Metric, OperationId, Outcome as Measured};
+use crate::telemetry::{self, Metric, OperationId, Outcome as Measured};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -703,14 +702,13 @@ mod tests {
     #[cfg(unix)]
     use crate::test_support::TempDir;
     #[cfg(unix)]
-    use rustix::process;
-    #[cfg(unix)]
-    use rustix::process::Pid;
-    #[cfg(unix)]
     use rustix::process::Signal;
     #[cfg(unix)]
+    use rustix::process::{self, Pid};
+    #[cfg(unix)]
     use std::env;
-    use std::fmt;
+
+    use std::fmt::Debug;
     #[cfg(unix)]
     use std::fs;
     #[cfg(unix)]
@@ -721,7 +719,9 @@ mod tests {
     use std::path::PathBuf;
     #[cfg(unix)]
     use std::process::Child;
-    use std::process::{Command, ExitStatus};
+    use std::process::Command;
+    #[cfg(unix)]
+    use std::process::ExitStatus;
     use std::sync::{Arc, Mutex};
     #[cfg(unix)]
     use std::thread;
@@ -729,7 +729,7 @@ mod tests {
     use std::time;
     use tracing::field::{Field, Visit};
     use tracing::span::{Attributes, Record};
-    use tracing::{span, subscriber};
+    use tracing::{Subscriber, span, subscriber};
     fn schema() -> SpaceSchema {
         SpaceSchema::try_new([ParamSpec::try_new(
             "lr",
@@ -767,7 +767,7 @@ mod tests {
         }
 
         fn wait_without_reaping(child: &mut Child) -> io::Result<()> {
-            use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+            use rustix::process::{Pid, WaitId, WaitIdOptions};
 
             let Ok(raw) = i32::try_from(child.id()) else {
                 child.wait()?;
@@ -779,7 +779,7 @@ mod tests {
             };
             let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
             loop {
-                if waitid(WaitId::Pid(pid), options)?.is_some() {
+                if process::waitid(WaitId::Pid(pid), options)?.is_some() {
                     return Ok(());
                 }
                 thread::sleep(time::Duration::from_millis(5));
@@ -1169,7 +1169,7 @@ mod tests {
     }
 
     impl Visit for ExecEventFields {
-        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
             if field.name() == "key" {
                 self.key = format!("{value:?}");
             }
@@ -1188,7 +1188,7 @@ mod tests {
         events: Arc<Mutex<Vec<(tracing::Level, String, String)>>>,
     }
 
-    impl tracing::Subscriber for ExecEvents {
+    impl Subscriber for ExecEvents {
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
             metadata.target() == "atune_core::exec"
         }

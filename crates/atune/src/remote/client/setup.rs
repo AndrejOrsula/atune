@@ -3,18 +3,15 @@
 use super::connection::CallFailure;
 use super::{Connection, RemoteStorage};
 use crate::remote::server::EmbeddedServer;
-use crate::remote::wire;
 use crate::remote::wire::{
-    AtomicImportCapability, CONNECT_TIMEOUT, ClientHello, ClientRole,
+    self, AtomicImportCapability, CONNECT_TIMEOUT, ClientHello, ClientRole,
     FinalizationOwnershipCapability, HANDSHAKE_TIMEOUT, LifecycleCapability, MAX_FRAME_BYTES,
     OutboxPagesCapability, Payload, REQUEST_ID_FIRST, Request, ServerHello,
-    StorageErrorEscapingCapability, WIRE_VERSION, read_frame_with_deadline, set_io_deadline,
-    set_io_timeouts, write_frame_with_deadline,
+    StorageErrorEscapingCapability, WIRE_VERSION,
 };
 use atune_core::error::{Error, Result};
 use atune_core::storage::Storage;
-use atune_core::telemetry;
-use atune_core::telemetry::{Metric, OperationId, Outcome};
+use atune_core::telemetry::{self, Metric, OperationId, Outcome};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufReader;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -159,9 +156,9 @@ impl RemoteStorage {
         // frames switch back to the longer idle timeout after negotiation.
         let mut reader = BufReader::new(stream);
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-        set_io_deadline(reader.get_ref(), deadline);
+        wire::set_io_deadline(reader.get_ref(), deadline);
 
-        write_frame_with_deadline(
+        wire::write_frame_with_deadline(
             reader.get_ref(),
             &ClientHello {
                 atune_wire: WIRE_VERSION,
@@ -176,15 +173,15 @@ impl RemoteStorage {
         )
         .map_err(|err| Error::Storage(format!("remote: handshake send failed: {err}")))?;
 
-        set_io_deadline(reader.get_ref(), deadline);
-        let bytes = read_frame_with_deadline(&mut reader, MAX_FRAME_BYTES, deadline)
+        wire::set_io_deadline(reader.get_ref(), deadline);
+        let bytes = wire::read_frame_with_deadline(&mut reader, MAX_FRAME_BYTES, deadline)
             .map_err(|err| Error::Storage(format!("remote: handshake receive failed: {err}")))?
             .ok_or_else(|| {
                 Error::Storage("remote: server closed during the handshake".to_owned())
             })?;
         let hello: ServerHello = serde_json::from_slice(&bytes)
             .map_err(|err| Error::Storage(format!("remote: bad handshake response: {err}")))?;
-        set_io_deadline(reader.get_ref(), deadline);
+        wire::set_io_deadline(reader.get_ref(), deadline);
         if let Some(error) = hello.error {
             return Err(error.into_error());
         }
@@ -282,7 +279,7 @@ impl RemoteStorage {
         }
 
         // A successful handshake restores the normal per-frame idle deadline.
-        set_io_timeouts(reader.get_ref());
+        wire::set_io_timeouts(reader.get_ref());
 
         Ok(Connection {
             reader,

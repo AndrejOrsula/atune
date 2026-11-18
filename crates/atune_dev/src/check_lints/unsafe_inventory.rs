@@ -801,8 +801,10 @@ mod tests {
             .or_default() += 1;
 
         let failures = compare_operations(&counts);
-        assert_eq!(failures.len(), 1, "one surprise, one failure");
-        let text = failures[0].to_string();
+        let [failure] = failures.as_slice() else {
+            panic!("one surprise, one failure: {failures:?}");
+        };
+        let text = failure.to_string();
         assert!(
             text.contains("ownership/borrowed_ctx.rs") && text.contains("`unsafe` block"),
             "the failure names the file and the kind: {text}"
@@ -830,11 +832,12 @@ mod tests {
             .remove(&("ownership/borrowed_ctx.rs".to_owned(), Kind::Impl));
 
         let failures = compare_operations(&counts);
-        assert_eq!(failures.len(), 1, "the shortfall is a failure, not a pass");
+        let [failure] = failures.as_slice() else {
+            panic!("the shortfall is a failure, not a pass: {failures:?}");
+        };
         assert!(
-            failures[0].to_string().contains("one fewer is good news"),
-            "and it says what to do about it: {}",
-            failures[0]
+            failure.to_string().contains("one fewer is good news"),
+            "and it says what to do about it: {failure}"
         );
     }
 

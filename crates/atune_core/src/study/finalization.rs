@@ -30,6 +30,7 @@ use std::sync::{Arc, Condvar, Mutex};
 #[cfg(feature = "system")]
 use super::renewer::{Renewal, Renewer};
 use std::sync::MutexGuard;
+use std::thread::ThreadId;
 #[cfg(feature = "system")]
 use std::time::{Duration, Instant};
 use std::{mem, thread};
@@ -162,7 +163,7 @@ struct State {
     finalization: bool,
     /// Thread that entered finalization, used to reject callback reentry while
     /// allowing unrelated same-handle workers to wait for the seam safely.
-    finalization_thread: Option<thread::ThreadId>,
+    finalization_thread: Option<ThreadId>,
     /// Generation of the currently active finalization guard. The generation
     /// prevents an older guard's `Drop` from clearing a newer guard which
     /// acquired local admission in the meantime.
@@ -170,7 +171,7 @@ struct State {
     /// Threads currently executing user callback code. A worker spawned by
     /// one of those callbacks cannot safely wait for the callback to release
     /// finalization when the callback joins the worker.
-    callback_threads: Vec<thread::ThreadId>,
+    callback_threads: Vec<ThreadId>,
     /// A terminal call arrived while the active drainer was running.
     rescan_requested: bool,
     /// A state-free terminal committed while an ordinary seam call was in
@@ -194,14 +195,14 @@ impl State {
     /// Whether a seam admission from `current` that met an active finalizer
     /// must return typed backpressure instead of waiting: the caller is the
     /// finalizer itself, or the finalizer is inside user callback code.
-    fn seam_wait_must_yield(&self, current: thread::ThreadId) -> bool {
+    fn seam_wait_must_yield(&self, current: ThreadId) -> bool {
         self.finalization_thread == Some(current) || self.finalizer_in_callback()
     }
 
     /// Whether a seam call from `current` that met backpressure must return
     /// it rather than wait for the finalizer: `current` is the finalizer, or
     /// is running a finalization callback, so it would wait on itself.
-    fn seam_call_must_not_wait(&self, current: thread::ThreadId) -> bool {
+    fn seam_call_must_not_wait(&self, current: ThreadId) -> bool {
         self.finalization_thread == Some(current) || self.callback_threads.contains(&current)
     }
 }
@@ -479,7 +480,7 @@ impl Drop for SeamCall<'_> {
 /// Marker for the user-callback portion of finalization.
 struct Callback<'runtime> {
     runtime: &'runtime FinalizationRuntime,
-    thread: thread::ThreadId,
+    thread: ThreadId,
 }
 
 impl Drop for Callback<'_> {
@@ -820,9 +821,9 @@ mod tests {
     use crate::id::{StudyId, TrialId};
     use crate::storage::{
         AbandonRequest, ClaimRequest, FailStaleRequest, FencedMutationRequest,
-        FinalizationAcquireRequest, FinalizationObservation, FinalizationToken, LeaseObservation,
-        RenewRequest, ReservationOutcome, ReserveAndCreateRequest, TerminalRequest,
-        TrialLifecycleStorage, TrialOwnerToken,
+        FinalizationAcquireRequest, FinalizationHold, FinalizationObservation, FinalizationToken,
+        LeaseObservation, RenewRequest, ReservationOutcome, ReserveAndCreateRequest,
+        TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
     };
     #[cfg(feature = "system")]
     use crate::storage::{MemStorage, Storage};
@@ -853,11 +854,10 @@ mod tests {
             observations: impl IntoIterator<Item = FinalizationObservation>,
             acquisition_error: bool,
         ) -> Self {
-            let observations = observations.into_iter().collect::<VecDeque<_>>();
-            let last = observations
-                .front()
-                .copied()
-                .unwrap_or_else(|| FinalizationObservation::new(study, 0, 0, false));
+            let observations: VecDeque<_> = observations.into_iter().collect();
+            let last = observations.front().copied().unwrap_or_else(|| {
+                FinalizationObservation::new(study, 0, 0, FinalizationHold::Vacant)
+            });
             Self {
                 study,
                 observations: Mutex::new(observations),
@@ -1007,11 +1007,11 @@ mod tests {
     }
 
     fn held(study: StudyId, fence: u64, heartbeat_seq: u64) -> FinalizationObservation {
-        FinalizationObservation::new(study, fence, heartbeat_seq, true)
+        FinalizationObservation::new(study, fence, heartbeat_seq, FinalizationHold::Held)
     }
 
     fn vacant(study: StudyId, fence: u64, heartbeat_seq: u64) -> FinalizationObservation {
-        FinalizationObservation::new(study, fence, heartbeat_seq, false)
+        FinalizationObservation::new(study, fence, heartbeat_seq, FinalizationHold::Vacant)
     }
 
     #[test]

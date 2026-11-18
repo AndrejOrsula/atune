@@ -38,7 +38,7 @@ use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId};
 use atune_core::objective::{Outcome, TrialCtx};
 use atune_core::space::Scale;
-use atune_core::storage::{Cursor, JournalStorage, Storage};
+use atune_core::storage::{Cursor, JournalStorage, Storage, SyncPage};
 use atune_core::study::{Budget, Study, StudyConfig};
 use atune_core::trial::TrialState;
 use std::collections::BTreeMap;
@@ -185,7 +185,11 @@ impl Feed {
 
     /// Folds one sync into `watch`; returns whether any trial finished.
     fn fold(&mut self, storage: &dyn Storage, study: StudyId, watch: &mut Watch) -> Result<bool> {
-        let (deltas, next) = storage.sync(study, self.cursor)?;
+        let SyncPage {
+            deltas,
+            cursor: next,
+            ..
+        } = storage.sync(study, self.cursor)?;
         self.cursor = next;
         let mut finished = false;
         for delta in deltas {

@@ -6,7 +6,9 @@ use std::sync::{Arc, OnceLock};
 use atune_facade::clock::{Clock, SystemClock};
 use atune_facade::objective::{Objective, Outcome, TrialCtx};
 use atune_facade::scheduler::{Command, Decision, Scheduler, SchedulerState};
-use pyo3::prelude::*;
+use pyo3::prelude::{
+    Bound, Py, PyAnyMethods, PyDictMethods, PyErr, PyResult, PyTypeMethods, Python,
+};
 use pyo3::types::{PyAny, PyTuple, PyType};
 
 use crate::convert;
@@ -16,10 +18,11 @@ use crate::ownership::RunStop;
 use crate::study::Study;
 use crate::trial::Trial;
 use atune_facade::scheduler::FanReportMode;
-use atune_facade::trial;
 use atune_facade::trial::TrialMeta;
+use atune_facade::{StudyView, trial};
 use pyo3::exceptions::{PyBaseException, PyKeyboardInterrupt, PySystemExit};
 use pyo3::types::PyDict;
+use std::fmt::{Debug, Formatter};
 use std::{fmt, io};
 
 /// The deadline `timeout` seconds from now, or `u64::MAX` without a timeout.
@@ -161,8 +164,8 @@ pub(crate) struct CallbackScheduler {
     errors: Arc<ErrSlot>,
 }
 
-impl fmt::Debug for CallbackScheduler {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for CallbackScheduler {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("CallbackScheduler")
             .field("callbacks", &self.callbacks.len())
             .finish_non_exhaustive()
@@ -192,7 +195,7 @@ impl Scheduler for CallbackScheduler {
 
     fn on_report(
         &self,
-        study: &atune_facade::StudyView,
+        study: &StudyView,
         trial: &TrialMeta,
         step: u64,
         values: &[f64],
@@ -202,7 +205,7 @@ impl Scheduler for CallbackScheduler {
 
     fn on_trial_end(
         &self,
-        study: &atune_facade::StudyView,
+        study: &StudyView,
         trial: &trial::FrozenTrial,
     ) -> atune_facade::Result<Vec<Command>> {
         let commands = self.inner.on_trial_end(study, trial)?;
@@ -224,10 +227,7 @@ impl Scheduler for CallbackScheduler {
         Ok(commands)
     }
 
-    fn resume_candidates(
-        &self,
-        study: &atune_facade::StudyView,
-    ) -> atune_facade::Result<Vec<Command>> {
+    fn resume_candidates(&self, study: &StudyView) -> atune_facade::Result<Vec<Command>> {
         self.inner.resume_candidates(study)
     }
 

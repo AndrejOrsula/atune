@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 
+use atune::importance::ParamImportance;
 use atune_core::space::{Distribution, ParamValue};
 use atune_core::study::StudyView;
 use atune_core::trial::FrozenTrial;
@@ -42,7 +43,10 @@ pub const FOREST_SEED: u64 = 0;
 ///
 /// [`FitError`] if the forest cannot be fitted — in practice only when there are
 /// no rows to fit (every completed trial lacked a finite objective).
-pub fn fanova_ranking(view: &StudyView, objective: usize) -> Result<Vec<(String, f64)>, FitError> {
+pub fn fanova_ranking(
+    view: &StudyView,
+    objective: usize,
+) -> Result<Vec<ParamImportance>, FitError> {
     // Completed trials carrying a finite objective, in trial-number order.
     let trials: Vec<(&FrozenTrial, f64)> = view
         .completed()
@@ -73,13 +77,18 @@ pub fn fanova_ranking(view: &StudyView, objective: usize) -> Result<Vec<(String,
         .random_forest(RandomForestOptions::new().seed(FOREST_SEED))
         .fit(features, &target)?;
 
-    let mut ranking: Vec<(String, f64)> = names
+    let mut ranking: Vec<ParamImportance> = names
         .iter()
         .enumerate()
-        .map(|(index, name)| (name.clone(), model.quantify_importance(&[index]).mean))
+        .map(|(index, name)| ParamImportance {
+            name: name.clone(),
+            importance: model.quantify_importance(&[index]).mean,
+        })
         .collect();
-    ranking.sort_by(|(a_name, a_value), (b_name, b_value)| {
-        b_value.total_cmp(a_value).then_with(|| a_name.cmp(b_name))
+    ranking.sort_by(|a, b| {
+        b.importance
+            .total_cmp(&a.importance)
+            .then_with(|| a.name.cmp(&b.name))
     });
     Ok(ranking)
 }

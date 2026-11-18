@@ -2,9 +2,11 @@
 use super::input::{self, JSON_MAX_FRAMES, JsonEntryScanner, JsonScanError};
 use super::{
     DEFAULT_IMPORT_MAX_LINE_BYTES, DEFAULT_IMPORT_MAX_MODEL_ENTRIES, DEFAULT_IMPORT_MAX_OPERATIONS,
-    DEFAULT_IMPORT_MAX_SOURCE_BYTES, ImportOptions, import_journal, import_journal_with_options,
+    DEFAULT_IMPORT_MAX_SOURCE_BYTES, ImportOptions, ImportReport, import_journal,
+    import_journal_with_options,
 };
 use crate::optuna_compat;
+use crate::optuna_compat::ExportTrial;
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::objective::{Outcome, TrialCtx};
@@ -16,14 +18,14 @@ use atune_core::storage::{
     FencedMutation, FencedMutationRequest, FinalizationIntent, ImportBatch, ImportBatchResult,
     ImportOutcome as BatchOutcome, ImportStudy, ImportTrial, ImportTrialOutcome, LeaseObservation,
     MemStorage, OutboxAdvanceRequest, OutboxKey, OutboxPhase, ParamWrite, RenewRequest,
-    ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage, TerminalRequest,
-    TrialLifecycleStorage, TrialOwnerToken,
+    ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage, SyncPage,
+    TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
 };
 #[cfg(feature = "system")]
 use atune_core::storage::{JournalStorage, TerminalOutcome};
 use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyReader};
-use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
-use atune_core::{pareto, seed_protocol, storage as import_batch};
+use atune_core::trial::{FrozenTrial, Intermediate, TrialRecord, TrialState, TrialTemplate};
+use atune_core::{UserAttrs, pareto, seed_protocol, storage as import_batch};
 use serde_json::Value as JsonValue;
 use std::borrow::Cow;
 #[cfg(feature = "system")]
@@ -36,7 +38,7 @@ use std::sync::{Arc, Mutex};
 
 /// Imports a journal string into a fresh `MemStorage`, returning it plus the
 /// report.
-fn import(text: &str) -> (MemStorage, super::ImportReport) {
+fn import(text: &str) -> (MemStorage, ImportReport) {
     let storage = MemStorage::new();
     let report = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
     (storage, report)
@@ -63,7 +65,7 @@ fn interpreter_batch(trials: Vec<ImportTrial>) -> ImportBatch {
     ImportBatch {
         studies: vec![ImportStudy {
             config: StudyConfig::new("interpreter-cleanup"),
-            user_attrs: atune_core::UserAttrs::new(),
+            user_attrs: UserAttrs::new(),
         }],
         trials,
     }
@@ -79,10 +81,23 @@ fn interpreter_trial(
         study: 0,
         params,
         intermediates,
-        user_attrs: atune_core::UserAttrs::new(),
+        user_attrs: UserAttrs::new(),
         constraints,
         outcome,
     }
+}
+
+/// A refused import left the destination as it was: no study, no trial and no
+/// constraint state.
+fn assert_destination_untouched(storage: &MemStorage) {
+    assert_eq!(storage.study_count().unwrap(), 0);
+    assert_eq!(storage.trial_count().unwrap(), 0);
+    assert_eq!(
+        storage
+            .get_state(&pareto::constraint_scope(StudyId::new(0), TrialId::new(0)))
+            .unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -146,7 +161,7 @@ fn over_line_and_source_are_typed_limits_before_destination_mutation() {
 }
 
 /// Imports `text` under a model-entry limit alone.
-fn import_with_model_entries(text: &str, model_entries: usize) -> Result<super::ImportReport> {
+fn import_with_model_entries(text: &str, model_entries: usize) -> Result<ImportReport> {
     import_journal_with_options(
         Cursor::new(text.as_bytes()),
         &MemStorage::new(),
@@ -441,7 +456,7 @@ fn imports_unreserved_study_and_trial_user_attrs_as_json() {
 #[test]
 fn exported_user_attrs_import_back_without_entering_the_reserved_namespace() {
     let config = StudyConfig::new("attrs-round-trip");
-    let mut study_attrs = atune_core::UserAttrs::new();
+    let mut study_attrs = UserAttrs::new();
     study_attrs.insert("dataset".into(), serde_json::json!({"sha": "abc"}));
     let mut trial = FrozenTrial::new(TrialId::new(7), TrialNumber::new(0), StudyId::new(3), 0);
     trial.state = TrialState::Complete;
@@ -454,7 +469,7 @@ fn exported_user_attrs_import_back_without_entering_the_reserved_namespace() {
         &mut journal,
         &config,
         &study_attrs,
-        &[optuna_compat::ExportTrial::new(&trial, None)],
+        &[ExportTrial::new(&trial, None)],
     )
     .unwrap();
 
@@ -570,7 +585,7 @@ fn empty_constraint_vector_remains_undeclared() {
     assert_eq!(report.committed, 1);
     assert_eq!(
         storage
-            .get_state(pareto::constraint_scope(StudyId::new(0), TrialId::new(0),))
+            .get_state(&pareto::constraint_scope(StudyId::new(0), TrialId::new(0),))
             .unwrap(),
         None
     );
@@ -595,14 +610,7 @@ fn non_finite_constraint_is_rejected_before_destination_mutation() {
     let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
 
     assert!(matches!(error, Error::Storage(reason) if reason.contains("non-finite")));
-    assert_eq!(storage.study_count().unwrap(), 0);
-    assert_eq!(storage.trial_count().unwrap(), 0);
-    assert_eq!(
-        storage
-            .get_state(pareto::constraint_scope(StudyId::new(0), TrialId::new(0),))
-            .unwrap(),
-        None
-    );
+    assert_destination_untouched(&storage);
 }
 
 #[test]
@@ -619,14 +627,7 @@ fn ragged_constraint_widths_abort_before_destination_mutation() {
     let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
 
     assert!(matches!(error, Error::Incompatible { reason, .. } if reason.contains("constraint")));
-    assert_eq!(storage.study_count().unwrap(), 0);
-    assert_eq!(storage.trial_count().unwrap(), 0);
-    assert_eq!(
-        storage
-            .get_state(pareto::constraint_scope(StudyId::new(0), TrialId::new(0),))
-            .unwrap(),
-        None
-    );
+    assert_destination_untouched(&storage);
 }
 
 #[test]
@@ -654,14 +655,7 @@ fn incompatible_and_accepted_ragged_rows_abort_before_destination_mutation() {
     assert!(
         matches!(error, Error::Incompatible { reason, .. } if reason.contains("ragged constraint widths"))
     );
-    assert_eq!(storage.study_count().unwrap(), 0);
-    assert_eq!(storage.trial_count().unwrap(), 0);
-    assert_eq!(
-        storage
-            .get_state(pareto::constraint_scope(StudyId::new(0), TrialId::new(0),))
-            .unwrap(),
-        None
-    );
+    assert_destination_untouched(&storage);
 }
 
 #[test]
@@ -694,14 +688,7 @@ fn two_incompatible_ragged_rows_abort_before_destination_mutation() {
     assert!(
         matches!(error, Error::Incompatible { reason, .. } if reason.contains("ragged constraint widths"))
     );
-    assert_eq!(storage.study_count().unwrap(), 0);
-    assert_eq!(storage.trial_count().unwrap(), 0);
-    assert_eq!(
-        storage
-            .get_state(pareto::constraint_scope(StudyId::new(0), TrialId::new(0),))
-            .unwrap(),
-        None
-    );
+    assert_destination_untouched(&storage);
 }
 
 #[test]
@@ -742,7 +729,7 @@ fn constraint_widths_are_independent_between_source_studies() {
     assert_eq!(report.incompatible, 0);
     assert_eq!(
         storage
-            .get_state(pareto::constraint_scope(StudyId::new(0), TrialId::new(0),))
+            .get_state(&pareto::constraint_scope(StudyId::new(0), TrialId::new(0),))
             .unwrap()
             .unwrap()
             .decode::<TrialConstraints>()
@@ -752,7 +739,7 @@ fn constraint_widths_are_independent_between_source_studies() {
     );
     assert_eq!(
         storage
-            .get_state(pareto::constraint_scope(StudyId::new(1), TrialId::new(1),))
+            .get_state(&pareto::constraint_scope(StudyId::new(1), TrialId::new(1),))
             .unwrap()
             .unwrap()
             .decode::<TrialConstraints>()
@@ -796,7 +783,7 @@ fn deleted_study_skips_constraint_metadata_and_width_validation() {
     assert_eq!(surviving.single_objective_value(), Some(4.0));
     assert_eq!(
         storage
-            .get_state(pareto::constraint_scope(StudyId::new(0), TrialId::new(0),))
+            .get_state(&pareto::constraint_scope(StudyId::new(0), TrialId::new(0),))
             .unwrap()
             .unwrap()
             .decode::<TrialConstraints>()
@@ -933,11 +920,7 @@ impl Storage for FaultStorage {
         self.inner.try_transition(trial, from, to)
     }
 
-    fn write_params(
-        &self,
-        trial: TrialId,
-        batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
         self.mark_raw_trial_call();
         self.inner.write_params(trial, batch)
     }
@@ -966,7 +949,7 @@ impl Storage for FaultStorage {
         self.inner.put_state(scope, blob)
     }
 
-    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+    fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
         self.inner.get_state(scope)
     }
 
@@ -978,11 +961,7 @@ impl Storage for FaultStorage {
         self.atomic.then_some(self)
     }
 
-    fn sync(
-        &self,
-        study: StudyId,
-        cursor: StorageCursor,
-    ) -> Result<(Vec<TrialDelta>, StorageCursor)> {
+    fn sync(&self, study: StudyId, cursor: StorageCursor) -> Result<SyncPage> {
         self.inner.sync(study, cursor)
     }
 

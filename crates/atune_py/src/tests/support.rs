@@ -1,6 +1,6 @@
 //! Shared embedded-Python execution helpers.
 
-use pyo3::prelude::*;
+use pyo3::prelude::{Bound, Python};
 use pyo3::types::PyModule;
 use std::env;
 use std::ffi::CStr;

@@ -7,6 +7,9 @@ use super::{
     SnapshotRequest, SnapshotRequestRepr, Storage, StorageSnapshot, StudyId, TrialId, io,
 };
 use crate::remote::wire;
+use crate::remote::wire::{
+    LifecycleOutboxRecordRepr, PageLimit, TrialChunkRepr, TrialDeltaChunkRepr,
+};
 use atune_core::storage::{Cursor, Scope};
 use atune_core::trial::{FrozenTrial, TrialDelta};
 
@@ -54,7 +57,7 @@ pub(super) fn snapshot_session_bytes(snapshot: &StorageSnapshot) -> Result<usize
         );
     }
     for outbox in snapshot.outboxes() {
-        let repr = wire::LifecycleOutboxRecordRepr::from(outbox.clone());
+        let repr = LifecycleOutboxRecordRepr::from(outbox.clone());
         bytes = bytes.saturating_add(
             wire::encoded_len(&repr)
                 .map_err(|error| session_sizing_error(&error))?
@@ -174,7 +177,7 @@ fn take_outboxes(
     work: &mut PageWork,
 ) -> Result<()> {
     while let Some(entry) = snapshot.outboxes().get(*next_outbox) {
-        let repr = wire::LifecycleOutboxRecordRepr::from(entry.clone());
+        let repr = LifecycleOutboxRecordRepr::from(entry.clone());
         let entry_bytes = side_entry_bytes(&repr, work)?;
         if !fill.admit("snapshot outbox", entry_bytes)? {
             break;
@@ -186,7 +189,7 @@ fn take_outboxes(
 
 /// Whether a page that took `taken` trials is still under its trial bound, so
 /// side entries may follow them.
-fn trials_left(limit: wire::PageLimit, taken: usize) -> bool {
+fn trials_left(limit: PageLimit, taken: usize) -> bool {
     limit.trials() == 0 || taken < limit.trials()
 }
 
@@ -227,7 +230,7 @@ pub(super) fn build_snapshot_page(
     data: &PageSessionData,
     progress: &mut PageSessionProgress,
     request_repr: &SnapshotRequestRepr,
-    limit: wire::PageLimit,
+    limit: PageLimit,
     token: PageToken,
     work: &mut PageWork,
 ) -> Result<Payload> {
@@ -290,7 +293,7 @@ pub(super) fn build_snapshot_page(
     } else {
         snapshot.cursor()
     };
-    let states = state_scopes[state_start..*next_state]
+    let states: Vec<_> = state_scopes[state_start..*next_state]
         .iter()
         .filter_map(|scope| {
             snapshot
@@ -298,13 +301,13 @@ pub(super) fn build_snapshot_page(
                 .get(scope)
                 .map(|blob| (scope.clone(), blob.clone()))
         })
-        .collect::<Vec<_>>();
+        .collect();
     work.cloned_items = work.cloned_items.saturating_add(states.len());
-    let outboxes = snapshot.outboxes()[outbox_start..*next_outbox]
+    let outboxes: Vec<_> = snapshot.outboxes()[outbox_start..*next_outbox]
         .iter()
         .cloned()
-        .map(wire::LifecycleOutboxRecordRepr::from)
-        .collect::<Vec<_>>();
+        .map(LifecycleOutboxRecordRepr::from)
+        .collect();
     work.cloned_items = work.cloned_items.saturating_add(outboxes.len());
     Ok(Payload::Snapshot(SnapshotPageRepr {
         deltas,
@@ -330,7 +333,7 @@ pub(super) fn page_snapshot(
     backend: &dyn Storage,
     sessions: &PageSessionCache,
     request: &SnapshotRequestRepr,
-    limit: wire::PageLimit,
+    limit: PageLimit,
     token: Option<PageToken>,
 ) -> Result<Payload> {
     let request_repr = request.clone();
@@ -352,7 +355,7 @@ fn serve_snapshot_page(
     session: &PageSessionBorrow,
     initial: bool,
     request_repr: &SnapshotRequestRepr,
-    limit: wire::PageLimit,
+    limit: PageLimit,
 ) -> Result<Payload> {
     let mut work = PageWork {
         page_lookups: usize::from(!initial),
@@ -393,12 +396,12 @@ fn start_snapshot_session(
     backend: &dyn Storage,
     sessions: &PageSessionCache,
     request_repr: &SnapshotRequestRepr,
-    limit: wire::PageLimit,
+    limit: PageLimit,
 ) -> Result<SnapshotStart> {
     let request: SnapshotRequest = request_repr.clone().into();
     let start_cursor = request.cursor();
     let snapshot = backend.read_snapshot(&request)?;
-    let state_scopes = snapshot.states().keys().cloned().collect();
+    let state_scopes: Vec<Scope> = snapshot.states().keys().cloned().collect();
     let bytes = snapshot_session_bytes(&snapshot)?;
     if snapshot.deltas().is_empty()
         && snapshot.states().is_empty()
@@ -432,7 +435,7 @@ fn start_snapshot_session(
 /// The deltas one sync page reads from the backend: the requested trial bound,
 /// or the wire default when the peer asked for no bound, so a page is always
 /// one bounded backend read. The byte budget still shapes the page.
-fn sync_read_bound(limit: wire::PageLimit) -> usize {
+fn sync_read_bound(limit: PageLimit) -> usize {
     match limit.trials() {
         0 => wire::DEFAULT_PAGE_TRIALS as usize,
         trials => trials,
@@ -453,7 +456,7 @@ fn resume_sync(
     token: PageToken,
     study: StudyId,
     cursor: Cursor,
-    limit: wire::PageLimit,
+    limit: PageLimit,
 ) -> Result<SyncResume> {
     let session = sessions.borrow(token)?;
     let PageSessionData::Sync {
@@ -498,7 +501,7 @@ fn read_sync_batch(
     backend: &dyn Storage,
     study: StudyId,
     cursor: Cursor,
-    limit: wire::PageLimit,
+    limit: PageLimit,
     resume: SyncResume,
 ) -> Result<(Vec<TrialDelta>, bool)> {
     let bound = sync_read_bound(limit);
@@ -561,7 +564,7 @@ fn begin_sync(
     token: Option<PageToken>,
     study: StudyId,
     cursor: Cursor,
-    limit: wire::PageLimit,
+    limit: PageLimit,
 ) -> Result<SyncResume> {
     match token {
         Some(token) => resume_sync(sessions, token, study, cursor, limit),
@@ -576,7 +579,7 @@ fn begin_sync(
 #[derive(Clone, Copy)]
 struct SyncWalk {
     study: StudyId,
-    limit: wire::PageLimit,
+    limit: PageLimit,
     epoch: Cursor,
 }
 
@@ -613,7 +616,7 @@ fn end_served_session(sessions: &PageSessionCache, token: Option<PageToken>) -> 
 }
 
 /// Points every chunk that continues in a session at the continuation token.
-fn stamp_session(chunks: &mut [wire::TrialDeltaChunkRepr], token: PageToken) {
+fn stamp_session(chunks: &mut [TrialDeltaChunkRepr], token: PageToken) {
     for chunk in chunks {
         if chunk.chunk.session.is_some() {
             chunk.chunk.session = Some(token);
@@ -635,7 +638,7 @@ pub(super) fn page_sync(
     sessions: &PageSessionCache,
     study: StudyId,
     cursor: Cursor,
-    limit: wire::PageLimit,
+    limit: PageLimit,
     token: Option<PageToken>,
 ) -> Result<Payload> {
     let resume = begin_sync(backend, sessions, token, study, cursor, limit)?;
@@ -686,7 +689,7 @@ pub(super) fn page_trial(
     sessions: &PageSessionCache,
     trial: TrialId,
     from: u64,
-    limit: wire::PageLimit,
+    limit: PageLimit,
     token: Option<PageToken>,
 ) -> Result<Payload> {
     match token {
@@ -702,7 +705,7 @@ fn start_trial_page(
     sessions: &PageSessionCache,
     trial: TrialId,
     from: u64,
-    limit: wire::PageLimit,
+    limit: PageLimit,
 ) -> Result<Payload> {
     let snapshot = backend.get_trial(trial)?;
     let bytes =
@@ -730,9 +733,9 @@ fn start_trial_page(
 fn chunk_trial_page(
     trial: &FrozenTrial,
     from: u64,
-    limit: wire::PageLimit,
+    limit: PageLimit,
     work: &mut PageWork,
-) -> Result<wire::TrialChunkRepr> {
+) -> Result<TrialChunkRepr> {
     let mut chunk_work = ChunkWork::default();
     let (chunk, _) =
         wire::chunk_trial_with_work(trial, from, limit, limit.budget(), &mut chunk_work)
@@ -824,7 +827,7 @@ fn resume_trial<'trial>(
     data: &'trial PageSessionData,
     progress: &PageSessionProgress,
     trial: TrialId,
-    limit: wire::PageLimit,
+    limit: PageLimit,
 ) -> Result<TrialResume<'trial>> {
     match (data, progress) {
         (
@@ -913,7 +916,7 @@ fn continue_trial_page(
     token: PageToken,
     trial: TrialId,
     from: u64,
-    limit: wire::PageLimit,
+    limit: PageLimit,
 ) -> Result<Payload> {
     let session = sessions.borrow(token)?;
     let mut work = PageWork {
@@ -944,10 +947,10 @@ fn continue_trial_page(
 /// a page's first trial has no `room` and is chunked instead.
 fn chunk_page_item(
     trial: &FrozenTrial,
-    limit: wire::PageLimit,
+    limit: PageLimit,
     room: Option<usize>,
     work: &mut PageWork,
-) -> Result<Option<(wire::TrialChunkRepr, usize)>> {
+) -> Result<Option<(TrialChunkRepr, usize)>> {
     let mut chunk_work = ChunkWork::default();
     let chunked = wire::chunk_trial_with_work(trial, 0, limit, limit.budget(), &mut chunk_work);
     let (chunk, measured) = match chunked {
@@ -973,10 +976,10 @@ fn page_trial_deltas(
     deltas: &[TrialDelta],
     next: &mut usize,
     active: &mut Option<ActiveTrialProgress>,
-    limit: wire::PageLimit,
+    limit: PageLimit,
     token: PageToken,
     work: &mut PageWork,
-) -> Result<(Vec<wire::TrialDeltaChunkRepr>, usize, Option<u64>)> {
+) -> Result<(Vec<TrialDeltaChunkRepr>, usize, Option<u64>)> {
     let budget = limit.budget();
     let max_trials = limit.trials();
     let mut used = 0_usize;
@@ -1001,7 +1004,7 @@ fn page_trial_deltas(
         }
         used = used.saturating_add(measured);
         last_seq = Some(delta.seq);
-        chunks.push(wire::TrialDeltaChunkRepr {
+        chunks.push(TrialDeltaChunkRepr {
             seq: delta.seq,
             chunk,
         });
@@ -1015,6 +1018,7 @@ fn page_trial_deltas(
 
 #[cfg(test)]
 mod tests {
+    use super::wire::{LifecycleOutboxRecordRepr, PageLimit};
     use super::{
         ActiveTrialProgress, ChunkOwner, PageFill, PageSessionCache, PageSessionProgress,
         PageToken, PageWork, Payload, SnapshotRequest, SnapshotRequestRepr, SyncResume,
@@ -1026,7 +1030,7 @@ mod tests {
     use atune_core::id::{StudyId, TrialId, TrialNumber};
     use atune_core::storage::{Cursor, MemStorage, Scope, StateBlob, Storage};
     use atune_core::study::StudyConfig;
-    use atune_core::trial::{FrozenTrial, TrialDelta};
+    use atune_core::trial::{FrozenTrial, Intermediate, TrialDelta};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1040,10 +1044,10 @@ mod tests {
         (backend, study)
     }
 
-    fn trial_limit(max_trials: u32) -> wire::PageLimit {
-        wire::PageLimit {
+    fn trial_limit(max_trials: u32) -> PageLimit {
+        PageLimit {
             max_trials,
-            ..wire::PageLimit::default()
+            ..PageLimit::default()
         }
     }
 
@@ -1098,10 +1102,10 @@ mod tests {
         (backend, trial, sessions, token)
     }
 
-    fn one_report() -> wire::PageLimit {
-        wire::PageLimit {
+    fn one_report() -> PageLimit {
+        PageLimit {
             max_intermediates: 1,
-            ..wire::PageLimit::default()
+            ..PageLimit::default()
         }
     }
 
@@ -1188,19 +1192,22 @@ mod tests {
     fn wide_delta(id: u64, values: usize) -> TrialDelta {
         let mut trial =
             FrozenTrial::new(TrialId::new(id), TrialNumber::new(id), StudyId::new(1), 0);
-        trial.intermediates = vec![(0, vec![0.123_456_789_012; values])];
+        trial.intermediates = vec![Intermediate {
+            step: 0,
+            values: vec![0.123_456_789_012; values],
+        }];
         TrialDelta::new(id + 1, trial)
     }
 
-    fn byte_limit(max_bytes: usize) -> wire::PageLimit {
-        wire::PageLimit {
+    fn byte_limit(max_bytes: usize) -> PageLimit {
+        PageLimit {
             max_bytes: u32::try_from(max_bytes).unwrap(),
-            ..wire::PageLimit::default()
+            ..PageLimit::default()
         }
     }
 
     /// How many of `deltas` one page takes under `limit`.
-    fn taken(deltas: &[TrialDelta], limit: wire::PageLimit) -> usize {
+    fn taken(deltas: &[TrialDelta], limit: PageLimit) -> usize {
         let (mut next, mut active) = (0, None);
         let mut work = PageWork::default();
         let token = PageToken::new(9, 1);
@@ -1219,7 +1226,7 @@ mod tests {
         let sizes: Vec<usize> = deltas
             .iter()
             .map(|delta| {
-                chunk_page_item(&delta.trial, wire::PageLimit::default(), None, &mut work)
+                chunk_page_item(&delta.trial, PageLimit::default(), None, &mut work)
                     .unwrap()
                     .expect("a first item is always taken")
                     .1
@@ -1350,7 +1357,7 @@ mod tests {
             expected += wire::encoded_len(&entry).unwrap() + 1;
         }
         for outbox in snapshot.outboxes() {
-            let repr = wire::LifecycleOutboxRecordRepr::from(outbox.clone());
+            let repr = LifecycleOutboxRecordRepr::from(outbox.clone());
             expected += wire::encoded_len(&repr).unwrap() + 1;
         }
         assert_eq!(snapshot_session_bytes(&snapshot).unwrap(), expected);
@@ -1516,9 +1523,9 @@ mod tests {
         backend.report(trial, 0, &[1.0]).unwrap();
         backend.report(trial, 1, &[2.0]).unwrap();
         let sessions = PageSessionCache::new_with_limits(9, 4, usize::MAX, Duration::from_mins(1));
-        let limit = wire::PageLimit {
+        let limit = PageLimit {
             max_intermediates: 1,
-            ..wire::PageLimit::default()
+            ..PageLimit::default()
         };
         let page = page_sync(&backend, &sessions, study, Cursor::BEGIN, limit, None);
         assert!(matches!(

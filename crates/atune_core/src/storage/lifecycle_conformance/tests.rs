@@ -1,9 +1,8 @@
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId};
-use crate::space::{Distribution, ParamValue};
-use crate::storage::{Cursor, MemStorage, Scope, StateBlob, Storage};
+use crate::storage::{Cursor, MemStorage, ParamWrite, Scope, StateBlob, Storage, SyncPage};
 use crate::study::StudyConfig;
-use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use crate::trial::{FrozenTrial, TrialRecord, TrialState, TrialTemplate};
 use std::thread;
 
 #[test]
@@ -763,11 +762,7 @@ impl Storage for DefaultOnlyStorage {
         Err(Error::Unsupported("test storage".into()))
     }
 
-    fn write_params(
-        &self,
-        _trial: TrialId,
-        _batch: &[(String, Distribution, ParamValue)],
-    ) -> Result<()> {
+    fn write_params(&self, _trial: TrialId, _batch: &[ParamWrite]) -> Result<()> {
         Err(Error::Unsupported("test storage".into()))
     }
 
@@ -791,12 +786,16 @@ impl Storage for DefaultOnlyStorage {
         Err(Error::Unsupported("test storage".into()))
     }
 
-    fn get_state(&self, _scope: Scope) -> Result<Option<StateBlob>> {
+    fn get_state(&self, _scope: &Scope) -> Result<Option<StateBlob>> {
         Ok(None)
     }
 
-    fn sync(&self, _study: StudyId, _cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
-        Ok((Vec::new(), Cursor::BEGIN))
+    fn sync(&self, _study: StudyId, _cursor: Cursor) -> Result<SyncPage> {
+        Ok(SyncPage {
+            deltas: Vec::new(),
+            cursor: Cursor::BEGIN,
+            more: false,
+        })
     }
 
     fn get_trial(&self, _trial: TrialId) -> Result<FrozenTrial> {

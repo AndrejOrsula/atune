@@ -65,7 +65,7 @@ mod support;
 use atune_core::clock::{Clock, ManualClock};
 use atune_core::error;
 use atune_core::id::{StudyId, TrialId, WorkerId};
-use atune_core::storage::{Cursor, Durability, JournalOptions, JournalStorage, Storage};
+use atune_core::storage::{Cursor, Durability, JournalOptions, JournalStorage, Storage, SyncPage};
 use atune_core::study::StudyConfig;
 use atune_core::trial::TrialState;
 use std::fs::OpenOptions;
@@ -236,7 +236,7 @@ fn a_torn_tail_from_a_non_atomic_append_is_never_applied() {
         before.heartbeat_millis, None,
         "a partial record must never be applied"
     );
-    let (deltas, _) = reader.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
+    let SyncPage { deltas, .. } = reader.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
     assert_eq!(
         deltas.len(),
         1,
@@ -291,12 +291,16 @@ fn a_reader_converges_once_writes_are_visible() {
 
     // The reader, catching up on the tail, converges on exactly the writer's
     // history — the delayed-visibility hazard is a liveness delay, not a loss.
-    let (deltas, cursor) = reader.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage { deltas, cursor, .. } = reader.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(deltas.len(), 8);
     // A fresh handle derives the very same cursor from the file: a cursor names
     // a position in the log, identical across clients.
     let latecomer = JournalStorage::try_new_with_options(&path, quiet_options(7)).unwrap();
-    let (all, cursor2) = latecomer.sync(study, Cursor::BEGIN).unwrap();
+    let SyncPage {
+        deltas: all,
+        cursor: cursor2,
+        ..
+    } = latecomer.sync(study, Cursor::BEGIN).unwrap();
     assert_eq!(all.len(), 8);
     assert_eq!(cursor, cursor2);
 }
@@ -426,7 +430,7 @@ fn concurrent_snapshot_publishers_never_expose_a_torn_snapshot() {
         || (opens <= 5 && started.elapsed() < Duration::from_secs(30))
     {
         let reader = JournalStorage::try_new(&path).expect("open never sees a torn snapshot");
-        let (deltas, _) = reader.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
+        let SyncPage { deltas, .. } = reader.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
         assert_eq!(
             deltas.len(),
             expected_trials,
@@ -591,7 +595,7 @@ fn nfs_real_filesystem_contention() {
     );
 
     let storage = JournalStorage::try_new_with_options(&path, quiet_options(0)).unwrap();
-    let (deltas, _) = storage.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
+    let SyncPage { deltas, .. } = storage.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
     let mut numbers: Vec<u64> = deltas.iter().map(|d| d.trial.number.get()).collect();
     numbers.sort_unstable();
     assert_eq!(

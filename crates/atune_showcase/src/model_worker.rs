@@ -44,10 +44,10 @@ fn set_key(object: &Object, key: ModelKey) -> Result<(), JsValue> {
 fn key(object: &JsValue) -> Result<ModelKey, JsValue> {
     Ok(ModelKey {
         generation: string(object, "generation")?
-            .parse()
+            .parse::<u64>()
             .map_err(|_| invalid())?,
         completed: string(object, "completed")?
-            .parse()
+            .parse::<usize>()
             .map_err(|_| invalid())?,
         map: ModelMap::from_slug(&string(object, "map")?).ok_or_else(invalid)?,
     })
@@ -93,17 +93,8 @@ fn decode_request(message: &JsValue) -> Result<ModelRequest, JsValue> {
     let key = key(message)?;
     match kind(message)?.as_str() {
         "fit" => {
-            let flat = array(message, "inputs")?;
-            let targets = array(message, "targets")?;
-            if flat.len() != targets.len() * 2 || flat.iter().any(|v| !v.is_finite()) {
-                return Err(invalid());
-            }
-            let inputs = flat.chunks_exact(2).map(<[f64]>::to_vec).collect();
-            Ok(ModelRequest::Fit {
-                key,
-                inputs,
-                targets,
-            })
+            ModelRequest::fit_from_flat(key, &array(message, "inputs")?, array(message, "targets")?)
+                .ok_or_else(invalid)
         }
         "hover" => Ok(ModelRequest::Hover {
             key,

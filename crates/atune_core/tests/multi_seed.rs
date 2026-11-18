@@ -91,7 +91,9 @@ fn a_k3_crn_iqm_study_is_deterministic_end_to_end() {
         ta, tb,
         "same seed => identical per-seed values and aggregate"
     );
-    assert_eq!(ta.len(), 4);
+    let [first_trial, _, _, _] = ta.as_slice() else {
+        panic!("expected `ta` to have length 4, got {}", ta.len());
+    };
 
     // Each trial fanned into exactly 3 replicates, and the trial-level value is
     // the IQM (for k=3, the plain mean) of the three per-seed values.
@@ -112,7 +114,7 @@ fn a_k3_crn_iqm_study_is_deterministic_end_to_end() {
 
     // Common random numbers: replicate j's seed is identical across all trials.
     for j in 0..3 {
-        let seed0 = ta[0].2[j];
+        let seed0 = first_trial.2[j];
         for (_, _, seeds, _, _) in &ta {
             assert_eq!(seeds[j], seed0, "paired replicate {j} must share its seed");
         }
@@ -434,7 +436,12 @@ fn robust_heldout_aggregates_require_all_finite_expected_arity_replicates() {
             );
 
             let fan = study.trial_fan(invalid.trial).unwrap().unwrap();
-            assert_eq!(fan.test.len(), 4, "all held-out replicates are persisted");
+            let [first_test, _, _, _] = fan.test.as_slice() else {
+                panic!(
+                    "all held-out replicates are persisted (expected length 4, got {})",
+                    fan.test.len()
+                );
+            };
             assert_eq!(
                 fan.test
                     .iter()
@@ -443,7 +450,7 @@ fn robust_heldout_aggregates_require_all_finite_expected_arity_replicates() {
                 vec![0, 1, 2, 3]
             );
             if matches!(fault, HeldoutFault::WrongArity) {
-                assert_eq!(fan.test[0].values, vec![10.0, 11.0]);
+                assert_eq!(first_test.values, vec![10.0, 11.0]);
             }
         }
     }
@@ -542,8 +549,9 @@ fn a_large_finite_fan_completes_with_finite_aggregate_and_raw_replicates() {
     s.optimize(|_| Ok(1.0e308.into())).unwrap();
 
     let trials: Vec<_> = s.view().unwrap().all().cloned().collect();
-    assert_eq!(trials.len(), 1);
-    let trial = &trials[0];
+    let [trial] = trials.as_slice() else {
+        panic!("expected `trials` to have length 1, got {}", trials.len());
+    };
     assert_eq!(trial.state, TrialState::Complete);
     assert_eq!(trial.values.as_deref(), Some(&[1.0e308][..]));
 
